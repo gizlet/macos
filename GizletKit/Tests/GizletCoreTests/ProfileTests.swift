@@ -11,6 +11,14 @@ import Testing
     #expect(ProfileSettings.Language.preferred(in: ["fr", "ko"]) == .english)
 }
 
+@Test func prefersTheSelectedChineseScriptForLocalizedContent() {
+    let values = ["zh-CN": "简体", "zh-Hant": "繁體", "ja": "日本語"]
+    #expect(localized(values, "zh-TW") == "繁體")
+    #expect(localized(values, "zh-HK") == "繁體")
+    #expect(localized(values, "zh-SG") == "简体")
+    #expect(localized(values, "ja-JP") == "日本語")
+}
+
 @Suite struct ProfileTests {
     @Test func createsTheFirstProfileAndSwitches() throws {
         let profiles = Profiles(root: DataRoot(url: try temporaryDirectory()))
