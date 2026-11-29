@@ -11,7 +11,7 @@ struct LibraryView: View {
 
     var body: some View {
         @Bindable var model = model
-        PageScroll(title: l("Library", "游戏库", "ライブラリ", "游戲庫"), subtitle: l("\(l.name(of: model.profile))'s games and apps", "\(l.name(of: model.profile)) 的游戏和应用", "\(l.name(of: model.profile))のゲームとアプリ", "\(l.name(of: model.profile)) 的游戲和應用")) {
+        PageScroll(title: l("Library", "游戏库", "ライブラリ", "遊戲庫"), subtitle: l("\(l.name(of: model.profile))'s games and apps", "\(l.name(of: model.profile)) 的游戏和应用", "\(l.name(of: model.profile))のゲームとアプリ", "\(l.name(of: model.profile)) 的遊戲和應用")) {
             Picker(l("Show", "显示", "表示", "顯示"), selection: $model.showFavoritesOnly) {
                 Text(l("All", "全部", "すべて", "全部")).tag(false)
                 Text(l("Favorites", "收藏", "お気に入り", "收藏")).tag(true)
@@ -21,16 +21,16 @@ struct LibraryView: View {
             .fixedSize()
 
             if model.apps.isEmpty {
-                EmptyState(symbol: "gamecontroller", title: l("Your library is empty", "游戏库还是空的", "ライブラリは空です", "游戲庫還是空的"),
+                EmptyState(symbol: "gamecontroller", title: l("Your library is empty", "游戏库还是空的", "ライブラリは空です", "遊戲庫還是空的"),
                            message: l("Get games and apps that run on this Mac from Discover, or install a .gzl package from a file.",
-                                      "从“发现”获取适合这台 Mac 的游戏和应用，或从文件安装 .gzl 软件包。", "「見つける」からこのMacで動作するゲームやアプリを入手するか、.gzlパッケージをファイルからインストールしてください。", "從“發現”獲取適合這台 Mac 的游戲和應用，或從檔案安裝 .gzl 軟體套件。")) {
+                                      "从“发现”获取适合这台 Mac 的游戏和应用，或从文件安装 .gzl 软件包。", "「見つける」からこのMacで動作するゲームやアプリを入手するか、.gzlパッケージをファイルからインストールしてください。", "從“發現”獲取適合這台 Mac 的遊戲和應用，或從檔案安裝 .gzl 軟體套件。")) {
                     HStack {
                         Button(l("Discover", "去发现", "見つける", "去發現")) { model.section = .discover }.buttonStyle(.borderedProminent)
                         Button(l("Install Package…", "安装软件包…", "パッケージをインストール…", "安裝軟體套件…")) { model.requestImport = true }
                     }
                 }
             } else if model.visibleApps.isEmpty {
-                EmptyState(symbol: "star", title: l("No favorites", "没有收藏", "お気に入りはまだありません", "沒有收藏"), message: l("Star a game to keep it at the front.", "收藏游戏，让它排在最前面。", "ゲームをお気に入りに追加すると先頭に表示されます。", "收藏游戲，讓它排在最前面。"))
+                EmptyState(symbol: "star", title: l("No favorites", "没有收藏", "お気に入りはまだありません", "沒有收藏"), message: l("Star a game to keep it at the front.", "收藏游戏，让它排在最前面。", "ゲームをお気に入りに追加すると先頭に表示されます。", "收藏遊戲，讓它排在最前面。"))
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 240, maximum: 340), spacing: 22)], alignment: .leading, spacing: 26) {
                     ForEach(model.visibleApps) { app in

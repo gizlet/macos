@@ -51,7 +51,7 @@ struct FlashView: View {
             } header: {
                 Text(l("Card", "卡片", "カード", "卡片"))
             } footer: {
-                Text(l("The startup disk and internal disks are never listed as choices.", "启动磁盘和内置磁盘永远不会作为可选项。", "起動ディスクと内蔵ディスクは選択肢に表示されません。", "啓動磁碟和內置磁碟永遠不會作為可選項。")).foregroundStyle(.secondary)
+                Text(l("The startup disk and internal disks are never listed as choices.", "启动磁盘和内置磁盘永远不会作为可选项。", "起動ディスクと内蔵ディスクは選択肢に表示されません。", "啟動磁碟和內置磁碟永遠不會作為可選項。")).foregroundStyle(.secondary)
             }
 
             SwiftUI.Section { FlashProgress() }
@@ -87,13 +87,13 @@ struct FlashView: View {
         guard let disk = model.flashModel.confirming else { return "" }
         let volumes = disk.volumeNames.isEmpty ? "" : l(" (\(disk.volumeNames.joined(separator: ", ")))", "（\(disk.volumeNames.joined(separator: "、"))）", "（\(disk.volumeNames.joined(separator: ", "))）", "（\(disk.volumeNames.joined(separator: "、"))）")
         var text = l("Everything on \(disk.bsdName), \(l.bytes(disk.size))\(volumes), is erased and cannot be recovered. macOS asks for an administrator password to write it.",
-                     "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有数据都会被清除，无法恢复。写入时 macOS 会要求输入管理员密码。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)のデータはすべて消去され、復元できません。書き込み時にmacOSが管理者パスワードを求めます。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有數據都會被清除，無法恢復。寫入時 macOS 會要求輸入管理員密碼。")
+                     "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有数据都会被清除，无法恢复。写入时 macOS 会要求输入管理员密码。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)のデータはすべて消去され、復元できません。書き込み時にmacOSが管理者パスワードを求めます。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有資料都會被清除，無法恢復。寫入時 macOS 會要求輸入管理員密碼。")
         if disk.isUnusuallyLarge {
             text += l("\n\nThis disk is over 256 GB, which a TF card rarely is. Type \(disk.bsdName) to confirm.",
                       "\n\n这个磁盘超过 256 GB，TF 卡很少这么大。请输入 \(disk.bsdName) 以确认。", "\n\nこのディスクは256 GBを超えています。TFカードとしては大きいため、確認のため「\(disk.bsdName)」と入力してください。", "\n\n這個磁碟超過 256 GB，TF 卡很少這麼大。請輸入 \(disk.bsdName) 以確認。")
         }
         if disk.volumeNames.contains("ROMS") {
-            text += l("\n\nThis looks like a stock ArkOS card; its games will be lost.", "\n\n这看起来是原厂 ArkOS 卡，上面的游戏会全部丢失。", "\n\n出荷時のArkOSカードと思われます。保存されているゲームは失われます。", "\n\n這看起來是原廠 ArkOS 卡，上面的游戲會全部丟失。")
+            text += l("\n\nThis looks like a stock ArkOS card; its games will be lost.", "\n\n这看起来是原厂 ArkOS 卡，上面的游戏会全部丢失。", "\n\n出荷時のArkOSカードと思われます。保存されているゲームは失われます。", "\n\n這看起來是原廠 ArkOS 卡，上面的遊戲會全部丟失。")
         }
         return text
     }

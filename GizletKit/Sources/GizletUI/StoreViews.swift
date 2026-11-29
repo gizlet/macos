@@ -5,7 +5,7 @@ extension StoreSummary {
     var isGame: Bool { category == "game" }
 
     func kindLabel(_ l: Localizer) -> String {
-        isGame ? l("Game", "游戏", "ゲーム", "游戲") : l("App", "应用", "アプリ", "應用")
+        isGame ? l("Game", "游戏", "ゲーム", "遊戲") : l("App", "应用", "アプリ", "應用")
     }
 }
 
@@ -93,16 +93,16 @@ struct ShelfPage: View {
         let store = model.storeModel!
         let items = store.shelves[shelf]
         StoreLoading(ready: items != nil) {
-            PageScroll(title: shelf == .games ? l("Games", "游戏", "ゲーム", "游戲") : l("Apps", "应用", "アプリ", "應用")) {
+            PageScroll(title: shelf == .games ? l("Games", "游戏", "ゲーム", "遊戲") : l("Apps", "应用", "アプリ", "應用")) {
                 let items = items ?? []
                 if items.isEmpty {
                     EmptyState(symbol: shelf == .games ? "gamecontroller" : "square.grid.2x2", title: l("Nothing here yet", "这里还没有内容", "まだ何もありません", "這裡還沒有內容"),
                                message: l("New gizlets appear here once they are published and approved.", "新的作品发布并通过审核后会出现在这里。", "公開・承認された新しいGizletがここに表示されます。", "新的作品發佈並通過審核後會出現在這裡。"))
                 } else {
                     if let top = items.first(where: { $0.coverURL != nil }) ?? items.first {
-                        HeroCard(item: top, eyebrow: shelf == .games ? l("Top game", "热门游戏", "人気のゲーム", "熱門游戲") : l("Top app", "热门应用", "人気のアプリ", "熱門應用"))
+                        HeroCard(item: top, eyebrow: shelf == .games ? l("Top game", "热门游戏", "人気のゲーム", "熱門遊戲") : l("Top app", "热门应用", "人気のアプリ", "熱門應用"))
                     }
-                    ShelfHeader(title: shelf == .games ? l("All Games", "全部游戏", "すべてのゲーム", "全部游戲") : l("All Apps", "全部应用", "すべてのアプリ", "全部應用"))
+                    ShelfHeader(title: shelf == .games ? l("All Games", "全部游戏", "すべてのゲーム", "全部遊戲") : l("All Apps", "全部应用", "すべてのアプリ", "全部應用"))
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 250, maximum: 380), spacing: 22)], alignment: .leading, spacing: 26) {
                         ForEach(items) { GameCard(item: $0) }
                     }
@@ -149,7 +149,7 @@ struct HeroCarousel: View {
     var body: some View {
         let current = items[min(index, items.count - 1)]
         ZStack(alignment: .bottom) {
-            HeroCard(item: current, eyebrow: current.isGame ? l("Featured game", "精选游戏", "注目のゲーム", "精選游戲") : l("Featured app", "精选应用", "注目のアプリ", "精選應用"))
+            HeroCard(item: current, eyebrow: current.isGame ? l("Featured game", "精选游戏", "注目のゲーム", "精選遊戲") : l("Featured app", "精选应用", "注目のアプリ", "精選應用"))
                 .id(current.repo)
                 .transition(.opacity)
             if items.count > 1 {
@@ -379,7 +379,7 @@ struct StoreActionButton: View {
                 if model.appUpdates[installed.id] != nil {
                     capsule(l("Update", "更新", "更新", "更新")) { Task { await model.upgrade(installed.id) } }
                 } else {
-                    capsule(item.isGame ? l("Play", "开始", "プレイ", "開始") : l("Open", "打开", "開く", "打開")) { model.launch(installed) }
+                    capsule(item.isGame ? l("Play", "开始", "プレイ", "開始") : l("Open", "打开", "開く", "開啟")) { model.launch(installed) }
                 }
             } else if model.apps.contains(where: { $0.id == item.appID }) {
                 Text(l("Installed", "已安装", "インストール済み", "已安裝")).font(.callout).foregroundStyle(.secondary)

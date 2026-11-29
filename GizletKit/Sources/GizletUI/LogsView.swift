@@ -18,7 +18,7 @@ struct LogsView: View {
                     copied = NSPasteboard.general.setString(text, forType: .string)
                 }
                 .disabled(text.isEmpty)
-                Link(l("Open GitHub Issue", "打开 GitHub Issue", "GitHubのIssueフォームを開く", "打開 GitHub Issue"),
+                Link(l("Open GitHub Issue", "打开 GitHub Issue", "GitHubのIssueフォームを開く", "開啟 GitHub Issue"),
                      destination: URL(string: "https://github.com/gizlet/macos/issues/new")!)
                 if copied {
                     Label(l("Logs copied", "已复制日志", "ログをコピーしました", "已複製日誌"), systemImage: "checkmark")
@@ -26,14 +26,14 @@ struct LogsView: View {
                 }
             }
             ScrollView {
-                Text(verbatim: text.isEmpty ? l("No launcher logs yet.", "暂无启动器日志。", "ランチャーのログはまだありません。", "暫無啓動器日誌。") : text)
+                Text(verbatim: text.isEmpty ? l("No launcher logs yet.", "暂无启动器日志。", "ランチャーのログはまだありません。", "暫無啟動器日誌。") : text)
                     .font(.system(.body, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
             }
             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-            .accessibilityLabel(l("Launcher log", "启动器日志", "ランチャーのログ", "啓動器日誌"))
+            .accessibilityLabel(l("Launcher log", "启动器日志", "ランチャーのログ", "啟動器日誌"))
         }
         .padding(24)
         .navigationTitle(l("Logs", "日志", "ログ", "日誌"))

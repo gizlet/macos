@@ -19,7 +19,7 @@ struct UpdatesView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(l("Games and Apps", "游戏和应用", "ゲームとアプリ", "游戲和應用")).font(.title2.bold())
+                    Text(l("Games and Apps", "游戏和应用", "ゲームとアプリ", "遊戲和應用")).font(.title2.bold())
                     Spacer()
                     if pending.count > 1 {
                         Button(l("Update All", "全部更新", "すべて更新", "全部更新")) {

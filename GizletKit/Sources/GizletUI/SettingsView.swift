@@ -29,7 +29,7 @@ struct SettingsView: View {
                     Text(l("Dark", "深色", "ダーク", "深色")).tag(ProfileSettings.Appearance.dark)
                 }
                 .pickerStyle(.segmented)
-                Toggle(l("Open Gizlet at login", "登录时打开 Gizlet", "ログイン時にGizletを開く", "登錄時打開 Gizlet"), isOn: Binding(get: { model.updateModel.opensAtLogin }, set: { model.updateModel.opensAtLogin = $0 }))
+                Toggle(l("Open Gizlet at login", "登录时打开 Gizlet", "ログイン時にGizletを開く", "登入時開啟 Gizlet"), isOn: Binding(get: { model.updateModel.opensAtLogin }, set: { model.updateModel.opensAtLogin = $0 }))
             }
 
             SwiftUI.Section {
@@ -67,7 +67,7 @@ struct SettingsView: View {
             SwiftUI.Section(l("About", "关于", "情報", "關於")) {
                 LabeledContent(l("Version", "版本", "バージョン", "版本"), value: model.updateModel.currentVersion)
                 LabeledContent(l("This Mac runs", "这台 Mac 支持", "このMacの対応環境", "這台 Mac 支持"), value: model.platform.targets.joined(separator: ", "))
-                LabeledContent(l("Data folder", "数据文件夹", "データフォルダー", "數據資料夾")) {
+                LabeledContent(l("Data folder", "数据文件夹", "データフォルダー", "資料夾")) {
                     Button(model.root.url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")) { NSWorkspace.shared.open(model.root.url) }
                         .buttonStyle(.link)
                 }
@@ -141,7 +141,7 @@ struct UpdateSettings: View {
                 case .waitingForFlash(let release):
                     Text(l("\(release.version) installs when the card is written", "\(release.version) 将在写卡完成后安装", "カードへの書き込みが終わると\(release.version)をインストールします", "\(release.version) 將在寫卡完成後安裝"))
                 case .waitingForApps(let release):
-                    Text(l("\(release.version) installs when the open games are quit", "\(release.version) 将在退出正在运行的游戏后安装", "起動中のゲームを終了すると\(release.version)をインストールします", "\(release.version) 將在退出正在運行的游戲後安裝"))
+                    Text(l("\(release.version) installs when the open games are quit", "\(release.version) 将在退出正在运行的游戏后安装", "起動中のゲームを終了すると\(release.version)をインストールします", "\(release.version) 將在退出正在運行的遊戲後安裝"))
                 case .installing(let release):
                     Text(l("Installing \(release.version)…", "正在安装 \(release.version)…", "\(release.version)をインストール中…", "正在安裝 \(release.version)…"))
                 case .failed(let message):

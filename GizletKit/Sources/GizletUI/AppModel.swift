@@ -190,7 +190,7 @@ public final class AppModel {
             refreshRunning()
             try? profileStore.markPlayed(app.id)
         } catch {
-            report(error, l("Cannot open \(app.manifest.name(for: l.tag))", "无法打开\(app.manifest.name(for: l.tag))", "\(app.manifest.name(for: l.tag))を開けません", "無法打開\(app.manifest.name(for: l.tag))"))
+            report(error, l("Cannot open \(app.manifest.name(for: l.tag))", "无法打开\(app.manifest.name(for: l.tag))", "\(app.manifest.name(for: l.tag))を開けません", "無法開啟\(app.manifest.name(for: l.tag))"))
         }
     }
 

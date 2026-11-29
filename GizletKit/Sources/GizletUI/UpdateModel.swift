@@ -160,7 +160,7 @@ public final class UpdateModel {
             do {
                 if newValue { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
             } catch {
-                app.report(error, app.l("Cannot change opening at login", "无法更改登录时打开", "ログイン時に開く設定を変更できません", "無法更改登錄時打開"))
+                app.report(error, app.l("Cannot change opening at login", "无法更改登录时打开", "ログイン時に開く設定を変更できません", "無法更改登入時開啟"))
             }
         }
     }

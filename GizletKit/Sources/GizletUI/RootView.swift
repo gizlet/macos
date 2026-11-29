@@ -5,9 +5,9 @@ extension Page {
     func title(_ l: Localizer) -> String {
         switch self {
         case .discover: l("Discover", "发现", "見つける", "發現")
-        case .games: l("Games", "游戏", "ゲーム", "游戲")
+        case .games: l("Games", "游戏", "ゲーム", "遊戲")
         case .apps: l("Apps", "应用", "アプリ", "應用")
-        case .library: l("Library", "游戏库", "ライブラリ", "游戲庫")
+        case .library: l("Library", "游戏库", "ライブラリ", "遊戲庫")
         case .updates: l("Updates", "更新", "更新", "更新")
         case .flash: l("Flash", "刷机", "カード書き込み", "刷寫")
         case .logs: l("Logs", "日志", "ログ", "日誌")
@@ -150,7 +150,7 @@ struct ProfileButton: View {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .help(l("Switch profile or open Settings", "切换 Profile 或打开设置", "プロフィールの切り替えまたは設定を開く", "切換 Profile 或打開設定"))
+        .help(l("Switch profile or open Settings", "切换 Profile 或打开设置", "プロフィールの切り替えまたは設定を開く", "切換 Profile 或開啟設定"))
         .accessibilityLabel(l("Profile: \(l.name(of: model.profile))", "Profile：\(l.name(of: model.profile))", "プロフィール：\(l.name(of: model.profile))", "Profile：\(l.name(of: model.profile))"))
     }
 }
@@ -182,14 +182,14 @@ struct UpdatePrompt: View {
                     .foregroundStyle(.secondary)
             }
             if !model.runningIDs.isEmpty {
-                Label(l("It installs after the open games are quit.", "退出正在运行的游戏后再安装。", "起動中のゲームを終了するとインストールできます。", "退出正在運行的游戲後再安裝。"), systemImage: "gamecontroller")
+                Label(l("It installs after the open games are quit.", "退出正在运行的游戏后再安装。", "起動中のゲームを終了するとインストールできます。", "退出正在運行的遊戲後再安裝。"), systemImage: "gamecontroller")
                     .foregroundStyle(.secondary)
             }
             HStack {
                 Spacer()
                 Button(l("Later", "稍后", "あとで", "稍後")) { model.updateModel.later(release) }
                     .keyboardShortcut(.cancelAction)
-                Button(l("Install and Relaunch", "安装并重新打开", "インストールして再起動", "安裝並重新打開")) { Task { await model.updateModel.install(release) } }
+                Button(l("Install and Relaunch", "安装并重新打开", "インストールして再起動", "安裝並重新開啟")) { Task { await model.updateModel.install(release) } }
                     .keyboardShortcut(.defaultAction)
             }
         }
