@@ -137,7 +137,7 @@ public final class StoreModel {
                 }
             }
         } catch {
-            app.report(error, app.l("Cannot install \(summary.name(for: app.l.tag))", "无法安装\(summary.name(for: app.l.tag))"))
+            app.report(error, app.l("Cannot install \(summary.name(for: app.l.tag))", "无法安装\(summary.name(for: app.l.tag))", "\(summary.name(for: app.l.tag))をインストールできません", "無法安裝\(summary.name(for: app.l.tag))"))
         }
     }
 }

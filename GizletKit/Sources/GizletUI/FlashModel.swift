@@ -153,7 +153,7 @@ public final class FlashModel {
             step = .preparing(.downloading, nil)
             if release == nil { await loadRelease() }
             guard let release else {
-                step = .failed(releaseError ?? app.l("The latest release cannot be found", "找不到最新版本"))
+                step = .failed(releaseError ?? app.l("The latest release cannot be found", "找不到最新版本", "最新リリースが見つかりません", "找不到最新版本"))
                 return
             }
             imageSource = .release(release)
@@ -182,7 +182,7 @@ public final class FlashModel {
     private func confirmedDisk(_ identity: DiskIdentity) throws -> DiskInfo {
         protected = protectedDisks(extraPaths: [Bundle.main.bundleURL, app.root.url])
         guard let disk = monitor.describe(identity.bsdName), disk.identity == identity else { throw FlashError.cardChanged }
-        if let problem = problem(disk) { throw FlashError.disk(app.l("This disk cannot be written: \(problem)", "不能写入这个磁盘：\(problem)")) }
+        if let problem = problem(disk) { throw FlashError.disk(app.l("This disk cannot be written: \(problem)", "不能写入这个磁盘：\(problem)", "このディスクには書き込めません：\(problem)", "不能寫入這個磁碟：\(problem)")) }
         return disk
     }
 
@@ -200,7 +200,7 @@ public final class FlashModel {
             app.log.record("Flash: the prepared image changed. Nothing was written.")
             prepared = nil
             step = .failed(app.l("The image file changed since it was checked; nothing was written. Write again to check it anew.",
-                                 "镜像文件在校验之后发生了变化，没有写入任何内容。请重新写入，以便再次校验。"))
+                                 "镜像文件在校验之后发生了变化，没有写入任何内容。请重新写入，以便再次校验。", "検証後にイメージファイルが変更されたため、書き込みは行われませんでした。書き込みをやり直して再検証してください。", "映像檔檔案在驗證之後發生了變化，沒有寫入任何內容。請重新寫入，以便再次驗證。"))
             return
         }
         let bsdName = identity.bsdName

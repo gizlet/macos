@@ -2,6 +2,15 @@ import Foundation
 @testable import GizletCore
 import Testing
 
+@Test func choosesTheFirstSupportedSystemLanguage() {
+    #expect(ProfileSettings.Language.preferred(in: ["fr-FR", "ja-JP", "en-US"]) == .japanese)
+    #expect(ProfileSettings.Language.preferred(in: ["zh-Hant-CN"]) == .traditionalChinese)
+    #expect(ProfileSettings.Language.preferred(in: ["zh_HK"]) == .traditionalChinese)
+    #expect(ProfileSettings.Language.preferred(in: ["zh-Hans-TW"]) == .chinese)
+    #expect(ProfileSettings.Language.preferred(in: ["zh-SG"]) == .chinese)
+    #expect(ProfileSettings.Language.preferred(in: ["fr", "ko"]) == .english)
+}
+
 @Suite struct ProfileTests {
     @Test func createsTheFirstProfileAndSwitches() throws {
         let profiles = Profiles(root: DataRoot(url: try temporaryDirectory()))

@@ -5,7 +5,7 @@ extension StoreSummary {
     var isGame: Bool { category == "game" }
 
     func kindLabel(_ l: Localizer) -> String {
-        isGame ? l("Game", "游戏") : l("App", "应用")
+        isGame ? l("Game", "游戏", "ゲーム", "游戲") : l("App", "应用", "アプリ", "應用")
     }
 }
 
@@ -24,8 +24,8 @@ struct StoreLoading<Content: View>: View {
             if ready {
                 content()
             } else if let error = store.error {
-                EmptyState(symbol: "wifi.exclamationmark", title: l("The Store cannot be reached", "无法连接商店"), message: error) {
-                    Button(l("Try Again", "重试")) { Task { await store.reload() } }
+                EmptyState(symbol: "wifi.exclamationmark", title: l("The Store cannot be reached", "无法连接商店", "ストアに接続できません", "無法連接商店"), message: error) {
+                    Button(l("Try Again", "重试", "再試行", "重試")) { Task { await store.reload() } }
                 }
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -34,9 +34,9 @@ struct StoreLoading<Content: View>: View {
         .task { await store.load() }
         .toolbar {
             ToolbarItem {
-                Button { Task { await store.reload() } } label: { Label(l("Reload", "刷新"), systemImage: "arrow.clockwise") }
+                Button { Task { await store.reload() } } label: { Label(l("Reload", "刷新", "再読み込み", "刷新"), systemImage: "arrow.clockwise") }
                     .keyboardShortcut("r", modifiers: .command)
-                    .help(l("Reload the Store", "刷新商店"))
+                    .help(l("Reload the Store", "刷新商店", "ストアを再読み込み", "刷新商店"))
             }
         }
     }
@@ -49,7 +49,7 @@ struct DiscoverView: View {
     var body: some View {
         let store = model.storeModel!
         StoreLoading(ready: store.featured != nil) {
-            PageScroll(title: l("Discover", "发现")) {
+            PageScroll(title: l("Discover", "发现", "見つける", "發現")) {
                 if let featured = store.featured {
                     if !featured.hero.isEmpty { HeroCarousel(items: featured.hero) }
                     let picks = featured.sections.first?.gizlets.filter { item in !featured.hero.prefix(1).contains(item) } ?? []
@@ -93,16 +93,16 @@ struct ShelfPage: View {
         let store = model.storeModel!
         let items = store.shelves[shelf]
         StoreLoading(ready: items != nil) {
-            PageScroll(title: shelf == .games ? l("Games", "游戏") : l("Apps", "应用")) {
+            PageScroll(title: shelf == .games ? l("Games", "游戏", "ゲーム", "游戲") : l("Apps", "应用", "アプリ", "應用")) {
                 let items = items ?? []
                 if items.isEmpty {
-                    EmptyState(symbol: shelf == .games ? "gamecontroller" : "square.grid.2x2", title: l("Nothing here yet", "这里还没有内容"),
-                               message: l("New gizlets appear here once they are published and approved.", "新的作品发布并通过审核后会出现在这里。"))
+                    EmptyState(symbol: shelf == .games ? "gamecontroller" : "square.grid.2x2", title: l("Nothing here yet", "这里还没有内容", "まだ何もありません", "這裡還沒有內容"),
+                               message: l("New gizlets appear here once they are published and approved.", "新的作品发布并通过审核后会出现在这里。", "公開・承認された新しいGizletがここに表示されます。", "新的作品發佈並通過審核後會出現在這裡。"))
                 } else {
                     if let top = items.first(where: { $0.coverURL != nil }) ?? items.first {
-                        HeroCard(item: top, eyebrow: shelf == .games ? l("Top game", "热门游戏") : l("Top app", "热门应用"))
+                        HeroCard(item: top, eyebrow: shelf == .games ? l("Top game", "热门游戏", "人気のゲーム", "熱門游戲") : l("Top app", "热门应用", "人気のアプリ", "熱門應用"))
                     }
-                    ShelfHeader(title: shelf == .games ? l("All Games", "全部游戏") : l("All Apps", "全部应用"))
+                    ShelfHeader(title: shelf == .games ? l("All Games", "全部游戏", "すべてのゲーム", "全部游戲") : l("All Apps", "全部应用", "すべてのアプリ", "全部應用"))
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 250, maximum: 380), spacing: 22)], alignment: .leading, spacing: 26) {
                         ForEach(items) { GameCard(item: $0) }
                     }
@@ -118,17 +118,17 @@ struct SearchResultsView: View {
 
     var body: some View {
         let store = model.storeModel!
-        PageScroll(title: l("Results for “\(store.query.trimmingCharacters(in: .whitespaces))”", "“\(store.query.trimmingCharacters(in: .whitespaces))”的搜索结果")) {
+        PageScroll(title: l("Results for “\(store.query.trimmingCharacters(in: .whitespaces))”", "“\(store.query.trimmingCharacters(in: .whitespaces))”的搜索结果", "「\(store.query.trimmingCharacters(in: .whitespaces))」の検索結果", "“\(store.query.trimmingCharacters(in: .whitespaces))”的搜尋結果")) {
             if let results = store.results {
                 if results.isEmpty {
-                    EmptyState(symbol: "magnifyingglass", title: l("Nothing found", "没有找到"),
-                               message: l("Try other words, or a gizlet's short link.", "换个关键词试试。"))
+                    EmptyState(symbol: "magnifyingglass", title: l("Nothing found", "没有找到", "見つかりませんでした", "沒有找到"),
+                               message: l("Try other words, or a gizlet's short link.", "换个关键词试试。", "別のキーワードやGizletの短縮リンクを試してください。", "換個關鍵詞試試。"))
                 } else {
                     ListGrid(items: results)
                 }
             } else if let error = store.searchError {
-                EmptyState(symbol: "wifi.exclamationmark", title: l("Search failed", "搜索失败"), message: error) {
-                    Button(l("Try Again", "重试")) { store.retrySearch() }
+                EmptyState(symbol: "wifi.exclamationmark", title: l("Search failed", "搜索失败", "検索に失敗しました", "搜尋失敗"), message: error) {
+                    Button(l("Try Again", "重试", "再試行", "重試")) { store.retrySearch() }
                 }
             } else {
                 ProgressView().frame(maxWidth: .infinity)
@@ -149,7 +149,7 @@ struct HeroCarousel: View {
     var body: some View {
         let current = items[min(index, items.count - 1)]
         ZStack(alignment: .bottom) {
-            HeroCard(item: current, eyebrow: current.isGame ? l("Featured game", "精选游戏") : l("Featured app", "精选应用"))
+            HeroCard(item: current, eyebrow: current.isGame ? l("Featured game", "精选游戏", "注目のゲーム", "精選游戲") : l("Featured app", "精选应用", "注目のアプリ", "精選應用"))
                 .id(current.repo)
                 .transition(.opacity)
             if items.count > 1 {
@@ -326,13 +326,13 @@ struct FlashPromo: View {
                 .frame(width: 110, height: 110)
                 .background(LinearGradient(colors: [.purple, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             VStack(alignment: .leading, spacing: 6) {
-                Text(l("PLAY ON A HANDHELD", "在掌机上玩")).font(.caption.weight(.bold)).tracking(0.6).foregroundStyle(.secondary)
-                Text(l("Turn an R36S into a Gizlet handheld", "把 R36S 变成 Gizlet 掌机")).font(.title2.bold())
-                Text(l("Gizlets marked Handheld run on Gizlet OS. Write it to the R36S's TF card from here.", "标有“掌机”的作品运行在 Gizlet OS 上。在这里就能把它写入 R36S 的 TF 卡。"))
+                Text(l("PLAY ON A HANDHELD", "在掌机上玩", "携帯ゲーム機で遊ぶ", "在掌機上玩")).font(.caption.weight(.bold)).tracking(0.6).foregroundStyle(.secondary)
+                Text(l("Turn an R36S into a Gizlet handheld", "把 R36S 变成 Gizlet 掌机", "R36SをGizlet携帯ゲーム機に", "把 R36S 變成 Gizlet 掌機")).font(.title2.bold())
+                Text(l("Gizlets marked Handheld run on Gizlet OS. Write it to the R36S's TF card from here.", "标有“掌机”的作品运行在 Gizlet OS 上。在这里就能把它写入 R36S 的 TF 卡。", "「携帯ゲーム機」と表示されたアプリはGizlet OSで動作します。ここからR36SのTFカードに書き込めます。", "標有“掌機”的作品運行在 Gizlet OS 上。在這裡就能把它寫入 R36S 的 TF 卡。"))
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button(l("Flash a Card", "刷写卡片")) { model.section = .flash }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
+            Button(l("Flash a Card", "刷写卡片", "カードに書き込む", "刷寫卡片")) { model.section = .flash }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
         }
         .padding(26)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -357,7 +357,7 @@ private struct OpensDetail: ViewModifier {
             .contentShape(Rectangle())
             .onTapGesture { model.storeModel.path.append(item) }
             .accessibilityElement(children: .contain)
-            .accessibilityAction(named: l("Show details", "查看详情")) { model.storeModel.path.append(item) }
+            .accessibilityAction(named: l("Show details", "查看详情", "詳細を表示", "查看詳情")) { model.storeModel.path.append(item) }
     }
 }
 
@@ -377,14 +377,14 @@ struct StoreActionButton: View {
                 ProgressView(value: progress).progressViewStyle(.circular).controlSize(large ? .regular : .small).frame(width: 64)
             } else if let installed = store.installed(item) {
                 if model.appUpdates[installed.id] != nil {
-                    capsule(l("Update", "更新")) { Task { await model.upgrade(installed.id) } }
+                    capsule(l("Update", "更新", "更新", "更新")) { Task { await model.upgrade(installed.id) } }
                 } else {
-                    capsule(item.isGame ? l("Play", "开始") : l("Open", "打开")) { model.launch(installed) }
+                    capsule(item.isGame ? l("Play", "开始", "プレイ", "開始") : l("Open", "打开", "開く", "打開")) { model.launch(installed) }
                 }
             } else if model.apps.contains(where: { $0.id == item.appID }) {
-                Text(l("Installed", "已安装")).font(.callout).foregroundStyle(.secondary)
+                Text(l("Installed", "已安装", "インストール済み", "已安裝")).font(.callout).foregroundStyle(.secondary)
             } else if item.runs(on: model.platform) {
-                capsule(l("Get", "获取")) { Task { await store.install(item) } }
+                capsule(l("Get", "获取", "入手", "獲取")) { Task { await store.install(item) } }
             } else {
                 HandheldBadge(large: large)
             }
@@ -406,13 +406,13 @@ struct HandheldBadge: View {
     var large = false
 
     var body: some View {
-        Label(l("Handheld", "掌机"), systemImage: "gamecontroller")
+        Label(l("Handheld", "掌机", "携帯ゲーム機", "掌機"), systemImage: "gamecontroller")
             .font(large ? .callout.weight(.semibold) : .caption.weight(.semibold))
             .padding(.horizontal, large ? 14 : 10)
             .padding(.vertical, large ? 8 : 5)
             .background(.quaternary, in: Capsule())
             .foregroundStyle(.secondary)
-            .help(l("Runs on Gizlet OS handhelds; there is no Mac version yet.", "运行在 Gizlet OS 掌机上，暂无 Mac 版。"))
+            .help(l("Runs on Gizlet OS handhelds; there is no Mac version yet.", "运行在 Gizlet OS 掌机上，暂无 Mac 版。", "Gizlet OS搭載の携帯ゲーム機で動作します。Mac版はまだありません。", "運行在 Gizlet OS 掌機上，暫無 Mac 版。"))
     }
 }
 
@@ -455,7 +455,7 @@ struct StoreDetailView: View {
                 if let detail {
                     if !detail.screenshots.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
-                            ShelfHeader(title: l("Screenshots", "截图"))
+                            ShelfHeader(title: l("Screenshots", "截图", "スクリーンショット", "螢幕截圖"))
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 14) {
                                     ForEach(detail.screenshots, id: \.self) { url in
@@ -469,7 +469,7 @@ struct StoreDetailView: View {
                     }
                     if !detail.controls.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
-                            ShelfHeader(title: l("Controls", "操作"))
+                            ShelfHeader(title: l("Controls", "操作", "操作方法", "操作"))
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], alignment: .leading, spacing: 10) {
                                 ForEach(detail.controls, id: \.self) { control in
                                     HStack(spacing: 10) {
@@ -484,16 +484,16 @@ struct StoreDetailView: View {
                     }
                     if detail.package(for: model.platform) == nil {
                         Label(l("No Mac version yet. It runs on Gizlet OS handhelds; write Gizlet OS to an R36S card in Flash.",
-                                "暂无 Mac 版。它运行在 Gizlet OS 掌机上，可以在“刷机”中把 Gizlet OS 写入 R36S 的卡。"), systemImage: "gamecontroller")
+                                "暂无 Mac 版。它运行在 Gizlet OS 掌机上，可以在“刷机”中把 Gizlet OS 写入 R36S 的卡。", "Mac版はまだありません。Gizlet OS搭載の携帯ゲーム機で動作します。「カード書き込み」からR36SにGizlet OSを書き込めます。", "暫無 Mac 版。它運行在 Gizlet OS 掌機上，可以在“刷寫”中把 Gizlet OS 寫入 R36S 的卡。"), systemImage: "gamecontroller")
                             .foregroundStyle(.secondary)
                     }
                     if let share = summary.shareURL {
-                        Link(l("View on gizlet.io", "在 gizlet.io 上查看"), destination: share)
+                        Link(l("View on gizlet.io", "在 gizlet.io 上查看", "gizlet.ioで見る", "在 gizlet.io 上查看"), destination: share)
                     }
                 } else if let error = model.storeModel.detailErrors[summary.repo] {
                     VStack(alignment: .leading, spacing: 8) {
                         Label(error, systemImage: "wifi.exclamationmark").foregroundStyle(.secondary)
-                        Button(l("Try Again", "重试")) { Task { await model.storeModel.detail(summary.repo) } }
+                        Button(l("Try Again", "重试", "再試行", "重試")) { Task { await model.storeModel.detail(summary.repo) } }
                     }
                 } else {
                     ProgressView()
@@ -512,10 +512,10 @@ struct StoreDetailView: View {
     private func facts(_ detail: StoreDetail?) -> some View {
         let runsHere = summary.runs(on: model.platform)
         let items: [(String, String)] = [
-            (l("Category", "类别"), summary.kindLabel(l)),
-            (l("Version", "版本"), summary.version ?? "—"),
-            (l("Runs on", "运行于"), runsHere ? l("This Mac", "这台 Mac") : l("Handhelds", "掌机")),
-            (l("License", "许可"), detail?.license ?? "—"),
+            (l("Category", "类别", "カテゴリ", "類別"), summary.kindLabel(l)),
+            (l("Version", "版本", "バージョン", "版本"), summary.version ?? "—"),
+            (l("Runs on", "运行于", "動作環境", "運行於"), runsHere ? l("This Mac", "这台 Mac", "このMac", "這台 Mac") : l("Handhelds", "掌机", "携帯ゲーム機", "掌機")),
+            (l("License", "许可", "ライセンス", "許可"), detail?.license ?? "—"),
         ]
         return HStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.offset) { index, fact in

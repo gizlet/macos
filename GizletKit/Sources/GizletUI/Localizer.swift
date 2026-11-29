@@ -1,35 +1,35 @@
 import GizletCore
 import SwiftUI
 
-/// The interface language. Every string is written in both languages where it
-/// is used, so switching takes effect at once, without a restart.
+/// The interface language. Switching takes effect at once, without a restart.
 public struct Localizer: Equatable, Sendable {
-    public var chinese: Bool
+    public let language: ProfileSettings.Language
 
-    public init(chinese: Bool) {
-        self.chinese = chinese
+    public init(language: ProfileSettings.Language) {
+        self.language = language
     }
 
-    /// The profile's choice, or the system's first preferred language.
+    /// The profile's choice, or the system's first supported preferred language.
     public static func resolve(_ language: ProfileSettings.Language, preferred: [String] = Locale.preferredLanguages) -> Localizer {
-        switch language {
-        case .english: Localizer(chinese: false)
-        case .chinese: Localizer(chinese: true)
-        case .system: Localizer(chinese: preferred.first?.hasPrefix("zh") == true)
-        }
+        Localizer(language: language == .system ? .preferred(in: preferred) : language)
     }
 
     /// The language tag for package names and the apps it starts (`GIZLET_LANG`).
-    public var tag: String { chinese ? "zh-CN" : "en" }
-    public var locale: Locale { Locale(identifier: chinese ? "zh-Hans" : "en") }
+    public var tag: String { language == .system ? "en" : language.rawValue }
+    public var locale: Locale { Locale(identifier: tag) }
 
-    public func callAsFunction(_ english: String, _ chinese: String) -> String {
-        self.chinese ? chinese : english
+    public func callAsFunction(_ english: String, _ chinese: String, _ japanese: String, _ traditionalChinese: String) -> String {
+        switch language {
+        case .english, .system: english
+        case .chinese: chinese
+        case .japanese: japanese
+        case .traditionalChinese: traditionalChinese
+        }
     }
 
     /// A profile's name; the first one, with none, is "Default" in the interface language.
     public func name(of profile: Profile) -> String {
-        profile.name.isEmpty ? self("Default", "默认") : profile.name
+        profile.name.isEmpty ? self("Default", "默认", "デフォルト", "預設") : profile.name
     }
 
     public func bytes(_ count: UInt64) -> String {
@@ -40,7 +40,7 @@ public struct Localizer: Equatable, Sendable {
 }
 
 private struct LocalizerKey: EnvironmentKey {
-    static let defaultValue = Localizer(chinese: false)
+    static let defaultValue = Localizer(language: .english)
 }
 
 extension EnvironmentValues {

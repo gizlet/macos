@@ -204,7 +204,25 @@ public struct ProfileSettings: Equatable, Sendable {
     public enum Language: String, CaseIterable, Sendable {
         case system
         case english = "en"
+        case japanese = "ja"
         case chinese = "zh-CN"
+        case traditionalChinese = "zh-TW"
+
+        public static func preferred(in languages: [String]) -> Language {
+            for language in languages {
+                let parts = language.lowercased().split(whereSeparator: { $0 == "-" || $0 == "_" })
+                switch parts.first {
+                case "en": return .english
+                case "ja": return .japanese
+                case "zh":
+                    if parts.contains("hant") { return .traditionalChinese }
+                    if parts.contains("hans") { return .chinese }
+                    return parts.contains(where: { ["tw", "hk", "mo"].contains($0) }) ? .traditionalChinese : .chinese
+                default: continue
+                }
+            }
+            return .english
+        }
     }
 
     public enum Appearance: String, CaseIterable, Sendable {
