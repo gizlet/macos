@@ -64,6 +64,8 @@ struct SettingsView: View {
 
             SwiftUI.Section(l("Updates", "更新", "更新", "更新")) { UpdateSettings() }
 
+            SwiftUI.Section(l("Store", "商店", "ストア", "商店")) { StoreSettings() }
+
             SwiftUI.Section(l("About", "关于", "情報", "關於")) {
                 LabeledContent(l("Version", "版本", "バージョン", "版本"), value: model.updateModel.currentVersion)
                 LabeledContent(l("This Mac runs", "这台 Mac 支持", "このMacの対応環境", "這台 Mac 支持"), value: model.platform.targets.joined(separator: ", "))
@@ -81,6 +83,63 @@ struct SettingsView: View {
             Button(l("Delete Profile", "删除 Profile", "プロフィールを削除", "刪除 Profile"), role: .destructive) { model.deleteProfile(profile.id) }
         } message: { _ in
             Text(l("Its saves, favorites and settings are deleted. Installed apps stay.", "它的存档、收藏和设置都会被删除，已安装的应用会保留。", "セーブデータ、お気に入り、設定が削除されます。インストール済みのアプリは残ります。", "它的存檔、收藏和設定都會被刪除，已安裝的應用會保留。"))
+        }
+    }
+}
+
+private struct StoreSettings: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    @State private var domain = ""
+    @State private var error: String?
+
+    var body: some View {
+        Group {
+            HStack {
+                TextField(l("Mirror domain", "镜像域名", "ミラードメイン", "鏡像網域"), text: $domain)
+                    .onAppear { domain = model.mirrorDomain }
+                    .onSubmit { save(domain) }
+                Button(l("Save", "保存", "保存", "儲存")) { save(domain) }
+                Button(l("Restore official source", "恢复官方源", "公式の配信元に戻す", "恢復官方來源")) { save(StoreMirror.officialDomain) }
+            }
+            .disabled(!model.storeDownloads.isEmpty)
+            if let error { Text(error).foregroundStyle(.red) }
+            Text(l("Download Center", "下载中心", "ダウンロードセンター", "下載中心")).font(.headline)
+            if model.storeDownloads.isEmpty {
+                Text(l("No downloads", "没有下载任务", "ダウンロードはありません", "沒有下載任務")).foregroundStyle(.secondary)
+            }
+            ForEach(model.storeDownloads) { download in
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(download.name)
+                        if download.cancelling {
+                            Text(l("Cancelling…", "正在取消…", "キャンセル中…", "正在取消…")).foregroundStyle(.secondary)
+                        } else if download.installing {
+                            Text(l("Installing…", "正在安装…", "インストール中…", "正在安裝…")).foregroundStyle(.secondary)
+                        } else {
+                            ProgressView(value: download.fraction)
+                                .accessibilityLabel(l("Downloading", "正在下载", "ダウンロード中", "正在下載"))
+                        }
+                    }
+                    if !download.installing && !download.cancelling {
+                        Button(l("Cancel download", "取消下载", "ダウンロードをキャンセル", "取消下載")) { model.cancelStoreDownload(download.id) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func save(_ value: String) {
+        guard let value = StoreMirror.domain(value) else {
+            error = l("Enter a domain like mirror.example.com", "请输入域名，例如 mirror.example.com", "mirror.example.com のようなドメインを入力してください", "請輸入網域，例如 mirror.example.com")
+            return
+        }
+        do {
+            try model.setStoreMirror(value)
+            domain = model.mirrorDomain
+            error = nil
+        } catch {
+            self.error = l.describe(error)
         }
     }
 }

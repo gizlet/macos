@@ -30,7 +30,20 @@ public final class AppModel {
     let log: LauncherLog
     let library: AppLibrary
     let profiles: Profiles
-    let store: StoreInstaller
+    private var store: StoreInstaller
+    private let mirror: StoreMirror
+    public private(set) var mirrorDomain: String
+
+    struct StoreDownload: Identifiable {
+        let id: String
+        let name: String
+        var fraction: Double?
+        var installing = false
+        var cancelling = false
+    }
+
+    private(set) var storeDownloads: [StoreDownload] = []
+    private var downloadTasks: [String: Task<InstalledApp, Error>] = [:]
 
     public var section: Page = .discover
     public private(set) var apps: [InstalledApp] = []
@@ -59,7 +72,11 @@ public final class AppModel {
         log = LauncherLog(directory: root.device)
         library = AppLibrary(root: root, platform: platform)
         profiles = Profiles(root: root)
-        store = StoreInstaller(library: library, client: .standard())
+        let mirror = StoreMirror(root: root)
+        self.mirror = mirror
+        let client = mirror.client(platform: platform)
+        mirrorDomain = client.api.host ?? StoreMirror.officialDomain
+        store = StoreInstaller(library: library, client: client)
         runningApps = RunningApps(root: root)
         library.sweep()
         profiles.sweep()
@@ -72,7 +89,7 @@ public final class AppModel {
         }
         if let page = ProcessInfo.processInfo.environment["GIZLET_PAGE"].flatMap(Page.init(rawValue:)) { section = page }
         loadProfile()
-        storeModel = StoreModel(app: self)
+        storeModel = StoreModel(app: self, client: client)
         flashModel = FlashModel(app: self)
         updateModel = UpdateModel(app: self)
         log.record("Gizlet Launcher \(updateModel.currentVersion) on \(ProcessInfo.processInfo.operatingSystemVersionString) (\(platform.targets.joined(separator: ", "))).")
@@ -250,8 +267,10 @@ public final class AppModel {
     public func origin(of id: String) -> StoreOrigin? { store.origin(for: id) }
 
     public func checkAppUpdates() async {
+        let source = store
         do {
-            let statuses = try await store.updates()
+            let statuses = try await source.updates()
+            guard source === store else { return }
             appUpdates = Dictionary(statuses.filter(\.hasUpdate).map { ($0.appID, $0) }, uniquingKeysWith: { $1 })
         } catch {
             // Update badges wait for the next check; the Store page reports being offline.
@@ -261,21 +280,76 @@ public final class AppModel {
     public func upgrade(_ id: String) async {
         guard let update = appUpdates[id], !busyApps.contains(id) else { return }
         do {
-            let store = store, check = liveRunning
-            _ = try await replacing(id) { try await store.upgrade(update, isRunning: check, progress: { _, _ in }) }
-            appUpdates.removeValue(forKey: id)
-            refreshApps()
+            let name = apps.first(where: { $0.id == id })?.manifest.name ?? id
+            _ = try await download(id: id, name: name) { store, check, begin, progress in
+                try await store.upgrade(update, isRunning: check, beginInstall: begin, progress: progress)
+            }
+        } catch is CancellationError {
         } catch {
             report(error, l("Cannot update", "无法更新", "更新できません", "無法更新"))
         }
     }
 
-    func storeInstall(_ repo: String, appID: String, progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> InstalledApp {
+    func storeInstall(_ repo: String, appID: String, name: String, progress: @escaping StoreProgress) async throws -> InstalledApp {
+        try await download(id: appID, name: name, progress: progress) { store, check, begin, report in
+            try await store.install(repo: repo, isRunning: check, beginInstall: begin, progress: report)
+        }
+    }
+
+    typealias StoreProgress = @Sendable (UInt64, UInt64?) -> Void
+    private typealias BeginInstall = @Sendable () async throws -> Void
+
+    private func download(id: String, name: String, progress: @escaping StoreProgress = { _, _ in },
+                          operation: @escaping (StoreInstaller, @escaping (String) -> Bool, BeginInstall, @escaping StoreProgress) async throws -> InstalledApp) async throws -> InstalledApp {
+        guard downloadTasks[id] == nil else { throw CancellationError() }
         let store = store, check = liveRunning
-        let app = try await replacing(appID) { try await store.install(repo: repo, isRunning: check, progress: progress) }
+        storeDownloads.append(StoreDownload(id: id, name: name))
+        let task = Task {
+            try await replacing(id) {
+                try await operation(store, check, {
+                    try await self.beginStoreInstall(id)
+                }, { done, total in
+                    progress(done, total)
+                    guard let total, total > 0 else { return }
+                    Task { @MainActor in
+                        if let index = self.storeDownloads.firstIndex(where: { $0.id == id && !$0.installing && !$0.cancelling }) {
+                            self.storeDownloads[index].fraction = min(1, Double(done) / Double(total))
+                        }
+                    }
+                })
+            }
+        }
+        downloadTasks[id] = task
+        defer {
+            downloadTasks.removeValue(forKey: id)
+            storeDownloads.removeAll { $0.id == id }
+        }
+        let app = try await task.value
         refreshApps()
         appUpdates.removeValue(forKey: app.id)
         return app
+    }
+
+    private func beginStoreInstall(_ id: String) throws {
+        guard let index = storeDownloads.firstIndex(where: { $0.id == id && !$0.cancelling }) else { throw CancellationError() }
+        storeDownloads[index].installing = true
+    }
+
+    func cancelStoreDownload(_ id: String) {
+        guard let index = storeDownloads.firstIndex(where: { $0.id == id && !$0.installing && !$0.cancelling }) else { return }
+        storeDownloads[index].cancelling = true
+        downloadTasks[id]?.cancel()
+    }
+
+    func setStoreMirror(_ domain: String) throws {
+        guard storeDownloads.isEmpty else { return }
+        try mirror.save(domain)
+        let client = mirror.client(platform: platform)
+        mirrorDomain = client.api.host ?? StoreMirror.officialDomain
+        store = StoreInstaller(library: library, client: client)
+        storeModel = StoreModel(app: self, client: client)
+        appUpdates = [:]
+        Task { await checkAppUpdates() }
     }
 
     // MARK: Profiles

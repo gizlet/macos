@@ -34,6 +34,30 @@ import Testing
         #expect(store.origins()["dev.example.hello"]?.repo == "github.com/dev/hello")
     }
 
+    @Test func canCancelBeforeInstallingTheVerifiedDownload() async throws {
+        let directory = try temporaryDirectory()
+        let stubs = ["https://store.test/v1/gizlets/github.com/dev/hello/install": offer(repo: "github.com/dev/hello", repositoryID: 7, package: makePackage())]
+        let store = installer(directory, stubs)
+        await #expect(throws: CancellationError.self) {
+            try await store.install(repo: "github.com/dev/hello", isRunning: { _ in false },
+                                    beginInstall: { throw CancellationError() }, progress: { _, _ in })
+        }
+        #expect(store.library.app("dev.example.hello") == nil)
+        #expect(store.origins().isEmpty)
+    }
+
+    @Test func savesAndResetsTheStoreMirror() throws {
+        let root = DataRoot(url: try temporaryDirectory())
+        let mirror = StoreMirror(root: root)
+        for invalid in ["https://host.example", "host.example/api", "user@host.example", "-host.example", "127.0.0.1"] {
+            #expect(StoreMirror.domain(invalid) == nil)
+        }
+        try mirror.save(" Mirror.Example ")
+        #expect(StoreMirror(root: root).client(platform: .current).api.absoluteString == "https://mirror.example/api")
+        try mirror.save("")
+        #expect(mirror.client(platform: .current).api == StoreClient.defaultAPI)
+    }
+
     @Test func refusesAnotherRepositoryClaimingAnInstalledApp() async throws {
         let directory = try temporaryDirectory()
         let store = installer(directory, [
