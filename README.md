@@ -9,7 +9,8 @@ Download the latest release from [gizlet.io/install](https://gizlet.io/install),
 - **Discover, Games and Apps.** The [Gizlet Store](https://gizlet.io)'s featured gizlets, cover art, search from the sidebar, and each gizlet's page with screenshots and controls. The Store lists every gizlet; one with a package for this Mac's architecture (`aarch64-apple-darwin`, or `x86_64-apple-darwin`, under Rosetta too) has **Get**, the others are marked **Handheld**. Installed gizlets show **Play** or **Update**.
 - **Library.** The installed games and apps as cover tiles: play, quit, favorite, update, uninstall and show their saves. Install a local `.gzl` from the toolbar, with ⌘O, or by opening it in Finder.
 - **Profiles.** Installed packages are shared; each profile keeps its own saves, favorites, recently played order, language and appearance. Switching from the sidebar takes effect at once.
-- **Flash.** Writes the latest Gizlet OS release, or a local `.img` or `.img.gz`, to a whole TF card for the R36S, reads it all back to compare, and selects the card's display panel.
+- **Flash.** Writes the latest Gizlet OS release, or a local `.img` or `.img.gz`, to a whole TF card for the R36S and reads it all back to compare. Gizlet OS detects the display on boot.
+- **Logs.** View recent Launcher diagnostics, copy them, and open the macOS GitHub issue form to report a problem.
 - **Updates.** Checks for a new Launcher when it starts and every two minutes, installs it after asking, and lists the installed apps' Store updates.
 - English and Simplified Chinese, light and dark appearance, and keyboard navigation throughout.
 
@@ -38,14 +39,14 @@ cd .. && scripts/dev-app.sh --open    # build/dev/Gizlet Dev.app
 | `GIZLET_STORE_API` | Another Store API (HTTPS, or localhost), such as a local `pnpm dev` of gizlet/gizlet at `http://localhost:8787/api` |
 | `GIZLET_UPDATE_FEED` | Another update manifest URL, for testing a release |
 | `GIZLET_ALLOW_DISK_IMAGES=1` | Lists attached disk images in Flash, to test writing without a card |
-| `GIZLET_PAGE` | The page to open on: `discover`, `games`, `apps`, `library`, `updates`, `flash` or `settings` |
+| `GIZLET_PAGE` | The page to open on: `discover`, `games`, `apps`, `library`, `updates`, `flash`, `logs` or `settings` |
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
 | `App/` | The app target's entry point, icon and generated `Info.plist` |
-| `GizletKit/Sources/GizletCore/` | Packages (`ZipArchive`, `Manifest`, `AppLibrary`), profiles, the Store client and installer, the OS release feed, image preparation, disks (`Disks`, `AuthOpen`, `CardWriter`, `R36SPanel`) and updates (`SSHSignature`, `LauncherUpdate`, `UpdateInstaller`) |
+| `GizletKit/Sources/GizletCore/` | Packages (`ZipArchive`, `Manifest`, `AppLibrary`), profiles, the Store client and installer, the OS release feed, image preparation, disks (`Disks`, `AuthOpen`, `CardWriter`) and updates (`SSHSignature`, `LauncherUpdate`, `UpdateInstaller`) |
 | `GizletKit/Sources/GizletUI/` | The SwiftUI app: models for the window, Store, Flash and updates, and their views |
 | `GizletKit/Tests/GizletCoreTests/` | Swift Testing suites, with a signed Gizlet OS manifest and a signed update manifest as fixtures |
 | `scripts/` | `ci.sh`, `release.sh`, `dev-app.sh` and `import-developer-id.sh` |
@@ -61,6 +62,7 @@ cd .. && scripts/dev-app.sh --open    # build/dev/Gizlet Dev.app
 | `device/packages/apps/<id>/` | An installed package, shared by every profile |
 | `device/packages/apps/<id>/` extended attribute `io.gizlet.store-origin` | The source repository and GitHub repository id used to match Store updates. Older installs fall back to `device/store/origins.json`. |
 | `device/current-profile` | The profile in use |
+| `device/launcher.log` | Recent Launcher events, including card-writing stages and errors |
 | `device/launcher/updates/` | Launcher updates being verified |
 | `profiles/<id>/profile.ini` | A profile's name |
 | `profiles/<id>/launcher/settings.ini`, `recent.ini` | Its language, appearance and favorites; when each app last ran |
@@ -70,9 +72,9 @@ Installing checks the package as Gizlet OS does: a zip of stored or deflated ent
 
 ## Writing a card
 
-Flash lists the external and removable disks Disk Arbitration reports, as they are inserted, unmounted and ejected. The startup disk and every disk behind its APFS container, the disks holding the app and its data, internal fixed disks, disk images, APFS containers and write-protected cards are never offered. A card's FAT boot partition tells its panel: a stock card's kernel dtb names the controller, and a Gizlet OS card keeps the overlay it was written with.
+Flash lists the external and removable disks Disk Arbitration reports, as they are inserted, unmounted and ejected. The startup disk and every disk behind its APFS container, the disks holding the app and its data, internal fixed disks, disk images, APFS containers and write-protected cards are never offered.
 
-The latest release is found through `gizlet.io/api/v1/os/releases/latest`; its manifest must be signed with the Gizlet OS release key and the image must match `SHA256SUMS`. A `.img.gz` is unpacked and its gzip CRC checked before the card is touched. After the user confirms the exact card (and types its name when it is over 256 GB), the card is unmounted and macOS's `authopen` asks for an administrator password and passes back only the open device. The card's identity, including when it appeared, is checked before authorization, after it, and against the opened device, so a card taken out or swapped needs confirming again. The image is written in whole sectors, flushed, and read back and compared byte for byte; then the panel overlay is copied to `mipi-panel.dtbo` and the card is ejected.
+The latest release is found through `gizlet.io/api/v1/os/releases/latest`; its manifest must be signed with the Gizlet OS release key and the image must match `SHA256SUMS`. A `.img.gz` is unpacked and its gzip CRC checked before the card is touched. After the user confirms the exact card (and types its name when it is over 256 GB), the card is unmounted and macOS's `authopen` asks for an administrator password and passes back only the open device. The card's identity, including when it appeared, is checked before authorization, after it, and against the opened device, so a card taken out or swapped needs confirming again. The image is written in whole sectors, flushed and read back for a byte-for-byte comparison before the card is ejected.
 
 ## CI and code review
 

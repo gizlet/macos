@@ -188,13 +188,6 @@ public final class DiskMonitor: @unchecked Sendable {
         }
     }
 
-    public func mount(_ bsdName: String) async throws {
-        guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName) else { throw FlashError.cardChanged }
-        try await callback { context, done in
-            DADiskMount(disk, nil, DADiskMountOptions(kDADiskMountOptionDefault), done, context)
-        }
-    }
-
     public func eject(_ bsdName: String) async throws {
         guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName) else { throw FlashError.cardChanged }
         try? await unmount(bsdName)

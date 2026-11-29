@@ -10,6 +10,7 @@ extension Page {
         case .library: l("Library", "游戏库")
         case .updates: l("Updates", "更新")
         case .flash: l("Flash", "刷机")
+        case .logs: l("Logs", "日志")
         case .settings: l("Settings", "设置")
         }
     }
@@ -22,6 +23,7 @@ extension Page {
         case .library: "books.vertical"
         case .updates: "arrow.down.app"
         case .flash: "sdcard"
+        case .logs: "doc.text"
         case .settings: "gearshape"
         }
     }
@@ -66,6 +68,7 @@ struct RootView: View {
             case .library: LibraryView()
             case .updates: UpdatesView()
             case .flash: FlashView()
+            case .logs: LogsView()
             case .settings: SettingsView()
             }
         }

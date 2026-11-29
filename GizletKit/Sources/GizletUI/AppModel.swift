@@ -6,12 +6,12 @@ import SwiftUI
 /// The launcher's pages: the Store's Discover, Games and Apps, what is installed,
 /// updates, writing cards, and Settings (from the profile button or ⌘,).
 public enum Page: String, CaseIterable, Identifiable, Hashable {
-    case discover, games, apps, library, updates, flash, settings
+    case discover, games, apps, library, updates, flash, logs, settings
     public var id: String { rawValue }
 
     /// The pages in the sidebar, in its two groups.
     static let store: [Page] = [.discover, .games, .apps]
-    static let device: [Page] = [.library, .updates, .flash]
+    static let device: [Page] = [.library, .updates, .flash, .logs]
 }
 
 /// A message for the window's alert.
@@ -27,6 +27,7 @@ public struct Notice: Identifiable, Equatable {
 public final class AppModel {
     public let root: DataRoot
     public let platform: Platform
+    let log: LauncherLog
     let library: AppLibrary
     let profiles: Profiles
     let store: StoreInstaller
@@ -55,6 +56,7 @@ public final class AppModel {
     public init(root: DataRoot = .standard(), platform: Platform = .current) {
         self.root = root
         self.platform = platform
+        log = LauncherLog(directory: root.device)
         library = AppLibrary(root: root, platform: platform)
         profiles = Profiles(root: root)
         store = StoreInstaller(library: library, client: .standard())
@@ -66,12 +68,14 @@ public final class AppModel {
         } catch {
             profile = Profile(id: String(repeating: "0", count: 16), name: "", created: 0)
             notice = Notice(title: "Gizlet", message: l.describe(error))
+            log.record("Could not load the active profile", error: error)
         }
         if let page = ProcessInfo.processInfo.environment["GIZLET_PAGE"].flatMap(Page.init(rawValue:)) { section = page }
         loadProfile()
         storeModel = StoreModel(app: self)
         flashModel = FlashModel(app: self)
         updateModel = UpdateModel(app: self)
+        log.record("Gizlet Launcher \(updateModel.currentVersion) on \(ProcessInfo.processInfo.operatingSystemVersionString) (\(platform.targets.joined(separator: ", "))).")
         refreshRunning()
         // Apps started by an earlier run have no process object to say when they end.
         let watch = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
@@ -108,6 +112,7 @@ public final class AppModel {
 
     func report(_ error: Error, _ title: String) {
         if error is CancellationError { return }
+        log.record(title, error: error)
         notice = Notice(title: title, message: l.describe(error))
     }
 
