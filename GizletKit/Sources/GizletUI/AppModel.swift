@@ -126,7 +126,7 @@ public final class AppModel {
             settings = next
             applyAppearance()
         } catch {
-            report(error, l("Cannot save the setting", "无法保存设置"))
+            report(error, l("Cannot save the setting", "无法保存设置", "設定を保存できません", "無法保存設定"))
         }
     }
 
@@ -190,7 +190,7 @@ public final class AppModel {
             refreshRunning()
             try? profileStore.markPlayed(app.id)
         } catch {
-            report(error, l("Cannot open \(app.manifest.name(for: l.tag))", "无法打开\(app.manifest.name(for: l.tag))"))
+            report(error, l("Cannot open \(app.manifest.name(for: l.tag))", "无法打开\(app.manifest.name(for: l.tag))", "\(app.manifest.name(for: l.tag))を開けません", "無法開啟\(app.manifest.name(for: l.tag))"))
         }
     }
 
@@ -223,16 +223,16 @@ public final class AppModel {
             let manifest = try library.peek(url)
             if let installed = library.app(manifest.id), let origin = store.origin(for: manifest.id) {
                 _ = installed
-                notice = Notice(title: l("Installed from a file", "已从文件安装"),
+                notice = Notice(title: l("Installed from a file", "已从文件安装", "ファイルからインストール済み", "已從檔案安裝"),
                                 message: l("\(manifest.name) was from \(origin.repo); it will no longer get Store updates.",
-                                           "\(manifest.name) 原来自 \(origin.repo)，之后不再从商店更新。"))
+                                           "\(manifest.name) 原来自 \(origin.repo)，之后不再从商店更新。", "\(manifest.name)は\(origin.repo)から入手したアプリです。今後はストアの更新を受け取れません。", "\(manifest.name) 原來自 \(origin.repo)，之後不再從商店更新。"))
             }
             let app = try replacing(manifest.id) { try store.installFile(url, isRunning: liveRunning) }
             refreshApps()
             appUpdates.removeValue(forKey: app.id)
             section = .library
         } catch {
-            report(error, l("Cannot install \(url.lastPathComponent)", "无法安装 \(url.lastPathComponent)"))
+            report(error, l("Cannot install \(url.lastPathComponent)", "无法安装 \(url.lastPathComponent)", "\(url.lastPathComponent)をインストールできません", "無法安裝 \(url.lastPathComponent)"))
         }
     }
 
@@ -243,7 +243,7 @@ public final class AppModel {
             appUpdates.removeValue(forKey: id)
             refreshApps()
         } catch {
-            report(error, l("Cannot uninstall", "无法卸载"))
+            report(error, l("Cannot uninstall", "无法卸载", "アンインストールできません", "無法解除安裝"))
         }
     }
 
@@ -266,7 +266,7 @@ public final class AppModel {
             appUpdates.removeValue(forKey: id)
             refreshApps()
         } catch {
-            report(error, l("Cannot update", "无法更新"))
+            report(error, l("Cannot update", "无法更新", "更新できません", "無法更新"))
         }
     }
 
@@ -286,7 +286,7 @@ public final class AppModel {
             profileList = profiles.list()
             return true
         } catch {
-            report(error, l("Cannot create the profile", "无法创建 Profile"))
+            report(error, l("Cannot create the profile", "无法创建 Profile", "プロフィールを作成できません", "無法創建 Profile"))
             return false
         }
     }
@@ -298,22 +298,22 @@ public final class AppModel {
             profileList = profiles.list()
             return true
         } catch {
-            report(error, l("Cannot rename the profile", "无法重命名 Profile"))
+            report(error, l("Cannot rename the profile", "无法重命名 Profile", "プロフィール名を変更できません", "無法重新命名 Profile"))
             return false
         }
     }
 
     public func deleteProfile(_ id: String) {
         if runningApps.running.contains(where: { $0.profile == id }) {
-            notice = Notice(title: l("Quit the open apps first", "请先退出正在运行的应用"),
-                            message: l("An app is still using this profile's saves.", "有应用仍在使用这个 Profile 的存档。"))
+            notice = Notice(title: l("Quit the open apps first", "请先退出正在运行的应用", "起動中のアプリを先に終了してください", "請先退出正在運行的應用"),
+                            message: l("An app is still using this profile's saves.", "有应用仍在使用这个 Profile 的存档。", "このプロフィールのセーブデータを使用しているアプリがあります。", "有應用仍在使用這個 Profile 的存檔。"))
             return
         }
         do {
             try profiles.delete(id)
             profileList = profiles.list()
         } catch {
-            report(error, l("Cannot delete the profile", "无法删除 Profile"))
+            report(error, l("Cannot delete the profile", "无法删除 Profile", "プロフィールを削除できません", "無法刪除 Profile"))
         }
     }
 
@@ -322,8 +322,8 @@ public final class AppModel {
     public func switchProfile(_ id: String) {
         guard id != profile.id else { return }
         if !runningApps.running.isEmpty {
-            notice = Notice(title: l("Quit the open apps first", "请先退出正在运行的应用"),
-                            message: l("Apps that are open keep their saves in the current profile.", "正在运行的应用会把存档写入当前 Profile。"))
+            notice = Notice(title: l("Quit the open apps first", "请先退出正在运行的应用", "起動中のアプリを先に終了してください", "請先退出正在運行的應用"),
+                            message: l("Apps that are open keep their saves in the current profile.", "正在运行的应用会把存档写入当前 Profile。", "起動中のアプリは現在のプロフィールにデータを保存します。", "正在運行的應用會把存檔寫入目前 Profile。"))
             return
         }
         do {
@@ -331,7 +331,7 @@ public final class AppModel {
             profile = try profiles.current()
             loadProfile()
         } catch {
-            report(error, l("Cannot switch profiles", "无法切换 Profile"))
+            report(error, l("Cannot switch profiles", "无法切换 Profile", "プロフィールを切り替えられません", "無法切換 Profile"))
         }
     }
 }

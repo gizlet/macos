@@ -91,13 +91,21 @@ public struct Manifest: Codable, Equatable, Sendable {
     }
 }
 
-/// The value for `language`, or for another tag with the same primary subtag.
+/// The value for `language`, preferring the same Chinese script over a primary-subtag fallback.
 public func localized(_ values: [String: String], _ language: String) -> String? {
     if let value = values[language] { return value }
-    let primary = language.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? language
-    return values.sorted(by: { $0.key < $1.key }).first(where: {
-        $0.key.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) == primary
-    })?.value
+    func primarySubtag(_ tag: String) -> Substring? {
+        tag.lowercased().split(whereSeparator: { $0 == "-" || $0 == "_" }).first
+    }
+    let primary = primarySubtag(language)
+    let matches = values.sorted(by: { $0.key < $1.key }).filter { primarySubtag($0.key) == primary }
+    if primary == "zh" {
+        let script = ProfileSettings.Language.preferred(in: [language])
+        if let match = matches.first(where: { ProfileSettings.Language.preferred(in: [$0.key]) == script }) {
+            return match.value
+        }
+    }
+    return matches.first?.value
 }
 
 public enum PackageError: Error, Equatable, LocalizedError {

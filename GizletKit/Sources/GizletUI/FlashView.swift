@@ -9,29 +9,29 @@ struct FlashView: View {
     var body: some View {
         @Bindable var flash = model.flashModel
         Form {
-            SwiftUI.Section(l("Image", "镜像")) {
-                Picker(l("Source", "来源"), selection: Binding(get: { flash.source == .latest ? 0 : 1 }, set: { choice in
+            SwiftUI.Section(l("Image", "镜像", "イメージ", "映像檔")) {
+                Picker(l("Source", "来源", "入手元", "來源"), selection: Binding(get: { flash.source == .latest ? 0 : 1 }, set: { choice in
                     if choice == 0 { flash.source = .latest } else { choosingFile = true }
                 })) {
-                    Text(l("Latest Gizlet OS release", "最新 Gizlet OS 版本")).tag(0)
-                    Text(l("Local file…", "本地文件…")).tag(1)
+                    Text(l("Latest Gizlet OS release", "最新 Gizlet OS 版本", "Gizlet OSの最新リリース", "最新 Gizlet OS 版本")).tag(0)
+                    Text(l("Local file…", "本地文件…", "ローカルファイル…", "本地檔案…")).tag(1)
                 }
                 .pickerStyle(.radioGroup)
                 .disabled(flash.isBusy)
                 switch flash.source {
                 case .latest:
                     if let release = flash.release {
-                        LabeledContent(l("Version", "版本"), value: release.tag)
+                        LabeledContent(l("Version", "版本", "バージョン", "版本"), value: release.tag)
                     } else if let error = flash.releaseError {
                         Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
-                        Button(l("Try Again", "重试")) { Task { await flash.loadRelease() } }
+                        Button(l("Try Again", "重试", "再試行", "重試")) { Task { await flash.loadRelease() } }
                     } else {
                         ProgressView().controlSize(.small)
                     }
                 case .file(let url):
-                    LabeledContent(l("File", "文件"), value: url.lastPathComponent)
+                    LabeledContent(l("File", "文件", "ファイル", "檔案"), value: url.lastPathComponent)
                     if let prepared = flash.prepared, !prepared.isGizletR36S {
-                        Label(l("This image does not look like Gizlet OS for the R36S.", "这个镜像看起来不是 R36S 的 Gizlet OS。"), systemImage: "exclamationmark.triangle")
+                        Label(l("This image does not look like Gizlet OS for the R36S.", "这个镜像看起来不是 R36S 的 Gizlet OS。", "このイメージはR36S用のGizlet OSではない可能性があります。", "這個映像檔看起來不是 R36S 的 Gizlet OS。"), systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
                     }
                 }
@@ -39,7 +39,7 @@ struct FlashView: View {
 
             SwiftUI.Section {
                 if flash.listedDisks.isEmpty {
-                    Label(l("Insert the R36S's TF card, in a card reader if needed.", "请插入 R36S 的 TF 卡，必要时使用读卡器。"), systemImage: "sdcard")
+                    Label(l("Insert the R36S's TF card, in a card reader if needed.", "请插入 R36S 的 TF 卡，必要时使用读卡器。", "R36SのTFカードを挿入してください。必要に応じてカードリーダーを使ってください。", "請插入 R36S 的 TF 卡，必要時使用讀卡機。"), systemImage: "sdcard")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(flash.listedDisks) { disk in
@@ -49,16 +49,16 @@ struct FlashView: View {
                     }
                 }
             } header: {
-                Text(l("Card", "卡片"))
+                Text(l("Card", "卡片", "カード", "卡片"))
             } footer: {
-                Text(l("The startup disk and internal disks are never listed as choices.", "启动磁盘和内置磁盘永远不会作为可选项。")).foregroundStyle(.secondary)
+                Text(l("The startup disk and internal disks are never listed as choices.", "启动磁盘和内置磁盘永远不会作为可选项。", "起動ディスクと内蔵ディスクは選択肢に表示されません。", "啟動磁碟和內置磁碟永遠不會作為可選項。")).foregroundStyle(.secondary)
             }
 
             SwiftUI.Section { FlashProgress() }
         }
         .formStyle(.grouped)
-        .navigationTitle(l("Flash", "刷机"))
-        .navigationSubtitle(l("Gizlet OS for the R36S", "R36S 的 Gizlet OS"))
+        .navigationTitle(l("Flash", "刷机", "カード書き込み", "刷寫"))
+        .navigationSubtitle(l("Gizlet OS for the R36S", "R36S 的 Gizlet OS", "R36S用Gizlet OS", "R36S 的 Gizlet OS"))
         .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.diskImage, .data], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first {
                 _ = url.startAccessingSecurityScopedResource()
@@ -69,31 +69,31 @@ struct FlashView: View {
             if flash.confirming?.isUnusuallyLarge == true {
                 TextField(flash.confirming?.bsdName ?? "", text: $flash.typedName)
             }
-            Button(l("Erase and Write", "清空并写入"), role: .destructive) {
+            Button(l("Erase and Write", "清空并写入", "消去して書き込む", "清空並寫入"), role: .destructive) {
                 if let disk = flash.confirming { Task { await flash.write(confirmed: disk.identity) } }
             }
             .disabled(flash.confirming?.isUnusuallyLarge == true && flash.typedName != flash.confirming?.bsdName)
-            Button(l("Cancel", "取消"), role: .cancel) { flash.confirming = nil }
+            Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) { flash.confirming = nil }
         } message: {
             Text(confirmMessage)
         }
     }
 
     private var confirmTitle: String {
-        l("Erase \(model.flashModel.confirming?.displayName ?? "")?", "清空\(model.flashModel.confirming?.displayName ?? "")？")
+        l("Erase \(model.flashModel.confirming?.displayName ?? "")?", "清空\(model.flashModel.confirming?.displayName ?? "")？", "\(model.flashModel.confirming?.displayName ?? "")を消去しますか？", "清空\(model.flashModel.confirming?.displayName ?? "")？")
     }
 
     private var confirmMessage: String {
         guard let disk = model.flashModel.confirming else { return "" }
-        let volumes = disk.volumeNames.isEmpty ? "" : l(" (\(disk.volumeNames.joined(separator: ", ")))", "（\(disk.volumeNames.joined(separator: "、"))）")
+        let volumes = disk.volumeNames.isEmpty ? "" : l(" (\(disk.volumeNames.joined(separator: ", ")))", "（\(disk.volumeNames.joined(separator: "、"))）", "（\(disk.volumeNames.joined(separator: ", "))）", "（\(disk.volumeNames.joined(separator: "、"))）")
         var text = l("Everything on \(disk.bsdName), \(l.bytes(disk.size))\(volumes), is erased and cannot be recovered. macOS asks for an administrator password to write it.",
-                     "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有数据都会被清除，无法恢复。写入时 macOS 会要求输入管理员密码。")
+                     "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有数据都会被清除，无法恢复。写入时 macOS 会要求输入管理员密码。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)のデータはすべて消去され、復元できません。書き込み時にmacOSが管理者パスワードを求めます。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有資料都會被清除，無法恢復。寫入時 macOS 會要求輸入管理員密碼。")
         if disk.isUnusuallyLarge {
             text += l("\n\nThis disk is over 256 GB, which a TF card rarely is. Type \(disk.bsdName) to confirm.",
-                      "\n\n这个磁盘超过 256 GB，TF 卡很少这么大。请输入 \(disk.bsdName) 以确认。")
+                      "\n\n这个磁盘超过 256 GB，TF 卡很少这么大。请输入 \(disk.bsdName) 以确认。", "\n\nこのディスクは256 GBを超えています。TFカードとしては大きいため、確認のため「\(disk.bsdName)」と入力してください。", "\n\n這個磁碟超過 256 GB，TF 卡很少這麼大。請輸入 \(disk.bsdName) 以確認。")
         }
         if disk.volumeNames.contains("ROMS") {
-            text += l("\n\nThis looks like a stock ArkOS card; its games will be lost.", "\n\n这看起来是原厂 ArkOS 卡，上面的游戏会全部丢失。")
+            text += l("\n\nThis looks like a stock ArkOS card; its games will be lost.", "\n\n这看起来是原厂 ArkOS 卡，上面的游戏会全部丢失。", "\n\n出荷時のArkOSカードと思われます。保存されているゲームは失われます。", "\n\n這看起來是原廠 ArkOS 卡，上面的遊戲會全部丟失。")
         }
         return text
     }
@@ -119,7 +119,7 @@ struct DiskRow: View {
             }
             Spacer()
             if disk.isUnusuallyLarge, problem == nil {
-                Label(l("Over 256 GB", "超过 256 GB"), systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.caption)
+                Label(l("Over 256 GB", "超过 256 GB", "256 GB超", "超過 256 GB"), systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.caption)
             }
         }
         .opacity(problem == nil ? 1 : 0.55)
@@ -130,7 +130,7 @@ struct DiskRow: View {
     private func details(_ problem: String?) -> String {
         var parts = [disk.bsdName]
         if !disk.volumeNames.isEmpty { parts.append(disk.volumeNames.joined(separator: ", ")) }
-        if let problem { parts.append(l("cannot be written: \(problem)", "不可写入：\(problem)")) }
+        if let problem { parts.append(l("cannot be written: \(problem)", "不可写入：\(problem)", "書き込み不可：\(problem)", "不可寫入：\(problem)")) }
         return parts.joined(separator: " · ")
     }
 }
@@ -146,14 +146,14 @@ struct FlashProgress: View {
             HStack {
                 switch flash.step {
                 case .done, .failed, .doneNotEjected:
-                    Button(l("Done", "完成")) { flash.reset() }
+                    Button(l("Done", "完成", "完了", "完成")) { flash.reset() }
                 case .writing, .verifying:
-                    Button(l("Stop", "停止"), role: .destructive) { flash.cancel() }
+                    Button(l("Stop", "停止", "停止", "停止"), role: .destructive) { flash.cancel() }
                 default:
                     EmptyView()
                 }
                 Spacer()
-                Button(l("Write to Card…", "写入卡片…")) { Task { await flash.requestWrite() } }
+                Button(l("Write to Card…", "写入卡片…", "カードに書き込む…", "寫入卡片…")) { Task { await flash.requestWrite() } }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(flash.selectedDisk.map { flash.problem($0) != nil } ?? true || flash.isBusy)
@@ -164,24 +164,24 @@ struct FlashProgress: View {
     @ViewBuilder private func steps(_ step: FlashModel.Step) -> some View {
         switch step {
         case .idle:
-            Text(l("Checks the image, writes the card, then reads it all back to compare.", "先校验镜像，再写入卡片，最后完整读回比对。")).foregroundStyle(.secondary)
+            Text(l("Checks the image, writes the card, then reads it all back to compare.", "先校验镜像，再写入卡片，最后完整读回比对。", "イメージを検証してカードに書き込み、読み戻して一致を確認します。", "先驗證映像檔，再寫入卡片，最後完整讀取比對。")).foregroundStyle(.secondary)
         case .preparing(let phase, let fraction):
-            row(phase == .downloading ? l("Downloading the image", "正在下载镜像") : phase == .verifying ? l("Checking the image", "正在校验镜像") : l("Unpacking and checking the image", "正在解压并校验镜像"), fraction)
+            row(phase == .downloading ? l("Downloading the image", "正在下载镜像", "イメージをダウンロード中", "正在下載映像檔") : phase == .verifying ? l("Checking the image", "正在校验镜像", "イメージを検証中", "正在驗證映像檔") : l("Unpacking and checking the image", "正在解压并校验镜像", "イメージを展開・検証中", "正在解壓並驗證映像檔"), fraction)
         case .authorizing:
-            row(l("Waiting for administrator authorization", "等待管理员授权"), nil)
+            row(l("Waiting for administrator authorization", "等待管理员授权", "管理者の承認を待っています", "等待管理員授權"), nil)
         case .writing(let fraction):
-            row(l("Writing", "正在写入"), fraction)
+            row(l("Writing", "正在写入", "書き込み中", "正在寫入"), fraction)
         case .verifying(let fraction):
-            row(l("Reading back and comparing", "正在读回比对"), fraction)
+            row(l("Reading back and comparing", "正在读回比对", "読み戻して検証中", "正在讀取比對"), fraction)
         case .done(let name):
             Label(l("Done: \(name) is written and verified, and safe to remove. Put it in the R36S and switch it on.",
-                    "完成：\(name) 已写入并校验，可以安全取出。把卡插进 R36S 开机。"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    "完成：\(name) 已写入并校验，可以安全取出。把卡插进 R36S 开机。", "\(name)への書き込みと検証が完了しました。カードを取り外し、R36Sに挿入して電源を入れてください。", "完成：\(name) 已寫入並驗證，可以安全取出。把卡插進 R36S 開機。"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
         case .doneNotEjected(let name, _):
             VStack(alignment: .leading, spacing: 8) {
                 Label(l("\(name) is written and verified, but it could not be ejected: a window or app is still using it. Close it, then eject the card before removing it.",
-                        "\(name) 已写入并校验，但无法推出：仍有窗口或应用在使用它。请关闭后推出卡片，再取出。"),
+                        "\(name) 已写入并校验，但无法推出：仍有窗口或应用在使用它。请关闭后推出卡片，再取出。", "\(name)への書き込みと検証が完了しましたが、ウィンドウまたはアプリが使用中のため取り出せません。閉じてからカードを取り出してください。", "\(name) 已寫入並驗證，但無法推出：仍有窗口或應用在使用它。請關閉後推出卡片，再取出。"),
                       systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Button(l("Eject", "推出")) { Task { await model.flashModel.ejectAgain() } }
+                Button(l("Eject", "推出", "取り出す", "推出")) { Task { await model.flashModel.ejectAgain() } }
             }
         case .failed(let message):
             Label(message, systemImage: "xmark.octagon.fill").foregroundStyle(.red)

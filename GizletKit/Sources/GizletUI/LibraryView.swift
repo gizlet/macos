@@ -11,26 +11,26 @@ struct LibraryView: View {
 
     var body: some View {
         @Bindable var model = model
-        PageScroll(title: l("Library", "游戏库"), subtitle: l("\(l.name(of: model.profile))'s games and apps", "\(l.name(of: model.profile)) 的游戏和应用")) {
-            Picker(l("Show", "显示"), selection: $model.showFavoritesOnly) {
-                Text(l("All", "全部")).tag(false)
-                Text(l("Favorites", "收藏")).tag(true)
+        PageScroll(title: l("Library", "游戏库", "ライブラリ", "遊戲庫"), subtitle: l("\(l.name(of: model.profile))'s games and apps", "\(l.name(of: model.profile)) 的游戏和应用", "\(l.name(of: model.profile))のゲームとアプリ", "\(l.name(of: model.profile)) 的遊戲和應用")) {
+            Picker(l("Show", "显示", "表示", "顯示"), selection: $model.showFavoritesOnly) {
+                Text(l("All", "全部", "すべて", "全部")).tag(false)
+                Text(l("Favorites", "收藏", "お気に入り", "收藏")).tag(true)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
 
             if model.apps.isEmpty {
-                EmptyState(symbol: "gamecontroller", title: l("Your library is empty", "游戏库还是空的"),
+                EmptyState(symbol: "gamecontroller", title: l("Your library is empty", "游戏库还是空的", "ライブラリは空です", "遊戲庫還是空的"),
                            message: l("Get games and apps that run on this Mac from Discover, or install a .gzl package from a file.",
-                                      "从“发现”获取适合这台 Mac 的游戏和应用，或从文件安装 .gzl 软件包。")) {
+                                      "从“发现”获取适合这台 Mac 的游戏和应用，或从文件安装 .gzl 软件包。", "「見つける」からこのMacで動作するゲームやアプリを入手するか、.gzlパッケージをファイルからインストールしてください。", "從“發現”獲取適合這台 Mac 的遊戲和應用，或從檔案安裝 .gzl 軟體套件。")) {
                     HStack {
-                        Button(l("Discover", "去发现")) { model.section = .discover }.buttonStyle(.borderedProminent)
-                        Button(l("Install Package…", "安装软件包…")) { model.requestImport = true }
+                        Button(l("Discover", "去发现", "見つける", "去發現")) { model.section = .discover }.buttonStyle(.borderedProminent)
+                        Button(l("Install Package…", "安装软件包…", "パッケージをインストール…", "安裝軟體套件…")) { model.requestImport = true }
                     }
                 }
             } else if model.visibleApps.isEmpty {
-                EmptyState(symbol: "star", title: l("No favorites", "没有收藏"), message: l("Star a game to keep it at the front.", "收藏游戏，让它排在最前面。"))
+                EmptyState(symbol: "star", title: l("No favorites", "没有收藏", "お気に入りはまだありません", "沒有收藏"), message: l("Star a game to keep it at the front.", "收藏游戏，让它排在最前面。", "ゲームをお気に入りに追加すると先頭に表示されます。", "收藏遊戲，讓它排在最前面。"))
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 240, maximum: 340), spacing: 22)], alignment: .leading, spacing: 26) {
                     ForEach(model.visibleApps) { app in
@@ -56,40 +56,40 @@ struct LibraryView: View {
         }
         .toolbar {
             ToolbarItemGroup {
-                Button { model.requestImport = true } label: { Label(l("Install Package", "安装软件包"), systemImage: "square.and.arrow.down") }
-                    .help(l("Install a .gzl package from a file", "从文件安装 .gzl 软件包"))
+                Button { model.requestImport = true } label: { Label(l("Install Package", "安装软件包", "パッケージをインストール", "安裝軟體套件"), systemImage: "square.and.arrow.down") }
+                    .help(l("Install a .gzl package from a file", "从文件安装 .gzl 软件包", ".gzlパッケージをファイルからインストール", "從檔案安裝 .gzl 軟體套件"))
             }
         }
         .task {
             await model.storeModel.load()
             await model.checkAppUpdates()
         }
-        .confirmationDialog(l("Uninstall \(uninstalling?.manifest.name(for: l.tag) ?? "")?", "卸载\(uninstalling?.manifest.name(for: l.tag) ?? "")？"),
+        .confirmationDialog(l("Uninstall \(uninstalling?.manifest.name(for: l.tag) ?? "")?", "卸载\(uninstalling?.manifest.name(for: l.tag) ?? "")？", "\(uninstalling?.manifest.name(for: l.tag) ?? "")をアンインストールしますか？", "解除安裝\(uninstalling?.manifest.name(for: l.tag) ?? "")？"),
                             isPresented: Binding(get: { uninstalling != nil }, set: { if !$0 { uninstalling = nil } }), presenting: uninstalling) { app in
-            Button(l("Uninstall", "卸载"), role: .destructive) { model.uninstall(app.id) }
+            Button(l("Uninstall", "卸载", "アンインストール", "解除安裝"), role: .destructive) { model.uninstall(app.id) }
         } message: { _ in
-            Text(l("Every profile keeps its saves of it, for when it is installed again.", "每个 Profile 都会保留它的存档，重新安装后可以继续使用。"))
+            Text(l("Every profile keeps its saves of it, for when it is installed again.", "每个 Profile 都会保留它的存档，重新安装后可以继续使用。", "各プロフィールのセーブデータは保持され、再インストール後に使えます。", "每個 Profile 都會保留它的存檔，重新安裝後可以繼續使用。"))
         }
     }
 
     @ViewBuilder private func menu(for app: InstalledApp) -> some View {
         if model.isRunning(app.id) {
-            Button(l("Quit", "退出")) { model.stop(app.id) }
+            Button(l("Quit", "退出", "終了", "退出")) { model.stop(app.id) }
         } else {
-            Button(l("Play", "开始")) { model.launch(app) }
+            Button(l("Play", "开始", "プレイ", "開始")) { model.launch(app) }
         }
-        Button(model.isFavorite(app.id) ? l("Remove from Favorites", "取消收藏") : l("Add to Favorites", "收藏")) { model.toggleFavorite(app.id) }
+        Button(model.isFavorite(app.id) ? l("Remove from Favorites", "取消收藏", "お気に入りから削除", "取消收藏") : l("Add to Favorites", "收藏", "お気に入りに追加", "收藏")) { model.toggleFavorite(app.id) }
         if model.appUpdates[app.id] != nil {
-            Button(l("Update", "更新")) { Task { await model.upgrade(app.id) } }
+            Button(l("Update", "更新", "更新", "更新")) { Task { await model.upgrade(app.id) } }
         }
         Divider()
-        Button(l("Show Saves in Finder", "在访达中显示存档")) {
+        Button(l("Show Saves in Finder", "在访达中显示存档", "Finderでセーブデータを表示", "在訪達中顯示存檔")) {
             let saves = model.profileStore.saveDirectory(for: app.id)
             try? FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
             NSWorkspace.shared.activateFileViewerSelecting([saves])
         }
         Divider()
-        Button(l("Uninstall…", "卸载…"), role: .destructive) { uninstalling = app }
+        Button(l("Uninstall…", "卸载…", "アンインストール…", "解除安裝…"), role: .destructive) { uninstalling = app }
     }
 
     private func move(_ key: KeyEquivalent) {
@@ -132,16 +132,16 @@ struct LibraryTile: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.white)
-                    .help(running ? l("Quit", "退出") : l("Play", "开始"))
-                    .accessibilityLabel(running ? l("Quit \(name)", "退出\(name)") : l("Play \(name)", "开始\(name)"))
+                    .help(running ? l("Quit", "退出", "終了", "退出") : l("Play", "开始", "プレイ", "開始"))
+                    .accessibilityLabel(running ? l("Quit \(name)", "退出\(name)", "\(name)を終了", "退出\(name)") : l("Play \(name)", "开始\(name)", "\(name)をプレイ", "開始\(name)"))
                 }
             }
             .overlay(alignment: .topLeading) {
                 if running {
-                    Label(l("Playing", "运行中"), systemImage: "circle.fill").font(.caption.weight(.semibold))
+                    Label(l("Playing", "运行中", "プレイ中", "運行中"), systemImage: "circle.fill").font(.caption.weight(.semibold))
                         .padding(.horizontal, 8).padding(.vertical, 4).background(.green, in: Capsule()).foregroundStyle(.white).padding(10)
                 } else if model.appUpdates[app.id] != nil {
-                    Text(l("Update", "可更新")).font(.caption.weight(.semibold))
+                    Text(l("Update", "可更新", "更新", "可更新")).font(.caption.weight(.semibold))
                         .padding(.horizontal, 8).padding(.vertical, 4).background(.blue, in: Capsule()).foregroundStyle(.white).padding(10)
                 }
             }
@@ -155,7 +155,7 @@ struct LibraryTile: View {
                 AppIcon(file: app.icon, name: name, color: app.manifest.color, size: 38)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(name).font(.headline).lineLimit(1)
-                    Text(model.busyApps.contains(app.id) ? l("Updating…", "正在更新…") : l("Version \(app.manifest.version)", "版本 \(app.manifest.version)"))
+                    Text(model.busyApps.contains(app.id) ? l("Updating…", "正在更新…", "更新中…", "正在更新…") : l("Version \(app.manifest.version)", "版本 \(app.manifest.version)", "バージョン \(app.manifest.version)", "版本 \(app.manifest.version)"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
@@ -163,13 +163,13 @@ struct LibraryTile: View {
                     Image(systemName: model.isFavorite(app.id) ? "star.fill" : "star").foregroundStyle(model.isFavorite(app.id) ? .yellow : .secondary)
                 }
                 .buttonStyle(.borderless)
-                .help(model.isFavorite(app.id) ? l("Remove from Favorites", "取消收藏") : l("Add to Favorites", "收藏"))
-                .accessibilityLabel(model.isFavorite(app.id) ? l("Remove from Favorites", "取消收藏") : l("Add to Favorites", "收藏"))
+                .help(model.isFavorite(app.id) ? l("Remove from Favorites", "取消收藏", "お気に入りから削除", "取消收藏") : l("Add to Favorites", "收藏", "お気に入りに追加", "收藏"))
+                .accessibilityLabel(model.isFavorite(app.id) ? l("Remove from Favorites", "取消收藏", "お気に入りから削除", "取消收藏") : l("Add to Favorites", "收藏", "お気に入りに追加", "收藏"))
             }
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .contain)
         .accessibilityLabel(name)
-        .accessibilityAction(named: l("Play", "开始")) { model.launch(app) }
+        .accessibilityAction(named: l("Play", "开始", "プレイ", "開始")) { model.launch(app) }
     }
 }

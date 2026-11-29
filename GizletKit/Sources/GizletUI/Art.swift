@@ -121,7 +121,7 @@ struct ShelfHeader: View {
         HStack(alignment: .firstTextBaseline) {
             Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
             Spacer()
-            if let seeAll { Button(l("See All", "查看全部"), action: seeAll).buttonStyle(.link) }
+            if let seeAll { Button(l("See All", "查看全部", "すべて表示", "查看全部"), action: seeAll).buttonStyle(.link) }
         }
     }
 }
