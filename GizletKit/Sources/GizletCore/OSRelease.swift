@@ -101,6 +101,8 @@ public enum FlashError: Error, LocalizedError, Equatable {
     case authorization(String)
     case write(String)
     case verify(String)
+    case updateIncompatible
+    case updateBootFiles
 
     public var errorDescription: String? {
         switch self {
@@ -112,6 +114,8 @@ public enum FlashError: Error, LocalizedError, Equatable {
         case .authorization(let message): message
         case .write(let message): message
         case .verify(let message): message
+        case .updateIncompatible: "The card and image need matching Gizlet OS partitions and the local profiles layout. Nothing was written."
+        case .updateBootFiles: "Use the Gizlet OS update script to keep setup.ini and authorized_keys on the boot partition. Nothing was written."
         }
     }
 }

@@ -55,6 +55,16 @@ extension Localizer {
             }
         case let error as FlashError:
             switch error {
+            case .updateIncompatible:
+                return self("The card and image need matching Gizlet OS partitions and the local profiles layout. Nothing was written.",
+                            "卡片与镜像须使用相同的 Gizlet OS 分区及本地用户资料布局。没有写入任何内容。",
+                            "カードとイメージのGizlet OSパーティションおよびローカルプロフィールの構成が一致している必要があります。書き込みは行われませんでした。",
+                            "卡片與映像檔須使用相同的 Gizlet OS 分割區及本機使用者資料配置。沒有寫入任何內容。")
+            case .updateBootFiles:
+                return self("Use the Gizlet OS update script to keep setup.ini and authorized_keys on the boot partition. Nothing was written.",
+                            "请使用 Gizlet OS 更新脚本保留启动分区上的 setup.ini 和 authorized_keys。没有写入任何内容。",
+                            "起動パーティションのsetup.iniとauthorized_keysを保持するには、Gizlet OS更新スクリプトを使ってください。書き込みは行われませんでした。",
+                            "請使用 Gizlet OS 更新指令碼保留開機分割區上的 setup.ini 和 authorized_keys。沒有寫入任何內容。")
             case .release(let detail): return self("Cannot use the Gizlet OS release: \(detail)", "无法使用这个 Gizlet OS 版本：\(detail)", "このGizlet OSリリースを使用できません：\(detail)", "無法使用這個 Gizlet OS 版本：\(detail)")
             case .cardChanged:
                 return self("The card changed since it was confirmed; nothing was written. Choose the card and confirm again.",

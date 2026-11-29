@@ -29,7 +29,7 @@ public final class CardWriter: @unchecked Sendable {
     }
 
     /// `descriptor` is the open raw disk of `capacity` bytes; it is not closed here.
-    public func write(_ image: PreparedImage, to descriptor: Int32, blockSize: Int, capacity: UInt64,
+    public func write(_ image: PreparedImage, to descriptor: Int32, blockSize: Int, capacity: UInt64, keepData: Bool = false,
                       progress: (WritePhase, UInt64, UInt64) -> Void) throws {
         guard blockSize > 0, Self.chunk % blockSize == 0 else { throw FlashError.write("The card reports an unusual sector size (\(blockSize))") }
         let padded = (image.size + UInt64(blockSize) - 1) / UInt64(blockSize) * UInt64(blockSize)
@@ -48,6 +48,26 @@ public final class CardWriter: @unchecked Sendable {
             readBack.deallocate()
         }
 
+        if keepData {
+            guard blockSize == CardUpdate.sectorSize else { throw FlashError.updateIncompatible }
+            let update = try CardUpdate(image: source, size: image.size, capacity: capacity) { offset, count in
+                try transfer(count, at: offset) { pread(descriptor, readBack.advanced(by: $0), $1, off_t($2)) }
+                return Data(bytes: readBack, count: count)
+            }
+            var checked: UInt64 = 0
+            while checked < image.size {
+                if isCancelled { throw FlashError.cancelled }
+                let length = try fill(buffer, from: source, at: checked, size: image.size)
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: length))
+                checked += UInt64(length)
+            }
+            guard hasher.finalize().hex == image.sha256 else {
+                throw FlashError.image("The image file changed since it was checked; nothing was written")
+            }
+            try writeUpdate(update, source: source, to: descriptor, buffer: buffer, readBack: readBack, progress: progress)
+            return
+        }
+
         var offset: UInt64 = 0
         while offset < image.size {
             if isCancelled { throw FlashError.cancelled }
@@ -62,8 +82,7 @@ public final class CardWriter: @unchecked Sendable {
         guard hasher.finalize().hex == image.sha256 else {
             throw FlashError.verify("The image file changed while it was written; the card is incomplete. Write it again.")
         }
-        guard fsync(descriptor) == 0 else { throw FlashError.write("The card did not finish writing (\(String(cString: strerror(errno))))") }
-        _ = ioctl(descriptor, 0x2000_6416)  // DKIOCSYNCHRONIZE: flush the reader's own cache.
+        try flush(descriptor)
 
         offset = 0
         while offset < image.size {
@@ -77,6 +96,45 @@ public final class CardWriter: @unchecked Sendable {
             offset += UInt64(length)
             progress(.verifying, offset, image.size)
         }
+    }
+
+    private func writeUpdate(_ update: CardUpdate, source: FileHandle, to descriptor: Int32,
+                             buffer: UnsafeMutableRawPointer, readBack: UnsafeMutableRawPointer,
+                             progress: (WritePhase, UInt64, UInt64) -> Void) throws {
+        let sector = CardUpdate.sectorSize
+        for phase in [WritePhase.writing, .verifying] {
+            var offset = UInt64(sector)
+            while offset < update.end {
+                if isCancelled { throw FlashError.cancelled }
+                let length = try fill(buffer, from: source, at: offset, size: update.end)
+                if phase == .writing {
+                    try transfer(length, at: offset) { pwrite(descriptor, buffer.advanced(by: $0), $1, off_t($2)) }
+                } else {
+                    try transfer(length, at: offset) { pread(descriptor, readBack.advanced(by: $0), $1, off_t($2)) }
+                    guard memcmp(buffer, readBack, length) == 0 else {
+                        throw FlashError.verify("The card returned different data at byte \(offset)")
+                    }
+                }
+                offset += UInt64(length)
+                progress(phase, offset - UInt64(sector), update.end)
+            }
+            update.mbr.copyBytes(to: buffer.assumingMemoryBound(to: UInt8.self), count: sector)
+            if phase == .writing {
+                if isCancelled { throw FlashError.cancelled }
+                try flush(descriptor)
+                try transfer(sector, at: 0) { pwrite(descriptor, buffer.advanced(by: $0), $1, off_t($2)) }
+                try flush(descriptor)
+            } else {
+                try transfer(sector, at: 0) { pread(descriptor, readBack.advanced(by: $0), $1, off_t($2)) }
+                guard memcmp(buffer, readBack, sector) == 0 else { throw FlashError.verify("The card returned a different partition table") }
+            }
+            progress(phase, update.end, update.end)
+        }
+    }
+
+    private func flush(_ descriptor: Int32) throws {
+        guard fsync(descriptor) == 0 else { throw FlashError.write("The card did not finish writing (\(String(cString: strerror(errno))))") }
+        _ = ioctl(descriptor, 0x2000_6416)
     }
 
     private func fill(_ buffer: UnsafeMutableRawPointer, from source: FileHandle, at offset: UInt64, size: UInt64) throws -> Int {

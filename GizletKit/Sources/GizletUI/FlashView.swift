@@ -69,8 +69,12 @@ struct FlashView: View {
             if flash.confirming?.isUnusuallyLarge == true {
                 TextField(flash.confirming?.bsdName ?? "", text: $flash.typedName)
             }
-            Button(l("Erase and Write", "清空并写入", "消去して書き込む", "清空並寫入"), role: .destructive) {
-                if let disk = flash.confirming { Task { await flash.write(confirmed: disk.identity) } }
+            Button(flash.keepingData ? l("Update", "更新", "更新", "更新") : l("Erase and Write", "清空并写入", "消去して書き込む", "清空並寫入"),
+                   role: flash.keepingData ? nil : .destructive) {
+                if let disk = flash.confirming {
+                    let keepData = flash.keepingData
+                    Task { await flash.write(confirmed: disk.identity, keepData: keepData) }
+                }
             }
             .disabled(flash.confirming?.isUnusuallyLarge == true && flash.typedName != flash.confirming?.bsdName)
             Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) { flash.confirming = nil }
@@ -80,19 +84,29 @@ struct FlashView: View {
     }
 
     private var confirmTitle: String {
-        l("Erase \(model.flashModel.confirming?.displayName ?? "")?", "清空\(model.flashModel.confirming?.displayName ?? "")？", "\(model.flashModel.confirming?.displayName ?? "")を消去しますか？", "清空\(model.flashModel.confirming?.displayName ?? "")？")
+        let name = model.flashModel.confirming?.displayName ?? ""
+        if model.flashModel.keepingData {
+            return l("Update \(name)?", "更新 \(name)？", "\(name)を更新しますか？", "更新 \(name)？")
+        }
+        return l("Erase \(name)?", "清空\(name)？", "\(name)を消去しますか？", "清空\(name)？")
     }
 
     private var confirmMessage: String {
         guard let disk = model.flashModel.confirming else { return "" }
         let volumes = disk.volumeNames.isEmpty ? "" : l(" (\(disk.volumeNames.joined(separator: ", ")))", "（\(disk.volumeNames.joined(separator: "、"))）", "（\(disk.volumeNames.joined(separator: ", "))）", "（\(disk.volumeNames.joined(separator: "、"))）")
-        var text = l("Everything on \(disk.bsdName), \(l.bytes(disk.size))\(volumes), is erased and cannot be recovered. macOS asks for an administrator password to write it.",
+        let keepData = model.flashModel.keepingData
+        var text = keepData
+            ? l("Update \(disk.bsdName), \(l.bytes(disk.size))\(volumes). Installed Gizlets, profiles, saves, Wi-Fi networks and settings are kept.",
+                "更新 \(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)，保留已安装的 Gizlets、用户资料、存档、Wi-Fi 网络和设置。",
+                "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)を更新します。インストール済みのGizlet、プロフィール、セーブデータ、Wi-Fiネットワークと設定を保持します。",
+                "更新 \(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)，保留已安裝的 Gizlets、使用者資料、存檔、Wi-Fi 網路和設定。")
+            : l("Everything on \(disk.bsdName), \(l.bytes(disk.size))\(volumes), is erased and cannot be recovered. macOS asks for an administrator password to write it.",
                      "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有数据都会被清除，无法恢复。写入时 macOS 会要求输入管理员密码。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)のデータはすべて消去され、復元できません。書き込み時にmacOSが管理者パスワードを求めます。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有資料都會被清除，無法恢復。寫入時 macOS 會要求輸入管理員密碼。")
         if disk.isUnusuallyLarge {
             text += l("\n\nThis disk is over 256 GB, which a TF card rarely is. Type \(disk.bsdName) to confirm.",
                       "\n\n这个磁盘超过 256 GB，TF 卡很少这么大。请输入 \(disk.bsdName) 以确认。", "\n\nこのディスクは256 GBを超えています。TFカードとしては大きいため、確認のため「\(disk.bsdName)」と入力してください。", "\n\n這個磁碟超過 256 GB，TF 卡很少這麼大。請輸入 \(disk.bsdName) 以確認。")
         }
-        if disk.volumeNames.contains("ROMS") {
+        if !keepData && disk.volumeNames.contains("ROMS") {
             text += l("\n\nThis looks like a stock ArkOS card; its games will be lost.", "\n\n这看起来是原厂 ArkOS 卡，上面的游戏会全部丢失。", "\n\n出荷時のArkOSカードと思われます。保存されているゲームは失われます。", "\n\n這看起來是原廠 ArkOS 卡，上面的遊戲會全部丟失。")
         }
         return text
@@ -153,10 +167,19 @@ struct FlashProgress: View {
                     EmptyView()
                 }
                 Spacer()
-                Button(l("Write to Card…", "写入卡片…", "カードに書き込む…", "寫入卡片…")) { Task { await flash.requestWrite() } }
+                let canUpdate = flash.selectedDisk?.volumeNames.contains("GIZLETBOOT") == true
+                let disabled = (flash.selectedDisk.map { flash.problem($0) != nil } ?? true) || flash.isBusy
+                Button(l("Erase and Write…", "清空并写入…", "消去して書き込む…", "清空並寫入…")) {
+                    Task { await flash.requestWrite() }
+                }
+                .disabled(disabled)
+                if canUpdate {
+                    Button(l("Update Card…", "更新卡片…", "カードを更新…", "更新卡片…")) {
+                        Task { await flash.requestWrite(keepData: true) }
+                    }
                     .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(flash.selectedDisk.map { flash.problem($0) != nil } ?? true || flash.isBusy)
+                    .disabled(disabled)
+                }
             }
         }
     }
@@ -173,10 +196,14 @@ struct FlashProgress: View {
             row(l("Writing", "正在写入", "書き込み中", "正在寫入"), fraction)
         case .verifying(let fraction):
             row(l("Reading back and comparing", "正在读回比对", "読み戻して検証中", "正在讀取比對"), fraction)
-        case .done(let name):
-            Label(l("Done: \(name) is written and verified, and safe to remove. Put it in the R36S and switch it on.",
+        case .done(let name, let keepData):
+            Label(keepData
+                  ? l("\(name) is updated, your data was kept, and the card is safe to remove.",
+                      "\(name) 已更新，数据已保留，可以安全取出。", "\(name)を更新しました。データは保持されています。カードを取り出せます。",
+                      "\(name) 已更新，資料已保留，可以安全取出。")
+                  : l("Done: \(name) is written and verified, and safe to remove. Put it in the R36S and switch it on.",
                     "完成：\(name) 已写入并校验，可以安全取出。把卡插进 R36S 开机。", "\(name)への書き込みと検証が完了しました。カードを取り外し、R36Sに挿入して電源を入れてください。", "完成：\(name) 已寫入並驗證，可以安全取出。把卡插進 R36S 開機。"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-        case .doneNotEjected(let name, _):
+        case .doneNotEjected(let name, _, _):
             VStack(alignment: .leading, spacing: 8) {
                 Label(l("\(name) is written and verified, but it could not be ejected: a window or app is still using it. Close it, then eject the card before removing it.",
                         "\(name) 已写入并校验，但无法推出：仍有窗口或应用在使用它。请关闭后推出卡片，再取出。", "\(name)への書き込みと検証が完了しましたが、ウィンドウまたはアプリが使用中のため取り出せません。閉じてからカードを取り出してください。", "\(name) 已寫入並驗證，但無法推出：仍有窗口或應用在使用它。請關閉後推出卡片，再取出。"),
