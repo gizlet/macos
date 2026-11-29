@@ -54,10 +54,6 @@ struct FlashView: View {
                 Text(l("The startup disk and internal disks are never listed as choices.", "启动磁盘和内置磁盘永远不会作为可选项。")).foregroundStyle(.secondary)
             }
 
-            if flash.selectedDisk != nil {
-                SwiftUI.Section(l("Display", "屏幕")) { PanelPicker() }
-            }
-
             SwiftUI.Section { FlashProgress() }
         }
         .formStyle(.grouped)
@@ -134,43 +130,8 @@ struct DiskRow: View {
     private func details(_ problem: String?) -> String {
         var parts = [disk.bsdName]
         if !disk.volumeNames.isEmpty { parts.append(disk.volumeNames.joined(separator: ", ")) }
-        if let detection = model.flashModel.panels[disk.bsdName] {
-            let panel = l("Panel \(detection.panel.number) (\(detection.panel.controller))", "Panel \(detection.panel.number)（\(detection.panel.controller)）")
-            parts.append(detection.source == .stockFirmware ? l("stock card: \(panel)", "原厂卡：\(panel)") : l("Gizlet OS: \(panel)", "Gizlet OS：\(panel)"))
-        }
         if let problem { parts.append(l("cannot be written: \(problem)", "不可写入：\(problem)")) }
         return parts.joined(separator: " · ")
-    }
-}
-
-struct PanelPicker: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.l) private var l
-
-    var body: some View {
-        @Bindable var flash = model.flashModel
-        let detection = flash.selection.flatMap { flash.panels[$0] }
-        let localImage: Bool = { if case .file = flash.source { return true } else { return false } }()
-        Picker(l("Screen", "屏幕"), selection: Binding(get: { flash.effectivePanel?.rawValue ?? "keep" }, set: { flash.panelChoice = R36SPanel(rawValue: $0) })) {
-            if localImage { Text(l("Keep the image's setting", "保留镜像自带设置")).tag("keep") }
-            Text(l("Panel 4 (NV3051D): V30 boards and most current units", "Panel 4（NV3051D）：V30 主板和目前大多数机器")).tag(R36SPanel.panel4.rawValue)
-            Text(l("Panel 0 (ST7703): earlier units", "Panel 0（ST7703）：较早的机器")).tag(R36SPanel.panel0.rawValue)
-        }
-        .disabled(flash.isBusy)
-        Group {
-            switch detection?.source {
-            case .stockFirmware?:
-                Text(l("Found from the stock card's kernel dtb. If the screen stays black after boot, write the card again with the other panel.",
-                       "已根据原厂卡的内核 dtb 识别。如果开机后屏幕一直黑屏，换另一种屏幕重新写卡。"))
-            case .gizletCard?:
-                Text(l("This card was written for this panel before. If its screen stayed black, choose the other one.",
-                       "这张卡上次就是为这种屏幕写入的。如果之前黑屏，请换另一种。"))
-            case nil:
-                Text(l("Writing over the stock card finds this by itself. If the screen stays black after boot, write the card again with the other choice.",
-                       "直接写原厂卡时会自动识别。如果开机后屏幕一直黑屏，换另一个选项重新写卡。"))
-            }
-        }
-        .font(.callout).foregroundStyle(.secondary)
     }
 }
 
@@ -212,8 +173,6 @@ struct FlashProgress: View {
             row(l("Writing", "正在写入"), fraction)
         case .verifying(let fraction):
             row(l("Reading back and comparing", "正在读回比对"), fraction)
-        case .configuring:
-            row(l("Setting up the display", "正在配置屏幕"), nil)
         case .done(let name):
             Label(l("Done: \(name) is written and verified, and safe to remove. Put it in the R36S and switch it on.",
                     "完成：\(name) 已写入并校验，可以安全取出。把卡插进 R36S 开机。"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
