@@ -89,26 +89,29 @@ public final class StoreInstaller: @unchecked Sendable {
     /// Installs the app a repository offers for this Mac.
     @discardableResult
     public func install(repo: String, isRunning: @escaping (String) -> Bool,
+                        beginInstall: @Sendable () async throws -> Void = {},
                         progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> InstalledApp {
         let offer = try await client.offer(repo)
         return try await install(repo: offer.repo, repositoryID: offer.repositoryID, id: offer.appID, kind: offer.kind,
                                  version: offer.version, tag: offer.tag, package: offer.package, replaces: nil,
-                                 isRunning: isRunning, progress: progress)
+                                 isRunning: isRunning, beginInstall: beginInstall, progress: progress)
     }
 
     /// Installs an update `/v1/updates` offered.
     @discardableResult
     public func upgrade(_ update: StoreUpdateStatus, isRunning: @escaping (String) -> Bool,
+                        beginInstall: @Sendable () async throws -> Void = {},
                         progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> InstalledApp {
         guard let package = update.package, let version = update.version, let tag = update.tag else { throw StoreInstallError.badPackage }
         let repositoryID = update.repositoryID ?? origin(for: update.appID)?.repositoryID
         return try await install(repo: update.repo, repositoryID: repositoryID, id: update.appID, kind: update.kind ?? "app",
                                  version: version, tag: tag, package: package, replaces: update.installed,
-                                 isRunning: isRunning, progress: progress)
+                                 isRunning: isRunning, beginInstall: beginInstall, progress: progress)
     }
 
     private func install(repo: String, repositoryID: UInt64?, id: String, kind: String, version: String, tag: String,
                          package: StorePackage, replaces: String?, isRunning: @escaping (String) -> Bool,
+                         beginInstall: @Sendable () async throws -> Void,
                          progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> InstalledApp {
         guard isValidAppID(id) else { throw StoreInstallError.badPackage }
         guard kind == "app" else { throw PackageError.unsupported("Services run on Gizlet OS handhelds, not on a Mac") }
@@ -120,8 +123,18 @@ public final class StoreInstaller: @unchecked Sendable {
             throw StoreInstallError.badPackage
         }
         let file = downloads.appendingPathComponent("\(sha256).gzl")
-        try await downloader.download(url, to: file, size: size, sha256: sha256, progress: progress)
+        do {
+            try await downloader.download(url, to: file, size: size, sha256: sha256, progress: progress)
+        } catch {
+            if Task.isCancelled || error is CancellationError {
+                try? FileManager.default.removeItem(at: file.appendingPathExtension("part"))
+                throw CancellationError()
+            }
+            throw error
+        }
         defer { try? FileManager.default.removeItem(at: file) }
+        try await beginInstall()
+        try Task.checkCancellation()
         // What is installed may have changed while downloading: check again, and
         // replace the package and its origin together.
         return try commit(file, origin: StoreOrigin(repo: repo, repositoryID: repositoryID, version: version, tag: tag, sha256: sha256),

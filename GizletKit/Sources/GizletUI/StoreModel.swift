@@ -29,9 +29,9 @@ public final class StoreModel {
     public private(set) var installing: [String: Double] = [:]
     private var searchTask: Task<Void, Never>?
 
-    init(app: AppModel) {
+    init(app: AppModel, client: StoreClient) {
         self.app = app
-        client = .standard()
+        self.client = client
     }
 
     public var isSearching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -131,11 +131,12 @@ public final class StoreModel {
         defer { installing.removeValue(forKey: summary.repo) }
         let repo = summary.repo
         do {
-            _ = try await app.storeInstall(repo, appID: summary.appID) { done, total in
+            _ = try await app.storeInstall(repo, appID: summary.appID, name: summary.name(for: app.l.tag)) { done, total in
                 Task { @MainActor [weak self] in
                     if let total, total > 0, self?.installing[repo] != nil { self?.installing[repo] = Double(done) / Double(total) }
                 }
             }
+        } catch is CancellationError {
         } catch {
             app.report(error, app.l("Cannot install \(summary.name(for: app.l.tag))", "无法安装\(summary.name(for: app.l.tag))", "\(summary.name(for: app.l.tag))をインストールできません", "無法安裝\(summary.name(for: app.l.tag))"))
         }
