@@ -23,9 +23,9 @@ public final class FlashModel {
         case authorizing
         case writing(Double)
         case verifying(Double)
-        case done(String)
+        case done(String, keptData: Bool)
         /// Written and verified, but macOS could not eject it: something still uses it.
-        case doneNotEjected(String, DiskIdentity)
+        case doneNotEjected(String, DiskIdentity, keptData: Bool)
         case failed(String)
     }
 
@@ -46,6 +46,7 @@ public final class FlashModel {
     /// The card the confirmation dialog is asking about; cleared when it changes.
     /// The card the confirmation dialog names, as it was when the user asked to write it.
     public var confirming: DiskInfo?
+    public private(set) var keepingData = false
     public var typedName = ""
     private var writer: CardWriter?
     private var started = false
@@ -127,8 +128,9 @@ public final class FlashModel {
     // MARK: Writing
 
     /// Prepares the image if needed, then asks to confirm the selected card.
-    public func requestWrite() async {
+    public func requestWrite(keepData: Bool = false) async {
         guard let disk = selectedDisk, problem(disk) == nil, !isBusy else { return }
+        guard !keepData || disk.volumeNames.contains("GIZLETBOOT") else { return }
         let identity = disk.identity
         if prepared == nil {
             // Busy from here on, so the card cannot be changed while the image is prepared.
@@ -143,6 +145,7 @@ public final class FlashModel {
             return
         }
         typedName = ""
+        keepingData = keepData
         confirming = current
     }
 
@@ -180,14 +183,15 @@ public final class FlashModel {
 
     /// Re-reads the card: the same medium that was confirmed, and still allowed.
     private func confirmedDisk(_ identity: DiskIdentity) throws -> DiskInfo {
-        protected = protectedDisks(extraPaths: [Bundle.main.bundleURL, app.root.url])
+        let paths = [Bundle.main.bundleURL, app.root.url] + (prepared.map { [$0.url] } ?? [])
+        protected = protectedDisks(extraPaths: paths)
         guard let disk = monitor.describe(identity.bsdName), disk.identity == identity else { throw FlashError.cardChanged }
         if let problem = problem(disk) { throw FlashError.disk(app.l("This disk cannot be written: \(problem)", "不能写入这个磁盘：\(problem)", "このディスクには書き込めません：\(problem)", "不能寫入這個磁碟：\(problem)")) }
         return disk
     }
 
     /// Writes the confirmed card. `identity` is the medium the user confirmed.
-    public func write(confirmed identity: DiskIdentity) async {
+    public func write(confirmed identity: DiskIdentity, keepData: Bool) async {
         confirming = nil
         guard let image = prepared, !isWriting else { return }
         // A local image may have been replaced since it was checked: check it again before the card is touched.
@@ -204,7 +208,7 @@ public final class FlashModel {
             return
         }
         let bsdName = identity.bsdName
-        app.log.record("Flash: confirmed \(bsdName), image size \(image.size) bytes.")
+        app.log.record("Flash: confirmed \(bsdName), image size \(image.size) bytes, keep data: \(keepData).")
         step = .authorizing
         monitor.setMountsBlocked(true, for: bsdName)
         var descriptor: Int32 = -1
@@ -239,7 +243,7 @@ public final class FlashModel {
                 }
             }
             try await Task.detached(priority: .userInitiated) {
-                try writer.write(image, to: fd, blockSize: disk.blockSize, capacity: disk.size) { phase, done, total in
+                try writer.write(image, to: fd, blockSize: disk.blockSize, capacity: disk.size, keepData: keepData) { phase, done, total in
                     reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
                 }
             }.value
@@ -250,13 +254,13 @@ public final class FlashModel {
             if monitor.describe(bsdName)?.identity == identity {
                 do {
                     try await monitor.eject(bsdName)
-                    step = .done(disk.displayName)
+                    step = .done(disk.displayName, keptData: keepData)
                 } catch {
                     app.log.record("Flash: card was verified but could not eject", error: error)
-                    step = .doneNotEjected(disk.displayName, identity)
+                    step = .doneNotEjected(disk.displayName, identity, keptData: keepData)
                 }
             } else {
-                step = .done(disk.displayName)
+                step = .done(disk.displayName, keptData: keepData)
             }
         } catch {
             app.log.record("Flash: write or verification interrupted", error: error)
@@ -267,12 +271,12 @@ public final class FlashModel {
 
     /// Tries again to eject a written card that something was using.
     public func ejectAgain() async {
-        guard case .doneNotEjected(let name, let identity) = step else { return }
+        guard case .doneNotEjected(let name, let identity, let keepData) = step else { return }
         guard monitor.describe(identity.bsdName)?.identity == identity else {
-            step = .done(name)
+            step = .done(name, keptData: keepData)
             return
         }
-        if (try? await monitor.eject(identity.bsdName)) != nil { step = .done(name) }
+        if (try? await monitor.eject(identity.bsdName)) != nil { step = .done(name, keptData: keepData) }
     }
 
     public func cancel() {
