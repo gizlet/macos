@@ -66,7 +66,37 @@ import Testing
         #expect(try Data(contentsOf: directory.appendingPathComponent("card")) == card)
     }
 
-    private func update(_ image: Data, card: Data, in directory: URL) throws -> Data {
+    @Test func updatingReadsOnlyItsVerifiedSnapshot() throws {
+        let directory = try temporaryDirectory()
+        var original = image()
+        var card = original
+        original.append(Data(repeating: 0, count: 4 << 20))
+        card.append(Data(repeating: 0, count: 4 << 20))
+        let movedDataOffset = 5 << 20
+        setInteger(movedDataOffset / 512, at: 486, in: &original, bytes: 4)
+        setInteger(movedDataOffset / 512, at: 486, in: &card, bytes: 4)
+        let originalSuperblock = (dataOffset + 1024)..<(dataOffset + 2048)
+        let movedSuperblock = (movedDataOffset + 1024)..<(movedDataOffset + 2048)
+        let superblock = original[originalSuperblock]
+        original.replaceSubrange(movedSuperblock, with: superblock)
+        card.replaceSubrange(movedSuperblock, with: superblock)
+        let laterByte = 4 << 20 | 8192
+        original[laterByte] = 0xde
+        var replaced = false
+        let result = try update(original, card: card, in: directory) { phase, imageURL in
+            guard phase == .writing, !replaced else { return }
+            let handle = try! FileHandle(forWritingTo: imageURL)
+            try! handle.seek(toOffset: UInt64(laterByte))
+            try! handle.write(contentsOf: Data([0xad]))
+            try! handle.close()
+            replaced = true
+        }
+        #expect(replaced)
+        #expect(result[laterByte] == 0xde)
+        #expect(result[movedDataOffset...] == card[movedDataOffset...])
+    }
+
+    private func update(_ image: Data, card: Data, in directory: URL, progress: (WritePhase, URL) -> Void = { _, _ in }) throws -> Data {
         let imageURL = try write(image, to: directory, name: "image")
         let cardURL = try write(card, to: directory, name: "card")
         let prepared = PreparedImage(url: imageURL, size: UInt64(image.count), sha256: sha256(of: image),
@@ -74,7 +104,9 @@ import Testing
         let descriptor = open(cardURL.path, O_RDWR)
         #expect(descriptor >= 0)
         defer { close(descriptor) }
-        try CardWriter().write(prepared, to: descriptor, blockSize: 512, capacity: UInt64(card.count), keepData: true) { _, _, _ in }
+        try CardWriter().write(prepared, to: descriptor, blockSize: 512, capacity: UInt64(card.count), keepData: true) { phase, _, _ in
+            progress(phase, imageURL)
+        }
         return try Data(contentsOf: cardURL)
     }
 }

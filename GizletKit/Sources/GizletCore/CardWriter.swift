@@ -50,21 +50,24 @@ public final class CardWriter: @unchecked Sendable {
 
         if keepData {
             guard blockSize == CardUpdate.sectorSize else { throw FlashError.updateIncompatible }
-            let update = try CardUpdate(image: source, size: image.size, capacity: capacity) { offset, count in
-                try transfer(count, at: offset) { pread(descriptor, readBack.advanced(by: $0), $1, off_t($2)) }
-                return Data(bytes: readBack, count: count)
-            }
+            let snapshot = try temporaryImage()
+            defer { try? snapshot.close() }
             var checked: UInt64 = 0
             while checked < image.size {
                 if isCancelled { throw FlashError.cancelled }
                 let length = try fill(buffer, from: source, at: checked, size: image.size)
                 hasher.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: length))
+                try snapshot.write(contentsOf: Data(bytes: buffer, count: length))
                 checked += UInt64(length)
             }
             guard hasher.finalize().hex == image.sha256 else {
                 throw FlashError.image("The image file changed since it was checked; nothing was written")
             }
-            try writeUpdate(update, source: source, to: descriptor, buffer: buffer, readBack: readBack, progress: progress)
+            let update = try CardUpdate(image: snapshot, size: image.size, capacity: capacity) { offset, count in
+                try transfer(count, at: offset) { pread(descriptor, readBack.advanced(by: $0), $1, off_t($2)) }
+                return Data(bytes: readBack, count: count)
+            }
+            try writeUpdate(update, source: snapshot, to: descriptor, buffer: buffer, readBack: readBack, progress: progress)
             return
         }
 
@@ -96,6 +99,18 @@ public final class CardWriter: @unchecked Sendable {
             offset += UInt64(length)
             progress(.verifying, offset, image.size)
         }
+    }
+
+    private func temporaryImage() throws -> FileHandle {
+        var path = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-update.XXXXXX").path.utf8CString
+        let descriptor = path.withUnsafeMutableBufferPointer { mkstemp($0.baseAddress!) }
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if path.withUnsafeBufferPointer({ unlink($0.baseAddress!) }) != 0 {
+            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            close(descriptor)
+            throw error
+        }
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
 
     private func writeUpdate(_ update: CardUpdate, source: FileHandle, to descriptor: Int32,
