@@ -28,7 +28,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleDevelopmentRegion: en
         CFBundleLocalizations: [en, ja, zh-Hans, zh-Hant]
-        LSApplicationCategoryType: public.app-category.games
+        LSApplicationCategoryType: public.app-category.utilities
         LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
         NSHumanReadableCopyright: Gizlet
         CFBundleDocumentTypes:

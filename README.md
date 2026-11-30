@@ -13,6 +13,7 @@ Download the latest release from [gizlet.io/install](https://gizlet.io/install),
 - **Logs.** View recent Launcher diagnostics, copy them, and open the macOS GitHub issue form to report a problem.
 - **Updates.** Checks for a new Launcher when it starts and every two minutes, installs it after asking, and lists the installed apps' Store updates.
 - **Settings → Store.** See and cancel Store downloads before installation starts. Set a custom HTTPS mirror by entering its domain, or restore `gizlet.io`. All profiles share the Store source.
+- **Menu bar.** Choose **Open Gizlet** from the `g_` icon to bring back the Launcher window.
 - Follows the system language by default. Each profile can choose English, Japanese, Simplified Chinese or Traditional Chinese in Settings. Light and dark appearance and keyboard navigation are supported throughout.
 
 ## Build and test
