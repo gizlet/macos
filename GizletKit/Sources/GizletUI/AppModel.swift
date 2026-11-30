@@ -266,6 +266,13 @@ public final class AppModel {
 
     public func origin(of id: String) -> StoreOrigin? { store.origin(for: id) }
 
+    func checkForUpdates() async {
+        async let launcher: Void = updateModel.check(manual: true)
+        async let os: Void = flashModel.loadRelease()
+        async let apps: Void = checkAppUpdates()
+        _ = await (launcher, os, apps)
+    }
+
     public func checkAppUpdates() async {
         let source = store
         do {

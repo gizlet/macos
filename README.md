@@ -11,7 +11,7 @@ Download the latest release from [gizlet.io/install](https://gizlet.io/install),
 - **Profiles.** Installed packages are shared; each profile keeps its own saves, favorites, recently played order, language and appearance. Switching from the sidebar takes effect at once.
 - **Flash.** Writes the latest Gizlet OS release, or a local `.img` or `.img.gz`, to a whole TF card for the R36S and reads it all back to compare. Gizlet OS detects the display on boot.
 - **Logs.** View recent Launcher diagnostics, copy them, and open the macOS GitHub issue form to report a problem.
-- **Updates.** Checks for a new Launcher when it starts and every two minutes, installs it after asking, and lists the installed apps' Store updates.
+- **Updates.** Checks for new Launcher and Gizlet OS releases at startup, every two minutes and on request. Install a Launcher update after confirming, or open Flash to write the latest Gizlet OS release to an R36S card. The page also lists the installed apps' Store updates.
 - **Settings → Store.** See and cancel Store downloads before installation starts. Set a custom HTTPS mirror by entering its domain, or restore `gizlet.io`. All profiles share the Store source.
 - **Menu bar.** Choose **Open Gizlet** from the `g_` icon to bring back the Launcher window.
 - Follows the system language by default. Each profile can choose English, Japanese, Simplified Chinese or Traditional Chinese in Settings. Light and dark appearance and keyboard navigation are supported throughout.

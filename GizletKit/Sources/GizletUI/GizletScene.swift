@@ -109,7 +109,7 @@ struct GizletCommands: Commands {
         CommandGroup(after: .appInfo) {
             Button(l("Check for Updates…", "检查更新…", "更新を確認…", "檢查更新…")) {
                 go(.updates)
-                Task { await model.updateModel.check(manual: true) }
+                Task { await model.checkForUpdates() }
             }
         }
         CommandGroup(replacing: .newItem) {

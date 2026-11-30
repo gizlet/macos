@@ -35,6 +35,7 @@ public final class FlashModel {
     public private(set) var protected: Set<String> = []
     public private(set) var release: OSImageRelease?
     public private(set) var releaseError: String?
+    public var isCheckingRelease: Bool { releaseCheck != nil }
     public private(set) var prepared: PreparedImage?
     public private(set) var step = Step.idle
     public var source = Source.latest {
@@ -50,6 +51,7 @@ public final class FlashModel {
     public var typedName = ""
     private var writer: CardWriter?
     private var started = false
+    private var releaseCheck: Task<Void, Never>?
     let allowDiskImages = ProcessInfo.processInfo.environment["GIZLET_ALLOW_DISK_IMAGES"] == "1"
 
     init(app: AppModel) {
@@ -71,17 +73,25 @@ public final class FlashModel {
             Task { @MainActor in self?.diskDisappeared(name) }
         }
         monitor.start()
-        Task { await loadRelease() }
     }
 
     public func loadRelease() async {
-        do {
-            release = try await OSReleaseFeed().latest()
-            releaseError = nil
-        } catch {
-            app.log.record("Flash: could not load the Gizlet OS release", error: error)
-            releaseError = app.l.describe(error)
+        if let releaseCheck {
+            await releaseCheck.value
+            return
         }
+        let check = Task {
+            defer { releaseCheck = nil }
+            do {
+                release = try await OSReleaseFeed().latest()
+                releaseError = nil
+            } catch {
+                app.log.record("Could not check for Gizlet OS updates", error: error)
+                releaseError = app.l.describe(error)
+            }
+        }
+        releaseCheck = check
+        await check.value
     }
 
     public var isWriting: Bool {
@@ -129,10 +139,11 @@ public final class FlashModel {
 
     /// Prepares the image if needed, then asks to confirm the selected card.
     public func requestWrite(keepData: Bool = false) async {
-        guard let disk = selectedDisk, problem(disk) == nil, !isBusy else { return }
+        guard let disk = selectedDisk, problem(disk) == nil, !isBusy, confirming == nil else { return }
         guard !keepData || disk.volumeNames.contains("GIZLETBOOT") else { return }
         let identity = disk.identity
-        if prepared == nil {
+        if prepared == nil || (source == .latest && prepared?.releaseTag != release?.tag) {
+            prepared = nil
             // Busy from here on, so the card cannot be changed while the image is prepared.
             step = .preparing(.downloading, nil)
             await prepare()
