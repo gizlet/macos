@@ -1,7 +1,6 @@
 import GizletCore
 import SwiftUI
 
-/// Gizlet's own update and the installed apps' Store updates.
 struct UpdatesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
@@ -16,6 +15,8 @@ struct UpdatesView: View {
             }
             .padding(20)
             .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+            osUpdates
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -55,16 +56,44 @@ struct UpdatesView: View {
         .toolbar {
             ToolbarItem {
                 Button { Task { await refresh() } } label: { Label(l("Check for Updates", "检查更新", "更新を確認", "檢查更新"), systemImage: "arrow.clockwise") }
-                    .disabled(checking)
+                    .disabled(checking || model.flashModel.isCheckingRelease)
                     .help(l("Check for updates", "检查更新", "更新を確認", "檢查更新"))
             }
         }
-        .task { await refresh() }
+        .task { await model.checkAppUpdates() }
+    }
+
+    private var osUpdates: some View {
+        let flash = model.flashModel!
+        return HStack(spacing: 16) {
+            Image(systemName: "sdcard").font(.system(size: 28)).frame(width: 64)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(l("Gizlet OS for R36S", "R36S 的 Gizlet OS", "R36S用Gizlet OS", "R36S 的 Gizlet OS")).font(.headline)
+                if let release = flash.release {
+                    Text(l("Latest release: \(release.tag)", "最新发布版本：\(release.tag)", "最新リリース：\(release.tag)", "最新發佈版本：\(release.tag)"))
+                }
+                if flash.isCheckingRelease {
+                    Text(l("Checking…", "正在检查…", "確認中…", "正在檢查…")).foregroundStyle(.secondary)
+                } else if let error = flash.releaseError {
+                    Text(error).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if flash.release != nil {
+                Button(l("Open Flash", "前往刷机", "カード書き込みを開く", "前往刷寫")) {
+                    if !flash.isBusy && flash.confirming == nil { flash.source = .latest }
+                    model.section = .flash
+                }
+            }
+        }
+        .padding(20)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private func refresh() async {
         checking = true
-        await model.checkAppUpdates()
+        await model.checkForUpdates()
         checking = false
     }
 }

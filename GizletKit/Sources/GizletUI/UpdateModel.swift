@@ -48,13 +48,19 @@ public final class UpdateModel {
 
     public func start() {
         guard timer == nil else { return }
-        Task { await check(manual: false) }
+        Task { await checkInBackground() }
         let timer = Timer(timeInterval: Self.interval, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.check(manual: false) }
+            Task { @MainActor in await self?.checkInBackground() }
         }
         timer.tolerance = 5
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+    }
+
+    private func checkInBackground() async {
+        async let launcher: Void = check(manual: false)
+        async let os: Void = app.flashModel.loadRelease()
+        _ = await (launcher, os)
     }
 
     public var isBusy: Bool {
