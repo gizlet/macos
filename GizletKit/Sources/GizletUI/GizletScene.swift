@@ -2,6 +2,12 @@ import AppKit
 import GizletCore
 import SwiftUI
 
+public final class GizletAppDelegate: NSObject, NSApplicationDelegate {
+    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+}
+
 /// The launcher's window and menus, shared by the Xcode app and the SwiftPM development build.
 public struct GizletScene: Scene {
     @State private var model = AppModel()
@@ -22,7 +28,7 @@ public struct GizletScene: Scene {
                 }
                 .onAppear {
                     if statusItem == nil {
-                        statusItem = GizletStatusItem(model: model) {
+                        statusItem = GizletStatusItem(model: model) { [openWindow] in
                             openWindow(id: "main")
                             NSApp.activate()
                         }
@@ -42,6 +48,7 @@ public struct GizletScene: Scene {
 private final class GizletStatusItem: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let openItem = NSMenuItem(title: "", action: #selector(open), keyEquivalent: "")
+    private let quitItem = NSMenuItem(title: "", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     private let model: AppModel
     private let showWindow: () -> Void
 
@@ -53,6 +60,9 @@ private final class GizletStatusItem: NSObject, NSMenuDelegate {
         menu.delegate = self
         openItem.target = self
         menu.addItem(openItem)
+        menu.addItem(.separator())
+        quitItem.target = NSApp
+        menu.addItem(quitItem)
         item.menu = menu
         item.button?.image = Self.menuBarIcon
         item.button?.toolTip = "Gizlet"
@@ -60,6 +70,7 @@ private final class GizletStatusItem: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         openItem.title = model.l("Open Gizlet", "打开 Gizlet", "Gizlet を開く", "開啟 Gizlet")
+        quitItem.title = model.l("Quit Gizlet", "退出 Gizlet", "Gizlet を終了", "結束 Gizlet")
     }
 
     @objc private func open() { showWindow() }
