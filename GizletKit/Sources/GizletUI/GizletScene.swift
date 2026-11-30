@@ -2,9 +2,17 @@ import AppKit
 import GizletCore
 import SwiftUI
 
+public final class GizletAppDelegate: NSObject, NSApplicationDelegate {
+    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+}
+
 /// The launcher's window and menus, shared by the Xcode app and the SwiftPM development build.
 public struct GizletScene: Scene {
     @State private var model = AppModel()
+    @State private var statusItem: GizletStatusItem?
+    @Environment(\.openWindow) private var openWindow
 
     public init() {}
 
@@ -19,6 +27,12 @@ public struct GizletScene: Scene {
                     if url.isFileURL, url.pathExtension == "gzl" { model.importPackage(url) }
                 }
                 .onAppear {
+                    if statusItem == nil {
+                        statusItem = GizletStatusItem(model: model) { [openWindow] in
+                            openWindow(id: "main")
+                            NSApp.activate()
+                        }
+                    }
                     model.applyAppearance()
                     model.updateModel.start()
                     model.flashModel.start()
@@ -28,6 +42,59 @@ public struct GizletScene: Scene {
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands { GizletCommands(model: model) }
     }
+}
+
+@MainActor
+private final class GizletStatusItem: NSObject, NSMenuDelegate {
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let openItem = NSMenuItem(title: "", action: #selector(open), keyEquivalent: "")
+    private let quitItem = NSMenuItem(title: "", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+    private let model: AppModel
+    private let showWindow: () -> Void
+
+    init(model: AppModel, showWindow: @escaping () -> Void) {
+        self.model = model
+        self.showWindow = showWindow
+        super.init()
+        let menu = NSMenu()
+        menu.delegate = self
+        openItem.target = self
+        menu.addItem(openItem)
+        menu.addItem(.separator())
+        quitItem.target = NSApp
+        menu.addItem(quitItem)
+        item.menu = menu
+        item.button?.image = Self.menuBarIcon
+        item.button?.toolTip = "Gizlet"
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        openItem.title = model.l("Open Gizlet", "打开 Gizlet", "Gizlet を開く", "開啟 Gizlet")
+        quitItem.title = model.l("Quit Gizlet", "退出 Gizlet", "Gizlet を終了", "結束 Gizlet")
+    }
+
+    @objc private func open() { showWindow() }
+
+    private static let menuBarIcon: NSImage = {
+        let image = NSImage(size: NSSize(width: 16, height: 16), flipped: true) { _ in
+            NSColor.black.setStroke()
+            let mark = NSBezierPath()
+            mark.lineWidth = 2
+            mark.lineCapStyle = .round
+            mark.appendOval(in: NSRect(x: 1.5, y: 3.5, width: 7, height: 7))
+            mark.move(to: NSPoint(x: 8.5, y: 3.5))
+            mark.line(to: NSPoint(x: 8.5, y: 10.5))
+            mark.curve(to: NSPoint(x: 5, y: 14), controlPoint1: NSPoint(x: 8.5, y: 13), controlPoint2: NSPoint(x: 7, y: 14))
+            mark.line(to: NSPoint(x: 3.5, y: 14))
+            mark.move(to: NSPoint(x: 11.5, y: 12))
+            mark.line(to: NSPoint(x: 14.5, y: 12))
+            mark.stroke()
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Gizlet"
+        return image
+    }()
 }
 
 struct GizletCommands: Commands {
