@@ -74,7 +74,18 @@ public struct OSImageCache: Sendable {
                 try? files.linkItem(at: candidate, to: destination)
             }
         }
-        let prepared = try await ImagePreparer(cache: staging, session: session).prepare(.release(release), progress: progress)
+        let pending = folder.appendingPathComponent(".partial-\(release.tag)")
+        let stagedFolder = staging.appendingPathComponent(release.tag)
+        let partial = stagedFolder.appendingPathComponent(release.fileName).appendingPathExtension("part")
+        try files.ensureDirectory(stagedFolder)
+        if files.fileExists(atPath: pending.path) { try? files.moveItem(at: pending, to: partial) }
+        let prepared: PreparedImage
+        do {
+            prepared = try await ImagePreparer(cache: staging, session: session).prepare(.release(release), progress: progress)
+        } catch {
+            if files.fileExists(atPath: partial.path) { try? files.moveItem(at: partial, to: pending) }
+            throw error
+        }
         let next = Receipt(file: identifier, tag: release.tag, size: prepared.size, sha256: prepared.sha256, isGizletR36S: prepared.isGizletR36S)
         let image = next.image(in: folder)
         let previous = receipt(in: folder)?.image(in: folder)

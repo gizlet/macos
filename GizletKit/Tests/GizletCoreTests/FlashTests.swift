@@ -113,6 +113,20 @@ import Testing
         try FileManager.default.removeItem(at: upgraded.url)
         #expect(restarted.installed() == [other: second])
     }
+
+    @Test func resumesInterruptedCacheInstall() async throws {
+        let directory = try temporaryDirectory()
+        let raw = image(4096)
+        let url = URL(string: "https://resume.test/handheld.img")!
+        let session = StubProtocol.session([url.absoluteString: .init(status: 200, body: raw.prefix(1024))])
+        let release = OSImageRelease(tag: "v1.0.0", image: url, sha256: sha256(of: raw), bytes: UInt64(raw.count))
+        let cache = OSImageCache(root: directory, session: session)
+        await #expect(throws: (any Error).self) { try await cache.install(release, for: .r36s) { _, _, _ in } }
+        StubProtocol.responses[url.absoluteString] = .init(status: 200, body: raw)
+        let installed = try await cache.install(release, for: .r36s) { _, _, _ in }
+        #expect(StubProtocol.requests.last(where: { $0.url == url })?.value(forHTTPHeaderField: "Range") == "bytes=1024-")
+        #expect(try Data(contentsOf: installed.url) == raw)
+    }
 }
 
 @Suite struct DiskTests {
