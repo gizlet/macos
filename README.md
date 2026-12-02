@@ -13,15 +13,17 @@ Download the latest release from [gizlet.io/install](https://gizlet.io/install),
 - **Logs.** View recent Launcher diagnostics, copy them, and open the macOS GitHub issue form to report a problem.
 - **Updates.** The System Updates card groups the Launcher and Gizlet OS images for all handhelds in the release manifest. It checks for releases at startup, every two minutes and on request. Each handheld shows its locally stored version. Choose **Check Now** to check for a release or **Download** when a new image is available. The page also lists installed apps’ Store updates.
 - **Settings → Store.** See and cancel Store downloads before installation starts. Set a custom HTTPS mirror by entering its domain, or restore `gizlet.io`. All profiles share the Store source.
+- **Settings → Controllers.** Choose which keys and controller buttons act as each Gizlet button and stick direction, and how large each stick's dead zone is, for the current profile. The same sheet tests them: it lights the Gizlet controls held, draws both sticks before and after their dead zones, and shows how far the triggers are pulled. Keys still move around the sheet; turn on **Test Keyboard** to test Tab, the arrows, Space, Return and Esc as well, and press Esc to end it. Controllers are read through SDL 3 as standard gamepads. Apps that follow the [desktop input guide](https://github.com/gizlet/skill/blob/main/skills/gizlet-dev/references/desktop-input.md) use the mapping from their next start; other apps keep their own keys.
 - **Menu bar.** Choose **Open Gizlet** from the `g_` icon to bring back the Launcher window, or **Quit Gizlet** (⌘Q) to exit. Opening another copy, including the development build, brings the running Launcher forward. Packages opened in Finder go to that same instance.
 - Follows the system language by default. Each profile can choose English, Japanese, Simplified Chinese or Traditional Chinese in Settings. Light and dark appearance and keyboard navigation are supported throughout.
 
 ## Build and test
 
-Needs Xcode 16 or later on macOS 14 or later. The app target is generated from `project.yml` with [XcodeGen](https://github.com/yonaskolb/XcodeGen); the logic and UI live in the `GizletKit` Swift package.
+Needs Xcode 16 or later on macOS 14 or later. The app target is generated from `project.yml` with [XcodeGen](https://github.com/yonaskolb/XcodeGen); the logic and UI live in the `GizletKit` Swift package. The app embeds SDL 3 for Settings → Controllers: `scripts/fetch-sdl.sh` downloads the pinned release, checks its SHA-256 and keeps its framework in `build/sdl/`. `ci.sh`, `release.sh` and `dev-app.sh` run it; run it once before building in Xcode.
 
 ```sh
 scripts/ci.sh                 # what CI runs: tests, a universal Release build, release tool tests
+scripts/fetch-sdl.sh          # SDL 3 for the app target, before building in Xcode
 open Gizlet.xcodeproj         # run the Gizlet scheme
 xcodegen generate             # after changing project.yml
 ```
@@ -51,7 +53,7 @@ cd .. && scripts/dev-app.sh --open    # build/dev/Gizlet Dev.app
 | `GizletKit/Sources/GizletCore/` | Packages (`ZipArchive`, `Manifest`, `AppLibrary`), profiles, the Store client and installer, the OS release feed, image preparation, disks (`Disks`, `AuthOpen`, `CardWriter`) and updates (`SSHSignature`, `LauncherUpdate`, `UpdateInstaller`) |
 | `GizletKit/Sources/GizletUI/` | The SwiftUI app: models for the window, Store, Flash and updates, and their views |
 | `GizletKit/Tests/GizletCoreTests/` | Swift Testing suites, with a signed Gizlet OS manifest and a signed update manifest as fixtures |
-| `scripts/` | `ci.sh`, `release.sh`, `dev-app.sh` and `import-developer-id.sh` |
+| `scripts/` | `ci.sh`, `release.sh`, `dev-app.sh`, `fetch-sdl.sh` and `import-developer-id.sh` |
 | `devops/` | `release.py` (update manifest and R2 upload) with its tests, `allowed_signers`, the Apple intermediate and `secrets/release.enc.yaml` |
 | `design/app-icon.svg` | The icon's source; `App/Resources/Assets.xcassets` holds its rendered sizes |
 
@@ -69,9 +71,10 @@ cd .. && scripts/dev-app.sh --open    # build/dev/Gizlet Dev.app
 | `device/launcher/os-images/<vendor>/<model>/` | The verified card image for this handheld and its local version and checksum |
 | `profiles/<id>/profile.ini` | A profile's name |
 | `profiles/<id>/launcher/settings.ini`, `recent.ini` | Its language, appearance and favorites; when each app last ran |
+| `profiles/<id>/launcher/input.json` | Its key and controller mapping, only while it differs from the defaults |
 | `profiles/<id>/apps/<app-id>/` | An app's saves, `GIZLET_SAVE_DIR`; kept when the app is uninstalled |
 
-Installing checks the package as Gizlet OS does: a zip of stored or deflated entries with canonical relative names, no links, devices, setuid files, encryption or ZIP64, names that do not collide by case or Unicode form, and every file matching `CHECKSUMS`. Its `manifest.json` must be an app for this Mac's target and tier, and its entry a Mach-O executable of that CPU (or a script). It is unpacked beside the installed version and swapped in whole. An app runs with its folder as the working directory and `GIZLET_APP_ID`, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR`, `GIZLET_LANG` and `GIZLET_PROFILE_ID`.
+Installing checks the package as Gizlet OS does: a zip of stored or deflated entries with canonical relative names, no links, devices, setuid files, encryption or ZIP64, names that do not collide by case or Unicode form, and every file matching `CHECKSUMS`. Its `manifest.json` must be an app for this Mac's target and tier, and its entry a Mach-O executable of that CPU (or a script). It is unpacked beside the installed version and swapped in whole. An app runs with its folder as the working directory and `GIZLET_APP_ID`, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR`, `GIZLET_LANG`, `GIZLET_SWAP_AB=0` and `GIZLET_PROFILE_ID`, and with `GIZLET_INPUT_CONFIG`, the path of the profile's `input.json`, when it has one.
 
 ## Writing a card
 

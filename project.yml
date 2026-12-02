@@ -19,6 +19,11 @@ targets:
     dependencies:
       - package: GizletKit
         product: GizletUI
+      # Loaded at run time by Settings → Controllers; scripts/fetch-sdl.sh puts it here.
+      - framework: build/sdl/SDL3.framework
+        embed: true
+        link: false
+        codeSign: true
     info:
       path: App/Info.plist
       properties:

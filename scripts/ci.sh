@@ -12,6 +12,9 @@ mkdir -p build
 
 xcodebuild -version
 
+# SDL 3, which the app embeds for Settings → Controllers.
+scripts/fetch-sdl.sh
+
 # The project is generated from project.yml; a stale one fails the check.
 if command -v xcodegen >/dev/null; then
     xcodegen generate --quiet
@@ -46,7 +49,12 @@ grep -E '(error:|warning:|\*\* BUILD)' build/ci-build.log || true
 app="${derived}/Build/Products/Release/Gizlet.app"
 archs=$(lipo -archs "${app}/Contents/MacOS/Gizlet")
 [[ " ${archs} " == *" arm64 "* && " ${archs} " == *" x86_64 "* ]] || { echo "error: not universal: ${archs}" >&2; exit 1; }
+sdl="${app}/Contents/Frameworks/SDL3.framework/SDL3"
+[ -f "${sdl}" ] || { echo "error: SDL3.framework is not embedded" >&2; exit 1; }
+sdl_archs=$(lipo -archs "${sdl}")
+[[ " ${sdl_archs} " == *" arm64 "* && " ${sdl_archs} " == *" x86_64 "* ]] || { echo "error: SDL3 is not universal: ${sdl_archs}" >&2; exit 1; }
 codesign --verify --strict "${app}"
+codesign --verify --strict "${app}/Contents/Frameworks/SDL3.framework"
 
 # Release tooling.
 for script in scripts/*.sh; do bash -n "${script}"; done

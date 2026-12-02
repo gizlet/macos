@@ -1,0 +1,225 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "Without a configuration, K is A",
+      "config": null,
+      "input": { "keys": ["KeyK"] },
+      "expect": { "buttons": ["a"] }
+    },
+    {
+      "name": "Without a configuration, Space and W are A and up",
+      "config": null,
+      "input": { "keys": ["Space", "KeyW"] },
+      "expect": { "buttons": ["up", "a"] }
+    },
+    {
+      "name": "Without a configuration, the right face button is A and the bottom one B",
+      "config": null,
+      "input": { "pads": [{ "buttons": ["east", "dpad_up"] }] },
+      "expect": { "buttons": ["up", "a"] }
+    },
+    {
+      "name": "Without a configuration, the other default controller buttons",
+      "config": null,
+      "input": { "pads": [{ "buttons": ["south", "north", "west", "back", "start", "left_shoulder", "right_shoulder", "left_stick", "right_stick"] }] },
+      "expect": { "buttons": ["b", "x", "y", "select", "start", "l1", "r1", "l3", "r3"] }
+    },
+    {
+      "name": "The guide button is not mapped by default",
+      "config": null,
+      "input": { "pads": [{ "buttons": ["guide"] }] },
+      "expect": { "buttons": [] }
+    },
+    {
+      "name": "The default file the Launchers write behaves as no configuration",
+      "config": {
+        "version": 1,
+        "keyboard": {
+          "up": ["ArrowUp", "KeyW"], "down": ["ArrowDown", "KeyS"], "left": ["ArrowLeft", "KeyA"], "right": ["ArrowRight", "KeyD"],
+          "a": ["Space", "Enter", "KeyK"], "b": ["Backspace", "KeyJ"], "x": ["KeyI"], "y": ["KeyU"],
+          "l1": ["KeyQ"], "r1": ["KeyE"], "l2": ["KeyZ"], "r2": ["KeyC"], "select": ["Tab"], "start": ["Escape", "KeyP"], "l3": [], "r3": [],
+          "left_stick_up": [], "left_stick_down": [], "left_stick_left": [], "left_stick_right": [],
+          "right_stick_up": ["KeyR"], "right_stick_down": ["KeyF"], "right_stick_left": [], "right_stick_right": []
+        },
+        "gamepad": {
+          "up": ["dpad_up"], "down": ["dpad_down"], "left": ["dpad_left"], "right": ["dpad_right"],
+          "a": ["east"], "b": ["south"], "x": ["north"], "y": ["west"],
+          "l1": ["left_shoulder"], "r1": ["right_shoulder"], "l2": ["left_trigger"], "r2": ["right_trigger"],
+          "select": ["back"], "start": ["start"], "l3": ["left_stick"], "r3": ["right_stick"]
+        },
+        "sticks": { "left": { "deadzone": 0.2 }, "right": { "deadzone": 0.18 } }
+      },
+      "input": { "keys": ["KeyK", "Tab"], "pads": [{ "buttons": ["south"] }] },
+      "expect": { "buttons": ["a", "b", "select"] }
+    },
+    {
+      "name": "K moved from A to B: K is B",
+      "config": { "version": 1, "keyboard": { "a": ["Space", "Enter"], "b": ["Backspace", "KeyJ", "KeyK"] } },
+      "input": { "keys": ["KeyK"] },
+      "expect": { "buttons": ["b"] }
+    },
+    {
+      "name": "K moved from A to B: Enter is still A",
+      "config": { "version": 1, "keyboard": { "a": ["Space", "Enter"], "b": ["Backspace", "KeyJ", "KeyK"] } },
+      "input": { "keys": ["Enter"] },
+      "expect": { "buttons": ["a"] }
+    },
+    {
+      "name": "A listed target replaces its default keys",
+      "config": { "version": 1, "keyboard": { "x": ["KeyL"] } },
+      "input": { "keys": ["KeyI"] },
+      "expect": { "buttons": [] }
+    },
+    {
+      "name": "A listed target takes its new keys",
+      "config": { "version": 1, "keyboard": { "x": ["KeyL"] } },
+      "input": { "keys": ["KeyL"] },
+      "expect": { "buttons": ["x"] }
+    },
+    {
+      "name": "Targets a file leaves out keep their defaults",
+      "config": { "version": 1, "keyboard": { "x": ["KeyL"] } },
+      "input": { "keys": ["KeyK"] },
+      "expect": { "buttons": ["a"] }
+    },
+    {
+      "name": "An empty list leaves a target without keys",
+      "config": { "version": 1, "keyboard": { "b": [] } },
+      "input": { "keys": ["Backspace"] },
+      "expect": { "buttons": [] }
+    },
+    {
+      "name": "A target that is not a list keeps its defaults",
+      "config": { "version": 1, "keyboard": { "a": "KeyL" } },
+      "input": { "keys": ["KeyK"] },
+      "expect": { "buttons": ["a"] }
+    },
+    {
+      "name": "Unknown key names are ignored",
+      "config": { "version": 1, "keyboard": { "a": ["KeyK", "Hyper", 7] } },
+      "input": { "keys": ["KeyK"] },
+      "expect": { "buttons": ["a"] }
+    },
+    {
+      "name": "Unknown targets are ignored",
+      "config": { "version": 1, "keyboard": { "home": ["KeyH"] }, "mouse": { "a": ["left"] } },
+      "input": { "keys": ["KeyH"] },
+      "expect": { "buttons": [] }
+    },
+    {
+      "name": "Another version is ignored as a whole",
+      "config": { "version": 2, "keyboard": { "a": ["KeyL"] } },
+      "input": { "keys": ["KeyK"] },
+      "expect": { "buttons": ["a"] }
+    },
+    {
+      "name": "A file without a version is ignored",
+      "config": { "keyboard": { "a": ["KeyL"] } },
+      "input": { "keys": ["KeyK"] },
+      "expect": { "buttons": ["a"] }
+    },
+    {
+      "name": "A file that is not JSON is ignored",
+      "config": "{not json",
+      "input": { "keys": ["KeyK"] },
+      "expect": { "buttons": ["a"] }
+    },
+    {
+      "name": "A file that is not an object is ignored",
+      "config": "[]",
+      "input": { "keys": ["KeyK"] },
+      "expect": { "buttons": ["a"] }
+    },
+    {
+      "name": "Controller buttons can swap A and B",
+      "config": { "version": 1, "gamepad": { "a": ["south"], "b": ["east"] } },
+      "input": { "pads": [{ "buttons": ["south"] }] },
+      "expect": { "buttons": ["a"] }
+    },
+    {
+      "name": "A key or button listed under two targets presses both",
+      "config": { "version": 1, "gamepad": { "l2": ["west"] } },
+      "input": { "pads": [{ "buttons": ["west"] }] },
+      "expect": { "buttons": ["y", "l2"], "l2": 1 }
+    },
+    {
+      "name": "A trigger reports how far it is pulled and presses past half-way",
+      "config": null,
+      "input": { "pads": [{ "axes": { "left_trigger": 0.3, "right_trigger": 0.7 } }] },
+      "expect": { "buttons": ["r2"], "l2": 0.3, "r2": 0.7 }
+    },
+    {
+      "name": "A key for L2 pulls it fully",
+      "config": null,
+      "input": { "keys": ["KeyZ"] },
+      "expect": { "buttons": ["l2"], "l2": 1 }
+    },
+    {
+      "name": "A trigger mapped to A presses A, and R2 without a trigger stays at zero",
+      "config": { "version": 1, "gamepad": { "a": ["right_trigger"], "r2": [] } },
+      "input": { "pads": [{ "axes": { "right_trigger": 0.6 } }] },
+      "expect": { "buttons": ["a"], "r2": 0 }
+    },
+    {
+      "name": "A stick inside the default dead zone reads zero",
+      "config": null,
+      "input": { "pads": [{ "axes": { "left_x": 0.1, "left_y": 0.1 } }] },
+      "expect": { "buttons": [], "left_stick": [0, 0], "left_raw": [0.1, 0.1] }
+    },
+    {
+      "name": "Past the dead zone a stick rises evenly",
+      "config": null,
+      "input": { "pads": [{ "axes": { "left_x": 0.6, "right_y": 0.59 } }] },
+      "expect": { "buttons": [], "left_stick": [0.5, 0], "right_stick": [0, 0.5], "left_raw": [0.6, 0], "right_raw": [0, 0.59] }
+    },
+    {
+      "name": "A stick never reads past full deflection",
+      "config": null,
+      "input": { "pads": [{ "axes": { "left_x": 1, "left_y": 1 } }] },
+      "expect": { "buttons": [], "left_stick": [0.70711, 0.70711] }
+    },
+    {
+      "name": "A larger dead zone hides a small push",
+      "config": { "version": 1, "sticks": { "left": { "deadzone": 0.5 } } },
+      "input": { "pads": [{ "axes": { "left_x": 0.4 } }] },
+      "expect": { "buttons": [], "left_stick": [0, 0], "left_raw": [0.4, 0] }
+    },
+    {
+      "name": "A larger dead zone rises from its edge",
+      "config": { "version": 1, "sticks": { "left": { "deadzone": 0.5 } } },
+      "input": { "pads": [{ "axes": { "left_x": 0.75 } }] },
+      "expect": { "buttons": [], "left_stick": [0.5, 0] }
+    },
+    {
+      "name": "A dead zone above 0.9 is taken as 0.9",
+      "config": { "version": 1, "sticks": { "left": { "deadzone": 1.5 } } },
+      "input": { "pads": [{ "axes": { "left_x": 0.95 } }] },
+      "expect": { "buttons": [], "left_stick": [0.5, 0] }
+    },
+    {
+      "name": "A negative dead zone is taken as zero",
+      "config": { "version": 1, "sticks": { "left": { "deadzone": -0.3 } } },
+      "input": { "pads": [{ "axes": { "left_x": 0.1 } }] },
+      "expect": { "buttons": [], "left_stick": [0.1, 0] }
+    },
+    {
+      "name": "With two controllers each axis takes the larger deflection",
+      "config": null,
+      "input": { "pads": [{ "axes": { "left_x": -0.7 }, "buttons": ["east"] }, { "axes": { "left_x": 0.3, "left_y": 0.4 }, "buttons": ["south"] }] },
+      "expect": { "buttons": ["a", "b"], "left_stick": [-0.65794, 0.37597], "left_raw": [-0.7, 0.4] }
+    },
+    {
+      "name": "Stick keys replace the stick, past any dead zone",
+      "config": null,
+      "input": { "keys": ["KeyR"], "pads": [{ "axes": { "right_y": 0.5 } }] },
+      "expect": { "buttons": [], "right_stick": [0, -1], "right_raw": [0, -1] }
+    },
+    {
+      "name": "Stick keys on two axes are not shortened",
+      "config": { "version": 1, "keyboard": { "left_stick_up": ["KeyW"], "left_stick_right": ["KeyD"] } },
+      "input": { "keys": ["KeyW", "KeyD"] },
+      "expect": { "buttons": ["up", "right"], "left_stick": [1, -1], "left_raw": [1, -1] }
+    }
+  ]
+}

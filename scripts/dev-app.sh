@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Builds the launcher with SwiftPM alone (no Xcode needed) and wraps it in an
-# ad-hoc signed development bundle, build/dev/Gizlet Dev.app. Pass --open to
-# start it. Releases are built from App/ with xcodebuild (scripts/release.sh).
+# ad-hoc signed development bundle, build/dev/Gizlet Dev.app, with SDL 3 for
+# Settings → Controllers. Pass --open to start it. Releases are built from App/
+# with xcodebuild (scripts/release.sh).
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 version=${GIZLET_VERSION:-0.0.0}
+"${root}/scripts/fetch-sdl.sh" >/dev/null
 cd "${root}/GizletKit"
 swift build -c debug --product GizletDev
 binary=$(swift build -c debug --show-bin-path)/GizletDev
@@ -14,6 +16,8 @@ app="${root}/build/dev/Gizlet Dev.app"
 rm -rf "${app}"
 mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
 cp "${binary}" "${app}/Contents/MacOS/Gizlet"
+mkdir -p "${app}/Contents/Frameworks"
+ditto "${root}/build/sdl/SDL3.framework" "${app}/Contents/Frameworks/SDL3.framework"
 iconset=$(mktemp -d)/Gizlet.iconset
 mkdir -p "${iconset}"
 cp "${root}"/App/Resources/Assets.xcassets/AppIcon.appiconset/icon_*.png "${iconset}/"

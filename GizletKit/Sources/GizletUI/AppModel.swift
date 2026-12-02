@@ -50,6 +50,8 @@ public final class AppModel {
     public private(set) var profileList: [Profile] = []
     public private(set) var profile: Profile
     public private(set) var settings = ProfileSettings()
+    /// The current profile's keyboard and controller mapping for the apps it opens.
+    public private(set) var input = InputMapping.defaults
     /// The apps running now, from this run of the Launcher or an earlier one.
     public private(set) var runningIDs: Set<String> = []
     let runningApps: RunningApps
@@ -114,6 +116,7 @@ public final class AppModel {
 
     func loadProfile() {
         settings = profileStore.loadSettings()
+        input = profileStore.loadInput()
         profileList = profiles.list()
         apps = library.list()
         applyAppearance()
@@ -144,6 +147,18 @@ public final class AppModel {
             applyAppearance()
         } catch {
             report(error, l("Cannot save the setting", "无法保存设置", "設定を保存できません", "無法保存設定"))
+        }
+    }
+
+    public func updateInput(_ change: (inout InputMapping) -> Void) {
+        var next = input
+        change(&next)
+        guard next != input else { return }
+        do {
+            try profileStore.save(next)
+            input = next
+        } catch {
+            report(error, l("Cannot save the controller settings", "无法保存控制器设置", "コントローラー設定を保存できません", "無法保存控制器設定"))
         }
     }
 
@@ -185,7 +200,8 @@ public final class AppModel {
 
     /// Opens an app with its folder as the working directory and the Gizlet
     /// environment: its ID and folder, its saves in the current profile, the
-    /// language, and the A/B layout a keyboard uses. Not while it is being updated.
+    /// language, the profile's key and controller mapping when it has one, and
+    /// the A/B layout a keyboard uses. Not while it is being updated.
     public func launch(_ app: InstalledApp) {
         guard !runningApps.isRunning(app.id) else { return }
         let saves = profileStore.saveDirectory(for: app.id)
@@ -198,7 +214,8 @@ public final class AppModel {
             environment["GIZLET_LANG"] = l.tag
             environment["GIZLET_SWAP_AB"] = "0"
             environment["GIZLET_PROFILE_ID"] = profile.id
-            for key in ["GIZLET_PREFIX", "GIZLET_STORE_API", "GIZLET_UPDATE_FEED", "GIZLET_PAGE"] { environment.removeValue(forKey: key) }
+            for key in ["GIZLET_PREFIX", "GIZLET_STORE_API", "GIZLET_UPDATE_FEED", "GIZLET_PAGE", "GIZLET_INPUT_CONFIG"] { environment.removeValue(forKey: key) }
+            if let path = profileStore.inputConfigPath { environment["GIZLET_INPUT_CONFIG"] = path }
             // Its own process group, so Quit ends what it starts too; the running
             // list notices the group ending on its next look.
             try runningApps.launch(app.id, profile: profile.id) {

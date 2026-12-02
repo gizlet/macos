@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "keyboard": {
+    "up": ["ArrowUp", "KeyW"],
+    "down": ["ArrowDown", "KeyS"],
+    "left": ["ArrowLeft", "KeyA"],
+    "right": ["ArrowRight", "KeyD"],
+    "a": ["Space", "Enter", "KeyK"],
+    "b": ["Backspace", "KeyJ"],
+    "x": ["KeyI"],
+    "y": ["KeyU"],
+    "l1": ["KeyQ"],
+    "r1": ["KeyE"],
+    "l2": ["KeyZ"],
+    "r2": ["KeyC"],
+    "select": ["Tab"],
+    "start": ["Escape", "KeyP"],
+    "l3": [],
+    "r3": [],
+    "left_stick_up": [],
+    "left_stick_down": [],
+    "left_stick_left": [],
+    "left_stick_right": [],
+    "right_stick_up": ["KeyR"],
+    "right_stick_down": ["KeyF"],
+    "right_stick_left": [],
+    "right_stick_right": []
+  },
+  "gamepad": {
+    "up": ["dpad_up"],
+    "down": ["dpad_down"],
+    "left": ["dpad_left"],
+    "right": ["dpad_right"],
+    "a": ["east"],
+    "b": ["south"],
+    "x": ["north"],
+    "y": ["west"],
+    "l1": ["left_shoulder"],
+    "r1": ["right_shoulder"],
+    "l2": ["left_trigger"],
+    "r2": ["right_trigger"],
+    "select": ["back"],
+    "start": ["start"],
+    "l3": ["left_stick"],
+    "r3": ["right_stick"]
+  },
+  "sticks": {
+    "left": { "deadzone": 0.2 },
+    "right": { "deadzone": 0.18 }
+  }
+}

@@ -275,6 +275,8 @@ public struct ProfileStore: Sendable {
 
     var settingsFile: URL { directory.appendingPathComponent("launcher/settings.ini") }
     var recentFile: URL { directory.appendingPathComponent("launcher/recent.ini") }
+    /// The keyboard and controller mapping, present only when it differs from the defaults.
+    public var inputFile: URL { directory.appendingPathComponent("launcher/input.json") }
 
     /// The folder an app keeps its saves in, `GIZLET_SAVE_DIR`.
     public func saveDirectory(for appID: String) -> URL {
@@ -288,6 +290,26 @@ public struct ProfileStore: Sendable {
 
     public func save(_ settings: ProfileSettings) throws {
         try writeAtomically(Data(settings.rendered.utf8), to: settingsFile)
+    }
+
+    public func loadInput() -> InputMapping {
+        (try? Data(contentsOf: inputFile)).flatMap(InputMapping.parse) ?? .defaults
+    }
+
+    /// Writes the mapping, or removes the file when it is the default one.
+    public func save(_ input: InputMapping) throws {
+        if input == .defaults {
+            do {
+                try FileManager.default.removeItem(at: inputFile)
+            } catch CocoaError.fileNoSuchFile {}
+        } else {
+            try writeAtomically(input.rendered, to: inputFile)
+        }
+    }
+
+    /// `GIZLET_INPUT_CONFIG` for the apps this profile opens: the mapping's path, when it has one.
+    public var inputConfigPath: String? {
+        FileManager.default.fileExists(atPath: inputFile.path) ? inputFile.path : nil
     }
 
     /// When each app last ran, seconds since 1970, as `<id> = <time>` lines.
