@@ -6,6 +6,7 @@ struct SettingsView: View {
     @Environment(\.l) private var l
     @State private var naming: NamingRequest?
     @State private var deleting: Profile?
+    @State private var controllers = false
 
     struct NamingRequest: Identifiable {
         var id = UUID()
@@ -64,6 +65,23 @@ struct SettingsView: View {
 
             SwiftUI.Section(l("Updates", "更新", "更新", "更新")) { UpdateSettings() }
 
+            SwiftUI.Section {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(l("Keyboard and controllers", "键盘和手柄", "キーボードとコントローラー", "鍵盤和手把"))
+                        Text(model.input == .defaults ? l("Default keys and buttons", "默认按键", "デフォルトのキーとボタン", "預設按鍵")
+                                                      : l("Custom keys and buttons", "自定义按键", "カスタムのキーとボタン", "自訂按鍵"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(l("Set Up and Test…", "设置和测试…", "設定とテスト…", "設定和測試…")) { controllers = true }
+                }
+            } header: {
+                Text(l("Controllers", "控制器", "コントローラー", "控制器"))
+            } footer: {
+                Text(ControllersSheet.note(l)).foregroundStyle(.secondary)
+            }
+
             SwiftUI.Section(l("Store", "商店", "ストア", "商店")) { StoreSettings() }
 
             SwiftUI.Section(l("About", "关于", "情報", "關於")) {
@@ -78,6 +96,7 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .navigationTitle(l("Settings", "设置", "設定", "設定"))
         .sheet(item: $naming) { request in ProfileNameSheet(request: request) }
+        .sheet(isPresented: $controllers) { ControllersSheet() }
         .confirmationDialog(l("Delete \(deleting.map { l.name(of: $0) } ?? "")?", "删除\(deleting.map { l.name(of: $0) } ?? "")？", "\(deleting.map { l.name(of: $0) } ?? "")を削除しますか？", "刪除\(deleting.map { l.name(of: $0) } ?? "")？"),
                             isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { profile in
             Button(l("Delete Profile", "删除 Profile", "プロフィールを削除", "刪除 Profile"), role: .destructive) { model.deleteProfile(profile.id) }

@@ -9,12 +9,28 @@
 /* Begin PBXBuildFile section */
 		13DDB24A2A430CEF1698790E /* GizletUI in Frameworks */ = {isa = PBXBuildFile; productRef = E2AAD02248647B41F25BC94B /* GizletUI */; };
 		3AF93CE7C3FAD4822C8FCC06 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 223A1422E7039CE8DF6FCF2F /* Assets.xcassets */; };
+		9037F78E61C3E2D575E74DAC /* SDL3.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 60AC3BBC04E1D73DD4508553 /* SDL3.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		BD4A17EDB02FE2967F43C300 /* GizletApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8161D6AF64D52DF0385B6C1 /* GizletApp.swift */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		47822EE6DED50BEA7F8D3C5C /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				9037F78E61C3E2D575E74DAC /* SDL3.framework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		00EF2766AF3D93E40E6B7D05 /* Gizlet.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Gizlet.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		223A1422E7039CE8DF6FCF2F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		60AC3BBC04E1D73DD4508553 /* SDL3.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SDL3.framework; path = build/sdl/SDL3.framework; sourceTree = "<group>"; };
 		A1A3B1F8C4DBBD067393F770 /* GizletKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = GizletKit; path = GizletKit; sourceTree = SOURCE_ROOT; };
 		C8161D6AF64D52DF0385B6C1 /* GizletApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GizletApp.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -31,6 +47,14 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		13846E3DD994F53CFC5F9A0F /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				60AC3BBC04E1D73DD4508553 /* SDL3.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
 		1B66E7688B17E008DDA3B721 /* Packages */ = {
 			isa = PBXGroup;
 			children = (
@@ -53,6 +77,7 @@
 			children = (
 				2718EE7B502C9C74978A0577 /* App */,
 				1B66E7688B17E008DDA3B721 /* Packages */,
+				13846E3DD994F53CFC5F9A0F /* Frameworks */,
 				BC43CFED5D9C8246BB74684E /* Products */,
 			);
 			sourceTree = "<group>";
@@ -91,6 +116,7 @@
 				537B831269349D79DDA759AB /* Sources */,
 				D2CC26269EA00D11D3EB7585 /* Resources */,
 				AF613A72C30ED8BA865AAED4 /* Frameworks */,
+				47822EE6DED50BEA7F8D3C5C /* Embed Frameworks */,
 			);
 			buildRules = (
 			);
@@ -295,6 +321,10 @@
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = D82Y886BX5;
 				ENABLE_HARDENED_RUNTIME = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"build/sdl\"",
+				);
 				INFOPLIST_FILE = App/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -320,6 +350,10 @@
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = D82Y886BX5;
 				ENABLE_HARDENED_RUNTIME = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"build/sdl\"",
+				);
 				INFOPLIST_FILE = App/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
