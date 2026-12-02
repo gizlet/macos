@@ -219,7 +219,13 @@ public final class AppModel {
             // Its own process group, so Quit ends what it starts too; the running
             // list notices the group ending on its next look.
             try runningApps.launch(app.id, profile: profile.id) {
-                try ProcessGroup.spawn(app.entry, environment: environment, directory: app.directory)
+                if app.usesGameHost {
+                    guard let host = Bundle.main.url(forAuxiliaryExecutable: "gizlet-game-host") else {
+                        throw PackageError.unsupported("The Gizlet game host is missing")
+                    }
+                    return try ProcessGroup.spawn(host, arguments: [app.entry.path], environment: environment, directory: host.deletingLastPathComponent())
+                }
+                return try ProcessGroup.spawn(app.entry, environment: environment, directory: app.directory)
             }
             refreshRunning()
             try? profileStore.markPlayed(app.id)

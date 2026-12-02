@@ -49,6 +49,17 @@ import Testing
 }
 
 @Suite struct LibraryTests {
+    @Test func hostedEntriesRequireBinaryWasm() throws {
+        let directory = try temporaryDirectory()
+        let library = AppLibrary(root: DataRoot(url: directory))
+        let manifest = manifestJSON(entry: "game.wasm")
+        let script = makePackage(manifest: manifest, files: [ZipFile(name: "game.wasm", data: helloScript)])
+        #expect(throws: PackageError.self) { try library.install(write(script, to: directory)) }
+        let wasm = Data([0, 97, 115, 109, 1, 0, 0, 0])
+        let installed = try library.install(write(makePackage(manifest: manifest, files: [ZipFile(name: "game.wasm", data: wasm)]), to: directory))
+        #expect(installed.usesGameHost)
+    }
+
     @Test func installsListsAndRunsAPackage() throws {
         let directory = try temporaryDirectory()
         let library = AppLibrary(root: DataRoot(url: directory.appendingPathComponent("data")))

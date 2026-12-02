@@ -74,6 +74,7 @@ secret NOTARY_KEY > "${private}/notary.p8"
 notary=(--key "${private}/notary.p8" --key-id "$(secret NOTARY_KEY_ID)" --issuer "$(secret NOTARY_ISSUER_ID)")
 
 scripts/fetch-sdl.sh
+bash scripts/fetch-game-host.sh
 log "Archiving Gizlet ${version} (${build_number})"
 set +e
 xcodebuild archive \

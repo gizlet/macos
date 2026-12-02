@@ -117,6 +117,7 @@
 				D2CC26269EA00D11D3EB7585 /* Resources */,
 				AF613A72C30ED8BA865AAED4 /* Frameworks */,
 				47822EE6DED50BEA7F8D3C5C /* Embed Frameworks */,
+				768181DBF5C4C109EF99DDFB /* Embed the hosted game player */,
 			);
 			buildRules = (
 			);
@@ -177,6 +178,29 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		768181DBF5C4C109EF99DDFB /* Embed the hosted game player */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/build/game-host/gizlet-game-host",
+			);
+			name = "Embed the hosted game player";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/gizlet-game-host",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\ninstall -m 755 \"$SCRIPT_INPUT_FILE_0\" \"$SCRIPT_OUTPUT_FILE_0\"\ncodesign --force --options runtime --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" \"$SCRIPT_OUTPUT_FILE_0\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		537B831269349D79DDA759AB /* Sources */ = {
