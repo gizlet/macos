@@ -9,9 +9,9 @@ Download the latest release from [gizlet.io/install](https://gizlet.io/install),
 - **Discover, Games and Apps.** The [Gizlet Store](https://gizlet.io)'s featured gizlets, cover art, search from the sidebar, and each gizlet's page with screenshots and controls. The Store lists every gizlet; one with a package for this Mac's architecture (`aarch64-apple-darwin`, or `x86_64-apple-darwin`, under Rosetta too) has **Get**, the others are marked **Handheld**. Installed gizlets show **Play** or **Update**.
 - **Library.** The installed games and apps as cover tiles: play, quit, favorite, update, uninstall and show their saves. Install a local `.gzl` from the toolbar, with ⌘O, or by opening it in Finder.
 - **Profiles.** Installed packages are shared; each profile keeps its own saves, favorites, recently played order, language and appearance. Switching from the sidebar takes effect at once.
-- **Flash.** Writes the latest Gizlet OS release, or a local `.img` or `.img.gz`, to a whole TF card for the R36S and reads it all back to compare. Gizlet OS detects the display on boot.
+- **Flash.** Choose a downloaded Gizlet OS image by handheld and version, or open a local `.img` or `.img.gz`. Flash writes the card and reads it back to verify it. Downloaded images work offline across cards and Launcher restarts.
 - **Logs.** View recent Launcher diagnostics, copy them, and open the macOS GitHub issue form to report a problem.
-- **Updates.** Checks for new Launcher and Gizlet OS releases at startup, every two minutes and on request. Install a Launcher update after confirming, or open Flash to write the latest Gizlet OS release to an R36S card. The page also lists the installed apps' Store updates.
+- **Updates.** The System Updates card groups the Launcher and Gizlet OS images for all handhelds in the release manifest. It checks for releases at startup, every two minutes and on request. Each handheld shows its locally stored version. Choose **Check Now** to check for a release or **Download** when a new image is available. The page also lists installed apps’ Store updates.
 - **Settings → Store.** See and cancel Store downloads before installation starts. Set a custom HTTPS mirror by entering its domain, or restore `gizlet.io`. All profiles share the Store source.
 - **Menu bar.** Choose **Open Gizlet** from the `g_` icon to bring back the Launcher window.
 - Follows the system language by default. Each profile can choose English, Japanese, Simplified Chinese or Traditional Chinese in Settings. Light and dark appearance and keyboard navigation are supported throughout.
@@ -66,6 +66,7 @@ cd .. && scripts/dev-app.sh --open    # build/dev/Gizlet Dev.app
 | `device/current-profile` | The profile in use |
 | `device/launcher.log` | Recent Launcher events, including card-writing stages and errors |
 | `device/launcher/updates/` | Launcher updates being verified |
+| `device/launcher/os-images/<vendor>/<model>/` | The verified card image for this handheld and its local version and checksum |
 | `profiles/<id>/profile.ini` | A profile's name |
 | `profiles/<id>/launcher/settings.ini`, `recent.ini` | Its language, appearance and favorites; when each app last ran |
 | `profiles/<id>/apps/<app-id>/` | An app's saves, `GIZLET_SAVE_DIR`; kept when the app is uninstalled |
@@ -78,7 +79,7 @@ Select **Update Card** for an existing Gizlet OS card that uses the local profil
 
 Flash lists the external and removable disks Disk Arbitration reports, as they are inserted, unmounted and ejected. The startup disk and every disk behind its APFS container, the disks holding the app and its data, internal fixed disks, disk images, APFS containers and write-protected cards are never offered.
 
-The latest release is found through `gizlet.io/api/v1/os/releases/latest`; its manifest must be signed with the Gizlet OS release key and the image must match `SHA256SUMS`. A `.img.gz` is unpacked and its gzip CRC checked before the card is touched. After the user confirms the exact card (and types its name when it is over 256 GB), the card is unmounted and macOS's `authopen` asks for an administrator password and passes back only the open device. The card's identity, including when it appeared, is checked before authorization, after it, and against the opened device, so a card taken out or swapped needs confirming again. The image is written in whole sectors, flushed and read back for a byte-for-byte comparison before the card is ejected.
+Updates finds releases through `gizlet.io/api/v1/os/releases/latest` and verifies the manifest with the Gizlet OS release key. A downloaded image must match the size and SHA-256 in that manifest. A `.img.gz` is unpacked and its gzip CRC checked before the new version replaces the handheld’s previous cached image. Flash reads the selected local image. After the user confirms the exact card (and types its name when it is over 256 GB), the card is unmounted and macOS's `authopen` asks for an administrator password and passes back only the open device. The card's identity, including when it appeared, is checked before authorization, after it, and against the opened device, so a card taken out or swapped needs confirming again. The image is written in whole sectors, flushed and read back for a byte-for-byte comparison before the card is ejected.
 
 ## CI and code review
 

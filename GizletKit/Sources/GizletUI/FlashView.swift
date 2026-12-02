@@ -10,23 +10,31 @@ struct FlashView: View {
         @Bindable var flash = model.flashModel
         Form {
             SwiftUI.Section(l("Image", "镜像", "イメージ", "映像檔")) {
-                Picker(l("Source", "来源", "入手元", "來源"), selection: Binding(get: { flash.source == .latest ? 0 : 1 }, set: { choice in
-                    if choice == 0 { flash.source = .latest } else { choosingFile = true }
+                let boards = flash.installed.keys.sorted { $0.id < $1.id }
+                Picker(l("Source", "来源", "入手元", "來源"), selection: Binding(get: {
+                    if case .file = flash.source { return 1 }
+                    return 0
+                }, set: { choice in
+                    if choice == 0 { flash.source = .cached(boards.first ?? .r36s) } else { choosingFile = true }
                 })) {
-                    Text(l("Latest Gizlet OS release", "最新 Gizlet OS 版本", "Gizlet OSの最新リリース", "最新 Gizlet OS 版本")).tag(0)
+                    Text(l("Downloaded Gizlet OS image", "已下载的 Gizlet OS 镜像", "保存済みGizlet OSイメージ", "已下載的 Gizlet OS 映像檔")).tag(0)
                     Text(l("Local file…", "本地文件…", "ローカルファイル…", "本地檔案…")).tag(1)
                 }
                 .pickerStyle(.radioGroup)
                 .disabled(flash.isBusy)
                 switch flash.source {
-                case .latest:
-                    if let release = flash.release {
-                        LabeledContent(l("Version", "版本", "バージョン", "版本"), value: release.tag)
-                    } else if let error = flash.releaseError {
-                        Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
-                        Button(l("Try Again", "重试", "再試行", "重試")) { Task { await flash.loadRelease() } }
+                case .cached(let board):
+                    if let tag = flash.installed[board]?.releaseTag, boards.count == 1 {
+                        LabeledContent(l("Image", "镜像", "イメージ", "映像檔"), value: "\(board.model.uppercased()) · \(tag)")
+                    } else if !boards.isEmpty {
+                        Picker(l("Image", "镜像", "イメージ", "映像檔"), selection: Binding(get: { board }, set: { flash.source = .cached($0) })) {
+                            ForEach(boards, id: \.self) { option in
+                                Text("\(option.model.uppercased()) · \(flash.installed[option]?.releaseTag ?? "")").tag(option)
+                            }
+                        }.disabled(flash.isBusy)
                     } else {
-                        ProgressView().controlSize(.small)
+                        Text(l("Download a system image in Updates to use it here.", "在「更新」下载系统镜像后，即可在这里刷写。", "「更新」でシステムイメージをダウンロードすると、ここで書き込めます。", "在「更新」下載系統映像檔後，即可在這裡刷寫。")).foregroundStyle(.secondary)
+                        Button(l("Open Updates", "前往更新", "更新を開く", "前往更新")) { model.section = .updates }
                     }
                 case .file(let url):
                     LabeledContent(l("File", "文件", "ファイル", "檔案"), value: url.lastPathComponent)
@@ -39,7 +47,7 @@ struct FlashView: View {
 
             SwiftUI.Section {
                 if flash.listedDisks.isEmpty {
-                    Label(l("Insert the R36S's TF card, in a card reader if needed.", "请插入 R36S 的 TF 卡，必要时使用读卡器。", "R36SのTFカードを挿入してください。必要に応じてカードリーダーを使ってください。", "請插入 R36S 的 TF 卡，必要時使用讀卡機。"), systemImage: "sdcard")
+                    Label(l("Insert the handheld’s SD card, using a card reader if needed.", "请插入掌机的 SD 卡，必要时使用读卡器。", "携帯機のSDカードを挿入してください。必要に応じてカードリーダーを使ってください。", "請插入掌機的 SD 卡，必要時使用讀卡機。"), systemImage: "sdcard")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(flash.listedDisks) { disk in
@@ -58,7 +66,6 @@ struct FlashView: View {
         }
         .formStyle(.grouped)
         .navigationTitle(l("Flash", "刷机", "カード書き込み", "刷寫"))
-        .navigationSubtitle(l("Gizlet OS for the R36S", "R36S 的 Gizlet OS", "R36S用Gizlet OS", "R36S 的 Gizlet OS"))
         .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.diskImage, .data], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first {
                 _ = url.startAccessingSecurityScopedResource()
@@ -168,7 +175,7 @@ struct FlashProgress: View {
                 }
                 Spacer()
                 let canUpdate = flash.selectedDisk?.volumeNames.contains("GIZLETBOOT") == true
-                let disabled = (flash.selectedDisk.map { flash.problem($0) != nil } ?? true) || flash.isBusy
+                let disabled = (flash.selectedDisk.map { flash.problem($0) != nil } ?? true) || flash.isBusy || !flash.sourceReady
                 Button(l("Erase and Write…", "清空并写入…", "消去して書き込む…", "清空並寫入…")) {
                     Task { await flash.requestWrite() }
                 }
@@ -201,8 +208,8 @@ struct FlashProgress: View {
                   ? l("\(name) is updated, your data was kept, and the card is safe to remove.",
                       "\(name) 已更新，数据已保留，可以安全取出。", "\(name)を更新しました。データは保持されています。カードを取り出せます。",
                       "\(name) 已更新，資料已保留，可以安全取出。")
-                  : l("Done: \(name) is written and verified, and safe to remove. Put it in the R36S and switch it on.",
-                    "完成：\(name) 已写入并校验，可以安全取出。把卡插进 R36S 开机。", "\(name)への書き込みと検証が完了しました。カードを取り外し、R36Sに挿入して電源を入れてください。", "完成：\(name) 已寫入並驗證，可以安全取出。把卡插進 R36S 開機。"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                  : l("\(name) is written and verified. You can remove the card and put it in your handheld.",
+                    "\(name) 已写入并校验，可以取出并插入掌机。", "\(name)への書き込みと検証が完了しました。カードを取り外して携帯機に挿入できます。", "\(name) 已寫入並驗證，可以取出並插入掌機。"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
         case .doneNotEjected(let name, _, _):
             VStack(alignment: .leading, spacing: 8) {
                 Label(l("\(name) is written and verified, but it could not be ejected: a window or app is still using it. Close it, then eject the card before removing it.",

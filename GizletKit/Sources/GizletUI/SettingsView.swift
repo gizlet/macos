@@ -183,8 +183,7 @@ struct UpdateSettings: View {
 
     var body: some View {
         let updates = model.updateModel!
-        HStack {
-            VStack(alignment: .leading, spacing: 3) {
+        UpdateStatusRow(detail: updates.lastChecked.map(l.updateCheckTime)) {
                 switch updates.state {
                 case .idle, .checking:
                     Text(l("Checking for updates…", "正在检查更新…", "更新を確認中…", "正在檢查更新…"))
@@ -206,17 +205,29 @@ struct UpdateSettings: View {
                 case .failed(let message):
                     Text(message).foregroundStyle(.red)
                 }
-                if let checked = updates.lastChecked {
-                    Text(l("Checked \(checked.formatted(date: .omitted, time: .shortened)); checks every 2 minutes", "上次检查 \(checked.formatted(date: .omitted, time: .shortened))，每 2 分钟检查一次", "最終確認：\(checked.formatted(date: .omitted, time: .shortened))（2分ごとに確認）", "上次檢查 \(checked.formatted(date: .omitted, time: .shortened))，每 2 分鐘檢查一次"))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Spacer()
+        } action: {
             if case .available(let release) = updates.state {
                 Button(l("Install…", "安装…", "インストール…", "安裝…")) { updates.prompt = release }.buttonStyle(.borderedProminent)
             } else {
                 Button(l("Check Now", "立即检查", "今すぐ確認", "立即檢查")) { Task { await updates.check(manual: true) } }.disabled(updates.isBusy)
             }
+        }
+    }
+}
+
+struct UpdateStatusRow<Status: View, Action: View>: View {
+    let detail: String?
+    @ViewBuilder var status: Status
+    @ViewBuilder var action: Action
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                status
+                if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+            }
+            Spacer()
+            action
         }
     }
 }

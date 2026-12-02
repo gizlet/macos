@@ -37,6 +37,11 @@ public struct Localizer: Equatable, Sendable {
         formatter.countStyle = .decimal
         return formatter.string(fromByteCount: Int64(clamping: count))
     }
+
+    func updateCheckTime(_ date: Date) -> String {
+        let time = date.formatted(Date.FormatStyle(date: .omitted, time: .shortened).locale(locale))
+        return self("Checked \(time) · checks every 2 minutes", "上次检查 \(time) · 每 2 分钟检查一次", "最終確認 \(time) · 2分ごとに確認", "上次檢查 \(time) · 每 2 分鐘檢查一次")
+    }
 }
 
 private struct LocalizerKey: EnvironmentKey {

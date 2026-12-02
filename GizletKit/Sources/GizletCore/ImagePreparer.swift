@@ -44,9 +44,6 @@ public struct ImagePreparer: Sendable {
         switch source {
         case .release(let release):
             let folder = cache.appendingPathComponent(release.tag, isDirectory: true)
-            for name in (try? fm.contentsOfDirectory(atPath: cache.path)) ?? [] where name != release.tag {
-                try? fm.removeItem(at: cache.appendingPathComponent(name))
-            }
             let download = folder.appendingPathComponent(release.fileName)
             do {
                 try await Downloader(session: session).download(release.image, to: download, size: release.bytes, sha256: release.sha256) { done, total in

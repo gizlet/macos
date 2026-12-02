@@ -48,6 +48,14 @@ import Testing
         }
     }
 
+    @Test func discoversMultipleBoardsFromOneSignedManifest() throws {
+        let entry = #"{"image":{"path":"system.img","sha256":"\#(String(repeating: "c", count: 64))","bytes":512}}"#
+        let manifest = Data(#"{"schema_version":1,"tag":"v1.0.0","boards":{"gameconsole":{"r36s":\#(entry)},"vendor":{"another":\#(entry),"../unsafe":\#(entry)}}}"#.utf8)
+        let (key, signature) = try sshSign(manifest, namespace: TrustedKeys.osReleaseNamespace)
+        let images = try OSReleaseFeed(key: key).images(manifest: manifest, signature: signature, base: URL(string: "https://os.test/v1.0.0/")!)
+        #expect(Set(images.keys.map(\.id)) == ["gameconsole/r36s", "vendor/another"])
+    }
+
     @Test func discoversTheLatestReleaseThroughTheAPI() async throws {
         let manifest = Self.osManifest()
         let (key, signature) = try sshSign(manifest, namespace: TrustedKeys.osReleaseNamespace)
