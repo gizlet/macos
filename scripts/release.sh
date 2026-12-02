@@ -90,9 +90,6 @@ set -e
 [ "${status}" = 0 ] || { tail -n 80 "${out}/archive.log"; exit "${status}"; }
 app=${out}/Gizlet.app
 archived_app=${out}/Gizlet.xcarchive/Products/Applications/Gizlet.app
-install -m 755 build/game-host/gizlet-game-host "${archived_app}/Contents/MacOS/gizlet-game-host"
-codesign --force --sign "${identity}" --keychain "${keychain}" --options runtime --timestamp "${archived_app}/Contents/MacOS/gizlet-game-host"
-codesign --force --sign "${identity}" --keychain "${keychain}" --options runtime --timestamp "${archived_app}"
 ditto "${archived_app}" "${app}"
 
 log 'Checking the signature'

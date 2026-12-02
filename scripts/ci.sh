@@ -48,8 +48,8 @@ set -e
 grep -E '(error:|warning:|\*\* BUILD)' build/ci-build.log || true
 [ "${status}" = 0 ] || { tail -n 80 build/ci-build.log; exit "${status}"; }
 app="${derived}/Build/Products/Release/Gizlet.app"
-install -m 755 build/game-host/gizlet-game-host "${app}/Contents/MacOS/gizlet-game-host"
-codesign --force --sign - "${app}"
+test -x "${app}/Contents/MacOS/gizlet-game-host"
+codesign --verify --strict "${app}/Contents/MacOS/gizlet-game-host"
 archs=$(lipo -archs "${app}/Contents/MacOS/Gizlet")
 [[ " ${archs} " == *" arm64 "* && " ${archs} " == *" x86_64 "* ]] || { echo "error: not universal: ${archs}" >&2; exit 1; }
 sdl="${app}/Contents/Frameworks/SDL3.framework/SDL3"

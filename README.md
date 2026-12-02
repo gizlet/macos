@@ -25,7 +25,7 @@ Needs Xcode 16 or later on macOS 14 or later. The app target is generated from `
 
 ```sh
 scripts/ci.sh                 # what CI runs: tests, a universal Release build, release tool tests
-scripts/fetch-sdl.sh          # SDL 3 for the app target, before building in Xcode
+scripts/fetch-sdl.sh && bash scripts/fetch-game-host.sh  # bundled helpers for Xcode
 open Gizlet.xcodeproj         # run the Gizlet scheme
 xcodegen generate             # after changing project.yml
 ```

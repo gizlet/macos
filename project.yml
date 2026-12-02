@@ -16,6 +16,16 @@ targets:
     sources:
       - App/Sources
       - App/Resources
+    postBuildScripts:
+      - name: Embed the hosted game player
+        inputFiles:
+          - $(SRCROOT)/build/game-host/gizlet-game-host
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/gizlet-game-host
+        script: |
+          set -eu
+          install -m 755 "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
+          codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" "$SCRIPT_OUTPUT_FILE_0"
     dependencies:
       - package: GizletKit
         product: GizletUI
