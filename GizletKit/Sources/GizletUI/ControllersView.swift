@@ -3,7 +3,9 @@ import GizletCore
 import SwiftUI
 
 /// Reads the keyboard and controllers while the controller settings are open,
-/// and turns the next key or button pressed into a binding when asked.
+/// and turns the next key or button pressed into a binding when asked. Keys
+/// still move around the sheet unless a binding is being captured or the
+/// keyboard is being tested.
 @MainActor @Observable
 final class ControllerTester {
     enum Capture: Equatable {
@@ -14,6 +16,10 @@ final class ControllerTester {
     var capture: Capture? {
         didSet { positionsAtCapture = positionsHeld }
     }
+    /// Whether the keys the mapping covers act only as Gizlet controls, so
+    /// Tab, the arrows, Space, Return and Escape can be tested too. Releasing
+    /// Escape ends it.
+    var testingKeys = false
     private(set) var keysHeld: Set<String> = []
     private(set) var pads: [Gamepads.Connected] = []
     @ObservationIgnored private let gamepads = Gamepads()
@@ -21,6 +27,7 @@ final class ControllerTester {
     @ObservationIgnored private var resign: NSObjectProtocol?
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var positionsAtCapture: Set<String> = []
+    @ObservationIgnored private var escapeEndsTest = false
     @ObservationIgnored private var bind: (Capture, String) -> Void = { _, _ in }
 
     var controllersAvailable: Bool { gamepads.available }
@@ -66,6 +73,8 @@ final class ControllerTester {
         pads = []
         keysHeld = []
         capture = nil
+        testingKeys = false
+        escapeEndsTest = false
     }
 
     private struct KeyEvent: Sendable {
@@ -82,11 +91,13 @@ final class ControllerTester {
         }
     }
 
-    /// Tests the keys the mapping covers instead of letting them reach the
-    /// controls on the sheet, and says whether it consumed the event. ⌘
-    /// shortcuts and other keys go on as usual.
+    /// Shows the keys the mapping covers as held, and says whether it consumed
+    /// the event: only while capturing a key or testing the keyboard, so they
+    /// do not also reach the sheet's controls. ⌘ shortcuts always go on.
     private func handle(_ event: KeyEvent) -> Bool {
         guard let key = InputMapping.key(forMacKeyCode: event.code) else { return false }
+        let consume: Bool
+        if case .key = capture { consume = true } else { consume = testingKeys }
         switch event.type {
         case .flagsChanged:
             guard let mask = InputMapping.macModifierMask(forKeyCode: event.code) else { return false }
@@ -94,11 +105,19 @@ final class ControllerTester {
             return false
         case .keyDown:
             if event.flags.contains(.command) { return false }
-            if !event.isRepeat { press(key) }
-            return true
+            if !event.isRepeat {
+                if key == "Escape", testingKeys, capture == nil { escapeEndsTest = true }
+                press(key)
+            }
+            return consume
         case .keyUp:
             keysHeld.remove(key)
-            return !event.flags.contains(.command)
+            if key == "Escape", escapeEndsTest {
+                escapeEndsTest = false
+                testingKeys = false
+                return true
+            }
+            return consume && !event.flags.contains(.command)
         default:
             return false
         }
@@ -151,6 +170,7 @@ struct ControllersSheet: View {
             HStack(alignment: .top, spacing: 18) {
                 bindings(mapping, state)
                 VStack(alignment: .leading, spacing: 16) {
+                    keyboardTest
                     StickTest(title: l("Left stick", "左摇杆", "左スティック", "左搖桿"), raw: state.raw[0], after: state.sticks[0],
                               deadzone: deadzone(0, mapping))
                     StickTest(title: l("Right stick", "右摇杆", "右スティック", "右搖桿"), raw: state.raw[1], after: state.sticks[1],
@@ -174,6 +194,24 @@ struct ControllersSheet: View {
             }
         }
         .onDisappear { tester.stop() }
+    }
+
+    private var keyboardTest: some View {
+        @Bindable var tester = tester
+        return VStack(alignment: .leading, spacing: 6) {
+            Toggle(l("Test Keyboard", "测试键盘", "キーボードをテスト", "測試鍵盤"), isOn: $tester.testingKeys)
+                .toggleStyle(.button)
+            Text(tester.testingKeys
+                 ? l("Keys act only as Gizlet controls here. Press Esc to stop.",
+                     "这里的按键只作为 Gizlet 按键。按 Esc 停止。",
+                     "ここではキーはGizletの操作としてのみ働きます。Escで終了します。",
+                     "這裡的按鍵只作為 Gizlet 按鍵。按 Esc 停止。")
+                 : l("Tests Tab, the arrows, Space, Return and Esc as well, instead of moving around this sheet.",
+                     "同时测试 Tab、方向键、空格、Return 和 Esc，而不是在此页面中移动。",
+                     "Tab、矢印、スペース、Return、Escも、このシートを移動せずにテストします。",
+                     "同時測試 Tab、方向鍵、空白鍵、Return 和 Esc，而不是在此頁面中移動。"))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     static func note(_ l: Localizer) -> String {
