@@ -28,9 +28,16 @@ public struct GizletScene: Scene {
                 }
                 .onAppear {
                     if statusItem == nil {
-                        statusItem = GizletStatusItem(model: model) { [openWindow] in
+                        let showWindow = { [openWindow] in
                             openWindow(id: "main")
                             NSApp.activate()
+                        }
+                        statusItem = GizletStatusItem(model: model, showWindow: showWindow)
+                        GizletLauncher.handleOpen = { urls in
+                            showWindow()
+                            for url in urls where url.isFileURL && url.pathExtension == "gzl" {
+                                model.importPackage(url)
+                            }
                         }
                     }
                     model.applyAppearance()
@@ -48,7 +55,7 @@ public struct GizletScene: Scene {
 private final class GizletStatusItem: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let openItem = NSMenuItem(title: "", action: #selector(open), keyEquivalent: "")
-    private let quitItem = NSMenuItem(title: "", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+    private let quitItem = NSMenuItem(title: "", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     private let model: AppModel
     private let showWindow: () -> Void
 
@@ -58,6 +65,9 @@ private final class GizletStatusItem: NSObject, NSMenuDelegate {
         super.init()
         let menu = NSMenu()
         menu.delegate = self
+        let symbols = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        openItem.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)?.withSymbolConfiguration(symbols)
+        quitItem.image = NSImage(systemSymbolName: "xmark.rectangle", accessibilityDescription: nil)?.withSymbolConfiguration(symbols)
         openItem.target = self
         menu.addItem(openItem)
         menu.addItem(.separator())
