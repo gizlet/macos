@@ -123,7 +123,8 @@ import Testing
         let cache = OSImageCache(root: directory, session: session)
         await #expect(throws: (any Error).self) { try await cache.install(release, for: .r36s) { _, _, _ in } }
         StubProtocol.responses[url.absoluteString] = .init(status: 200, body: raw)
-        let installed = try await cache.install(release, for: .r36s) { _, _, _ in }
+        let restarted = OSImageCache(root: directory, session: session)
+        let installed = try await restarted.install(release, for: .r36s) { _, _, _ in }
         #expect(StubProtocol.requests.last(where: { $0.url == url })?.value(forHTTPHeaderField: "Range") == "bytes=1024-")
         #expect(try Data(contentsOf: installed.url) == raw)
     }

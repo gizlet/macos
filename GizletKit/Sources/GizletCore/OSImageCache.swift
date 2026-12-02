@@ -63,8 +63,11 @@ public struct OSImageCache: Sendable {
             throw FlashError.release("invalid release image location")
         }
         try files.ensureDirectory(folder)
-        let staging = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: folder, create: true)
-        defer { try? files.removeItem(at: staging) }
+        let lock = open(folder.appendingPathComponent(".install.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard lock >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(lock) }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EBUSY) }
+        let staging = folder.appendingPathComponent(".incoming", isDirectory: true)
         if board == .r36s, let previousDownloads {
             let relative = "\(release.tag)/\(release.fileName)"
             let candidate = previousDownloads.appendingPathComponent(relative)
@@ -74,18 +77,7 @@ public struct OSImageCache: Sendable {
                 try? files.linkItem(at: candidate, to: destination)
             }
         }
-        let pending = folder.appendingPathComponent(".partial-\(release.tag)")
-        let stagedFolder = staging.appendingPathComponent(release.tag)
-        let partial = stagedFolder.appendingPathComponent(release.fileName).appendingPathExtension("part")
-        try files.ensureDirectory(stagedFolder)
-        if files.fileExists(atPath: pending.path) { try? files.moveItem(at: pending, to: partial) }
-        let prepared: PreparedImage
-        do {
-            prepared = try await ImagePreparer(cache: staging, session: session).prepare(.release(release), progress: progress)
-        } catch {
-            if files.fileExists(atPath: partial.path) { try? files.moveItem(at: partial, to: pending) }
-            throw error
-        }
+        let prepared = try await ImagePreparer(cache: staging, session: session).prepare(.release(release), progress: progress)
         let next = Receipt(file: identifier, tag: release.tag, size: prepared.size, sha256: prepared.sha256, isGizletR36S: prepared.isGizletR36S)
         let image = next.image(in: folder)
         let previous = receipt(in: folder)?.image(in: folder)
@@ -97,6 +89,7 @@ public struct OSImageCache: Sendable {
             throw error
         }
         if let previous { try? files.removeItem(at: previous.url) }
+        try? files.removeItem(at: staging)
         return image
     }
 }
