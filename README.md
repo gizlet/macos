@@ -13,7 +13,7 @@ Download the latest release from [gizlet.io/install](https://gizlet.io/install),
 - **Logs.** View recent Launcher diagnostics, copy them, and open the macOS GitHub issue form to report a problem.
 - **Updates.** The System Updates card groups the Launcher and Gizlet OS images for all handhelds in the release manifest. It checks for releases at startup, every two minutes and on request. Each handheld shows its locally stored version. Choose **Check Now** to check for a release or **Download** when a new image is available. The page also lists installed apps’ Store updates.
 - **Settings → Store.** See and cancel Store downloads before installation starts. Set a custom HTTPS mirror by entering its domain, or restore `gizlet.io`. All profiles share the Store source.
-- **Menu bar.** Choose **Open Gizlet** from the `g_` icon to bring back the Launcher window.
+- **Menu bar.** Choose **Open Gizlet** from the `g_` icon to bring back the Launcher window, or **Quit Gizlet** (⌘Q) to exit. Opening another copy, including the development build, brings the running Launcher forward. Packages opened in Finder go to that same instance.
 - Follows the system language by default. Each profile can choose English, Japanese, Simplified Chinese or Traditional Chinese in Settings. Light and dark appearance and keyboard navigation are supported throughout.
 
 ## Build and test
