@@ -1,5 +1,22 @@
 import Foundation
 
+public struct OSBoard: Hashable, Sendable {
+    public let vendor: String
+    public let model: String
+    public var id: String { "\(vendor)/\(model)" }
+    public static let r36s = OSBoard(vendor: "gameconsole", model: "r36s")!
+
+    public init?(vendor: String, model: String) {
+        for part in [vendor, model] {
+            guard !part.isEmpty, part.utf8.count <= 100, part.allSatisfy({
+                $0.isASCII && ($0.isLowercase || $0.isNumber || "-_".contains($0))
+            }) else { return nil }
+        }
+        self.vendor = vendor
+        self.model = model
+    }
+}
+
 /// The R36S card image of a Gizlet OS release, with the size and SHA-256 its
 /// signed manifest gives: the only digest the image is checked against.
 public struct OSImageRelease: Equatable, Sendable {
@@ -33,6 +50,11 @@ public struct OSReleaseFeed: Sendable {
     }
 
     public func latest() async throws -> OSImageRelease {
+        guard let release = try await latestImages()[.r36s] else { throw FlashError.release("the release has no R36S image") }
+        return release
+    }
+
+    public func latestImages() async throws -> [OSBoard: OSImageRelease] {
         struct Latest: Decodable {
             var tag: String
             var manifest_url: URL
@@ -57,12 +79,17 @@ public struct OSReleaseFeed: Sendable {
         guard (signatureResponse as? HTTPURLResponse)?.statusCode == 200 else {
             throw FlashError.release("the release manifest's signature cannot be downloaded")
         }
-        return try parse(manifest: manifest, signature: String(decoding: signature, as: UTF8.self), base: base)
+        return try images(manifest: manifest, signature: String(decoding: signature, as: UTF8.self), base: base)
     }
 
     /// Checks the signature, the tag against the version folder, the image path,
     /// and that the signed manifest gives the image's size and SHA-256.
     public func parse(manifest: Data, signature: String, base: URL) throws -> OSImageRelease {
+        guard let release = try images(manifest: manifest, signature: signature, base: base)[.r36s] else { throw FlashError.release("the release has no R36S image") }
+        return release
+    }
+
+    public func images(manifest: Data, signature: String, base: URL) throws -> [OSBoard: OSImageRelease] {
         do {
             try verifier.verify(manifest, armored: signature)
         } catch {
@@ -70,7 +97,7 @@ public struct OSReleaseFeed: Sendable {
         }
         struct Manifest: Decodable {
             struct Image: Decodable { var path: String; var sha256: String?; var bytes: UInt64? }
-            struct Board: Decodable { var image: Image }
+            struct Board: Decodable { var image: Image? }
             var schema_version: Int
             var tag: String
             var boards: [String: [String: Board]]
@@ -80,15 +107,18 @@ public struct OSReleaseFeed: Sendable {
             throw FlashError.release("the release manifest cannot be read")
         }
         guard base.lastPathComponent == decoded.tag else { throw FlashError.release("the manifest is for \(decoded.tag), not \(base.lastPathComponent)") }
-        guard let image = decoded.boards["gameconsole"]?["r36s"]?.image else { throw FlashError.release("the release has no R36S image") }
-        if relativePathProblem(image.path) != nil || !image.path.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "/._-".contains($0)) }) {
-            throw FlashError.release("the release manifest names an invalid file")
+        var releases: [OSBoard: OSImageRelease] = [:]
+        for (vendor, models) in decoded.boards {
+            for (model, entry) in models {
+                guard let image = entry.image, let board = OSBoard(vendor: vendor, model: model),
+                      relativePathProblem(image.path) == nil,
+                      image.path.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "/._-".contains($0)) }),
+                      let digest = image.sha256, isSHA256Hex(digest), let bytes = image.bytes, bytes > 0 else { continue }
+                releases[board] = OSImageRelease(tag: decoded.tag, image: base.appendingPathComponent(image.path), sha256: digest, bytes: bytes)
+            }
         }
-        // SHA256SUMS beside the image is not signed, so only a digest in the manifest counts.
-        guard let sha256 = image.sha256, isSHA256Hex(sha256), let bytes = image.bytes, bytes > 0 else {
-            throw FlashError.release("\(decoded.tag) does not sign its image's checksum; a newer Gizlet OS release is needed, or choose a local image")
-        }
-        return OSImageRelease(tag: decoded.tag, image: base.appendingPathComponent(image.path), sha256: sha256, bytes: bytes)
+        guard !releases.isEmpty else { throw FlashError.release("the release has no image with a signed checksum") }
+        return releases
     }
 }
 

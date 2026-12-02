@@ -76,6 +76,58 @@ import Testing
         try FileManager.default.removeItem(at: directory)
         await #expect(throws: FlashError.self) { try await ImagePreparer(cache: directory, session: session).prepare(.release(release)) { _, _, _ in } }
     }
+
+    @Test func cachesBoardsIndependentlyAndWritesOfflineAfterRestart() async throws {
+        let directory = try temporaryDirectory()
+        let other = try #require(OSBoard(vendor: "example", model: "other"))
+        let raw = image(4096)
+        let archive = try runTool("/usr/bin/gzip", ["-c"], input: raw)
+        let url = URL(string: "https://images.test/cache/handheld.img.gz")!
+        let session = StubProtocol.session([url.absoluteString: .init(status: 200, body: archive)])
+        let cache = OSImageCache(root: directory, session: session)
+        var release = OSImageRelease(tag: "v1.0.0", image: url, sha256: sha256(of: archive), bytes: UInt64(archive.count))
+        let first = try await cache.install(release, for: .r36s) { _, _, _ in }
+        let second = try await cache.install(release, for: other) { _, _, _ in }
+        release.tag = "v1.1.0"
+        StubProtocol.responses[url.absoluteString] = .init(status: 200, body: Data(repeating: 0, count: archive.count))
+        await #expect(throws: FlashError.self) { try await cache.install(release, for: .r36s) { _, _, _ in } }
+        StubProtocol.responses[url.absoluteString] = nil
+        let before = StubProtocol.requests.filter { $0.url == url }.count
+        let restarted = OSImageCache(root: directory, session: session)
+        #expect(restarted.installed() == [.r36s: first, other: second])
+        for index in 0..<2 {
+            let cached = try #require(restarted.installed()[.r36s])
+            let card = try write(Data(count: raw.count), to: directory, name: "test-card-\(index)")
+            let descriptor = open(card.path, O_RDWR)
+            #expect(descriptor >= 0)
+            defer { close(descriptor) }
+            try CardWriter().write(cached, to: descriptor, blockSize: 512, capacity: UInt64(raw.count)) { _, _, _ in }
+            #expect(try Data(contentsOf: card) == raw)
+        }
+        #expect(StubProtocol.requests.filter { $0.url == url }.count == before)
+        StubProtocol.responses[url.absoluteString] = .init(status: 200, body: archive)
+        let upgraded = try await cache.install(release, for: .r36s) { _, _, _ in }
+        #expect(restarted.installed() == [.r36s: upgraded, other: second])
+        #expect(upgraded.releaseTag == "v1.1.0")
+        #expect(!FileManager.default.fileExists(atPath: first.url.path))
+        try FileManager.default.removeItem(at: upgraded.url)
+        #expect(restarted.installed() == [other: second])
+    }
+
+    @Test func resumesInterruptedCacheInstall() async throws {
+        let directory = try temporaryDirectory()
+        let raw = image(4096)
+        let url = URL(string: "https://resume.test/handheld.img")!
+        let session = StubProtocol.session([url.absoluteString: .init(status: 200, body: raw.prefix(1024))])
+        let release = OSImageRelease(tag: "v1.0.0", image: url, sha256: sha256(of: raw), bytes: UInt64(raw.count))
+        let cache = OSImageCache(root: directory, session: session)
+        await #expect(throws: (any Error).self) { try await cache.install(release, for: .r36s) { _, _, _ in } }
+        StubProtocol.responses[url.absoluteString] = .init(status: 200, body: raw)
+        let restarted = OSImageCache(root: directory, session: session)
+        let installed = try await restarted.install(release, for: .r36s) { _, _, _ in }
+        #expect(StubProtocol.requests.last(where: { $0.url == url })?.value(forHTTPHeaderField: "Range") == "bytes=1024-")
+        #expect(try Data(contentsOf: installed.url) == raw)
+    }
 }
 
 @Suite struct DiskTests {

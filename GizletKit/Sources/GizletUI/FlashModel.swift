@@ -2,8 +2,7 @@ import AppKit
 import GizletCore
 import Observation
 
-/// Writing Gizlet OS to an R36S card: the image from the latest release or a
-/// local file, the cards Disk Arbitration sees, and the write itself.
+/// Writes a downloaded Gizlet OS image or a local file to the selected card.
 ///
 /// A card is written only after the user confirms that exact medium. Its
 /// identity includes the time it appeared, so taking it out and putting it
@@ -13,7 +12,7 @@ import Observation
 @MainActor @Observable
 public final class FlashModel {
     public enum Source: Equatable {
-        case latest
+        case cached(OSBoard)
         case file(URL)
     }
 
@@ -33,12 +32,21 @@ public final class FlashModel {
     let monitor = DiskMonitor()
     public private(set) var disks: [DiskInfo] = []
     public private(set) var protected: Set<String> = []
-    public private(set) var release: OSImageRelease?
+    private let library: OSImageCache
+    private(set) var releases: [OSBoard: OSImageRelease] = [:]
+    private(set) var installed: [OSBoard: PreparedImage]
+    struct Transfer {
+        var phase: PreparePhase = .downloading
+        var fraction: Double?
+    }
+    private(set) var transfers: [OSBoard: Transfer] = [:]
+    private(set) var downloadErrors: [OSBoard: String] = [:]
+    private(set) var lastReleaseCheck: Date?
     public private(set) var releaseError: String?
     public var isCheckingRelease: Bool { releaseCheck != nil }
     public private(set) var prepared: PreparedImage?
     public private(set) var step = Step.idle
-    public var source = Source.latest {
+    public var source = Source.cached(.r36s) {
         didSet { if source != oldValue { prepared = nil } }
     }
     public var selection: String? {
@@ -56,6 +64,9 @@ public final class FlashModel {
 
     init(app: AppModel) {
         self.app = app
+        library = OSImageCache(root: app.root.launcher.appendingPathComponent("os-images"))
+        installed = library.installed()
+        if let first = installed.keys.sorted(by: { $0.id < $1.id }).first { source = .cached(first) }
     }
 
     var cache: URL {
@@ -83,7 +94,8 @@ public final class FlashModel {
         let check = Task {
             defer { releaseCheck = nil }
             do {
-                release = try await OSReleaseFeed().latest()
+                releases = try await OSReleaseFeed().latestImages()
+                lastReleaseCheck = Date()
                 releaseError = nil
             } catch {
                 app.log.record("Could not check for Gizlet OS updates", error: error)
@@ -92,6 +104,48 @@ public final class FlashModel {
         }
         releaseCheck = check
         await check.value
+    }
+
+    var boards: [OSBoard] {
+        Set(installed.keys).union(releases.keys).union(transfers.keys).sorted { $0.id < $1.id }
+    }
+
+    func availableImage(for board: OSBoard) -> OSImageRelease? {
+        guard let remote = releases[board], let version = ReleaseVersion(remote.tag) else { return nil }
+        if let tag = installed[board]?.releaseTag, let local = ReleaseVersion(tag), version <= local { return nil }
+        return remote
+    }
+
+    func canDownload(_ board: OSBoard) -> Bool {
+        transfers[board] == nil && (source != .cached(board) || (!isBusy && confirming == nil))
+    }
+
+    func download(_ board: OSBoard) async {
+        guard canDownload(board), let release = availableImage(for: board) else { return }
+        transfers[board] = Transfer()
+        downloadErrors[board] = nil
+        defer { transfers[board] = nil }
+        do {
+            let image = try await library.install(release, for: board, previousDownloads: cache) { phase, done, total in
+                let fraction = total.flatMap { $0 > 0 ? Double(done) / Double($0) : nil }
+                Task { @MainActor [weak self] in
+                    guard self?.transfers[board] != nil else { return }
+                    self?.transfers[board] = Transfer(phase: phase, fraction: fraction)
+                }
+            }
+            let wasEmpty = installed.isEmpty
+            installed[board] = image
+            if wasEmpty, case .cached = source { source = .cached(board) }
+            if source == .cached(board) { prepared = nil }
+        } catch {
+            downloadErrors[board] = app.l.describe(error)
+            app.log.record("Could not cache \(board.id) \(release.tag)", error: error)
+        }
+    }
+
+    var sourceReady: Bool {
+        if case .cached(let board) = source { return installed[board] != nil && transfers[board] == nil }
+        return true
     }
 
     public var isWriting: Bool {
@@ -139,13 +193,10 @@ public final class FlashModel {
 
     /// Prepares the image if needed, then asks to confirm the selected card.
     public func requestWrite(keepData: Bool = false) async {
-        guard let disk = selectedDisk, problem(disk) == nil, !isBusy, confirming == nil else { return }
+        guard let disk = selectedDisk, problem(disk) == nil, !isBusy, confirming == nil, sourceReady else { return }
         guard !keepData || disk.volumeNames.contains("GIZLETBOOT") else { return }
         let identity = disk.identity
-        if prepared == nil || (source == .latest && prepared?.releaseTag != release?.tag) {
-            prepared = nil
-            // Busy from here on, so the card cannot be changed while the image is prepared.
-            step = .preparing(.downloading, nil)
+        if prepared == nil {
             await prepare()
             guard prepared != nil else { return }
         }
@@ -161,34 +212,25 @@ public final class FlashModel {
     }
 
     public func prepare() async {
-        let imageSource: ImageSource
         switch source {
-        case .latest:
-            step = .preparing(.downloading, nil)
-            if release == nil { await loadRelease() }
-            guard let release else {
-                step = .failed(releaseError ?? app.l("The latest release cannot be found", "找不到最新版本", "最新リリースが見つかりません", "找不到最新版本"))
-                return
-            }
-            imageSource = .release(release)
-            app.log.record("Flash: preparing Gizlet OS \(release.tag).")
-        case .file(let url):
-            imageSource = .file(url)
-            app.log.record("Flash: preparing a local image.")
-        }
-        step = .preparing(.downloading, nil)
-        do {
-            let image = try await ImagePreparer(cache: cache).prepare(imageSource) { phase, done, total in
-                let fraction = total.flatMap { $0 > 0 ? Double(done) / Double($0) : nil }
-                Task { @MainActor [weak self] in
-                    if case .preparing = self?.step { self?.step = .preparing(phase, fraction) }
-                }
-            }
-            prepared = image
+        case .cached(let board):
+            prepared = installed[board]
             step = .idle
-        } catch {
-            app.log.record("Flash: image preparation failed", error: error)
-            step = .failed(app.l.describe(error))
+        case .file(let url):
+            app.log.record("Flash: preparing a local image.")
+            step = .preparing(.verifying, nil)
+            do {
+                prepared = try await ImagePreparer(cache: cache).prepare(.file(url)) { phase, done, total in
+                    let fraction = total.flatMap { $0 > 0 ? Double(done) / Double($0) : nil }
+                    Task { @MainActor [weak self] in
+                        if case .preparing = self?.step { self?.step = .preparing(phase, fraction) }
+                    }
+                }
+                step = .idle
+            } catch {
+                app.log.record("Flash: image preparation failed", error: error)
+                step = .failed(app.l.describe(error))
+            }
         }
     }
 
@@ -214,6 +256,13 @@ public final class FlashModel {
         guard unchanged else {
             app.log.record("Flash: the prepared image changed. Nothing was written.")
             prepared = nil
+            if case .cached(let board) = source {
+                try? library.discard(board, ifMatching: image)
+                installed[board] = nil
+                if let next = installed.keys.sorted(by: { $0.id < $1.id }).first { source = .cached(next) }
+                step = .failed(app.l("The cached image changed. Download it again in Updates.", "本地镜像已变更。请前往「更新」重新下载。", "保存済みイメージが変更されています。「更新」で再ダウンロードしてください。", "本機映像檔已變更。請前往「更新」重新下載。"))
+                return
+            }
             step = .failed(app.l("The image file changed since it was checked; nothing was written. Write again to check it anew.",
                                  "镜像文件在校验之后发生了变化，没有写入任何内容。请重新写入，以便再次校验。", "検証後にイメージファイルが変更されたため、書き込みは行われませんでした。書き込みをやり直して再検証してください。", "映像檔檔案在驗證之後發生了變化，沒有寫入任何內容。請重新寫入，以便再次驗證。"))
             return
