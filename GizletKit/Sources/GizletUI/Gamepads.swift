@@ -22,6 +22,9 @@ final class Gamepads {
 
     func start() {
         guard !running, let sdl = SDL.shared else { return }
+        // Otherwise SDL catches SIGINT and SIGTERM while it runs, and turns them into
+        // events nobody reads, so the Launcher would not quit on them.
+        _ = sdl.setHint("SDL_NO_SIGNAL_HANDLERS", "1")
         running = sdl.initSubSystem(SDL.initGamepad)
         guard running else { return }
         // State is polled; queued events would only pile up.
@@ -76,6 +79,7 @@ private struct SDL {
     /// `SDL_GAMEPAD_BUTTON_SOUTH` to `SDL_GAMEPAD_BUTTON_DPAD_RIGHT`, the order of `InputMapping.positions`.
     static let buttonCount = 15
 
+    let setHint: @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>) -> Bool
     let initSubSystem: @convention(c) (UInt32) -> Bool
     let quitSubSystem: @convention(c) (UInt32) -> Void
     let setGamepadEventsEnabled: @convention(c) (Bool) -> Void
@@ -98,7 +102,8 @@ private struct SDL {
         func find<T>(_ name: String) -> T? {
             dlsym(handle, name).map { unsafeBitCast($0, to: T.self) }
         }
-        guard let initSubSystem: @convention(c) (UInt32) -> Bool = find("SDL_InitSubSystem"),
+        guard let setHint: @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>) -> Bool = find("SDL_SetHint"),
+              let initSubSystem: @convention(c) (UInt32) -> Bool = find("SDL_InitSubSystem"),
               let quitSubSystem: @convention(c) (UInt32) -> Void = find("SDL_QuitSubSystem"),
               let setGamepadEventsEnabled: @convention(c) (Bool) -> Void = find("SDL_SetGamepadEventsEnabled"),
               let setJoystickEventsEnabled: @convention(c) (Bool) -> Void = find("SDL_SetJoystickEventsEnabled"),
@@ -111,7 +116,7 @@ private struct SDL {
               let axis: @convention(c) (OpaquePointer, Int32) -> Int16 = find("SDL_GetGamepadAxis"),
               let free: @convention(c) (UnsafeMutableRawPointer?) -> Void = find("SDL_free")
         else { return nil }
-        return SDL(initSubSystem: initSubSystem, quitSubSystem: quitSubSystem, setGamepadEventsEnabled: setGamepadEventsEnabled,
+        return SDL(setHint: setHint, initSubSystem: initSubSystem, quitSubSystem: quitSubSystem, setGamepadEventsEnabled: setGamepadEventsEnabled,
                    setJoystickEventsEnabled: setJoystickEventsEnabled, updateGamepads: updateGamepads, getGamepads: getGamepads,
                    openGamepad: openGamepad, closeGamepad: closeGamepad, name: name, button: button, axis: axis, free: free)
     }
