@@ -8,6 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 version=${GIZLET_VERSION:-0.0.0}
 "${root}/scripts/fetch-sdl.sh" >/dev/null
+bash "${root}/scripts/fetch-game-host.sh"
 cd "${root}/GizletKit"
 swift build -c debug --product GizletDev
 binary=$(swift build -c debug --show-bin-path)/GizletDev
@@ -16,6 +17,7 @@ app="${root}/build/dev/Gizlet Dev.app"
 rm -rf "${app}"
 mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
 cp "${binary}" "${app}/Contents/MacOS/Gizlet"
+install -m 755 "${root}/build/game-host/gizlet-game-host" "${app}/Contents/MacOS/gizlet-game-host"
 mkdir -p "${app}/Contents/Frameworks"
 ditto "${root}/build/sdl/SDL3.framework" "${app}/Contents/Frameworks/SDL3.framework"
 iconset=$(mktemp -d)/Gizlet.iconset

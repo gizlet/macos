@@ -19,6 +19,8 @@ Download the latest release from [gizlet.io/install](https://gizlet.io/install),
 
 ## Build and test
 
+Desktop packages with a `.wasm` entry use the bundled Gizlet game player. The player owns the window, applies the current profile's bindings and sends logical control states to the game. See the [hosted game interface](https://github.com/gizlet/skill/tree/main/skills/gizlet-dev/assets/hosted-game).
+
 Needs Xcode 16 or later on macOS 14 or later. The app target is generated from `project.yml` with [XcodeGen](https://github.com/yonaskolb/XcodeGen); the logic and UI live in the `GizletKit` Swift package. The app embeds SDL 3 for Settings → Controllers: `scripts/fetch-sdl.sh` downloads the pinned release, checks its SHA-256 and keeps its framework in `build/sdl/`. `ci.sh`, `release.sh` and `dev-app.sh` run it; run it once before building in Xcode.
 
 ```sh

@@ -46,12 +46,14 @@ public enum ExecutableFormat: Equatable, Sendable {
     case machO(cpuTypes: [Int32])
     /// A script run by the interpreter its `#!` line names.
     case script
+    case hostedGame
     case other
 
     public static func of(_ url: URL) -> ExecutableFormat {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return .other }
         defer { try? handle.close() }
         guard let head = try? handle.read(upToCount: 4096), head.count >= 4 else { return .other }
+        if head.starts(with: [0, 97, 115, 109, 1, 0, 0, 0]) { return .hostedGame }
         if head[0] == 0x23, head[1] == 0x21 { return .script }
         let magic = head.u32(0)
         if magic == 0xFEED_FACF || magic == 0xFEED_FACE {

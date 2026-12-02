@@ -74,6 +74,7 @@ secret NOTARY_KEY > "${private}/notary.p8"
 notary=(--key "${private}/notary.p8" --key-id "$(secret NOTARY_KEY_ID)" --issuer "$(secret NOTARY_ISSUER_ID)")
 
 scripts/fetch-sdl.sh
+bash scripts/fetch-game-host.sh
 log "Archiving Gizlet ${version} (${build_number})"
 set +e
 xcodebuild archive \
@@ -89,6 +90,9 @@ set -e
 [ "${status}" = 0 ] || { tail -n 80 "${out}/archive.log"; exit "${status}"; }
 app=${out}/Gizlet.app
 archived_app=${out}/Gizlet.xcarchive/Products/Applications/Gizlet.app
+install -m 755 build/game-host/gizlet-game-host "${archived_app}/Contents/MacOS/gizlet-game-host"
+codesign --force --sign "${identity}" --keychain "${keychain}" --options runtime --timestamp "${archived_app}/Contents/MacOS/gizlet-game-host"
+codesign --force --sign "${identity}" --keychain "${keychain}" --options runtime --timestamp "${archived_app}"
 ditto "${archived_app}" "${app}"
 
 log 'Checking the signature'

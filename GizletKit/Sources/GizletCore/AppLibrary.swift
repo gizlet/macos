@@ -11,6 +11,7 @@ public struct InstalledApp: Identifiable, Equatable, Sendable {
     let originRecord: AppOriginRecord
 
     public var entry: URL { directory.appendingPathComponent(manifest.entry) }
+    public var usesGameHost: Bool { manifest.entry.hasSuffix(".wasm") }
     public var icon: URL? { manifest.icon.map { directory.appendingPathComponent($0) } }
 }
 
@@ -125,7 +126,17 @@ public final class AppLibrary: @unchecked Sendable {
         }
         if let problem = compatibilityProblem(manifest) { throw PackageError.unsupported(problem) }
         let entry = staging.appendingPathComponent(manifest.entry)
-        switch ExecutableFormat.of(entry) {
+        let format = ExecutableFormat.of(entry)
+        if manifest.entry.hasSuffix(".wasm") {
+            guard format == .hostedGame, try entry.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max <= 4 << 20 else {
+                throw PackageError.unsupported("Invalid hosted game module")
+            }
+        } else if format == .hostedGame {
+            throw PackageError.unsupported("A hosted game entry must end in .wasm")
+        }
+        switch format {
+        case .hostedGame:
+            break
         case .script:
             break
         case .machO(let cpuTypes):
