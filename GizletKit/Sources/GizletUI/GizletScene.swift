@@ -22,7 +22,7 @@ public struct GizletScene: Scene {
                 .environment(model)
                 .environment(\.l, model.l)
                 .environment(\.locale, model.l.locale)
-                .frame(minWidth: 900, minHeight: 600)
+                .frame(minWidth: 720, minHeight: 600)
                 .onOpenURL { url in
                     if url.isFileURL, url.pathExtension == "gzl" { model.importPackage(url) }
                 }
