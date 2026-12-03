@@ -54,7 +54,7 @@ struct DiscoverView: View {
                     if !featured.hero.isEmpty { HeroCarousel(items: featured.hero) }
                     let picks = featured.sections.first?.gizlets.filter { item in !featured.hero.prefix(1).contains(item) } ?? []
                     if picks.count >= 2, let section = featured.sections.first {
-                        HStack(spacing: 20) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 380), spacing: 20)], spacing: 20) {
                             ForEach(picks.prefix(2)) { EditorialCard(item: $0, eyebrow: section.title(for: l.tag)) }
                         }
                     }
@@ -187,22 +187,28 @@ struct HeroCard: View {
             CoverArt(url: item.coverURL, color: item.color, name: item.name, icon: item.coverURL == nil ? item.iconURL : nil, iconSize: 150)
             LinearGradient(stops: [.init(color: .clear, location: 0.3), .init(color: .black.opacity(0.8), location: 1)], startPoint: .top, endPoint: .bottom)
             LinearGradient(colors: [(Color(hex: item.color) ?? .black).opacity(0.75), .clear], startPoint: .leading, endPoint: .center)
-            HStack(alignment: .bottom, spacing: 24) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(eyebrow.uppercased()).font(.caption.weight(.bold)).tracking(0.8).foregroundStyle(.white.opacity(0.75))
-                    Text(item.name(for: l.tag)).font(.system(size: 38, weight: .bold)).foregroundStyle(.white).lineLimit(1)
-                    if let description = item.description(for: l.tag) {
-                        Text(description).font(.title3).foregroundStyle(.white.opacity(0.85)).lineLimit(2).frame(maxWidth: 560, alignment: .leading)
+            GeometryReader { geometry in
+                let layout = geometry.size.width < 620
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+                    : AnyLayout(HStackLayout(alignment: .bottom, spacing: 24))
+                layout {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(eyebrow.uppercased()).font(.caption.weight(.bold)).tracking(0.8).foregroundStyle(.white.opacity(0.75))
+                        Text(item.name(for: l.tag)).font(.system(size: 38, weight: .bold)).foregroundStyle(.white).lineLimit(2)
+                        if let description = item.description(for: l.tag) {
+                            Text(description).font(.title3).foregroundStyle(.white.opacity(0.85)).lineLimit(2).frame(maxWidth: 560, alignment: .leading)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 14) {
+                        AppIcon(remote: item.iconURL, name: item.name, color: item.color, size: 58)
+                        StoreActionButton(item: item, large: true)
                     }
                 }
-                Spacer(minLength: 0)
-                HStack(spacing: 14) {
-                    AppIcon(remote: item.iconURL, name: item.name, color: item.color, size: 58)
-                    StoreActionButton(item: item, large: true)
-                }
+                .padding(.horizontal, 34)
+                .padding(.bottom, 38)
+                .frame(maxHeight: .infinity, alignment: .bottom)
             }
-            .padding(.horizontal, 34)
-            .padding(.bottom, 38)
         }
         .frame(height: 380)
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -227,9 +233,8 @@ struct EditorialCard: View {
                 Spacer(minLength: 8)
                 StoreActionButton(item: item)
             }
-            .frame(minWidth: 180, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .layoutPriority(1)
-            Spacer(minLength: 0)
             CoverArt(url: item.coverURL, color: item.color, name: item.name, icon: item.iconURL, iconSize: 84)
                 .frame(minWidth: 96, maxWidth: 190, minHeight: 96, maxHeight: 190)
                 .aspectRatio(1, contentMode: .fit)
