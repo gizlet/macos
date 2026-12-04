@@ -108,7 +108,9 @@ import Testing
         #expect(InputMapping.key(forMacKeyCode: 0x28) == "KeyK")
         #expect(InputMapping.key(forMacKeyCode: 0x7E) == "ArrowUp")
         #expect(InputMapping.key(forMacKeyCode: 0x3C) == "ShiftRight")
-        #expect(InputMapping.key(forMacKeyCode: 0x37) == nil)
+        #expect(InputMapping.key(forMacKeyCode: 0x37) == "MetaLeft")
+        #expect(InputMapping.key(forMacKeyCode: 0x7A) == "F1")
+        #expect(InputMapping.key(forMacKeyCode: 0x72) == nil)
         #expect(Set(InputMapping.macKeyCodes.values) == Set(InputMapping.keys))
         #expect(InputMapping.macKeyCodes.count == InputMapping.keys.count)
     }
