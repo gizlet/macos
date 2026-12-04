@@ -1,7 +1,7 @@
 import Foundation
 
 /// A profile's keyboard and controller mapping for the apps it opens, version 1
-/// of the desktop input guide in gizlet/skill (`skills/gizlet-dev/references/desktop-input.md`).
+/// of gizlet/device-input's rules (`spec/` there, whose `cases.json` the tests run).
 /// The Launcher saves it as `launcher/input.json` in the profile and passes
 /// that path to apps in `GIZLET_INPUT_CONFIG`.
 public struct InputMapping: Equatable, Sendable {
@@ -22,7 +22,15 @@ public struct InputMapping: Equatable, Sendable {
         "Digit0", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9",
         "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "Space", "Escape", "Backspace", "Tab",
         "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash", "Semicolon", "Quote", "Backquote", "Comma", "Period", "Slash",
-        "ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight",
+        "ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight",
+        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    ]
+
+    /// Keys no Gizlet button may use: the system's and the browser's own. A file
+    /// that lists them has them dropped, and they cannot be bound.
+    public static let reserved: Set<String> = [
+        "Escape", "Tab", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+        "ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight",
     ]
 
     /// Controller buttons by position, in SDL 3's `SDL_GamepadButton` order, then the triggers.
@@ -43,7 +51,7 @@ public struct InputMapping: Equatable, Sendable {
         keyboard: [
             ["ArrowUp", "KeyW"], ["ArrowDown", "KeyS"], ["ArrowLeft", "KeyA"], ["ArrowRight", "KeyD"],
             ["Space", "Enter", "KeyK"], ["Backspace", "KeyJ"], ["KeyI"], ["KeyU"],
-            ["KeyQ"], ["KeyE"], ["KeyZ"], ["KeyC"], ["Tab"], ["Escape", "KeyP"], [], [],
+            ["KeyQ"], ["KeyE"], ["KeyZ"], ["KeyC"], ["KeyO"], ["KeyP"], [], [],
             [], [], [], [], ["KeyR"], ["KeyF"], [], [],
         ],
         gamepad: [
@@ -57,7 +65,8 @@ public struct InputMapping: Equatable, Sendable {
     public static let maximumDeadzone = 0.9
 
     /// A configuration file's mapping: the defaults with each target it lists
-    /// replaced. `nil` when the file is not a version 1 configuration.
+    /// replaced. Reserved keys are dropped; a target whose listed keys were all
+    /// reserved keeps its defaults. `nil` when the file is not a version 1 configuration.
     public static func parse(_ data: Data) -> InputMapping? {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let version = number(root["version"]), !CFNumberIsFloatType(version as CFNumber), version.intValue == 1
@@ -65,7 +74,11 @@ public struct InputMapping: Equatable, Sendable {
         var mapping = InputMapping.defaults
         if let keyboard = root["keyboard"] as? [String: Any] {
             for (index, target) in targets.enumerated() {
-                if let names = keyboard[target] as? [Any] { mapping.keyboard[index] = known(names, in: keys) }
+                guard let names = keyboard[target] as? [Any] else { continue }
+                let listed = known(names, in: keys)
+                let allowed = listed.filter { !reserved.contains($0) }
+                if allowed.isEmpty && !listed.isEmpty { continue }
+                mapping.keyboard[index] = allowed
             }
         }
         if let gamepad = root["gamepad"] as? [String: Any] {
@@ -126,10 +139,14 @@ public struct InputMapping: Equatable, Sendable {
         return Data(text.utf8)
     }
 
-    /// Makes `key` act as `target` alone: one key drives one target.
-    public mutating func bind(key: String, to target: Int) {
+    /// Makes `key` act as `target` alone: one key drives one target. False, and
+    /// nothing changes, for a reserved key.
+    @discardableResult
+    public mutating func bind(key: String, to target: Int) -> Bool {
+        guard !Self.reserved.contains(key) else { return false }
         for index in keyboard.indices { keyboard[index].removeAll { $0 == key } }
         keyboard[target].append(key)
+        return true
     }
 
     /// Makes the controller button at `position` act as the Gizlet button `target` alone.
@@ -248,11 +265,14 @@ public struct InputMapping: Equatable, Sendable {
         0x1B: "Minus", 0x18: "Equal", 0x21: "BracketLeft", 0x1E: "BracketRight", 0x2A: "Backslash",
         0x29: "Semicolon", 0x27: "Quote", 0x32: "Backquote", 0x2B: "Comma", 0x2F: "Period", 0x2C: "Slash",
         0x38: "ShiftLeft", 0x3C: "ShiftRight", 0x3B: "ControlLeft", 0x3E: "ControlRight", 0x3A: "AltLeft", 0x3D: "AltRight",
+        0x37: "MetaLeft", 0x36: "MetaRight",
+        0x7A: "F1", 0x78: "F2", 0x63: "F3", 0x76: "F4", 0x60: "F5", 0x61: "F6",
+        0x62: "F7", 0x64: "F8", 0x65: "F9", 0x6D: "F10", 0x67: "F11", 0x6F: "F12",
     ]
 
     /// For a modifier key's code, the device-dependent `NSEvent.modifierFlags`
     /// bit that is set while that key, left or right, is held.
     public static func macModifierMask(forKeyCode code: UInt16) -> UInt? {
-        [0x38: 0x02, 0x3C: 0x04, 0x3B: 0x01, 0x3E: 0x2000, 0x3A: 0x20, 0x3D: 0x40][code]
+        [0x38: 0x02, 0x3C: 0x04, 0x3B: 0x01, 0x3E: 0x2000, 0x3A: 0x20, 0x3D: 0x40, 0x37: 0x08, 0x36: 0x10][code]
     }
 }

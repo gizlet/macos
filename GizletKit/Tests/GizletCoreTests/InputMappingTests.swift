@@ -3,7 +3,7 @@ import Foundation
 import Testing
 
 /// `desktop-input-cases.json` and `desktop-input-default.json` are copies of
-/// gizlet/skill's `skills/gizlet-dev/assets/desktop-input/` files, which every
+/// gizlet/device-input's `spec/cases.json` and `spec/default.json`, which every
 /// implementation of the mapping runs.
 @Suite struct InputMappingTests {
     private func stick(_ value: Any?) -> InputMapping.Stick {
@@ -20,7 +20,8 @@ import Testing
         let cases = try #require(root["cases"] as? [[String: Any]])
         #expect(cases.count > 20)
         let axes = ["left_x", "left_y", "right_x", "right_y", "left_trigger", "right_trigger"]
-        for testCase in cases {
+        // The Launchers pass GIZLET_SWAP_AB=0: they never swap A and B themselves.
+        for testCase in cases where testCase["swap_ab"] as? Bool != true {
             let name = testCase["name"] as? String ?? ""
             let mapping: InputMapping
             switch testCase["config"] {
@@ -61,6 +62,19 @@ import Testing
         #expect(ours == theirs)
     }
 
+    @Test func neverBindsReservedKeys() {
+        var mapping = InputMapping.defaults
+        for key in ["Escape", "Tab", "F5", "MetaLeft", "ControlLeft"] {
+            let bound = mapping.bind(key: key, to: 4)
+            #expect(!bound, "\(key)")
+        }
+        #expect(mapping == .defaults)
+        let bound = mapping.bind(key: "KeyL", to: 12)
+        #expect(bound)
+        #expect(mapping.keyboard[12] == ["KeyO", "KeyL"])
+        #expect(InputMapping.defaults.keyboard.joined().allSatisfy { !InputMapping.reserved.contains($0) })
+    }
+
     @Test func rejectsOtherVersions() {
         for text in [#"{"version": 2}"#, #"{"version": 1.5}"#, #"{"version": true}"#, #"{"version": "1"}"#, "[]", "{"] {
             #expect(InputMapping.parse(Data(text.utf8)) == nil, "\(text)")
@@ -96,7 +110,9 @@ import Testing
         #expect(InputMapping.key(forMacKeyCode: 0x28) == "KeyK")
         #expect(InputMapping.key(forMacKeyCode: 0x7E) == "ArrowUp")
         #expect(InputMapping.key(forMacKeyCode: 0x3C) == "ShiftRight")
-        #expect(InputMapping.key(forMacKeyCode: 0x37) == nil)
+        #expect(InputMapping.key(forMacKeyCode: 0x37) == "MetaLeft")
+        #expect(InputMapping.key(forMacKeyCode: 0x7A) == "F1")
+        #expect(InputMapping.key(forMacKeyCode: 0x72) == nil)
         #expect(Set(InputMapping.macKeyCodes.values) == Set(InputMapping.keys))
         #expect(InputMapping.macKeyCodes.count == InputMapping.keys.count)
     }
