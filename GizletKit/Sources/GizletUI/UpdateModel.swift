@@ -34,16 +34,20 @@ public final class UpdateModel {
     private var dismissed: String?
     private var timer: Timer?
     private var staged: UpdateInstaller.Staged?
-    private let feed: UpdateFeed?
+    private var siteGeneration = 0
+    private var activeCheckTask: Task<Void, Never>?
 
     init(app: AppModel) {
         self.app = app
         currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
-        feed = try? UpdateFeed.standard()
+    }
+
+    private func currentFeed() -> UpdateFeed? {
+        try? UpdateFeed(site: app.site)
     }
 
     var installer: UpdateInstaller? {
-        feed.map { UpdateInstaller(feed: $0, workDirectory: app.root.launcher.appendingPathComponent("updates", isDirectory: true)) }
+        currentFeed().map { UpdateInstaller(feed: $0, workDirectory: app.root.launcher.appendingPathComponent("updates", isDirectory: true)) }
     }
 
     public func start() {
@@ -57,7 +61,33 @@ public final class UpdateModel {
         self.timer = timer
     }
 
+    func siteDidChange() {
+        siteGeneration += 1
+        activeCheckTask?.cancel()
+        activeCheckTask = nil
+        switch state {
+        case .downloading, .waitingForFlash, .waitingForApps, .installing:
+            // Keep an in-flight download or staged install untouched on its original site.
+            return
+        case .idle, .checking, .upToDate, .noRelease, .available, .failed:
+            state = .idle
+            lastChecked = nil
+            prompt = nil
+            dismissed = nil
+        }
+        if timer != nil {
+            Task { await check(manual: false) }
+        }
+    }
+
     private func checkInBackground() async {
+        if !app.site.isOverride && app.siteResolver.needsRefresh() {
+            let before = app.site.origin
+            await app.refreshSite(force: false)
+            if app.site.origin != before {
+                return
+            }
+        }
         async let launcher: Void = check(manual: false)
         async let os: Void = app.flashModel.loadRelease()
         _ = await (launcher, os)
@@ -71,7 +101,8 @@ public final class UpdateModel {
     }
 
     public func check(manual: Bool) async {
-        guard let feed else {
+        await app.ensureSiteReady()
+        guard let feed = currentFeed() else {
             state = .failed("The update key cannot be read")
             return
         }
@@ -80,31 +111,43 @@ public final class UpdateModel {
         default: break
         }
         if manual { dismissed = nil }
+        let generation = siteGeneration
         let previous = state
         state = .checking
-        do {
-            let release = try await feed.latest()
-            lastChecked = Date()
-            switch try compare(release, running: currentVersion) {
-            case .upToDate:
-                state = .upToDate
-            case .available(let release):
-                state = .available(release)
-                if dismissed != release.version { prompt = release }
+        let task = Task {
+            do {
+                let release = try await feed.latest()
+                guard !Task.isCancelled, siteGeneration == generation else { return }
+                lastChecked = Date()
+                switch try compare(release, running: currentVersion) {
+                case .upToDate:
+                    state = .upToDate
+                case .available(let release):
+                    state = .available(release)
+                    if dismissed != release.version { prompt = release }
+                }
+            } catch is CancellationError {
+            } catch UpdateError.noRelease {
+                guard !Task.isCancelled, siteGeneration == generation else { return }
+                lastChecked = Date()
+                state = .noRelease
+            } catch {
+                guard !Task.isCancelled, siteGeneration == generation else { return }
+                lastChecked = Date()
+                // A background check that fails keeps what an earlier one found.
+                if manual {
+                    state = .failed(app.l.describe(error))
+                } else if case .available = previous {
+                    state = previous
+                } else {
+                    state = .failed(app.l.describe(error))
+                }
             }
-        } catch UpdateError.noRelease {
-            lastChecked = Date()
-            state = .noRelease
-        } catch {
-            lastChecked = Date()
-            // A background check that fails keeps what an earlier one found.
-            if manual {
-                state = .failed(app.l.describe(error))
-            } else if case .available = previous {
-                state = previous
-            } else {
-                state = .failed(app.l.describe(error))
-            }
+        }
+        activeCheckTask = task
+        await task.value
+        if siteGeneration == generation {
+            activeCheckTask = nil
         }
     }
 

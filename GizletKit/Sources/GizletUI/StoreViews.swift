@@ -31,7 +31,7 @@ struct StoreLoading<Content: View>: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task { await store.load() }
+        .task(id: store.siteGeneration) { await store.load() }
         .toolbar {
             ToolbarItem {
                 Button { Task { await store.reload() } } label: { Label(l("Reload", "刷新", "再読み込み", "刷新"), systemImage: "arrow.clockwise") }
@@ -510,7 +510,7 @@ struct StoreDetailView: View {
             .frame(maxWidth: .infinity)
         }
         .navigationTitle(summary.name(for: l.tag))
-        .task { await model.storeModel.detail(summary.repo) }
+        .task(id: model.storeModel.siteGeneration) { await model.storeModel.detail(summary.repo) }
     }
 
     /// Category, version, license and where it runs, as a row of facts.

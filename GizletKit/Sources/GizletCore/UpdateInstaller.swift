@@ -39,9 +39,11 @@ public struct UpdateInstaller: Sendable {
             try? fm.removeItem(at: workDirectory.appendingPathComponent(name))
         }
         let archive = workDirectory.appendingPathComponent("\(release.archive.sha256).zip")
+        let archiveURL = feed.url(of: release.archive, in: release)
+        guard feed.site.allows(archiveURL) else { throw UpdateError.verification("the update URL is not allowed") }
         do {
-            try await Downloader().download(feed.url(of: release.archive, in: release), to: archive, size: release.archive.bytes,
-                                            sha256: release.archive.sha256, limit: release.archive.bytes, progress: progress)
+            try await Downloader(session: feed.session).download(archiveURL, to: archive, size: release.archive.bytes,
+                                                                 sha256: release.archive.sha256, limit: release.archive.bytes, progress: progress)
         } catch let error as DownloadError {
             throw UpdateError.verification(error.localizedDescription)
         }

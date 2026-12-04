@@ -9,7 +9,8 @@ public final class StoreModel {
     public enum Shelf: String { case games = "game", apps = "app" }
 
     unowned let app: AppModel
-    let client: StoreClient
+    var client: StoreClient
+    public private(set) var siteGeneration = 0
 
     public private(set) var featured: StoreFeatured?
     public private(set) var shelves: [Shelf: [StoreSummary]] = [:]
@@ -34,6 +35,27 @@ public final class StoreModel {
         self.client = client
     }
 
+    func updateClient(_ client: StoreClient, resetCache: Bool) {
+        self.client = client
+        guard resetCache else { return }
+        siteGeneration += 1
+        loadTask?.cancel()
+        loadTask = nil
+        searchTask?.cancel()
+        searchTask = nil
+        loading = false
+        featured = nil
+        shelves = [:]
+        results = nil
+        details = [:]
+        error = nil
+        searchError = nil
+        detailErrors = [:]
+        if isSearching {
+            queryChanged()
+        }
+    }
+
     public var isSearching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var loadTask: Task<Void, Never>?
 
@@ -50,26 +72,44 @@ public final class StoreModel {
             await loadTask.value
             return
         }
-        let task = Task { [client] in
+        await app.ensureSiteReady()
+        if let loadTask {
+            await loadTask.value
+            return
+        }
+        let generation = siteGeneration
+        let client = self.client
+        let task = Task {
             loading = true
-            defer { loading = false }
+            defer {
+                if siteGeneration == generation {
+                    loading = false
+                }
+            }
             do {
                 async let featured = client.featured()
                 async let games = client.browse(category: Shelf.games.rawValue)
                 async let apps = client.browse(category: Shelf.apps.rawValue)
                 let loaded = try await (featured, games, apps)
+                guard !Task.isCancelled, siteGeneration == generation else { return }
                 self.featured = loaded.0
                 shelves[.games] = loaded.1
                 shelves[.apps] = loaded.2
                 error = nil
+            } catch is CancellationError {
             } catch {
+                guard !Task.isCancelled, siteGeneration == generation else { return }
                 self.error = app.l.describe(error)
             }
-            await app.checkAppUpdates()
+            if !Task.isCancelled, siteGeneration == generation {
+                await app.checkAppUpdates()
+            }
         }
         loadTask = task
         await task.value
-        loadTask = nil
+        if siteGeneration == generation {
+            loadTask = nil
+        }
     }
 
     public func retrySearch() {
@@ -87,28 +127,39 @@ public final class StoreModel {
         path = []
         // Results belong to the words they were found for.
         results = nil
+        let generation = siteGeneration
         searchTask = Task {
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled else { return }
+            await app.ensureSiteReady()
+            guard !Task.isCancelled, siteGeneration == generation else { return }
+            let client = self.client
             do {
                 let found = try await client.search(words)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, siteGeneration == generation else { return }
                 results = found
                 searchError = nil
             } catch is CancellationError {
             } catch {
-                if !Task.isCancelled { searchError = app.l.describe(error) }
+                if !Task.isCancelled, siteGeneration == generation { searchError = app.l.describe(error) }
             }
         }
     }
 
     public func detail(_ repo: String) async {
+        await app.ensureSiteReady()
+        let generation = siteGeneration
+        let client = self.client
         do {
             detailErrors[repo] = nil
-            details[repo] = try await client.detail(repo)
+            let loaded = try await client.detail(repo)
+            guard !Task.isCancelled, siteGeneration == generation else { return }
+            details[repo] = loaded
         } catch is CancellationError {
         } catch {
-            detailErrors[repo] = app.l.describe(error)
+            if !Task.isCancelled, siteGeneration == generation {
+                detailErrors[repo] = app.l.describe(error)
+            }
         }
     }
 

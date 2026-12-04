@@ -175,25 +175,26 @@ public struct StoreAPIError: Error, LocalizedError, Equatable {
     public static let offline = StoreAPIError(status: 0, code: "offline", message: "The Gizlet Store cannot be reached; check the connection")
 }
 
-/// The Gizlet Store's public API at `gizlet.io/api/v1`.
+/// The Gizlet Store's public API at `<site>/api/v1`.
 public struct StoreClient: Sendable {
     public static let defaultAPI = URL(string: "https://gizlet.io/api")!
+    public var site: GizletSite
     public var api: URL
     public var platform: Platform
     var session: URLSession
 
-    public init(api: URL = StoreClient.defaultAPI, platform: Platform = .current, session: URLSession = .shared) {
-        self.api = api
+    public init(site: GizletSite = .default, platform: Platform = .current, session: URLSession = .shared) {
+        self.site = site
+        self.api = site.storeAPI
         self.platform = platform
         self.session = session
     }
 
-    /// `GIZLET_STORE_API` points the launcher at another Store.
-    public static func standard(environment: [String: String] = ProcessInfo.processInfo.environment) -> StoreClient {
-        if let value = environment["GIZLET_STORE_API"], let url = URL(string: value), url.scheme == "https" || url.host == "localhost" {
-            return StoreClient(api: url)
-        }
-        return StoreClient()
+    public init(api: URL, site: GizletSite = .default, platform: Platform = .current, session: URLSession = .shared) {
+        self.site = site
+        self.api = api
+        self.platform = platform
+        self.session = session
     }
 
     /// The whole catalog of apps and games, not only what this Mac runs: the
@@ -204,7 +205,7 @@ public struct StoreClient: Sendable {
     }
 
     public func featured() async throws -> StoreFeatured {
-        try await get("/v1/featured", catalogQuery)
+        rewrite(try await get("/v1/featured", catalogQuery))
     }
 
     /// Listed gizlets, optionally of one category (`game` or `app`) and matching words.
@@ -216,7 +217,7 @@ public struct StoreClient: Sendable {
             query.append(URLQueryItem(name: "q", value: words))
         }
         let page: Page = try await get("/v1/gizlets", query)
-        return page.gizlets
+        return page.gizlets.map(rewrite)
     }
 
     public func search(_ words: String) async throws -> [StoreSummary] {
@@ -224,7 +225,7 @@ public struct StoreClient: Sendable {
     }
 
     public func detail(_ repo: String) async throws -> StoreDetail {
-        try await get("/v1/gizlets/\(try repoPath(repo))", [])
+        rewrite(try await get("/v1/gizlets/\(try repoPath(repo))", []))
     }
 
     /// The package to install, asking for each target this Mac runs in turn.
@@ -232,9 +233,10 @@ public struct StoreClient: Sendable {
         var lastError: Error = StoreAPIError(status: 404, code: "no_compatible_package", message: "No package for this Mac")
         for target in platform.targets {
             do {
-                return try await get("/v1/gizlets/\(try repoPath(repo))/install", [
+                let offer: StoreOffer = try await get("/v1/gizlets/\(try repoPath(repo))/install", [
                     URLQueryItem(name: "target", value: target), URLQueryItem(name: "tier", value: platform.tier),
                 ])
+                return rewrite(offer)
             } catch let error as StoreAPIError where error.code == "no_compatible_package" {
                 lastError = error
             }
@@ -280,10 +282,55 @@ public struct StoreClient: Sendable {
                 answered += answer.gizlets
             }
             statuses.removeAll { status in answered.contains { $0.appID == status.appID } }
-            statuses += answered
+            statuses += answered.map(rewrite)
             ask.removeAll { item in !answered.contains { $0.status == "no_package" && $0.appID == item.id } }
         }
         return statuses
+    }
+
+    private func rewrite(_ summary: StoreSummary) -> StoreSummary {
+        var copy = summary
+        copy.iconURL = copy.iconURL.map(site.assetURL(for:))
+        copy.coverURL = copy.coverURL.map(site.assetURL(for:))
+        return copy
+    }
+
+    private func rewrite(_ package: StorePackage) -> StorePackage {
+        var copy = package
+        copy.url = copy.url.map(site.assetURL(for:))
+        return copy
+    }
+
+    private func rewrite(_ featured: StoreFeatured) -> StoreFeatured {
+        var copy = featured
+        copy.hero = copy.hero.map(rewrite)
+        copy.sections = copy.sections.map { section in
+            var copy = section
+            copy.gizlets = copy.gizlets.map(rewrite)
+            return copy
+        }
+        return copy
+    }
+
+    private func rewrite(_ detail: StoreDetail) -> StoreDetail {
+        var copy = detail
+        copy.summary = rewrite(copy.summary)
+        copy.screenshots = copy.screenshots.map(site.assetURL(for:))
+        copy.packages = copy.packages.map(rewrite)
+        copy.aboutURLs = copy.aboutURLs.mapValues(site.assetURL(for:))
+        return copy
+    }
+
+    private func rewrite(_ offer: StoreOffer) -> StoreOffer {
+        var copy = offer
+        copy.package = rewrite(copy.package)
+        return copy
+    }
+
+    private func rewrite(_ status: StoreUpdateStatus) -> StoreUpdateStatus {
+        var copy = status
+        copy.package = copy.package.map(rewrite)
+        return copy
     }
 
     private func repoPath(_ repo: String) throws -> String {
@@ -301,6 +348,9 @@ public struct StoreClient: Sendable {
     }
 
     private func send<T: Decodable>(_ request: URLRequest) async throws -> T {
+        guard let url = request.url, site.allows(url) else {
+            throw StoreAPIError(status: 0, code: "bad_url", message: "The Gizlet Store URL is not allowed")
+        }
         var request = request
         request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Accept")

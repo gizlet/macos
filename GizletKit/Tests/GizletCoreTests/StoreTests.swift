@@ -46,16 +46,99 @@ import Testing
         #expect(store.origins().isEmpty)
     }
 
-    @Test func savesAndResetsTheStoreMirror() throws {
-        let root = DataRoot(url: try temporaryDirectory())
-        let mirror = StoreMirror(root: root)
-        for invalid in ["https://host.example", "host.example/api", "user@host.example", "-host.example", "127.0.0.1"] {
-            #expect(StoreMirror.domain(invalid) == nil)
+    @Test func rewritesStoreArtworkAndPackageURLsToCurrentSite() async throws {
+        let mirrors = try #require(SiteMirrorTable.parse("cn: gizlet.cc"))
+        let site = GizletSite.resolve(mirrors: mirrors, preferences: SitePreferences(region: "cn"), location: nil, environment: [:])
+        let package = makePackage()
+        let sha = sha256(of: package)
+        let session = StubProtocol.session([
+            "https://gizlet.cc/api/v1/featured": .init(status: 200, body: Data("""
+                {"hero":[{"repo":"github.com/dev/hello","id":"dev.example.hello","name":"Hello",
+                  "icon_url":"https://gizlet.io/assets/icons/hello.png",
+                  "cover_url":"https://gizlet.io/assets/covers/hello.jpg",
+                  "share_url":"https://gizlet.io/gizlets/hello"}],
+                 "sections":[]}
+                """.utf8)),
+            "https://gizlet.cc/api/v1/gizlets/github.com/dev/hello": .init(status: 200, body: Data("""
+                {"repo":"github.com/dev/hello","id":"dev.example.hello","name":"Hello",
+                 "icon_url":"https://gizlet.io/assets/icons/hello.png",
+                 "screenshots":["https://gizlet.io/assets/shots/1.png","https://cdn.example/assets/2.png"],
+                 "packages":[{"file":"x.gzl","target":"\(hostTarget)","tier":"lite","size":\(package.count),"sha256":"\(sha)","url":"https://gizlet.io/assets/pkgs/x.gzl"}]}
+                """.utf8)),
+            "https://gizlet.cc/api/v1/gizlets/github.com/dev/hello/install": .init(status: 200, body: Data("""
+                {"repo":"github.com/dev/hello","repository_id":7,"id":"dev.example.hello","name":"Hello","kind":"app",
+                 "version":"1.0.0","tag":"v1.0.0",
+                 "package":{"file":"x.gzl","target":"\(hostTarget)","tier":"lite","size":\(package.count),"sha256":"\(sha)","url":"https://gizlet.io/assets/pkgs/x.gzl"}}
+                """.utf8)),
+            "https://gizlet.cc/assets/pkgs/x.gzl": .init(status: 200, body: package),
+        ])
+
+        let client = StoreClient(site: site, session: session)
+        let featured = try await client.featured()
+        #expect(featured.hero.first?.iconURL?.absoluteString == "https://gizlet.cc/assets/icons/hello.png")
+        #expect(featured.hero.first?.coverURL?.absoluteString == "https://gizlet.cc/assets/covers/hello.jpg")
+        #expect(featured.hero.first?.shareURL?.absoluteString == "https://gizlet.io/gizlets/hello")
+
+        let detail = try await client.detail("github.com/dev/hello")
+        #expect(detail.screenshots.map(\.absoluteString) == ["https://gizlet.cc/assets/shots/1.png", "https://cdn.example/assets/2.png"])
+        #expect(detail.packages.first?.url?.absoluteString == "https://gizlet.cc/assets/pkgs/x.gzl")
+
+        let directory = try temporaryDirectory()
+        let store = StoreInstaller(library: AppLibrary(root: DataRoot(url: directory)), client: client, downloader: Downloader(session: session))
+        let installed = try await store.install(repo: "github.com/dev/hello", isRunning: { _ in false }, progress: { _, _ in })
+        #expect(installed.id == "dev.example.hello")
+    }
+
+    @Test func allowsPlainHTTPDownloadOnlyForMatchingMirrorOverrideOrigin() async throws {
+        let package = makePackage()
+        let sha = sha256(of: package)
+        let directory = try temporaryDirectory()
+
+        // Without GIZLET_MIRROR, even http://localhost is rejected.
+        let localhostInstallURL = "https://gizlet.io/api/v1/gizlets/github.com/dev/local/install"
+        let localhostSession = StubProtocol.session([
+            localhostInstallURL: .init(status: 200, body: Data("""
+                {"repo":"github.com/dev/local","repository_id":1,"id":"dev.example.hello","name":"Hello","kind":"app",
+                 "version":"1.0.0","tag":"v1.0.0",
+                 "package":{"file":"x.gzl","target":"\(hostTarget)","tier":"lite","size":\(package.count),"sha256":"\(sha)","url":"http://localhost:8787/assets/x.gzl"}}
+                """.utf8)),
+        ])
+        let defaultInstaller = StoreInstaller(
+            library: AppLibrary(root: DataRoot(url: directory)),
+            client: StoreClient(site: .default, session: localhostSession),
+            downloader: Downloader(session: localhostSession)
+        )
+        await #expect(throws: StoreInstallError.badPackage) {
+            try await defaultInstaller.install(repo: "github.com/dev/local", isRunning: { _ in false }, progress: { _, _ in })
         }
-        try mirror.save(" Mirror.Example ")
-        #expect(StoreMirror(root: root).client(platform: .current).api.absoluteString == "https://mirror.example/api")
-        try mirror.save("")
-        #expect(mirror.client(platform: .current).api == StoreClient.defaultAPI)
+
+        // With GIZLET_MIRROR=http://127.0.0.1:8787, matching HTTP origin succeeds (including rewritten gizlet.io assets),
+        // while a different HTTP port is still rejected.
+        let overrideSite = GizletSite.resolve(mirrors: .empty, preferences: SitePreferences(), location: nil,
+                                              environment: ["GIZLET_MIRROR": "http://127.0.0.1:8787/"])
+        let overrideSession = StubProtocol.session([
+            "http://127.0.0.1:8787/api/v1/gizlets/github.com/dev/ok/install": .init(status: 200, body: Data("""
+                {"repo":"github.com/dev/ok","repository_id":2,"id":"dev.example.hello","name":"Hello","kind":"app",
+                 "version":"1.0.0","tag":"v1.0.0",
+                 "package":{"file":"x.gzl","target":"\(hostTarget)","tier":"lite","size":\(package.count),"sha256":"\(sha)","url":"https://gizlet.io/assets/x.gzl"}}
+                """.utf8)),
+            "http://127.0.0.1:8787/assets/x.gzl": .init(status: 200, body: package),
+            "http://127.0.0.1:8787/api/v1/gizlets/github.com/dev/badport/install": .init(status: 200, body: Data("""
+                {"repo":"github.com/dev/badport","repository_id":3,"id":"dev.example.other","name":"Other","kind":"app",
+                 "version":"1.0.0","tag":"v1.0.0",
+                 "package":{"file":"x.gzl","target":"\(hostTarget)","tier":"lite","size":\(package.count),"sha256":"\(sha)","url":"http://127.0.0.1:9999/assets/x.gzl"}}
+                """.utf8)),
+        ])
+        let overrideInstaller = StoreInstaller(
+            library: AppLibrary(root: DataRoot(url: directory)),
+            client: StoreClient(site: overrideSite, session: overrideSession),
+            downloader: Downloader(session: overrideSession)
+        )
+        let installed = try await overrideInstaller.install(repo: "github.com/dev/ok", isRunning: { _ in false }, progress: { _, _ in })
+        #expect(installed.id == "dev.example.hello")
+        await #expect(throws: StoreInstallError.badPackage) {
+            try await overrideInstaller.install(repo: "github.com/dev/badport", isRunning: { _ in false }, progress: { _, _ in })
+        }
     }
 
     @Test func refusesAnotherRepositoryClaimingAnInstalledApp() async throws {

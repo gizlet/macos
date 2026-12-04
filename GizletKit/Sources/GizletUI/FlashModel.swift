@@ -60,6 +60,7 @@ public final class FlashModel {
     private var writer: CardWriter?
     private var started = false
     private var releaseCheck: Task<Void, Never>?
+    private var siteGeneration = 0
     let allowDiskImages = ProcessInfo.processInfo.environment["GIZLET_ALLOW_DISK_IMAGES"] == "1"
 
     init(app: AppModel) {
@@ -86,18 +87,43 @@ public final class FlashModel {
         monitor.start()
     }
 
+    func siteDidChange() {
+        siteGeneration += 1
+        releaseCheck?.cancel()
+        releaseCheck = nil
+        releases = [:]
+        lastReleaseCheck = nil
+        releaseError = nil
+        Task { await loadRelease() }
+    }
+
     public func loadRelease() async {
         if let releaseCheck {
             await releaseCheck.value
             return
         }
+        await app.ensureSiteReady()
+        if let releaseCheck {
+            await releaseCheck.value
+            return
+        }
+        let generation = siteGeneration
+        let site = app.site
         let check = Task {
-            defer { releaseCheck = nil }
+            defer {
+                if siteGeneration == generation {
+                    releaseCheck = nil
+                }
+            }
             do {
-                releases = try await OSReleaseFeed().latestImages()
+                let loaded = try await OSReleaseFeed(site: site).latestImages()
+                guard !Task.isCancelled, siteGeneration == generation else { return }
+                releases = loaded
                 lastReleaseCheck = Date()
                 releaseError = nil
+            } catch is CancellationError {
             } catch {
+                guard !Task.isCancelled, siteGeneration == generation else { return }
                 app.log.record("Could not check for Gizlet OS updates", error: error)
                 releaseError = app.l.describe(error)
             }

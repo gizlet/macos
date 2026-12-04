@@ -82,6 +82,18 @@ struct SettingsView: View {
                 Text(ControllersSheet.note(l)).foregroundStyle(.secondary)
             }
 
+            SwiftUI.Section {
+                GizletSiteSettings()
+            } header: {
+                Text(l("Gizlet Site", "Gizlet 站点", "Gizlet サイト", "Gizlet 站點"))
+            } footer: {
+                Text(l("Store, Launcher updates and OS images all use this site, shared by all profiles.",
+                       "Store、Launcher 更新和 OS 镜像都从这个站点取，所有 profile 共用。",
+                       "ストア、ランチャーの更新、OS イメージはすべてこのサイトから取得され、すべてのプロフィールで共有されます。",
+                       "Store、Launcher 更新和 OS 映像檔都從這個站點取得，所有 Profile 共用。"))
+                    .foregroundStyle(.secondary)
+            }
+
             SwiftUI.Section(l("Store", "商店", "ストア", "商店")) { StoreSettings() }
 
             SwiftUI.Section(l("About", "关于", "情報", "關於")) {
@@ -106,23 +118,114 @@ struct SettingsView: View {
     }
 }
 
+private struct GizletSiteSettings: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    private struct RegionOption: Identifiable {
+        let code: String
+        let name: String
+        var id: String { code }
+        var label: String { "\(name) (\(code.uppercased()))" }
+    }
+
+    private var regionOptions: [RegionOption] {
+        let locale = l.locale
+        return GizletSite.knownRegionCodes
+            .map { code in
+                let name = locale.localizedString(forRegionCode: code.uppercased()) ?? code.uppercased()
+                return RegionOption(code: code, name: name)
+            }
+            .sorted { first, second in
+                let order = first.name.compare(second.name, options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
+                return order == .orderedSame ? first.code < second.code : order == .orderedAscending
+            }
+    }
+
+    private var effectiveRegionText: String {
+        if let code = model.site.effectiveRegion {
+            let upper = code.uppercased()
+            if let name = l.locale.localizedString(forRegionCode: upper), name != upper {
+                return "\(name) (\(upper))"
+            }
+            return upper
+        }
+        if model.isRefreshingSite {
+            return l("Detecting…", "检测中…", "検出中…", "偵測中…")
+        }
+        if model.site.isOverride {
+            return "—"
+        }
+        return l("Unavailable", "无法获取", "取得できません", "無法取得")
+    }
+
+    var body: some View {
+        let regionSelection = Binding<String?>(
+            get: { model.site.preferences.region },
+            set: { model.setSiteRegion($0) }
+        )
+        let mirrorSelection = Binding<String?>(
+            get: {
+                guard let mirror = model.site.preferences.mirror, model.site.mirrors.isOfficial(mirror) else { return nil }
+                return mirror
+            },
+            set: { model.setSiteMirror($0) }
+        )
+
+        Picker(l("Region", "地区", "地域", "地區"), selection: regionSelection) {
+            Text(l("Automatic (by public IP)", "自动（按公网 IP）", "自動（パブリック IP に基づく）", "自動（依公網 IP）"))
+                .tag(String?.none)
+            Divider()
+            ForEach(regionOptions) { option in
+                Text(option.label).tag(Optional(option.code))
+            }
+        }
+
+        LabeledContent(l("Effective region", "生效地区", "有効な地域", "生效地區"), value: effectiveRegionText)
+
+        Picker(l("Official mirror", "官方镜像", "公式ミラー", "官方鏡像"), selection: mirrorSelection) {
+            Text(l("Automatic (by region)", "自动（按地区）", "自動（地域に基づく）", "自動（依地區）"))
+                .tag(String?.none)
+            Divider()
+            ForEach(model.site.mirrors.hosts, id: \.self) { host in
+                Text(host).tag(Optional(host))
+            }
+        }
+
+        LabeledContent(l("Effective site", "生效站点", "有効なサイト", "生效站點")) {
+            HStack(spacing: 6) {
+                Text(model.site.displaySite)
+                    .fontWeight(.medium)
+                    .textSelection(.enabled)
+                if model.site.isOverride {
+                    Text(GizletSite.mirrorOverrideEnvKey)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+
+        HStack(spacing: 8) {
+            Button(l("Refresh detection and site list", "刷新网络检测和站点列表", "ネットワーク検出とサイト一覧を更新", "重新整理網路偵測與站點清單")) {
+                Task { await model.refreshSite(force: true) }
+            }
+            .disabled(model.isRefreshingSite || model.site.isOverride)
+            if model.isRefreshingSite {
+                ProgressView().controlSize(.small)
+                Text(l("Looking up network and sites…", "正在查询网络和站点…", "ネットワークとサイトを確認中…", "正在查詢網路與站點…"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
 private struct StoreSettings: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
-    @State private var domain = ""
-    @State private var error: String?
 
     var body: some View {
         Group {
-            HStack {
-                TextField(l("Mirror domain", "镜像域名", "ミラードメイン", "鏡像網域"), text: $domain)
-                    .onAppear { domain = model.mirrorDomain }
-                    .onSubmit { save(domain) }
-                Button(l("Save", "保存", "保存", "儲存")) { save(domain) }
-                Button(l("Restore official source", "恢复官方源", "公式の配信元に戻す", "恢復官方來源")) { save(StoreMirror.officialDomain) }
-            }
-            .disabled(!model.storeDownloads.isEmpty)
-            if let error { Text(error).foregroundStyle(.red) }
             Text(l("Download Center", "下载中心", "ダウンロードセンター", "下載中心")).font(.headline)
             if model.storeDownloads.isEmpty {
                 Text(l("No downloads", "没有下载任务", "ダウンロードはありません", "沒有下載任務")).foregroundStyle(.secondary)
@@ -145,20 +248,6 @@ private struct StoreSettings: View {
                     }
                 }
             }
-        }
-    }
-
-    private func save(_ value: String) {
-        guard let value = StoreMirror.domain(value) else {
-            error = l("Enter a domain like mirror.example.com", "请输入域名，例如 mirror.example.com", "mirror.example.com のようなドメインを入力してください", "請輸入網域，例如 mirror.example.com")
-            return
-        }
-        do {
-            try model.setStoreMirror(value)
-            domain = model.mirrorDomain
-            error = nil
-        } catch {
-            self.error = l.describe(error)
         }
     }
 }

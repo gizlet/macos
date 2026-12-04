@@ -34,16 +34,31 @@ public struct OSImageRelease: Equatable, Sendable {
     }
 }
 
-/// Finds the newest Gizlet OS release through `gizlet.io/api/v1/os/releases/latest`
-/// and checks that its manifest, under `gizlet.io/assets/releases/<tag>/`, is
-/// signed with the Gizlet OS release key, as the handheld does.
+/// Finds the newest Gizlet OS release through `<site>/api/v1/os/releases/latest`
+/// and checks that its manifest, under `/assets/releases/<tag>/`, is signed with
+/// the Gizlet OS release key, fetching manifest, signature, and images from `<site>`.
 public struct OSReleaseFeed: Sendable {
     public static let latestURL = URL(string: "https://gizlet.io/api/v1/os/releases/latest")!
+    public var site: GizletSite
     public var latestURL: URL
     var verifier: SSHSignatureVerifier
     var session: URLSession
 
-    public init(latestURL: URL = OSReleaseFeed.latestURL, key: String = TrustedKeys.osRelease, session: URLSession = .shared) throws {
+    public init(site: GizletSite = .default, key: String = TrustedKeys.osRelease, session: URLSession = .shared) throws {
+        self.site = site
+        self.latestURL = site.osReleaseLatestURL
+        verifier = try SSHSignatureVerifier(key: key, namespace: TrustedKeys.osReleaseNamespace)
+        self.session = session
+    }
+
+    public init(latestURL: URL, site: GizletSite? = nil, key: String = TrustedKeys.osRelease, session: URLSession = .shared) throws {
+        if let site {
+            self.site = site
+        } else if let origin = GizletSite.originURL(for: latestURL) {
+            self.site = GizletSite(origin: origin, isOverride: false, mirrors: .empty, preferences: SitePreferences(), location: nil)
+        } else {
+            self.site = .default
+        }
         self.latestURL = latestURL
         verifier = try SSHSignatureVerifier(key: key, namespace: TrustedKeys.osReleaseNamespace)
         self.session = session
@@ -60,22 +75,49 @@ public struct OSReleaseFeed: Sendable {
             var manifest_url: URL
             var signature_url: URL
         }
+        guard site.allows(latestURL),
+              let currentOrigin = GizletSite.Origin(url: latestURL),
+              let siteOriginURL = GizletSite.originURL(for: latestURL),
+              let canonicalOrigin = GizletSite.Origin(url: GizletSite.canonicalOrigin)
+        else {
+            throw FlashError.release("the release is not on an allowed Gizlet site")
+        }
         let request = URLRequest(url: latestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         let (body, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200, let latest = try? JSONDecoder().decode(Latest.self, from: body) else {
             throw FlashError.release("the latest release cannot be found")
         }
-        // The files must come from the same site as the API, beside each other.
-        let base = latest.manifest_url.deletingLastPathComponent()
-        guard latest.manifest_url.scheme == latestURL.scheme, latest.manifest_url.host == latestURL.host,
-              latest.signature_url == latest.manifest_url.appendingPathExtension("sig") else {
+        guard ReleaseVersion(latest.tag)?.tag == latest.tag else {
+            throw FlashError.release("the release names an invalid tag")
+        }
+        let manifestPath = "/assets/releases/\(latest.tag)/manifest.json"
+        let signaturePath = "\(manifestPath).sig"
+        func matchesReleaseURL(_ url: URL, expectedPath: String) -> Bool {
+            guard url.user == nil, url.password == nil,
+                  url.query == nil, url.fragment == nil,
+                  let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  components.percentEncodedQuery == nil,
+                  components.percentEncodedFragment == nil,
+                  components.percentEncodedPath == expectedPath,
+                  let origin = GizletSite.Origin(url: url)
+            else { return false }
+            return origin == currentOrigin || origin == canonicalOrigin
+        }
+        // Accept manifest_url and signature_url on either the current site origin or canonical
+        // https://gizlet.io, then always download manifest, signature, and images from the current site.
+        guard matchesReleaseURL(latest.manifest_url, expectedPath: manifestPath),
+              matchesReleaseURL(latest.signature_url, expectedPath: signaturePath)
+        else {
             throw FlashError.release("the release is not on \(latestURL.host ?? "the Gizlet site")")
         }
-        let (manifest, manifestResponse) = try await session.data(for: URLRequest(url: latest.manifest_url, cachePolicy: .reloadIgnoringLocalCacheData))
+        let base = siteOriginURL.appendingPathComponent("assets/releases/\(latest.tag)", isDirectory: true)
+        let manifestURL = base.appendingPathComponent("manifest.json")
+        let signatureURL = base.appendingPathComponent("manifest.json.sig")
+        let (manifest, manifestResponse) = try await session.data(for: URLRequest(url: manifestURL, cachePolicy: .reloadIgnoringLocalCacheData))
         guard (manifestResponse as? HTTPURLResponse)?.statusCode == 200 else {
             throw FlashError.release("the release manifest cannot be downloaded")
         }
-        let (signature, signatureResponse) = try await session.data(for: URLRequest(url: latest.signature_url, cachePolicy: .reloadIgnoringLocalCacheData))
+        let (signature, signatureResponse) = try await session.data(for: URLRequest(url: signatureURL, cachePolicy: .reloadIgnoringLocalCacheData))
         guard (signatureResponse as? HTTPURLResponse)?.statusCode == 200 else {
             throw FlashError.release("the release manifest's signature cannot be downloaded")
         }

@@ -12,7 +12,8 @@ Download the latest release from [gizlet.io/install](https://gizlet.io/install),
 - **Flash.** Choose a downloaded Gizlet OS image by handheld and version, or open a local `.img` or `.img.gz`. Flash writes the card and reads it back to verify it. Downloaded images work offline across cards and Launcher restarts.
 - **Logs.** View recent Launcher diagnostics, copy them, and open the macOS GitHub issue form to report a problem.
 - **Updates.** The System Updates card groups the Launcher and Gizlet OS images for all handhelds in the release manifest. It checks for releases at startup, every two minutes and on request. Each handheld shows its locally stored version. Choose **Check Now** to check for a release or **Download** when a new image is available. The page also lists installed apps’ Store updates.
-- **Settings → Store.** See and cancel Store downloads before installation starts. Set a custom HTTPS mirror by entering its domain, or restore `gizlet.io`. All profiles share the Store source.
+- **Settings → Gizlet Site.** Picks one official Gizlet site for the Store, Launcher updates and OS images, shared across all profiles. Discovers official mirrors from the `sites.gizlet.io` TXT record over DoH (`doh.pub`, falling back to `cloudflare-dns.com`), detects the public IP region (racing IPIP.NET and MyIP.LA), or lets you pick a region or pin an official mirror from the list. Keeps the last good mirror list offline.
+- **Settings → Store.** See and cancel Store downloads before installation starts.
 - **Settings → Controllers.** Choose which keys and controller buttons act as each Gizlet button and stick direction, and how large each stick's dead zone is, for the current profile. The same sheet tests them: it lights the Gizlet controls held, draws both sticks before and after their dead zones, and shows how far the triggers are pulled. Keys still move around the sheet; turn on **Test Keyboard** to test Tab, the arrows, Space, Return and Esc as well, and press Esc to end it. Controllers are read through SDL 3 as standard gamepads. Apps that follow the [desktop input guide](https://github.com/gizlet/skill/blob/main/skills/gizlet-dev/references/desktop-input.md) use the mapping from their next start; other apps keep their own keys.
 - **Menu bar.** Choose **Open Gizlet** from the `g_` icon to bring back the Launcher window, or **Quit Gizlet** (⌘Q) to exit. Opening another copy, including the development build, brings the running Launcher forward. Packages opened in Finder go to that same instance.
 - Follows the system language by default. Each profile can choose English, Japanese, Simplified Chinese or Traditional Chinese in Settings. Light and dark appearance and keyboard navigation are supported throughout.
@@ -42,8 +43,7 @@ cd .. && scripts/dev-app.sh --open    # build/dev/Gizlet Dev.app
 | Variable | Effect |
 | --- | --- |
 | `GIZLET_PREFIX` | Data folder instead of `~/Library/Application Support/Gizlet` |
-| `GIZLET_STORE_API` | Another Store API (HTTPS, or localhost), such as a local `pnpm dev` of gizlet/gizlet at `http://localhost:8787/api` |
-| `GIZLET_UPDATE_FEED` | Another update manifest URL, for testing a release |
+| `GIZLET_MIRROR` | Overrides the Gizlet site for Store, Launcher updates and OS images with any valid `http://` or `https://` origin without a path (such as `http://localhost:8787` for local development); skips DoH and IP detection, is not persisted, and is not passed to launched apps |
 | `GIZLET_ALLOW_DISK_IMAGES=1` | Lists attached disk images in Flash, to test writing without a card |
 | `GIZLET_PAGE` | The page to open on: `discover`, `games`, `apps`, `library`, `updates`, `flash`, `logs` or `settings` |
 
@@ -52,7 +52,7 @@ cd .. && scripts/dev-app.sh --open    # build/dev/Gizlet Dev.app
 | Path | Contents |
 | --- | --- |
 | `App/` | The app target's entry point, icon and generated `Info.plist` |
-| `GizletKit/Sources/GizletCore/` | Packages (`ZipArchive`, `Manifest`, `AppLibrary`), profiles, the Store client and installer, the OS release feed, image preparation, disks (`Disks`, `AuthOpen`, `CardWriter`) and updates (`SSHSignature`, `LauncherUpdate`, `UpdateInstaller`) |
+| `GizletKit/Sources/GizletCore/` | Packages (`ZipArchive`, `Manifest`, `AppLibrary`), profiles, official site selection (`GizletSite`), the Store client and installer, the OS release feed, image preparation, disks (`Disks`, `AuthOpen`, `CardWriter`) and updates (`SSHSignature`, `LauncherUpdate`, `UpdateInstaller`) |
 | `GizletKit/Sources/GizletUI/` | The SwiftUI app: models for the window, Store, Flash and updates, and their views |
 | `GizletKit/Tests/GizletCoreTests/` | Swift Testing suites, with a signed Gizlet OS manifest and a signed update manifest as fixtures |
 | `scripts/` | `ci.sh`, `release.sh`, `dev-app.sh`, `fetch-sdl.sh` and `import-developer-id.sh` |
@@ -68,6 +68,7 @@ cd .. && scripts/dev-app.sh --open    # build/dev/Gizlet Dev.app
 | `device/packages/apps/<id>/` | An installed package, shared by every profile |
 | `device/packages/apps/<id>/` extended attribute `io.gizlet.store-origin` | The source repository and GitHub repository id used to match Store updates. Older installs fall back to `device/store/origins.json`. |
 | `device/current-profile` | The profile in use |
+| `device/settings/site.json`, `mirrors.txt`, `site-location.json` | Device-wide Gizlet site preferences (region and official mirror), cached `sites.gizlet.io` mirror table, and cached IP region detection |
 | `device/launcher.log` | Recent Launcher events, including card-writing stages and errors |
 | `device/launcher/updates/` | Launcher updates being verified |
 | `device/launcher/os-images/<vendor>/<model>/` | The verified card image for this handheld and its local version and checksum |
@@ -84,7 +85,7 @@ Select **Update Card** for an existing Gizlet OS card that uses the local profil
 
 Flash lists the external and removable disks Disk Arbitration reports, as they are inserted, unmounted and ejected. The startup disk and every disk behind its APFS container, the disks holding the app and its data, internal fixed disks, disk images, APFS containers and write-protected cards are never offered.
 
-Updates finds releases through `gizlet.io/api/v1/os/releases/latest` and verifies the manifest with the Gizlet OS release key. A downloaded image must match the size and SHA-256 in that manifest. A `.img.gz` is unpacked and its gzip CRC checked before the new version replaces the handheld’s previous cached image. Flash reads the selected local image. After the user confirms the exact card (and types its name when it is over 256 GB), the card is unmounted and macOS's `authopen` asks for an administrator password and passes back only the open device. The card's identity, including when it appeared, is checked before authorization, after it, and against the opened device, so a card taken out or swapped needs confirming again. The image is written in whole sectors, flushed and read back for a byte-for-byte comparison before the card is ejected.
+Updates finds releases through `<site>/api/v1/os/releases/latest` (using the active Gizlet site) and verifies the manifest with the Gizlet OS release key. A downloaded image must match the size and SHA-256 in that manifest. A `.img.gz` is unpacked and its gzip CRC checked before the new version replaces the handheld’s previous cached image. Flash reads the selected local image. After the user confirms the exact card (and types its name when it is over 256 GB), the card is unmounted and macOS's `authopen` asks for an administrator password and passes back only the open device. The card's identity, including when it appeared, is checked before authorization, after it, and against the opened device, so a card taken out or swapped needs confirming again. The image is written in whole sectors, flushed and read back for a byte-for-byte comparison before the card is ejected.
 
 ## CI and code review
 
