@@ -110,6 +110,20 @@ import Testing
         let overrideFeed = try OSReleaseFeed(site: overrideSite, key: key, session: session)
         let release = try await overrideFeed.latest()
         #expect(release.image.absoluteString == "http://127.0.0.1:8790/assets/releases/v0.4.6/boards/gameconsole/r36s/gizlet-os-r36s.img.gz")
+
+        // IPv6 literal GIZLET_MIRROR override works without double-bracketing the host.
+        let ipv6API = "http://[::1]:8790/api/v1/os/releases/latest"
+        let ipv6Manifest = "http://[::1]:8790/assets/releases/v0.4.6/manifest.json"
+        let ipv6Session = StubProtocol.session([
+            ipv6Manifest: .init(status: 200, body: manifest),
+            ipv6Manifest + ".sig": .init(status: 200, body: Data(signature.utf8)),
+            ipv6API: .init(status: 200, body: Data(#"{"tag": "v0.4.6", "manifest_url": "\#(canonicalManifest)", "signature_url": "\#(canonicalManifest).sig"}"#.utf8)),
+        ])
+        let ipv6Site = GizletSite.resolve(mirrors: .empty, preferences: SitePreferences(), location: nil,
+                                          environment: ["GIZLET_MIRROR": "http://[::1]:8790"])
+        let ipv6Feed = try OSReleaseFeed(site: ipv6Site, key: key, session: ipv6Session)
+        let ipv6Release = try await ipv6Feed.latest()
+        #expect(ipv6Release.image.absoluteString == "http://[::1]:8790/assets/releases/v0.4.6/boards/gameconsole/r36s/gizlet-os-r36s.img.gz")
     }
 
     @Test func updateFeedFollowsSiteAndRestrictsHTTPToOverride() async throws {

@@ -412,6 +412,7 @@ public final class AppModel {
     }
 
     /// On first launch without a cached site/location, awaits one short-timeout detection pass.
+    /// After initial detection, kicks off a non-blocking refresh whenever cached site data is stale or incomplete.
     func ensureSiteReady() async {
         if let initialSiteTask {
             await initialSiteTask.value
@@ -421,6 +422,10 @@ public final class AppModel {
             let task = Task { await self.runInitialSiteDetection() }
             initialSiteTask = task
             await task.value
+            return
+        }
+        if !site.isOverride && siteResolver.needsRefresh() && siteRefreshTask == nil {
+            Task { await self.refreshSite(force: false) }
         }
     }
 

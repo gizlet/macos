@@ -383,7 +383,7 @@ public struct GizletSite: Equatable, Sendable {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host?.lowercased(), !host.isEmpty
         else { return nil }
-        let hostText = host.contains(":") ? "[\(host)]" : host
+        let hostText = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
         let portText = url.port.map { ":\($0)" } ?? ""
         return URL(string: "\(scheme)://\(hostText)\(portText)")
     }
@@ -846,10 +846,12 @@ public struct SiteResolver: Sendable {
 
         async let addressTask: SiteAddress = detectAddress()
 
+        let previousLocation = SiteLocation.load(from: root)
+        let sameNetworkPrevious = previousLocation?.network == network ? previousLocation : nil
         let ((mirrors, mirrorsCurrent), address) = await (mirrorsTask, addressTask)
         let location = SiteLocation(
-            ip: address.ip,
-            region: address.region,
+            ip: address.ip ?? sameNetworkPrevious?.ip,
+            region: address.region ?? sameNetworkPrevious?.region,
             network: network,
             complete: address.ip != nil && address.region != nil && mirrorsCurrent,
             checkedAt: now()

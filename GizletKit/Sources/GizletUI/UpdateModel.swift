@@ -81,6 +81,13 @@ public final class UpdateModel {
     }
 
     private func checkInBackground() async {
+        if !app.site.isOverride && app.siteResolver.needsRefresh() {
+            let before = app.site.origin
+            await app.refreshSite(force: false)
+            if app.site.origin != before {
+                return
+            }
+        }
         async let launcher: Void = check(manual: false)
         async let os: Void = app.flashModel.loadRelease()
         _ = await (launcher, os)
