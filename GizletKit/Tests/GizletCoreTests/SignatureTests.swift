@@ -70,9 +70,70 @@ import Testing
         let release = try await feed.latest()
         #expect(release.image.absoluteString == "https://os.test/assets/releases/v0.4.6/boards/gameconsole/r36s/gizlet-os-r36s.img.gz")
 
-        let elsewhere = "https://evil.test/assets/releases/v0.4.6/manifest.json"
-        StubProtocol.responses[api] = .init(status: 200, body: Data(#"{"tag": "v0.4.6", "manifest_url": "\#(elsewhere)", "signature_url": "\#(elsewhere).sig"}"#.utf8))
-        await #expect(throws: FlashError.self) { try await feed.latest() }
+        // Canonical gizlet.io manifest_url/signature_url from a mirror API are accepted and fetched from the mirror.
+        let canonical = "https://gizlet.io/assets/releases/v0.4.6/manifest.json"
+        StubProtocol.responses[api] = .init(status: 200, body: Data(#"{"tag": "v0.4.6", "manifest_url": "\#(canonical)", "signature_url": "\#(canonical).sig"}"#.utf8))
+        let mirrored = try await feed.latest()
+        #expect(mirrored.image.absoluteString == "https://os.test/assets/releases/v0.4.6/boards/gameconsole/r36s/gizlet-os-r36s.img.gz")
+
+        // Foreign host or wrong path are rejected.
+        for bad in [
+            "https://evil.test/assets/releases/v0.4.6/manifest.json",
+            "https://os.test/other/v0.4.6/manifest.json",
+            "https://gizlet.io/assets/releases/v0.4.5/manifest.json",
+            "http://gizlet.io/assets/releases/v0.4.6/manifest.json",
+        ] {
+            StubProtocol.responses[api] = .init(status: 200, body: Data(#"{"tag": "v0.4.6", "manifest_url": "\#(bad)", "signature_url": "\#(bad).sig"}"#.utf8))
+            await #expect(throws: FlashError.self) { try await feed.latest() }
+        }
+    }
+
+    @Test func osReleaseFeedAllowsHTTPOnlyWithMatchingMirrorOverride() async throws {
+        let manifest = Self.osManifest()
+        let (key, signature) = try sshSign(manifest, namespace: TrustedKeys.osReleaseNamespace)
+        let api = "http://127.0.0.1:8790/api/v1/os/releases/latest"
+        let mirrorManifest = "http://127.0.0.1:8790/assets/releases/v0.4.6/manifest.json"
+        let canonicalManifest = "https://gizlet.io/assets/releases/v0.4.6/manifest.json"
+        let session = StubProtocol.session([
+            mirrorManifest: .init(status: 200, body: manifest),
+            mirrorManifest + ".sig": .init(status: 200, body: Data(signature.utf8)),
+            api: .init(status: 200, body: Data(#"{"tag": "v0.4.6", "manifest_url": "\#(canonicalManifest)", "signature_url": "\#(canonicalManifest).sig"}"#.utf8)),
+        ])
+
+        // Without GIZLET_MIRROR override, plain HTTP latestURL is refused.
+        let nonOverrideFeed = try OSReleaseFeed(latestURL: URL(string: api)!, key: key, session: session)
+        await #expect(throws: FlashError.self) { try await nonOverrideFeed.latest() }
+
+        // With matching http:// GIZLET_MIRROR override, canonical manifest_url is rewritten to the override origin.
+        let overrideSite = GizletSite.resolve(mirrors: .empty, preferences: SitePreferences(), location: nil,
+                                              environment: ["GIZLET_MIRROR": "http://127.0.0.1:8790"])
+        let overrideFeed = try OSReleaseFeed(site: overrideSite, key: key, session: session)
+        let release = try await overrideFeed.latest()
+        #expect(release.image.absoluteString == "http://127.0.0.1:8790/assets/releases/v0.4.6/boards/gameconsole/r36s/gizlet-os-r36s.img.gz")
+    }
+
+    @Test func updateFeedFollowsSiteAndRestrictsHTTPToOverride() async throws {
+        let mirrors = try #require(SiteMirrorTable.parse("cn: gizlet.cc"))
+        let cnSite = GizletSite.resolve(mirrors: mirrors, preferences: SitePreferences(region: "cn"), location: nil, environment: [:])
+        let cnFeed = try UpdateFeed(site: cnSite)
+        #expect(cnFeed.url.absoluteString == "https://gizlet.cc/assets/macos/latest.json")
+        #expect(cnFeed.releases.absoluteString == "https://gizlet.cc/assets/macos/releases/")
+
+        let plainHTTPFeed = try UpdateFeed(
+            url: URL(string: "http://127.0.0.1:8791/assets/macos/latest.json")!,
+            releases: URL(string: "http://127.0.0.1:8791/assets/macos/releases/")!
+        )
+        await #expect(throws: UpdateError.self) { try await plainHTTPFeed.latest() }
+
+        let overrideSite = GizletSite.resolve(mirrors: .empty, preferences: SitePreferences(), location: nil,
+                                              environment: ["GIZLET_MIRROR": "http://127.0.0.1:8791"])
+        let session = StubProtocol.session([
+            "http://127.0.0.1:8791/assets/macos/latest.json": .init(status: 200, body: try fixture("launcher-latest-v0.9.0.json")),
+        ])
+        let overrideFeed = try UpdateFeed(site: overrideSite, session: session)
+        let release = try await overrideFeed.latest()
+        #expect(release.version == "0.9.0")
+        #expect(overrideFeed.url(of: release.archive, in: release).absoluteString == "http://127.0.0.1:8791/assets/macos/releases/v0.9.0/Gizlet-0.9.0.zip")
     }
 
     @Test func readsSignedUpdateManifests() throws {

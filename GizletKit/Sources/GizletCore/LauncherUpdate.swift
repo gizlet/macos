@@ -61,28 +61,31 @@ public enum UpdateError: Error, LocalizedError, Equatable {
 public struct UpdateFeed: Sendable {
     public static let defaultURL = URL(string: "https://gizlet.io/assets/macos/latest.json")!
     public static let releasesURL = URL(string: "https://gizlet.io/assets/macos/releases/")!
+    public var site: GizletSite
     public var url: URL
     public var releases: URL
     var verifier: SSHSignatureVerifier
     var session: URLSession
 
-    public init(url: URL = UpdateFeed.defaultURL, releases: URL = UpdateFeed.releasesURL,
+    public init(site: GizletSite = .default, key: String = TrustedKeys.launcherUpdate, session: URLSession = .shared) throws {
+        self.site = site
+        self.url = site.updateFeedURL
+        self.releases = site.updateReleasesURL
+        verifier = try SSHSignatureVerifier(key: key, namespace: TrustedKeys.launcherUpdateNamespace)
+        self.session = session
+    }
+
+    public init(url: URL, releases: URL, site: GizletSite = .default,
                 key: String = TrustedKeys.launcherUpdate, session: URLSession = .shared) throws {
+        self.site = site
         self.url = url
         self.releases = releases
         verifier = try SSHSignatureVerifier(key: key, namespace: TrustedKeys.launcherUpdateNamespace)
         self.session = session
     }
 
-    /// `GIZLET_UPDATE_FEED` points at another feed (its releases beside it), for testing a release.
-    public static func standard(environment: [String: String] = ProcessInfo.processInfo.environment) throws -> UpdateFeed {
-        if let value = environment["GIZLET_UPDATE_FEED"], let url = URL(string: value) {
-            return try UpdateFeed(url: url, releases: url.deletingLastPathComponent().appendingPathComponent("releases/"))
-        }
-        return try UpdateFeed()
-    }
-
     public func latest() async throws -> LauncherRelease {
+        guard site.allows(url) else { throw UpdateError.feed("the update URL is not allowed") }
         var request = URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 20)
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         let data: Data

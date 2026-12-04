@@ -6,6 +6,7 @@ import Foundation
 /// | Path | Holds |
 /// | --- | --- |
 /// | `device/packages/apps/<id>/` | An installed app, shared by every profile |
+/// | `device/settings/` | Device-wide settings and site selection cache |
 /// | `device/store/` | Store origins, downloads and the art cache |
 /// | `device/current-profile` | The ID of the profile in use |
 /// | `device/launcher/` | The Launcher's own update downloads |
@@ -27,6 +28,7 @@ public struct DataRoot: Sendable, Equatable {
     }
 
     public var device: URL { url.appendingPathComponent("device", isDirectory: true) }
+    public var settings: URL { device.appendingPathComponent("settings", isDirectory: true) }
     public var apps: URL { device.appendingPathComponent("packages/apps", isDirectory: true) }
     public var store: URL { device.appendingPathComponent("store", isDirectory: true) }
     public var launcher: URL { device.appendingPathComponent("launcher", isDirectory: true) }

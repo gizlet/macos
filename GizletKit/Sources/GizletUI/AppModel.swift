@@ -1,5 +1,6 @@
 import AppKit
 import GizletCore
+import Network
 import Observation
 import SwiftUI
 
@@ -30,9 +31,18 @@ public final class AppModel {
     let log: LauncherLog
     let library: AppLibrary
     let profiles: Profiles
+    let siteResolver: SiteResolver
     private var store: StoreInstaller
-    private let mirror: StoreMirror
-    public private(set) var mirrorDomain: String
+    public private(set) var site: GizletSite
+    public private(set) var isRefreshingSite = false
+    private var initialSiteTask: Task<Void, Never>?
+    private var hasCompletedInitialDetection = false
+    private var siteRefreshTask: Task<Void, Never>?
+    private var pathMonitor: NWPathMonitor?
+    private var pathDebounceTask: Task<Void, Never>?
+    private var sawInitialPath = false
+    private var lastNetworkKey: UInt64
+    private var hasStarted = false
 
     struct StoreDownload: Identifiable {
         let id: String
@@ -74,10 +84,11 @@ public final class AppModel {
         log = LauncherLog(directory: root.device)
         library = AppLibrary(root: root, platform: platform)
         profiles = Profiles(root: root)
-        let mirror = StoreMirror(root: root)
-        self.mirror = mirror
-        let client = mirror.client(platform: platform)
-        mirrorDomain = client.api.host ?? StoreMirror.officialDomain
+        siteResolver = SiteResolver(root: root)
+        let initialSite = siteResolver.cached()
+        site = initialSite
+        lastNetworkKey = GizletSite.currentNetworkKey()
+        let client = StoreClient(site: initialSite, platform: platform)
         store = StoreInstaller(library: library, client: client)
         runningApps = RunningApps(root: root)
         library.sweep()
@@ -214,7 +225,7 @@ public final class AppModel {
             environment["GIZLET_LANG"] = l.tag
             environment["GIZLET_SWAP_AB"] = "0"
             environment["GIZLET_PROFILE_ID"] = profile.id
-            for key in ["GIZLET_PREFIX", "GIZLET_STORE_API", "GIZLET_UPDATE_FEED", "GIZLET_PAGE", "GIZLET_INPUT_CONFIG"] { environment.removeValue(forKey: key) }
+            for key in ["GIZLET_PREFIX", "GIZLET_MIRROR", "GIZLET_PAGE", "GIZLET_INPUT_CONFIG"] { environment.removeValue(forKey: key) }
             if let path = profileStore.inputConfigPath { environment["GIZLET_INPUT_CONFIG"] = path }
             // Its own process group, so Quit ends what it starts too; the running
             // list notices the group ending on its next look.
@@ -297,6 +308,7 @@ public final class AppModel {
     }
 
     public func checkAppUpdates() async {
+        await ensureSiteReady()
         let source = store
         do {
             let statuses = try await source.updates()
@@ -371,15 +383,151 @@ public final class AppModel {
         downloadTasks[id]?.cancel()
     }
 
-    func setStoreMirror(_ domain: String) throws {
-        guard storeDownloads.isEmpty else { return }
-        try mirror.save(domain)
-        let client = mirror.client(platform: platform)
-        mirrorDomain = client.api.host ?? StoreMirror.officialDomain
+    // MARK: Gizlet Site
+
+    /// Starts disk monitoring, network path observation, and startup site detection before update checks.
+    public func start() {
+        guard !hasStarted else { return }
+        hasStarted = true
+        flashModel.start()
+        startNetworkMonitoring()
+        if let existing = initialSiteTask {
+            Task {
+                await existing.value
+                self.updateModel.start()
+            }
+        } else if !hasCompletedInitialDetection && siteResolver.needsInitialDetection() {
+            let task = Task { await self.runInitialSiteDetection() }
+            initialSiteTask = task
+            Task {
+                await task.value
+                self.updateModel.start()
+            }
+        } else {
+            updateModel.start()
+            if !hasCompletedInitialDetection && !site.isOverride && siteResolver.needsRefresh() {
+                Task { await self.refreshSite(force: false) }
+            }
+        }
+    }
+
+    /// On first launch without a cached site/location, awaits one short-timeout detection pass.
+    func ensureSiteReady() async {
+        if let initialSiteTask {
+            await initialSiteTask.value
+            return
+        }
+        if !hasCompletedInitialDetection && siteResolver.needsInitialDetection() {
+            let task = Task { await self.runInitialSiteDetection() }
+            initialSiteTask = task
+            await task.value
+        }
+    }
+
+    private func runInitialSiteDetection() async {
+        isRefreshingSite = true
+        defer {
+            isRefreshingSite = false
+            hasCompletedInitialDetection = true
+            initialSiteTask = nil
+        }
+        let detected = await siteResolver.refresh(force: false)
+        lastNetworkKey = detected.location?.network ?? GizletSite.currentNetworkKey()
+        applySite(detected, reloadConsumers: false)
+    }
+
+    public func setSiteRegion(_ region: String?) {
+        var next = site.preferences
+        next.region = region
+        do {
+            let updated = try siteResolver.savePreferences(next)
+            applySite(updated, reloadConsumers: true)
+        } catch {
+            report(error, l("Cannot save the setting", "无法保存设置", "設定を保存できません", "無法保存設定"))
+        }
+    }
+
+    public func setSiteMirror(_ mirror: String?) {
+        var next = site.preferences
+        next.mirror = mirror
+        do {
+            let updated = try siteResolver.savePreferences(next)
+            applySite(updated, reloadConsumers: true)
+        } catch {
+            report(error, l("Cannot save the setting", "无法保存设置", "設定を保存できません", "無法保存設定"))
+        }
+    }
+
+    public func refreshSite(force: Bool = true) async {
+        guard !site.isOverride else { return }
+        if let existing = siteRefreshTask {
+            if !force {
+                await existing.value
+                return
+            }
+            existing.cancel()
+            await existing.value
+        }
+        let task = Task {
+            isRefreshingSite = true
+            defer { isRefreshingSite = false }
+            let refreshed = await siteResolver.refresh(force: force)
+            guard !Task.isCancelled else { return }
+            lastNetworkKey = refreshed.location?.network ?? GizletSite.currentNetworkKey()
+            applySite(refreshed, reloadConsumers: true)
+        }
+        siteRefreshTask = task
+        await task.value
+        if siteRefreshTask == task {
+            siteRefreshTask = nil
+        }
+    }
+
+    private func applySite(_ next: GizletSite, reloadConsumers: Bool) {
+        let originChanged = next.origin != site.origin
+        let clientChanged = originChanged || next.isOverride != site.isOverride || next.mirrors != site.mirrors
+        site = next
+        guard clientChanged else { return }
+        let client = StoreClient(site: next, platform: platform)
         store = StoreInstaller(library: library, client: client)
-        storeModel = StoreModel(app: self, client: client)
+        let shouldReset = reloadConsumers && originChanged
+        storeModel.updateClient(client, resetCache: shouldReset)
+        guard shouldReset else { return }
+        log.record("Gizlet site switched to \(next.displaySite).")
         appUpdates = [:]
+        updateModel.siteDidChange()
+        flashModel.siteDidChange()
         Task { await checkAppUpdates() }
+    }
+
+    private func startNetworkMonitoring() {
+        guard pathMonitor == nil, !site.isOverride else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathUpdate(satisfied: satisfied)
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "io.gizlet.macos.network"))
+        pathMonitor = monitor
+    }
+
+    private func handleNetworkPathUpdate(satisfied: Bool) {
+        if !sawInitialPath {
+            sawInitialPath = true
+            return
+        }
+        guard satisfied, !site.isOverride else { return }
+        pathDebounceTask?.cancel()
+        pathDebounceTask = Task {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            let key = GizletSite.currentNetworkKey()
+            guard key != lastNetworkKey || siteResolver.needsRefresh() else { return }
+            lastNetworkKey = key
+            await refreshSite(force: false)
+        }
     }
 
     // MARK: Profiles

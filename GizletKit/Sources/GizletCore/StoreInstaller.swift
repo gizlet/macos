@@ -118,8 +118,9 @@ public final class StoreInstaller: @unchecked Sendable {
         try commitLock.withLock {
             try checkSource(repo: repo, repositoryID: repositoryID, id: id, replaces: replaces)
         }
-        guard let url = package.url, let sha256 = package.sha256, let size = package.size else { throw StoreInstallError.notReady }
-        guard isSHA256Hex(sha256), size > 0, size <= Self.packageLimit, url.scheme == "https" || url.host == "localhost" else {
+        guard let rawURL = package.url, let sha256 = package.sha256, let size = package.size else { throw StoreInstallError.notReady }
+        let url = client.site.assetURL(for: rawURL)
+        guard isSHA256Hex(sha256), size > 0, size <= Self.packageLimit, client.site.allows(url) else {
             throw StoreInstallError.badPackage
         }
         let file = downloads.appendingPathComponent("\(sha256).gzl")

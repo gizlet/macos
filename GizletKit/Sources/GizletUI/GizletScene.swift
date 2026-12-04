@@ -41,8 +41,7 @@ public struct GizletScene: Scene {
                         }
                     }
                     model.applyAppearance()
-                    model.updateModel.start()
-                    model.flashModel.start()
+                    model.start()
                 }
         }
         .defaultSize(width: 1240, height: 820)
