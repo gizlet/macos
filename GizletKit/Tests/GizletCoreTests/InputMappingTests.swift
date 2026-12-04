@@ -65,10 +65,12 @@ import Testing
     @Test func neverBindsReservedKeys() {
         var mapping = InputMapping.defaults
         for key in ["Escape", "Tab", "F5", "MetaLeft", "ControlLeft"] {
-            #expect(!mapping.bind(key: key, to: 4), "\(key)")
+            let bound = mapping.bind(key: key, to: 4)
+            #expect(!bound, "\(key)")
         }
         #expect(mapping == .defaults)
-        #expect(mapping.bind(key: "KeyL", to: 12))
+        let bound = mapping.bind(key: "KeyL", to: 12)
+        #expect(bound)
         #expect(mapping.keyboard[12] == ["KeyO", "KeyL"])
         #expect(InputMapping.defaults.keyboard.joined().allSatisfy { !InputMapping.reserved.contains($0) })
     }
