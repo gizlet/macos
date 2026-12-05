@@ -193,7 +193,10 @@ struct HeroCard: View {
                     : AnyLayout(HStackLayout(alignment: .bottom, spacing: 24))
                 layout {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(eyebrow.uppercased()).font(.caption.weight(.bold)).tracking(0.8).foregroundStyle(.white.opacity(0.75))
+                        HStack(spacing: 8) {
+                            Text(eyebrow.uppercased()).font(.caption.weight(.bold)).tracking(0.8).foregroundStyle(.white.opacity(0.75))
+                            if item.isDevOnly { DevOnlyLabel(onDark: true) }
+                        }
                         Text(item.name(for: l.tag)).font(.system(size: 38, weight: .bold)).foregroundStyle(.white).lineLimit(2)
                         if let description = item.description(for: l.tag) {
                             Text(description).font(.title3).foregroundStyle(.white.opacity(0.85)).lineLimit(2).frame(maxWidth: 560, alignment: .leading)
@@ -211,6 +214,7 @@ struct HeroCard: View {
             }
         }
         .frame(height: 380)
+        .devBadge(model.storeModel.isOnDev(item))
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .environment(\.colorScheme, .dark)
         .modifier(Lift())
@@ -220,6 +224,7 @@ struct HeroCard: View {
 
 /// A large card with words on the left and round art on the right.
 struct EditorialCard: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
     let item: StoreSummary
     var eyebrow: String
@@ -227,7 +232,10 @@ struct EditorialCard: View {
     var body: some View {
         HStack(spacing: 22) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(eyebrow.uppercased()).font(.caption.weight(.bold)).tracking(0.6).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text(eyebrow.uppercased()).font(.caption.weight(.bold)).tracking(0.6).foregroundStyle(.secondary)
+                    if item.isDevOnly { DevOnlyLabel() }
+                }
                 Text(item.name(for: l.tag)).font(.system(size: 28, weight: .semibold)).lineLimit(2).minimumScaleFactor(0.75)
                 Text(item.description(for: l.tag) ?? "").font(.body).foregroundStyle(.secondary).lineLimit(3)
                 Spacer(minLength: 8)
@@ -239,6 +247,7 @@ struct EditorialCard: View {
                 .frame(minWidth: 96, maxWidth: 190, minHeight: 96, maxHeight: 190)
                 .aspectRatio(1, contentMode: .fit)
                 .clipShape(Circle())
+                .devBadge(model.storeModel.isOnDev(item), compact: true)
         }
         .padding(28)
         .frame(maxWidth: .infinity, minHeight: 250, maxHeight: 250)
@@ -251,6 +260,7 @@ struct EditorialCard: View {
 
 /// Cover art with the icon, name and action below it.
 struct GameCard: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
     let item: StoreSummary
     var width: CGFloat? = nil
@@ -259,12 +269,16 @@ struct GameCard: View {
         VStack(alignment: .leading, spacing: 12) {
             CoverArt(url: item.coverURL, color: item.color, name: item.name, icon: item.coverURL == nil ? item.iconURL : nil)
                 .aspectRatio(16 / 9, contentMode: .fit)
+                .devBadge(model.storeModel.isOnDev(item))
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .modifier(Lift())
             HStack(spacing: 11) {
                 AppIcon(remote: item.iconURL, name: item.name, color: item.color, size: 46)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item.name(for: l.tag)).font(.headline).lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(item.name(for: l.tag)).font(.headline).lineLimit(1)
+                        if item.isDevOnly { DevOnlyLabel() }
+                    }
                     Text(item.description(for: l.tag) ?? item.kindLabel(l)).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 6)
@@ -294,6 +308,7 @@ struct Shelf: View {
 
 /// Icon rows in columns, as the Store lists categories and results.
 struct ListGrid: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
     let items: [StoreSummary]
 
@@ -303,10 +318,14 @@ struct ListGrid: View {
                 VStack(spacing: 0) {
                     HStack(spacing: 14) {
                         AppIcon(remote: item.iconURL, name: item.name, color: item.color, size: 64)
+                            .devBadge(model.storeModel.isOnDev(item), compact: true)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.name(for: l.tag)).font(.headline).lineLimit(1)
                             Text(item.description(for: l.tag) ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                            Text(item.kindLabel(l)).font(.caption).foregroundStyle(.tertiary)
+                            HStack(spacing: 6) {
+                                Text(item.kindLabel(l)).font(.caption).foregroundStyle(.tertiary)
+                                if item.isDevOnly { DevOnlyLabel() }
+                            }
                         }
                         Spacer(minLength: 8)
                         StoreActionButton(item: item)
@@ -374,6 +393,8 @@ struct StoreActionButton: View {
     @Environment(\.l) private var l
     let item: StoreSummary
     var large = false
+    /// The channel Get installs from; by default stable, or dev for a gizlet with only development releases.
+    var channel: StoreChannel?
 
     var body: some View {
         let store = model.storeModel!
@@ -381,15 +402,18 @@ struct StoreActionButton: View {
             if let progress = store.installing[item.repo] {
                 ProgressView(value: progress).progressViewStyle(.circular).controlSize(large ? .regular : .small).frame(width: 64)
             } else if let installed = store.installed(item) {
-                if model.appUpdates[installed.id] != nil {
-                    capsule(l("Update", "更新", "更新", "更新")) { Task { await model.upgrade(installed.id) } }
+                if let update = model.appUpdates[installed.id] {
+                    capsule(large ? update.actionTitle(l) : l("Update", "更新", "更新", "更新")) { Task { await model.upgrade(installed.id) } }
                 } else {
                     capsule(item.isGame ? l("Play", "开始", "プレイ", "開始") : l("Open", "打开", "開く", "開啟")) { model.launch(installed) }
                 }
             } else if model.apps.contains(where: { $0.id == item.appID }) {
                 Text(l("Installed", "已安装", "インストール済み", "已安裝")).font(.callout).foregroundStyle(.secondary)
-            } else if item.runs(on: model.platform) {
-                capsule(l("Get", "获取", "入手", "獲取")) { Task { await store.install(item) } }
+            } else if store.runsHere(item) {
+                let channel = channel ?? store.installChannel(for: item)
+                capsule(large && channel == .dev ? l("Get Dev", "获取开发版", "開発版を入手", "獲取開發版") : l("Get", "获取", "入手", "獲取")) {
+                    Task { await store.install(item, channel: channel) }
+                }
             } else {
                 HandheldBadge(large: large)
             }
@@ -427,9 +451,12 @@ struct StoreDetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
     let summary: StoreSummary
+    /// The channel Get installs from, chosen on this page before installing.
+    @State private var newChannel: StoreChannel?
 
     var body: some View {
         let detail = model.storeModel.details[summary.repo]
+        let info = detail?.summary ?? summary
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
                 ZStack(alignment: .bottomLeading) {
@@ -438,20 +465,26 @@ struct StoreDetailView: View {
                     HStack(alignment: .bottom, spacing: 18) {
                         AppIcon(remote: summary.iconURL, name: summary.name, color: summary.color, size: 104)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(summary.kindLabel(l).uppercased()).font(.caption.weight(.bold)).tracking(0.8).foregroundStyle(.white.opacity(0.75))
+                            HStack(spacing: 8) {
+                                Text(summary.kindLabel(l).uppercased()).font(.caption.weight(.bold)).tracking(0.8).foregroundStyle(.white.opacity(0.75))
+                                if info.isDevOnly { DevOnlyLabel(onDark: true) }
+                            }
                             Text(summary.name(for: l.tag)).font(.system(size: 38, weight: .bold)).foregroundStyle(.white)
                             if let owner = detail?.owner { Text(owner).font(.title3).foregroundStyle(.white.opacity(0.8)) }
                         }
                         Spacer()
-                        StoreActionButton(item: summary, large: true)
+                        StoreActionButton(item: summary, large: true, channel: newChannel)
                     }
                     .padding(30)
                 }
                 .frame(height: 400)
+                .devBadge(model.storeModel.isOnDev(summary))
                 .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .environment(\.colorScheme, .dark)
 
                 facts(detail)
+
+                channelRow(info)
 
                 if let description = summary.description(for: l.tag) {
                     Text(description).font(.title3).textSelection(.enabled).frame(maxWidth: 760, alignment: .leading)
@@ -487,7 +520,7 @@ struct StoreDetailView: View {
                             }
                         }
                     }
-                    if detail.package(for: model.platform) == nil {
+                    if detail.package(for: model.platform) == nil && !model.storeModel.runsHere(info) {
                         Label(l("No Mac version yet. It runs on Gizlet OS handhelds; write Gizlet OS to an R36S card in Flash.",
                                 "暂无 Mac 版。它运行在 Gizlet OS 掌机上，可以在“刷机”中把 Gizlet OS 写入 R36S 的卡。", "Mac版はまだありません。Gizlet OS搭載の携帯ゲーム機で動作します。「カード書き込み」からR36SにGizlet OSを書き込めます。", "暫無 Mac 版。它運行在 Gizlet OS 掌機上，可以在“刷寫”中把 Gizlet OS 寫入 R36S 的卡。"), systemImage: "gamecontroller")
                             .foregroundStyle(.secondary)
@@ -510,12 +543,53 @@ struct StoreDetailView: View {
             .frame(maxWidth: .infinity)
         }
         .navigationTitle(summary.name(for: l.tag))
-        .task(id: model.storeModel.siteGeneration) { await model.storeModel.detail(summary.repo) }
+        .task(id: model.storeModel.siteGeneration) {
+            let store = model.storeModel!
+            await store.detail(summary.repo)
+            await store.checkDevPackage(store.details[summary.repo]?.summary ?? summary)
+        }
+    }
+
+    /// "Update Channel": for an installed gizlet, the channel it updates from, as
+    /// in the Library menu; before installing, the channel Get installs from.
+    /// A gizlet without a stable release says "Dev only" and installs dev.
+    @ViewBuilder private func channelRow(_ info: StoreSummary) -> some View {
+        let store = model.storeModel!
+        let installed = store.installed(info)
+        let origin = installed.flatMap { model.storeOrigins[$0.id] }
+        let installable = installed == nil && !model.apps.contains { $0.id == info.appID } && store.runsHere(info)
+        if origin != nil || (installable && info.channels != nil) {
+            HStack(spacing: 12) {
+                Text(l("Update Channel", "更新通道", "アップデートチャンネル", "更新通道")).font(.headline)
+                if let origin, let installed {
+                    ChannelPicker(appID: installed.id, current: origin.channel, channels: info.channels)
+                        .labelsHidden()
+                        .fixedSize()
+                } else if info.isDevOnly || store.onlyDevRunsHere(info) {
+                    Text(StoreChannel.dev.name(l, version: info.channels?.version(on: .dev))).foregroundStyle(.secondary)
+                    if !info.isDevOnly {
+                        Text(l("Only the Dev release has a Mac version", "只有开发版有 Mac 版", "Mac版は開発版のみです", "只有開發版有 Mac 版"))
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Picker(l("Update Channel", "更新通道", "アップデートチャンネル", "更新通道"), selection: Binding(get: { newChannel ?? .stable }, set: { newChannel = $0 })) {
+                        ForEach(StoreChannel.allCases, id: \.self) { channel in
+                            Text(channel.name(l, version: info.channels?.version(on: channel))).tag(channel)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                if info.isDevOnly {
+                    Text(l("Dev only", "只有开发版", "開発版のみ", "只有開發版")).font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 
     /// Category, version, license and where it runs, as a row of facts.
     private func facts(_ detail: StoreDetail?) -> some View {
-        let runsHere = summary.runs(on: model.platform)
+        let runsHere = model.storeModel.runsHere(detail?.summary ?? summary)
         let items: [(String, String)] = [
             (l("Category", "类别", "カテゴリ", "類別"), summary.kindLabel(l)),
             (l("Version", "版本", "バージョン", "版本"), summary.version ?? "—"),

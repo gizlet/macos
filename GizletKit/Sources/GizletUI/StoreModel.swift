@@ -29,6 +29,11 @@ public final class StoreModel {
     public private(set) var detailErrors: [String: String] = [:]
     public private(set) var installing: [String: Double] = [:]
     private var searchTask: Task<Void, Never>?
+    /// When each gizlet's page last loaded, so installed gizlets' channel versions stay recent.
+    private var detailLoaded: [String: Date] = [:]
+    /// Whether a gizlet's newer development release has a package for this Mac,
+    /// asked on its page when the release it shows has none; asked again for each new development release.
+    private var devPackages: [String: (version: String, runs: Bool)] = [:]
 
     init(app: AppModel, client: StoreClient) {
         self.app = app
@@ -48,6 +53,8 @@ public final class StoreModel {
         shelves = [:]
         results = nil
         details = [:]
+        detailLoaded = [:]
+        devPackages = [:]
         error = nil
         searchError = nil
         detailErrors = [:]
@@ -155,6 +162,7 @@ public final class StoreModel {
             let loaded = try await client.detail(repo)
             guard !Task.isCancelled, siteGeneration == generation else { return }
             details[repo] = loaded
+            detailLoaded[repo] = Date()
         } catch is CancellationError {
         } catch {
             if !Task.isCancelled, siteGeneration == generation {
@@ -176,13 +184,78 @@ public final class StoreModel {
         return all.first { $0.appID == appID }?.coverURL
     }
 
-    public func install(_ summary: StoreSummary) async {
+    /// Each channel's newest release of a gizlet, from its page or the lists, when the Store said.
+    public func channels(of repo: String) -> StoreChannels? {
+        if let channels = details[repo]?.summary.channels { return channels }
+        let lists = (featured?.hero ?? []) + (featured?.sections.flatMap(\.gizlets) ?? []) + shelves.values.flatMap { $0 } + (results ?? [])
+        return lists.first { $0.repo == repo && $0.channels != nil }?.channels
+    }
+
+    /// Whether `summary` is installed from its repository and updates from the development channel.
+    public func isOnDev(_ summary: StoreSummary) -> Bool {
+        guard let installed = installed(summary) else { return false }
+        return app.channel(of: installed.id) == .dev
+    }
+
+    /// The channel a new install of `summary` uses: stable, or dev for a gizlet
+    /// with only development releases, or whose development release alone has a Mac package.
+    public func installChannel(for summary: StoreSummary) -> StoreChannel {
+        let info = details[summary.repo]?.summary ?? summary
+        return info.installChannel == .dev || onlyDevRunsHere(info) ? .dev : .stable
+    }
+
+    /// Whether this Mac can install `summary` from some channel.
+    public func runsHere(_ summary: StoreSummary) -> Bool {
+        summary.runs(on: app.platform) || devRunsHere(summary)
+    }
+
+    /// Whether only the development release of `summary` has a package for this Mac.
+    public func onlyDevRunsHere(_ summary: StoreSummary) -> Bool {
+        !summary.runs(on: app.platform) && devRunsHere(summary)
+    }
+
+    /// What the Store said about the newest development release `summary`'s page knows of.
+    private func devRunsHere(_ summary: StoreSummary) -> Bool {
+        let info = details[summary.repo]?.summary ?? summary
+        guard let dev = info.channels?.dev?.version, let known = devPackages[summary.repo], known.version == dev else { return false }
+        return known.runs
+    }
+
+    /// For a gizlet whose shown release has no package for this Mac but has a newer
+    /// development release, asks the Store whether that release has one.
+    public func checkDevPackage(_ summary: StoreSummary) async {
+        guard !summary.runs(on: app.platform), let dev = summary.channels?.dev?.version, devPackages[summary.repo]?.version != dev else { return }
+        let generation = siteGeneration
+        let client = self.client
+        do {
+            _ = try await client.offer(summary.repo, channel: .dev)
+            if siteGeneration == generation { devPackages[summary.repo] = (dev, true) }
+        } catch let error as StoreAPIError where ["no_compatible_package", "not_found"].contains(error.code) {
+            if siteGeneration == generation { devPackages[summary.repo] = (dev, false) }
+        } catch {
+            // Offline or still being checked: asked again when the page opens next.
+        }
+    }
+
+    /// Loads the pages of installed Store gizlets not loaded in the last ten
+    /// minutes, for the versions their channel menus show.
+    public func refreshInstalledDetails() async {
+        let stale = Date().addingTimeInterval(-600)
+        let repos = Set(app.storeOrigins.values.map(\.repo)).filter { (detailLoaded[$0] ?? .distantPast) < stale }
+        for repo in repos.sorted() where !Task.isCancelled {
+            await detail(repo)
+        }
+    }
+
+    /// Installs `summary` from `channel`, by default the one a new install uses, and records it.
+    public func install(_ summary: StoreSummary, channel: StoreChannel? = nil) async {
         guard installing[summary.repo] == nil else { return }
         installing[summary.repo] = 0
         defer { installing.removeValue(forKey: summary.repo) }
         let repo = summary.repo
+        let channel = channel ?? installChannel(for: summary)
         do {
-            _ = try await app.storeInstall(repo, appID: summary.appID, name: summary.name(for: app.l.tag)) { done, total in
+            _ = try await app.storeInstall(repo, appID: summary.appID, name: summary.name(for: app.l.tag), channel: channel) { done, total in
                 Task { @MainActor [weak self] in
                     if let total, total > 0, self?.installing[repo] != nil { self?.installing[repo] = Double(done) / Double(total) }
                 }

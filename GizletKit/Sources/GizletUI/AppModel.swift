@@ -57,6 +57,8 @@ public final class AppModel {
 
     public var section: Page = .discover
     public private(set) var apps: [InstalledApp] = []
+    /// Where each installed Store app came from, with its update channel, read with `apps`.
+    public private(set) var storeOrigins: [String: StoreOrigin] = [:]
     public private(set) var profileList: [Profile] = []
     public private(set) var profile: Profile
     public private(set) var settings = ProfileSettings()
@@ -67,6 +69,7 @@ public final class AppModel {
     let runningApps: RunningApps
     private var runningWatch: Timer?
     public private(set) var appUpdates: [String: StoreUpdateStatus] = [:]
+    private var appUpdateCheck = 0
     public private(set) var busyApps: Set<String> = []
     public var notice: Notice?
     public var showFavoritesOnly = false
@@ -129,7 +132,7 @@ public final class AppModel {
         settings = profileStore.loadSettings()
         input = profileStore.loadInput()
         profileList = profiles.list()
-        apps = library.list()
+        refreshApps()
         applyAppearance()
     }
 
@@ -177,6 +180,7 @@ public final class AppModel {
 
     public func refreshApps() {
         apps = library.list()
+        storeOrigins = store.origins()
     }
 
     public var visibleApps: [InstalledApp] {
@@ -298,7 +302,29 @@ public final class AppModel {
         }
     }
 
-    public func origin(of id: String) -> StoreOrigin? { store.origin(for: id) }
+    public func origin(of id: String) -> StoreOrigin? { storeOrigins[id] }
+
+    /// The channel an installed Store app updates from; nil for apps from a file.
+    public func channel(of id: String) -> StoreChannel? { storeOrigins[id]?.channel }
+
+    /// Switches the channel an installed Store app updates from, for every
+    /// profile, then checks for its update at once. The update is offered, not
+    /// installed: in the Library menu and in Updates, where going back to an
+    /// older stable release reads "Switch Back to Stable".
+    public func setChannel(_ channel: StoreChannel, for id: String) async {
+        guard self.channel(of: id) != channel, !busyApps.contains(id), downloadTasks[id] == nil else { return }
+        do {
+            let origin = try store.setChannel(channel, for: id)
+            log.record("\(id) now updates from the \(channel.rawValue) channel.")
+            appUpdates.removeValue(forKey: id)
+            refreshApps()
+            async let versions: Void = storeModel.detail(origin.repo)
+            async let updates: Void = checkAppUpdates()
+            _ = await (versions, updates)
+        } catch {
+            report(error, l("Cannot change the update channel", "无法切换更新通道", "アップデートチャンネルを変更できません", "無法切換更新通道"))
+        }
+    }
 
     func checkForUpdates() async {
         async let launcher: Void = updateModel.check(manual: true)
@@ -309,11 +335,18 @@ public final class AppModel {
 
     public func checkAppUpdates() async {
         await ensureSiteReady()
+        // The newest check wins, so one started before a channel switch never replaces the one after it.
+        appUpdateCheck += 1
+        let check = appUpdateCheck
         let source = store
         do {
             let statuses = try await source.updates()
-            guard source === store else { return }
-            appUpdates = Dictionary(statuses.filter(\.hasUpdate).map { ($0.appID, $0) }, uniquingKeysWith: { $1 })
+            guard source === store, check == appUpdateCheck else { return }
+            // An answer for the channel an app had before it was switched is left for the next check.
+            let offered = statuses.filter { status in
+                status.hasUpdate && (status.channel == nil || channel(of: status.appID).map { $0 == status.channel } ?? true)
+            }
+            appUpdates = Dictionary(offered.map { ($0.appID, $0) }, uniquingKeysWith: { $1 })
         } catch {
             // Update badges wait for the next check; the Store page reports being offline.
         }
@@ -332,9 +365,9 @@ public final class AppModel {
         }
     }
 
-    func storeInstall(_ repo: String, appID: String, name: String, progress: @escaping StoreProgress) async throws -> InstalledApp {
+    func storeInstall(_ repo: String, appID: String, name: String, channel: StoreChannel, progress: @escaping StoreProgress) async throws -> InstalledApp {
         try await download(id: appID, name: name, progress: progress) { store, check, begin, report in
-            try await store.install(repo: repo, isRunning: check, beginInstall: begin, progress: report)
+            try await store.install(repo: repo, channel: channel, isRunning: check, beginInstall: begin, progress: report)
         }
     }
 

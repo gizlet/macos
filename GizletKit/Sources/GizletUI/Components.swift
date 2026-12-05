@@ -54,6 +54,64 @@ struct AppIcon: View {
     }
 }
 
+extension StoreChannel {
+    func name(_ l: Localizer) -> String {
+        switch self {
+        case .stable: l("Stable", "稳定版", "安定版", "穩定版")
+        case .dev: l("Dev", "开发版", "開発版", "開發版")
+        }
+    }
+
+    /// The channel's name with the version it installs, when the Store said.
+    func name(_ l: Localizer, version: String?) -> String {
+        version.map { "\(name(l)) \($0)" } ?? name(l)
+    }
+}
+
+/// The DEV mark in the top-left corner of an installed gizlet's cover that
+/// updates from the development channel.
+struct DevBadge: View {
+    @Environment(\.l) private var l
+    var compact = false
+
+    var body: some View {
+        Text(verbatim: "DEV")
+            .font(.system(size: compact ? 9 : 11, weight: .heavy))
+            .tracking(0.6)
+            .padding(.horizontal, compact ? 5 : 8)
+            .padding(.vertical, compact ? 2 : 4)
+            .background(.orange, in: Capsule())
+            .foregroundStyle(.white)
+            .help(l("Updates from the development channel", "从开发版通道更新", "開発版チャンネルから更新します", "從開發版通道更新"))
+            .accessibilityLabel(l("Development channel", "开发版通道", "開発版チャンネル", "開發版通道"))
+    }
+}
+
+/// Marks a Store gizlet that has only development releases.
+struct DevOnlyLabel: View {
+    @Environment(\.l) private var l
+    var onDark = false
+
+    var body: some View {
+        Text(StoreChannel.dev.name(l))
+            .font(.caption2.weight(.bold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background((onDark ? Color.orange : Color.orange.opacity(0.16)), in: Capsule())
+            .foregroundStyle(onDark ? Color.white : Color.orange)
+            .help(l("Only development releases so far", "目前只有开发版", "まだ開発版しかありません", "目前只有開發版"))
+    }
+}
+
+extension View {
+    /// Puts the DEV mark in the top-left corner when `shown`.
+    func devBadge(_ shown: Bool, compact: Bool = false) -> some View {
+        overlay(alignment: .topLeading) {
+            if shown { DevBadge(compact: compact).padding(compact ? 3 : 10) }
+        }
+    }
+}
+
 /// A large empty-state message with an optional action.
 struct EmptyState<Action: View>: View {
     var symbol: String
