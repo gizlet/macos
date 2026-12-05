@@ -23,19 +23,41 @@ enum AppOriginRecord: Equatable, Sendable {
     private static let sizeLimit = 64 << 10
 
     static func read(from directory: URL) -> AppOriginRecord {
+        switch bytes(from: directory) {
+        case .none: .legacy
+        case .some(let data): .recorded(data.flatMap { try? JSONDecoder().decode(StoreOrigin.self, from: $0) })
+        }
+    }
+
+    /// The record's JSON object, with the fields this version does not know.
+    static func fields(from directory: URL) -> [String: Any]? {
+        guard case .some(.some(let data)) = bytes(from: directory) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    /// nil without the attribute; `.some(nil)` when it cannot be read.
+    private static func bytes(from directory: URL) -> Data?? {
         let count = getxattr(directory.path, attribute, nil, 0, 0, XATTR_NOFOLLOW)
-        if count == -1 && errno == ENOATTR { return .legacy }
-        guard count > 0, count <= sizeLimit else { return .recorded(nil) }
+        if count == -1 && errno == ENOATTR { return .none }
+        guard count > 0, count <= sizeLimit else { return .some(nil) }
         var data = Data(count: count)
         let read = data.withUnsafeMutableBytes { buffer in
             getxattr(directory.path, attribute, buffer.baseAddress, buffer.count, 0, XATTR_NOFOLLOW)
         }
-        guard read == count else { return .recorded(nil) }
-        return .recorded(try? JSONDecoder().decode(StoreOrigin.self, from: data))
+        return .some(read == count ? data : nil)
     }
 
-    static func write(_ origin: StoreOrigin?, to directory: URL) throws {
-        let data = try JSONEncoder().encode(origin)
+    /// Writes `origin`, keeping the fields of `previous` (the record it replaces)
+    /// that this version does not know, so a newer Launcher's additions survive.
+    static func write(_ origin: StoreOrigin?, to directory: URL, keeping previous: [String: Any]? = nil) throws {
+        var data = try JSONEncoder().encode(origin)
+        if origin != nil, var merged = previous {
+            for key in StoreOrigin.CodingKeys.allCases { merged.removeValue(forKey: key.rawValue) }
+            if !merged.isEmpty, let known = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                merged.merge(known) { $1 }
+                data = try JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys])
+            }
+        }
         guard data.count <= sizeLimit else { throw PackageError.invalid("the app source record is too large") }
         try data.withUnsafeBytes { buffer in
             guard setxattr(directory.path, attribute, buffer.baseAddress, buffer.count, 0, XATTR_NOFOLLOW) == 0 else {
@@ -113,7 +135,8 @@ public final class AppLibrary: @unchecked Sendable {
         try install(package, expectedID: expectedID, origin: nil, isRunning: isRunning)
     }
 
-    func install(_ package: URL, expectedID: String?, origin: StoreOrigin?, isRunning: (String) -> Bool) throws -> InstalledApp {
+    func install(_ package: URL, expectedID: String?, origin: StoreOrigin?, keeping previous: [String: Any]? = nil,
+                 isRunning: (String) -> Bool) throws -> InstalledApp {
         lock.lock()
         defer { lock.unlock() }
         let fm = FileManager.default
@@ -147,7 +170,7 @@ public final class AppLibrary: @unchecked Sendable {
             throw PackageError.unsupported("\(manifest.entry) is not a macOS executable")
         }
         if isRunning(manifest.id) { throw PackageError.running(manifest.id) }
-        try AppOriginRecord.write(origin, to: staging)
+        try AppOriginRecord.write(origin, to: staging, keeping: previous)
 
         let destination = root.apps.appendingPathComponent(manifest.id, isDirectory: true)
         if fm.fileExists(atPath: destination.path) {
@@ -158,6 +181,15 @@ public final class AppLibrary: @unchecked Sendable {
         try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.appendingPathComponent("manifest.json").path)
         guard let installed = load(manifest.id) else { throw PackageError.io("\(manifest.id) did not install") }
         return installed
+    }
+
+    /// Rewrites where an installed app came from, in place, keeping the fields of
+    /// `previous` this version does not know.
+    func setOrigin(_ origin: StoreOrigin, for id: String, keeping previous: [String: Any]?) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let app = load(id) else { throw PackageError.notInstalled(id) }
+        try AppOriginRecord.write(origin, to: app.directory, keeping: previous)
     }
 
     /// Removes an installed app. Profiles keep their `apps/<id>/` folders.

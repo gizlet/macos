@@ -1,24 +1,38 @@
 import Foundation
 
-/// Where an installed app came from.
+/// Where an installed app came from, and the channel it is updated from. The
+/// channel belongs to the Mac, not a profile; a record without one is `stable`,
+/// and Launchers from before channels ignore it.
 public struct StoreOrigin: Codable, Equatable, Sendable {
     public var repo: String
     public var repositoryID: UInt64?
     public var version: String
     public var tag: String
     public var sha256: String
+    public var channel: StoreChannel
 
-    public init(repo: String, repositoryID: UInt64?, version: String, tag: String, sha256: String) {
+    public init(repo: String, repositoryID: UInt64?, version: String, tag: String, sha256: String, channel: StoreChannel = .stable) {
         self.repo = repo
         self.repositoryID = repositoryID
         self.version = version
         self.tag = tag
         self.sha256 = sha256
+        self.channel = channel
     }
 
-    enum CodingKeys: String, CodingKey {
-        case repo, version, tag, sha256
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case repo, version, tag, sha256, channel
         case repositoryID = "repository_id"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try container.decode(String.self, forKey: .repo)
+        repositoryID = try container.decodeIfPresent(UInt64.self, forKey: .repositoryID)
+        version = try container.decode(String.self, forKey: .version)
+        tag = try container.decode(String.self, forKey: .tag)
+        sha256 = try container.decode(String.self, forKey: .sha256)
+        channel = try container.decodeIfPresent(StoreChannel.self, forKey: .channel) ?? .stable
     }
 }
 
@@ -73,9 +87,10 @@ public final class StoreInstaller: @unchecked Sendable {
         return origin(for: app)
     }
 
+    private var legacyFile: URL { library.root.store.appendingPathComponent("origins.json") }
+
     private func legacyOrigins() -> [String: StoreOrigin] {
-        let file = library.root.store.appendingPathComponent("origins.json")
-        guard let data = try? Data(contentsOf: file) else { return [:] }
+        guard let data = try? Data(contentsOf: legacyFile) else { return [:] }
         return (try? JSONDecoder().decode([String: StoreOrigin].self, from: data)) ?? [:]
     }
 
@@ -86,31 +101,61 @@ public final class StoreInstaller: @unchecked Sendable {
         }
     }
 
-    /// Installs the app a repository offers for this Mac.
+    /// The JSON fields of the record `app`'s origin is read from, its own or its
+    /// entry in the legacy `origins.json`, to keep those this version does not know.
+    private func originFields(for app: InstalledApp) -> [String: Any]? {
+        switch app.originRecord {
+        case .recorded: return AppOriginRecord.fields(from: app.directory)
+        case .legacy:
+            guard let data = try? Data(contentsOf: legacyFile) else { return nil }
+            return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?[app.id] as? [String: Any]
+        }
+    }
+
+    /// Installs the app a repository offers for this Mac on `channel`, and records that channel.
     @discardableResult
-    public func install(repo: String, isRunning: @escaping (String) -> Bool,
+    public func install(repo: String, channel: StoreChannel = .stable, isRunning: @escaping (String) -> Bool,
                         beginInstall: @Sendable () async throws -> Void = {},
                         progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> InstalledApp {
-        let offer = try await client.offer(repo)
+        let offer = try await client.offer(repo, channel: channel)
         return try await install(repo: offer.repo, repositoryID: offer.repositoryID, id: offer.appID, kind: offer.kind,
-                                 version: offer.version, tag: offer.tag, package: offer.package, replaces: nil,
+                                 version: offer.version, tag: offer.tag, package: offer.package, channel: channel, replaces: nil,
                                  isRunning: isRunning, beginInstall: beginInstall, progress: progress)
     }
 
-    /// Installs an update `/v1/updates` offered.
+    /// Installs an update `/v1/updates` offered, which may be older than what is
+    /// installed (`downgrade`) after switching back to `stable`. The app keeps its channel.
     @discardableResult
     public func upgrade(_ update: StoreUpdateStatus, isRunning: @escaping (String) -> Bool,
                         beginInstall: @Sendable () async throws -> Void = {},
                         progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> InstalledApp {
         guard let package = update.package, let version = update.version, let tag = update.tag else { throw StoreInstallError.badPackage }
-        let repositoryID = update.repositoryID ?? origin(for: update.appID)?.repositoryID
+        let current = origin(for: update.appID)
+        let repositoryID = update.repositoryID ?? current?.repositoryID
+        // The update was found for the channel the app had then; after a switch it must be asked for again.
+        let channel = update.channel ?? current?.channel ?? .stable
+        if let current, current.channel != channel { throw StoreInstallError.changedWhileWaiting(update.appID) }
         return try await install(repo: update.repo, repositoryID: repositoryID, id: update.appID, kind: update.kind ?? "app",
-                                 version: version, tag: tag, package: package, replaces: update.installed,
+                                 version: version, tag: tag, package: package, channel: channel, replaces: update.installed,
                                  isRunning: isRunning, beginInstall: beginInstall, progress: progress)
     }
 
+    /// Sets the channel an installed Store app is updated from, keeping the rest of
+    /// its record. What is installed stays until an update from that channel is.
+    @discardableResult
+    public func setChannel(_ channel: StoreChannel, for id: String) throws -> StoreOrigin {
+        try commitLock.withLock {
+            guard let app = library.app(id) else { throw PackageError.notInstalled(id) }
+            guard var origin = origin(for: app) else { throw StoreInstallError.otherSource(id: id, from: nil) }
+            guard origin.channel != channel else { return origin }
+            origin.channel = channel
+            try library.setOrigin(origin, for: id, keeping: originFields(for: app))
+            return origin
+        }
+    }
+
     private func install(repo: String, repositoryID: UInt64?, id: String, kind: String, version: String, tag: String,
-                         package: StorePackage, replaces: String?, isRunning: @escaping (String) -> Bool,
+                         package: StorePackage, channel: StoreChannel, replaces: String?, isRunning: @escaping (String) -> Bool,
                          beginInstall: @Sendable () async throws -> Void,
                          progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> InstalledApp {
         guard isValidAppID(id) else { throw StoreInstallError.badPackage }
@@ -138,7 +183,7 @@ public final class StoreInstaller: @unchecked Sendable {
         try Task.checkCancellation()
         // What is installed may have changed while downloading: check again, and
         // replace the package and its origin together.
-        return try commit(file, origin: StoreOrigin(repo: repo, repositoryID: repositoryID, version: version, tag: tag, sha256: sha256),
+        return try commit(file, origin: StoreOrigin(repo: repo, repositoryID: repositoryID, version: version, tag: tag, sha256: sha256, channel: channel),
                           id: id, replaces: replaces, isRunning: isRunning)
     }
 
@@ -146,7 +191,12 @@ public final class StoreInstaller: @unchecked Sendable {
         commitLock.lock()
         defer { commitLock.unlock() }
         try checkSource(repo: origin.repo, repositoryID: origin.repositoryID, id: id, replaces: replaces)
-        return try library.install(file, expectedID: id, origin: origin, isRunning: isRunning)
+        let current = library.app(id)
+        if replaces != nil, let current, self.origin(for: current)?.channel != origin.channel {
+            throw StoreInstallError.changedWhileWaiting(id)
+        }
+        // Replacing the same gizlet keeps the fields of its record this version does not know.
+        return try library.install(file, expectedID: id, origin: origin, keeping: current.flatMap { originFields(for: $0) }, isRunning: isRunning)
     }
 
     /// Fails unless the repository may install `id` now: an installed app is only
@@ -182,13 +232,14 @@ public final class StoreInstaller: @unchecked Sendable {
         try library.uninstall(id, isRunning: isRunning)
     }
 
-    /// Update statuses for the installed apps that came from the Store.
+    /// Update statuses for the installed apps that came from the Store, each on its channel.
     public func updates() async throws -> [StoreUpdateStatus] {
         let installed = commitLock.withLock {
             let legacy = legacyOrigins()
             return library.list().compactMap { app -> StoreClient.InstalledItem? in
                 guard let origin = origin(for: app, legacy: legacy) else { return nil }
-                return StoreClient.InstalledItem(repo: origin.repo, repositoryID: origin.repositoryID, id: app.id, version: app.manifest.version)
+                return StoreClient.InstalledItem(repo: origin.repo, repositoryID: origin.repositoryID, id: app.id,
+                                                 version: app.manifest.version, channel: origin.channel)
             }
         }
         return try await client.updates(installed)

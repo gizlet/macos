@@ -26,3 +26,70 @@ public struct ReleaseVersion: Comparable, CustomStringConvertible, Sendable, Has
         (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
     }
 }
+
+/// A gizlet's version, ordered as the Gizlet Store orders them (`compareVersions` in
+/// gizlet/gizlet `src/schema.ts`): any number of numeric core parts, then SemVer
+/// prerelease precedence, so 1.2.3 < 1.2.4-dev.2 < 1.2.4-dev.10 < 1.2.4. A leading
+/// `v` and build metadata (`+...`) are ignored; missing or non-numeric core parts count as 0.
+public enum GizletVersion {
+    /// -1, 0 or 1 as `a` ranks below, with or above `b`.
+    public static func compare(_ a: String, _ b: String) -> Int {
+        let x = split(a), y = split(b)
+        for i in 0..<max(x.core.count, y.core.count) {
+            let d = compareNumbers(i < x.core.count ? x.core[i] : "0", i < y.core.count ? y.core[i] : "0")
+            if d != 0 { return d }
+        }
+        // A release ranks above its prereleases.
+        guard let p = x.pre, let q = y.pre else { return x.pre == nil && y.pre == nil ? 0 : x.pre != nil ? -1 : 1 }
+        for i in 0..<max(p.count, q.count) {
+            guard i < p.count, i < q.count else { return i < p.count ? 1 : -1 }
+            let (s, t) = (p[i], q[i])
+            if s == t { continue }
+            let (sn, tn) = (isDigits(s), isDigits(t))
+            // Numeric identifiers compare as numbers and rank below alphanumeric ones.
+            if sn && tn {
+                let d = compareNumbers(s, t)
+                return d != 0 ? d : utf16Order(s, t)
+            }
+            if sn != tn { return sn ? -1 : 1 }
+            return utf16Order(s, t)
+        }
+        return 0
+    }
+
+    /// Whether `version` is on the Store's `dev` channel: it has a prerelease part.
+    public static func isPrerelease(_ version: String) -> Bool { split(version).pre != nil }
+
+    /// The core parts as digit strings (each the number `parseInt` reads, or "0") and the prerelease identifiers.
+    private static func split(_ version: String) -> (core: [Substring], pre: [Substring]?) {
+        var text = Substring(version)
+        if text.hasPrefix("v") { text = text.dropFirst() }
+        text = text.prefix { $0 != "+" }
+        let dash = text.firstIndex(of: "-")
+        let core = dash.map { text[..<$0] } ?? text
+        let pre = dash.map { text[text.index(after: $0)...].split(separator: ".", omittingEmptySubsequences: false) }
+        return (core.split(separator: ".", omittingEmptySubsequences: false).map(leadingNumber), pre)
+    }
+
+    /// The leading decimal digits of a part, after any spaces, as `Number.parseInt` reads them; "0" for none.
+    private static func leadingNumber(_ part: Substring) -> Substring {
+        let digits = part.drop { $0 == " " || $0 == "\t" }.prefix { $0.isASCII && $0.isNumber }
+        return digits.isEmpty ? "0" : digits
+    }
+
+    private static func isDigits(_ text: Substring) -> Bool {
+        !text.isEmpty && text.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+    }
+
+    /// Compares two strings of decimal digits by value, at any length.
+    private static func compareNumbers(_ a: Substring, _ b: Substring) -> Int {
+        let a = a.drop { $0 == "0" }, b = b.drop { $0 == "0" }
+        if a.count != b.count { return a.count < b.count ? -1 : 1 }
+        return a == b ? 0 : a < b ? -1 : 1
+    }
+
+    /// JavaScript's `<` on strings: UTF-16 code unit order.
+    private static func utf16Order(_ a: Substring, _ b: Substring) -> Int {
+        a.utf16.elementsEqual(b.utf16) ? 0 : a.utf16.lexicographicallyPrecedes(b.utf16) ? -1 : 1
+    }
+}

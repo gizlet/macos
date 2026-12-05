@@ -1,5 +1,48 @@
 import Foundation
 
+/// The Store's two update channels. A release whose version has a prerelease part
+/// (`0.2.3-dev.44`) is on `dev`; one without is `stable`. Requests that name no
+/// channel get `stable`. A value this version does not know reads as `stable`.
+public enum StoreChannel: String, Codable, CaseIterable, Hashable, Sendable {
+    case stable, dev
+
+    public init(from decoder: Decoder) throws {
+        let raw = try? decoder.singleValueContainer().decode(String.self)
+        self = raw.flatMap(StoreChannel.init(rawValue:)) ?? .stable
+    }
+}
+
+/// The newest release on each channel, as a gizlet's page and the lists asked
+/// with `channel=dev` describe them. `dev` is only there while a development
+/// release is newer than every stable one; `stable` is nil until one is published.
+public struct StoreChannels: Codable, Hashable, Sendable {
+    public struct Release: Codable, Hashable, Sendable {
+        public var version: String
+        public var tag: String?
+
+        public init(version: String, tag: String? = nil) {
+            self.version = version
+            self.tag = tag
+        }
+    }
+
+    public var stable: Release?
+    public var dev: Release?
+
+    public init(stable: Release? = nil, dev: Release? = nil) {
+        self.stable = stable
+        self.dev = dev
+    }
+
+    /// The version each channel installs: `dev` is the highest release, the stable one when no development release is newer.
+    public func version(on channel: StoreChannel) -> String? {
+        switch channel {
+        case .stable: stable?.version
+        case .dev: (dev ?? stable)?.version
+        }
+    }
+}
+
 /// A gizlet as the Store lists it.
 public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
     public var id: String { repo }
@@ -22,9 +65,11 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
     public var downloads: Int?
     public var visibility: String?
     public var shareURL: URL?
+    /// Each channel's newest release; nil from a Store that does not know channels.
+    public var channels: StoreChannels?
 
     enum CodingKeys: String, CodingKey {
-        case repo, name, names, description, descriptions, kind, category, tags, color, version, tag, targets, tiers, downloads, visibility
+        case repo, name, names, description, descriptions, kind, category, tags, color, version, tag, targets, tiers, downloads, visibility, channels
         case appID = "id"
         case iconURL = "icon_url"
         case coverURL = "cover_url"
@@ -33,6 +78,12 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
 
     public func name(for language: String) -> String { localized(names ?? [:], language) ?? name }
     public func description(for language: String) -> String? { localized(descriptions ?? [:], language) ?? description }
+
+    /// Whether the gizlet has development releases only, no stable one yet.
+    public var isDevOnly: Bool { channels.map { $0.stable == nil && $0.dev != nil } ?? false }
+
+    /// The channel a new install uses: `stable`, or `dev` for a gizlet that has only development releases.
+    public var installChannel: StoreChannel { isDevOnly ? .dev : .stable }
 
     /// Whether this Mac has a package to run among the release's targets.
     public func runs(on platform: Platform) -> Bool {
@@ -156,14 +207,24 @@ public struct StoreUpdateStatus: Codable, Hashable, Sendable {
     public var tag: String?
     public var kind: String?
     public var package: StorePackage?
+    /// The channel the answer is for, echoed from the request.
+    public var channel: StoreChannel?
+    /// Set when the update is older than what is installed: a development release
+    /// replaced by the stable one after switching back to `stable`.
+    public var downgrade: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case repo, installed, status, version, tag, kind, package
+        case repo, installed, status, version, tag, kind, package, channel, downgrade
         case repositoryID = "repository_id"
         case appID = "id"
     }
 
     public var hasUpdate: Bool { status == "update" && package != nil }
+
+    /// Whether installing the update goes back to an older version.
+    public var isDowngrade: Bool {
+        downgrade == true || version.map { GizletVersion.compare($0, installed) < 0 } == true
+    }
 }
 
 public struct StoreAPIError: Error, LocalizedError, Equatable {
@@ -200,8 +261,10 @@ public struct StoreClient: Sendable {
     /// The whole catalog of apps and games, not only what this Mac runs: the
     /// launcher marks each with whether it has a Mac package, so gizlets made
     /// for handhelds still show (and show up the moment a Mac package lands).
+    /// `channel=dev` lists gizlets with only development releases too, and gives
+    /// every card its `channels`.
     private var catalogQuery: [URLQueryItem] {
-        [URLQueryItem(name: "kind", value: "app")]
+        [URLQueryItem(name: "kind", value: "app"), URLQueryItem(name: "channel", value: StoreChannel.dev.rawValue)]
     }
 
     public func featured() async throws -> StoreFeatured {
@@ -228,13 +291,14 @@ public struct StoreClient: Sendable {
         rewrite(try await get("/v1/gizlets/\(try repoPath(repo))", []))
     }
 
-    /// The package to install, asking for each target this Mac runs in turn.
-    public func offer(_ repo: String) async throws -> StoreOffer {
+    /// The package to install from `channel`, asking for each target this Mac runs in turn.
+    public func offer(_ repo: String, channel: StoreChannel = .stable) async throws -> StoreOffer {
         var lastError: Error = StoreAPIError(status: 404, code: "no_compatible_package", message: "No package for this Mac")
         for target in platform.targets {
             do {
                 let offer: StoreOffer = try await get("/v1/gizlets/\(try repoPath(repo))/install", [
                     URLQueryItem(name: "target", value: target), URLQueryItem(name: "tier", value: platform.tier),
+                    URLQueryItem(name: "channel", value: channel.rawValue),
                 ])
                 return rewrite(offer)
             } catch let error as StoreAPIError where error.code == "no_compatible_package" {
@@ -249,16 +313,19 @@ public struct StoreClient: Sendable {
         public var repositoryID: UInt64?
         public var id: String
         public var version: String
+        /// The channel to look for updates on; without one the Store answers from `stable`.
+        public var channel: StoreChannel?
 
-        public init(repo: String, repositoryID: UInt64?, id: String, version: String) {
+        public init(repo: String, repositoryID: UInt64?, id: String, version: String, channel: StoreChannel? = nil) {
             self.repo = repo
             self.repositoryID = repositoryID
             self.id = id
             self.version = version
+            self.channel = channel
         }
 
         enum CodingKeys: String, CodingKey {
-            case repo, id, version
+            case repo, id, version, channel
             case repositoryID = "repository_id"
         }
     }
