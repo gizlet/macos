@@ -1,6 +1,6 @@
 # Gizlet for macOS
 
-Gizlet Launcher for macOS: discover, install and play Gizlet games and apps on a Mac, keep a profile for everyone who plays, and write Gizlet OS to an SD card for the R36S handheld. A native Swift and SwiftUI app for macOS 14 or later, on Apple silicon and Intel.
+Gizlet Launcher for macOS: discover, install and play Gizlet games and apps on a Mac, keep a profile for everyone who plays, and write Gizlet OS to an SD card for the R36S and R36MAX2 handhelds. A native Swift and SwiftUI app for macOS 14 or later, on Apple silicon and Intel.
 
 Download the latest release from [gizlet.io/install](https://gizlet.io/install), or directly: <https://gizlet.io/assets/macos/download>.
 
