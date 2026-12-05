@@ -344,9 +344,16 @@ public struct StoreClient: Sendable {
                 var request = URLRequest(url: api.appendingPathComponent("/v1/updates"))
                 request.httpMethod = "POST"
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                request.httpBody = try JSONEncoder().encode(Body(target: target, tier: platform.tier, installed: Array(ask[start..<min(start + 200, ask.count)])))
+                let batch = Array(ask[start..<min(start + 200, ask.count)])
+                request.httpBody = try JSONEncoder().encode(Body(target: target, tier: platform.tier, installed: batch))
                 let answer: Answer = try await send(request)
-                answered += answer.gizlets
+                // Each answer names the channel it was asked for, even from a Store that does not echo it,
+                // so an update is never installed for a channel the app has left since.
+                answered += answer.gizlets.map { status in
+                    var status = status
+                    if status.channel == nil { status.channel = batch.first { $0.id == status.appID }?.channel }
+                    return status
+                }
             }
             statuses.removeAll { status in answered.contains { $0.appID == status.appID } }
             statuses += answered.map(rewrite)

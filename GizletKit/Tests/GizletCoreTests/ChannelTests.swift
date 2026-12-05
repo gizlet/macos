@@ -114,12 +114,14 @@ private func query(_ request: URLRequest?) -> [String: String] {
     }
 
     /// An `/v1/updates` answer offering `version` of the hello app.
-    func update(installed: String, version: String, channel: StoreChannel, downgrade: Bool = false) -> [String: StubProtocol.Response] {
+    /// `channel` nil answers as a Store that does not echo the channel asked for.
+    func update(installed: String, version: String, channel: StoreChannel?, downgrade: Bool = false) -> [String: StubProtocol.Response] {
         let package = makePackage(manifest: manifestJSON(version: version))
         let url = "https://dl.test/channels/update-\(version).gzl"
+        let echo = channel.map { #""channel": "\#($0.rawValue)", "# } ?? ""
         let answer = """
             {"gizlets": [{"repo": "github.com/dev/hello", "repository_id": 7, "id": "dev.example.hello", "installed": "\(installed)",
-              "channel": "\(channel.rawValue)", "status": "update", "version": "\(version)", "tag": "v\(version)", "kind": "app"\(downgrade ? #", "downgrade": true"# : ""),
+              \(echo)"status": "update", "version": "\(version)", "tag": "v\(version)", "kind": "app"\(downgrade ? #", "downgrade": true"# : ""),
               "package": {"file": "x.gzl", "target": "\(hostTarget)", "tier": "lite", "size": \(package.count), "sha256": "\(sha256(of: package))", "url": "\(url)"}}]}
             """
         return [url: .init(status: 200, body: package), "\(api.absoluteString)/v1/updates": .init(status: 200, body: Data(answer.utf8))]
@@ -265,6 +267,22 @@ private func query(_ request: URLRequest?) -> [String: String] {
             try await store.upgrade(offered, isRunning: { _ in false }, progress: { _, _ in })
         }
         #expect(store.library.app(app.id)?.manifest.version == "1.0.0")
+    }
+
+    @Test func refusesAStaleUpdateEvenWhenTheStoreDidNotEchoTheChannel() async throws {
+        let directory = try temporaryDirectory()
+        let store = installer(directory, offer("github.com/dev/hello", version: "1.0.0"))
+        let app = try await store.install(repo: "github.com/dev/hello", isRunning: { _ in false }, progress: { _, _ in })
+        StubProtocol.responses.merge(update(installed: "1.0.0", version: "1.0.1", channel: nil)) { $1 }
+        let offered = try #require(try await store.updates().first)
+        // The answer carries the channel it was asked for.
+        #expect(offered.channel == .stable)
+        try store.setChannel(.dev, for: app.id)
+        await #expect(throws: StoreInstallError.changedWhileWaiting(app.id)) {
+            try await store.upgrade(offered, isRunning: { _ in false }, progress: { _, _ in })
+        }
+        #expect(store.library.app(app.id)?.manifest.version == "1.0.0")
+        #expect(store.origin(for: app.id)?.channel == .dev)
     }
 
     @Test func anOlderUpdateIsADowngradeEvenUnflagged() throws {
