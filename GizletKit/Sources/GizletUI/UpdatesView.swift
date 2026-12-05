@@ -113,17 +113,20 @@ private struct OSImageUpdateRow: View {
         let available = board.flatMap(flash.availableImage)
         let cached = board.flatMap { flash.installed[$0]?.releaseTag }
         let transfer = board.flatMap { flash.transfers[$0] }
-        let name = board.map { "Gizlet OS (\($0.model.uppercased()))" } ?? "Gizlet OS"
+        let name = board.map { board in
+            let model = board.model.uppercased()
+            return l("Gizlet OS (\(model))", "质子 OS（\(model)）", "Gizlet OS (\(model))", "質子 OS（\(model)）")
+        } ?? l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")
         SystemUpdateItem {
             Image(systemName: "sdcard").font(.title).foregroundStyle(.secondary)
         } content: {
             UpdateStatusRow(detail: detail(cached: cached, available: available)) {
                 if let transfer {
                     Text(transfer.phase == .downloading
-                         ? l("Downloading \(name)…", "正在下载 \(name)…", "\(name)をダウンロード中…", "正在下載 \(name)…")
-                         : l("Preparing \(name)…", "正在准备 \(name)…", "\(name)を準備中…", "正在準備 \(name)…"))
+                         ? l("Downloading \(name)…", "正在下载\(name)…", "\(name)をダウンロード中…", "正在下載\(name)…")
+                         : l("Preparing \(name)…", "正在准备\(name)…", "\(name)を準備中…", "正在準備\(name)…"))
                 } else if flash.isCheckingRelease {
-                    Text(l("Checking \(name)…", "正在检查 \(name)…", "\(name)を確認中…", "正在檢查 \(name)…"))
+                    Text(l("Checking \(name)…", "正在检查\(name)…", "\(name)を確認中…", "正在檢查\(name)…"))
                 } else if flash.releaseError == nil, let available {
                     Text(l("\(name) \(available.tag) is available", "\(name) \(available.tag) 可下载", "\(name) \(available.tag)をダウンロードできます", "\(name) \(available.tag) 可下載"))
                 } else if let board, let cached, flash.releaseError == nil, flash.releases[board]?.tag == cached {
