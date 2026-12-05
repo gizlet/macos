@@ -26,17 +26,19 @@ struct UpdatesView: View {
                         .foregroundStyle(.secondary).padding(.vertical, 8)
                 } else {
                     ForEach(pending) { app in
+                        let update = model.appUpdates[app.id]
                         HStack(spacing: 14) {
                             AppIcon(file: app.icon, name: app.manifest.name, color: app.manifest.color, size: 56)
+                                .devBadge(model.channel(of: app.id) == .dev, compact: true)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(app.manifest.name(for: l.tag)).font(.headline)
-                                Text("\(app.manifest.version) → \(model.appUpdates[app.id]?.version ?? "")").font(.callout).foregroundStyle(.secondary)
+                                Text("\(app.manifest.version) → \(update?.version ?? "")").font(.callout).foregroundStyle(.secondary)
                             }
                             Spacer()
                             if model.busyApps.contains(app.id) {
                                 ProgressView().controlSize(.small)
-                            } else {
-                                Button(l("Update", "更新", "更新", "更新")) { Task { await model.upgrade(app.id) } }
+                            } else if let update {
+                                Button(update.actionTitle(l)) { Task { await model.upgrade(app.id) } }
                                     .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
                             }
                         }

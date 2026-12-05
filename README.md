@@ -6,17 +6,29 @@ Download the latest release from [gizlet.io/install](https://gizlet.io/install),
 
 ## Features
 
-- **Discover, Games and Apps.** The [Gizlet Store](https://gizlet.io)'s featured gizlets, cover art, search from the sidebar, and each gizlet's page with screenshots and controls. The Store lists every gizlet; one with a package for this Mac's architecture (`aarch64-apple-darwin`, or `x86_64-apple-darwin`, under Rosetta too) has **Get**, the others are marked **Handheld**. Installed gizlets show **Play** or **Update**.
-- **Library.** The installed games and apps as cover tiles: play, quit, favorite, update, uninstall and show their saves. Install a local `.gzl` from the toolbar, with ⌘O, or by opening it in Finder.
+- **Discover, Games and Apps.** The [Gizlet Store](https://gizlet.io)'s featured gizlets, cover art, search from the sidebar, and each gizlet's page with screenshots and controls. The Store lists every gizlet; one with a package for this Mac's architecture (`aarch64-apple-darwin`, or `x86_64-apple-darwin`, under Rosetta too) has **Get**, the others are marked **Handheld**. Gizlets that have only development releases are listed too, marked **Dev**. Installed gizlets show **Play** or **Update**.
+- **Library.** The installed games and apps as cover tiles: play, quit, favorite, update, choose the [update channel](#update-channels), uninstall and show their saves. Install a local `.gzl` from the toolbar, with ⌘O, or by opening it in Finder.
 - **Profiles.** Installed packages are shared; each profile keeps its own saves, favorites, recently played order, language and appearance. Switching from the sidebar takes effect at once.
 - **Flash.** Choose a downloaded Gizlet OS image by handheld and version, or open a local `.img` or `.img.gz`. Flash writes the card and reads it back to verify it. Downloaded images work offline across cards and Launcher restarts.
 - **Logs.** View recent Launcher diagnostics, copy them, and open the macOS GitHub issue form to report a problem.
-- **Updates.** The System Updates card groups the Launcher and Gizlet OS images for all handhelds in the release manifest. It checks for releases at startup, every two minutes and on request. Each handheld shows its locally stored version. Choose **Check Now** to check for a release or **Download** when a new image is available. The page also lists installed apps’ Store updates.
+- **Updates.** The System Updates card groups the Launcher and Gizlet OS images for all handhelds in the release manifest. It checks for releases at startup, every two minutes and on request. Each handheld shows its locally stored version. Choose **Check Now** to check for a release or **Download** when a new image is available. The page also lists installed apps’ Store updates, each from its update channel.
 - **Settings → Gizlet Site.** Picks one official Gizlet site for the Store, Launcher updates and OS images, shared across all profiles. Discovers official mirrors from the `sites.gizlet.io` TXT record over DoH (`doh.pub`, falling back to `cloudflare-dns.com`), detects the public IP region (racing IPIP.NET and MyIP.LA), or lets you pick a region or pin an official mirror from the list. Keeps the last good mirror list offline.
 - **Settings → Store.** See and cancel Store downloads before installation starts.
 - **Settings → Controllers.** Choose which keys and controller buttons act as each Gizlet button and stick direction, and how large each stick's dead zone is, for the current profile. The same sheet tests them: it lights the Gizlet controls held, draws both sticks before and after their dead zones, and shows how far the triggers are pulled. Keys still move around the sheet; turn on **Test Keyboard** to test Tab, the arrows, Space, Return and Esc as well, and press Esc to end it. Controllers are read through SDL 3 as standard gamepads. Escape, Tab, the function keys and the modifier keys belong to the system and cannot be bound, and a file that lists them has them dropped. Apps that read their controls through [gizlet/device-input](https://github.com/gizlet/device-input), whose rules and defaults (`spec/`) the sheet follows, use the mapping from their next start; other apps keep their own keys.
 - **Menu bar.** Choose **Open Gizlet** from the `g_` icon to bring back the Launcher window, or **Quit Gizlet** (⌘Q) to exit. Opening another copy, including the development build, brings the running Launcher forward. Packages opened in Finder go to that same instance.
 - Follows the system language by default. Each profile can choose English, Japanese, Simplified Chinese or Traditional Chinese in Settings. Light and dark appearance and keyboard navigation are supported throughout.
+
+## Update channels
+
+Each gizlet installed from the Store updates from one of the Store's two [release channels](https://github.com/gizlet/gizlet#release-channels): **Stable**, its stable releases, or **Dev**, its highest release counting development versions such as `0.2.3-dev.44`. The channel belongs to the Mac, so every profile shares it.
+
+- A new install is on Stable. A gizlet with only development releases (marked **Dev** in the Store, **Dev only** on its page, where **Get Dev** installs it) is installed from Dev and stays on it.
+- Choose **Update Channel** from a cover's menu in the Library, or on the gizlet's Store page, which also picks the channel before installing. Each channel shows the version it installs, ✓ on the current one.
+- Switching checks that gizlet for an update at once. A different version is offered, not installed: **Update to <version>** in the cover's menu, and in Updates. Going back to Stable when its release is older than the installed development version is a downgrade, offered as **Switch Back to Stable**; every profile keeps its saves. While a gizlet has no stable release, the installed development version stays.
+- A gizlet on Dev has a **DEV** badge in the top-left corner of its cover in the Library, on Store cards and its page, and on its icon in Updates.
+- Store lists, search and Discover ask with `channel=dev`, so development-only gizlets show. Installing sends the chosen `channel`, and update checks send each gizlet's `channel` in `POST /api/v1/updates`; an update for a channel the gizlet has left since is not installed.
+- Versions compare as the Store's `compareVersions` does: any number of numeric parts, then SemVer prerelease order, so `0.2.2 < 0.2.3-dev.9 < 0.2.3-dev.44 < 0.2.3`.
+- The Launcher's own updates (`macos/latest.json`) have no channel.
 
 ## Build and test
 
@@ -66,7 +78,7 @@ cd .. && scripts/dev-app.sh --open    # build/dev/Gizlet Dev.app
 | Path | Holds |
 | --- | --- |
 | `device/packages/apps/<id>/` | An installed package, shared by every profile |
-| `device/packages/apps/<id>/` extended attribute `io.gizlet.store-origin` | The source repository and GitHub repository id used to match Store updates. Older installs fall back to `device/store/origins.json`. |
+| `device/packages/apps/<id>/` extended attribute `io.gizlet.store-origin` | The source repository and GitHub repository id used to match Store updates, and the update channel, `"channel": "stable"` or `"dev"` (none is stable). Older installs fall back to their entry in `device/store/origins.json`, with the same fields; switching the channel of one writes its record here. Rewriting a record keeps the fields this version does not know, and Launchers from before channels ignore `channel`. |
 | `device/current-profile` | The profile in use |
 | `device/settings/site.json`, `mirrors.txt`, `site-location.json` | Device-wide Gizlet site preferences (region and official mirror), cached `sites.gizlet.io` mirror table, and cached IP region detection |
 | `device/launcher.log` | Recent Launcher events, including card-writing stages and errors |

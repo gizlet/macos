@@ -63,6 +63,7 @@ struct LibraryView: View {
         .task {
             await model.storeModel.load()
             await model.checkAppUpdates()
+            await model.storeModel.refreshInstalledDetails()
         }
         .confirmationDialog(l("Uninstall \(uninstalling?.manifest.name(for: l.tag) ?? "")?", "卸载\(uninstalling?.manifest.name(for: l.tag) ?? "")？", "\(uninstalling?.manifest.name(for: l.tag) ?? "")をアンインストールしますか？", "解除安裝\(uninstalling?.manifest.name(for: l.tag) ?? "")？"),
                             isPresented: Binding(get: { uninstalling != nil }, set: { if !$0 { uninstalling = nil } }), presenting: uninstalling) { app in
@@ -79,8 +80,12 @@ struct LibraryView: View {
             Button(l("Play", "开始", "プレイ", "開始")) { model.launch(app) }
         }
         Button(model.isFavorite(app.id) ? l("Remove from Favorites", "取消收藏", "お気に入りから削除", "取消收藏") : l("Add to Favorites", "收藏", "お気に入りに追加", "收藏")) { model.toggleFavorite(app.id) }
-        if model.appUpdates[app.id] != nil {
-            Button(l("Update", "更新", "更新", "更新")) { Task { await model.upgrade(app.id) } }
+        if let update = model.appUpdates[app.id] {
+            Button(update.actionTitle(l, versioned: true)) { Task { await model.upgrade(app.id) } }
+                .disabled(model.busyApps.contains(app.id))
+        }
+        if let origin = model.storeOrigins[app.id] {
+            ChannelPicker(appID: app.id, current: origin.channel, channels: model.storeModel.channels(of: origin.repo))
         }
         Divider()
         Button(l("Show Saves in Finder", "在访达中显示存档", "Finderでセーブデータを表示", "在訪達中顯示存檔")) {
@@ -104,8 +109,42 @@ struct LibraryView: View {
     }
 }
 
+/// "Update Channel": the installed Store gizlet's channel, checked, with the
+/// version each channel installs when the Store said. Choosing one switches
+/// it for every profile and checks for its update at once.
+struct ChannelPicker: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let appID: String
+    let current: StoreChannel
+    let channels: StoreChannels?
+
+    var body: some View {
+        Picker(l("Update Channel", "更新通道", "アップデートチャンネル", "更新通道"), selection: Binding(get: { current }, set: { channel in
+            Task { await model.setChannel(channel, for: appID) }
+        })) {
+            ForEach(StoreChannel.allCases, id: \.self) { channel in
+                Text(channel.name(l, version: channels?.version(on: channel))).tag(channel)
+            }
+        }
+        .disabled(model.busyApps.contains(appID))
+    }
+}
+
+extension StoreUpdateStatus {
+    /// "Update" for a newer version, "Switch Back to Stable" for an older stable release after leaving the development channel.
+    func actionTitle(_ l: Localizer, versioned: Bool = false) -> String {
+        let version = versioned ? self.version : nil
+        if isDowngrade {
+            return version.map { l("Switch Back to Stable \($0)", "切回稳定版 \($0)", "安定版 \($0) に戻す", "切回穩定版 \($0)") }
+                ?? l("Switch Back to Stable", "切回稳定版", "安定版に戻す", "切回穩定版")
+        }
+        return version.map { l("Update to \($0)", "更新到 \($0)", "\($0) に更新", "更新到 \($0)") } ?? l("Update", "更新", "更新", "更新")
+    }
+}
+
 /// An installed game: its cover (or icon on its color), a play button under
-/// the pointer, and its favorite star.
+/// the pointer, its favorite star, and DEV when it updates from the development channel.
 struct LibraryTile: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
@@ -137,13 +176,17 @@ struct LibraryTile: View {
                 }
             }
             .overlay(alignment: .topLeading) {
-                if running {
-                    Label(l("Playing", "运行中", "プレイ中", "運行中"), systemImage: "circle.fill").font(.caption.weight(.semibold))
-                        .padding(.horizontal, 8).padding(.vertical, 4).background(.green, in: Capsule()).foregroundStyle(.white).padding(10)
-                } else if model.appUpdates[app.id] != nil {
-                    Text(l("Update", "可更新", "更新", "可更新")).font(.caption.weight(.semibold))
-                        .padding(.horizontal, 8).padding(.vertical, 4).background(.blue, in: Capsule()).foregroundStyle(.white).padding(10)
+                HStack(spacing: 6) {
+                    if model.channel(of: app.id) == .dev { DevBadge() }
+                    if running {
+                        Label(l("Playing", "运行中", "プレイ中", "運行中"), systemImage: "circle.fill").font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8).padding(.vertical, 4).background(.green, in: Capsule()).foregroundStyle(.white)
+                    } else if model.appUpdates[app.id] != nil {
+                        Text(l("Update", "可更新", "更新", "可更新")).font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8).padding(.vertical, 4).background(.blue, in: Capsule()).foregroundStyle(.white)
+                    }
                 }
+                .padding(10)
             }
             .aspectRatio(16 / 9, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
