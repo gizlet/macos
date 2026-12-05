@@ -17,7 +17,7 @@ struct FlashView: View {
                 }, set: { choice in
                     if choice == 0 { flash.source = .cached(boards.first ?? .r36s) } else { choosingFile = true }
                 })) {
-                    Text(l("Downloaded Gizlet OS image", "已下载的 Gizlet OS 镜像", "保存済みGizlet OSイメージ", "已下載的 Gizlet OS 映像檔")).tag(0)
+                    Text(l("Downloaded Gizlet OS image", "已下载的质子 OS 镜像", "保存済みGizlet OSイメージ", "已下載的質子 OS 映像檔")).tag(0)
                     Text(l("Local file…", "本地文件…", "ローカルファイル…", "本地檔案…")).tag(1)
                 }
                 .pickerStyle(.radioGroup)
@@ -39,7 +39,7 @@ struct FlashView: View {
                 case .file(let url):
                     LabeledContent(l("File", "文件", "ファイル", "檔案"), value: url.lastPathComponent)
                     if let prepared = flash.prepared, !prepared.isGizletR36S {
-                        Label(l("This image does not look like Gizlet OS for the R36S.", "这个镜像看起来不是 R36S 的 Gizlet OS。", "このイメージはR36S用のGizlet OSではない可能性があります。", "這個映像檔看起來不是 R36S 的 Gizlet OS。"), systemImage: "exclamationmark.triangle")
+                        Label(l("This image does not look like Gizlet OS for the R36S.", "这个镜像看起来不是 R36S 的质子 OS。", "このイメージはR36S用のGizlet OSではない可能性があります。", "這個映像檔看起來不是 R36S 的質子 OS。"), systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
                     }
                 }
