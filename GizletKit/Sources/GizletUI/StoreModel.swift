@@ -32,8 +32,8 @@ public final class StoreModel {
     /// When each gizlet's page last loaded, so installed gizlets' channel versions stay recent.
     private var detailLoaded: [String: Date] = [:]
     /// Whether a gizlet's newer development release has a package for this Mac,
-    /// asked on its page when the release it shows has none.
-    public private(set) var devRunsHere: [String: Bool] = [:]
+    /// asked on its page when the release it shows has none; asked again for each new development release.
+    private var devPackages: [String: (version: String, runs: Bool)] = [:]
 
     init(app: AppModel, client: StoreClient) {
         self.app = app
@@ -54,7 +54,7 @@ public final class StoreModel {
         results = nil
         details = [:]
         detailLoaded = [:]
-        devRunsHere = [:]
+        devPackages = [:]
         error = nil
         searchError = nil
         detailErrors = [:]
@@ -206,25 +206,32 @@ public final class StoreModel {
 
     /// Whether this Mac can install `summary` from some channel.
     public func runsHere(_ summary: StoreSummary) -> Bool {
-        summary.runs(on: app.platform) || devRunsHere[summary.repo] == true
+        summary.runs(on: app.platform) || devRunsHere(summary)
     }
 
     /// Whether only the development release of `summary` has a package for this Mac.
     public func onlyDevRunsHere(_ summary: StoreSummary) -> Bool {
-        !summary.runs(on: app.platform) && devRunsHere[summary.repo] == true
+        !summary.runs(on: app.platform) && devRunsHere(summary)
+    }
+
+    /// What the Store said about the newest development release `summary`'s page knows of.
+    private func devRunsHere(_ summary: StoreSummary) -> Bool {
+        let info = details[summary.repo]?.summary ?? summary
+        guard let dev = info.channels?.dev?.version, let known = devPackages[summary.repo], known.version == dev else { return false }
+        return known.runs
     }
 
     /// For a gizlet whose shown release has no package for this Mac but has a newer
     /// development release, asks the Store whether that release has one.
     public func checkDevPackage(_ summary: StoreSummary) async {
-        guard !summary.runs(on: app.platform), summary.channels?.dev != nil, devRunsHere[summary.repo] == nil else { return }
+        guard !summary.runs(on: app.platform), let dev = summary.channels?.dev?.version, devPackages[summary.repo]?.version != dev else { return }
         let generation = siteGeneration
         let client = self.client
         do {
             _ = try await client.offer(summary.repo, channel: .dev)
-            if siteGeneration == generation { devRunsHere[summary.repo] = true }
+            if siteGeneration == generation { devPackages[summary.repo] = (dev, true) }
         } catch let error as StoreAPIError where ["no_compatible_package", "not_found"].contains(error.code) {
-            if siteGeneration == generation { devRunsHere[summary.repo] = false }
+            if siteGeneration == generation { devPackages[summary.repo] = (dev, false) }
         } catch {
             // Offline or still being checked: asked again when the page opens next.
         }
