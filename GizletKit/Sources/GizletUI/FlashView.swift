@@ -39,7 +39,7 @@ struct FlashView: View {
                 case .file(let url):
                     LabeledContent(l("File", "文件", "ファイル", "檔案"), value: url.lastPathComponent)
                     if let prepared = flash.prepared, !prepared.isGizletR36S {
-                        Label(l("This image does not look like Gizlet OS for the R36S.", "这个镜像看起来不是 R36S 的质子 OS。", "このイメージはR36S用のGizlet OSではない可能性があります。", "這個映像檔看起來不是 R36S 的質子 OS。"), systemImage: "exclamationmark.triangle")
+                        Label(l("This image does not look like Gizlet OS for the R36S or R36MAX2.", "这个镜像看起来不是 R36S 或 R36MAX2 的质子 OS。", "このイメージはR36S・R36MAX2用のGizlet OSではない可能性があります。", "這個映像檔看起來不是 R36S 或 R36MAX2 的質子 OS。"), systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
                     }
                 }

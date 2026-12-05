@@ -351,8 +351,8 @@ struct FlashPromo: View {
                 .background(LinearGradient(colors: [.purple, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             VStack(alignment: .leading, spacing: 6) {
                 Text(l("PLAY ON A HANDHELD", "在掌机上玩", "携帯ゲーム機で遊ぶ", "在掌機上玩")).font(.caption.weight(.bold)).tracking(0.6).foregroundStyle(.secondary)
-                Text(l("Turn an R36S into a Gizlet handheld", "把 R36S 变成 Gizlet 掌机", "R36SをGizlet携帯ゲーム機に", "把 R36S 變成 Gizlet 掌機")).font(.title2.bold())
-                Text(l("Gizlets marked Handheld run on Gizlet OS. Write it to the R36S's TF card from here.", "标有“掌机”的作品运行在质子 OS 上。在这里就能把它写入 R36S 的 TF 卡。", "「携帯ゲーム機」と表示されたアプリはGizlet OSで動作します。ここからR36SのTFカードに書き込めます。", "標有“掌機”的作品運行在質子 OS 上。在這裡就能把它寫入 R36S 的 TF 卡。"))
+                Text(l("Turn an R36S or R36MAX2 into a Gizlet handheld", "把 R36S 或 R36MAX2 变成 Gizlet 掌机", "R36S・R36MAX2をGizlet携帯ゲーム機に", "把 R36S 或 R36MAX2 變成 Gizlet 掌機")).font(.title2.bold())
+                Text(l("Gizlets marked Handheld run on Gizlet OS. Write it to the TF card of an R36S or R36MAX2 from here.", "标有“掌机”的作品运行在质子 OS 上。在这里就能把它写入 R36S 或 R36MAX2 的 TF 卡。", "「携帯ゲーム機」と表示されたアプリはGizlet OSで動作します。ここからR36S・R36MAX2のTFカードに書き込めます。", "標有“掌機”的作品運行在質子 OS 上。在這裡就能把它寫入 R36S 或 R36MAX2 的 TF 卡。"))
                     .foregroundStyle(.secondary)
             }
             Spacer()
@@ -521,8 +521,8 @@ struct StoreDetailView: View {
                         }
                     }
                     if detail.package(for: model.platform) == nil && !model.storeModel.runsHere(info) {
-                        Label(l("No Mac version yet. It runs on Gizlet OS handhelds; write Gizlet OS to an R36S card in Flash.",
-                                "暂无 Mac 版。它运行在质子 OS 掌机上，可以在“刷机”中把质子 OS 写入 R36S 的卡。", "Mac版はまだありません。Gizlet OS搭載の携帯ゲーム機で動作します。「カード書き込み」からR36SにGizlet OSを書き込めます。", "暫無 Mac 版。它運行在質子 OS 掌機上，可以在“刷寫”中把質子 OS 寫入 R36S 的卡。"), systemImage: "gamecontroller")
+                        Label(l("No Mac version yet. It runs on Gizlet OS handhelds; write Gizlet OS to an R36S or R36MAX2 card in Flash.",
+                                "暂无 Mac 版。它运行在质子 OS 掌机上，可以在“刷机”中把质子 OS 写入 R36S 或 R36MAX2 的卡。", "Mac版はまだありません。Gizlet OS搭載の携帯ゲーム機で動作します。「カード書き込み」からR36S・R36MAX2にGizlet OSを書き込めます。", "暫無 Mac 版。它運行在質子 OS 掌機上，可以在“刷寫”中把質子 OS 寫入 R36S 或 R36MAX2 的卡。"), systemImage: "gamecontroller")
                             .foregroundStyle(.secondary)
                     }
                     if let share = summary.shareURL {

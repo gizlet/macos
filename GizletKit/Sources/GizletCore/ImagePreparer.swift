@@ -99,7 +99,7 @@ public struct ImagePreparer: Sendable {
                 try decoder.feed(chunk) { piece in
                     hasher.update(bufferPointer: piece)
                     written += UInt64(piece.count)
-                    guard written <= Self.maxImageBytes else { throw FlashError.image("The image unpacks to more than 32 GB, larger than any R36S card image") }
+                    guard written <= Self.maxImageBytes else { throw FlashError.image("The image unpacks to more than 32 GB, larger than any Gizlet OS card image") }
                     try out.write(contentsOf: Data(piece))
                 }
                 progress(.unpacking, consumed, total)
