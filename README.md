@@ -22,7 +22,7 @@ Download the latest release from [gizlet.io/install](https://gizlet.io/install),
 
 Each gizlet installed from the Store updates from one of the Store's two [release channels](https://github.com/gizlet/gizlet#release-channels): **Stable**, its stable releases, or **Dev**, its highest release counting development versions such as `0.2.3-dev.44`. The channel belongs to the Mac, so every profile shares it.
 
-- A new install is on Stable. A gizlet with only development releases (marked **Dev** in the Store, **Dev only** on its page, where **Get Dev** installs it) is installed from Dev and stays on it.
+- A new install is on Stable. A gizlet with only development releases (marked **Dev** in the Store, **Dev only** on its page, where **Get Dev** installs it) is installed from Dev and stays on it, as is one whose stable release has no Mac package while its newer development release has (its page asks the Store, then offers **Get Dev**).
 - Choose **Update Channel** from a cover's menu in the Library, or on the gizlet's Store page, which also picks the channel before installing. Each channel shows the version it installs, ✓ on the current one.
 - Switching checks that gizlet for an update at once. A different version is offered, not installed: **Update to <version>** in the cover's menu, and in Updates. Going back to Stable when its release is older than the installed development version is a downgrade, offered as **Switch Back to Stable**; every profile keeps its saves. While a gizlet has no stable release, the installed development version stays.
 - A gizlet on Dev has a **DEV** badge in the top-left corner of its cover in the Library, on Store cards and its page, and on its icon in Updates.

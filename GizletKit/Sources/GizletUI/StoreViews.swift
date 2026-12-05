@@ -409,7 +409,7 @@ struct StoreActionButton: View {
                 }
             } else if model.apps.contains(where: { $0.id == item.appID }) {
                 Text(l("Installed", "已安装", "インストール済み", "已安裝")).font(.callout).foregroundStyle(.secondary)
-            } else if item.runs(on: model.platform) {
+            } else if store.runsHere(item) {
                 let channel = channel ?? store.installChannel(for: item)
                 capsule(large && channel == .dev ? l("Get Dev", "获取开发版", "開発版を入手", "獲取開發版") : l("Get", "获取", "入手", "獲取")) {
                     Task { await store.install(item, channel: channel) }
@@ -520,7 +520,7 @@ struct StoreDetailView: View {
                             }
                         }
                     }
-                    if detail.package(for: model.platform) == nil {
+                    if detail.package(for: model.platform) == nil && !model.storeModel.runsHere(info) {
                         Label(l("No Mac version yet. It runs on Gizlet OS handhelds; write Gizlet OS to an R36S card in Flash.",
                                 "暂无 Mac 版。它运行在 Gizlet OS 掌机上，可以在“刷机”中把 Gizlet OS 写入 R36S 的卡。", "Mac版はまだありません。Gizlet OS搭載の携帯ゲーム機で動作します。「カード書き込み」からR36SにGizlet OSを書き込めます。", "暫無 Mac 版。它運行在 Gizlet OS 掌機上，可以在“刷寫”中把 Gizlet OS 寫入 R36S 的卡。"), systemImage: "gamecontroller")
                             .foregroundStyle(.secondary)
@@ -543,16 +543,21 @@ struct StoreDetailView: View {
             .frame(maxWidth: .infinity)
         }
         .navigationTitle(summary.name(for: l.tag))
-        .task(id: model.storeModel.siteGeneration) { await model.storeModel.detail(summary.repo) }
+        .task(id: model.storeModel.siteGeneration) {
+            let store = model.storeModel!
+            await store.detail(summary.repo)
+            await store.checkDevPackage(store.details[summary.repo]?.summary ?? summary)
+        }
     }
 
     /// "Update Channel": for an installed gizlet, the channel it updates from, as
     /// in the Library menu; before installing, the channel Get installs from.
     /// A gizlet without a stable release says "Dev only" and installs dev.
     @ViewBuilder private func channelRow(_ info: StoreSummary) -> some View {
-        let installed = model.storeModel.installed(info)
+        let store = model.storeModel!
+        let installed = store.installed(info)
         let origin = installed.flatMap { model.storeOrigins[$0.id] }
-        let installable = installed == nil && !model.apps.contains { $0.id == info.appID } && info.runs(on: model.platform)
+        let installable = installed == nil && !model.apps.contains { $0.id == info.appID } && store.runsHere(info)
         if origin != nil || (installable && info.channels != nil) {
             HStack(spacing: 12) {
                 Text(l("Update Channel", "更新通道", "アップデートチャンネル", "更新通道")).font(.headline)
@@ -560,8 +565,12 @@ struct StoreDetailView: View {
                     ChannelPicker(appID: installed.id, current: origin.channel, channels: info.channels)
                         .labelsHidden()
                         .fixedSize()
-                } else if info.isDevOnly {
+                } else if info.isDevOnly || store.onlyDevRunsHere(info) {
                     Text(StoreChannel.dev.name(l, version: info.channels?.version(on: .dev))).foregroundStyle(.secondary)
+                    if !info.isDevOnly {
+                        Text(l("Only the Dev release has a Mac version", "只有开发版有 Mac 版", "Mac版は開発版のみです", "只有開發版有 Mac 版"))
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                 } else {
                     Picker(l("Update Channel", "更新通道", "アップデートチャンネル", "更新通道"), selection: Binding(get: { newChannel ?? .stable }, set: { newChannel = $0 })) {
                         ForEach(StoreChannel.allCases, id: \.self) { channel in
@@ -580,7 +589,7 @@ struct StoreDetailView: View {
 
     /// Category, version, license and where it runs, as a row of facts.
     private func facts(_ detail: StoreDetail?) -> some View {
-        let runsHere = summary.runs(on: model.platform)
+        let runsHere = model.storeModel.runsHere(detail?.summary ?? summary)
         let items: [(String, String)] = [
             (l("Category", "类别", "カテゴリ", "類別"), summary.kindLabel(l)),
             (l("Version", "版本", "バージョン", "版本"), summary.version ?? "—"),
