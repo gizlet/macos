@@ -661,6 +661,7 @@ public final class CardModel {
             if newSystem {
                 guard let image = systemImage else { throw FlashError.image("The system image is not ready") }
                 try await flash.checkUnchanged(image)
+                try await checkModels(image, fd: descriptor, boot: session.boot)
                 try await writeImage(image, keepData: true, step: 0, verifyStep: nil)
                 let fd = descriptor, layout = session.layout
                 let boot = try await Task.detached { try BootInfo.read(layout: layout) { try readBytes(fd, at: $0, count: $1) } }.value
@@ -1017,6 +1018,23 @@ public final class CardModel {
         finishRun()
     }
 
+    /// Refuses a system update the image's update models do not list the card's board for.
+    private func checkModels(_ image: PreparedImage, fd: Int32, boot: BootInfo?) async throws {
+        let url = image.url
+        try await Task.detached(priority: .userInitiated) {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            try handle.seek(toOffset: 512)
+            let imageSector = try handle.read(upToCount: 512) ?? Data()
+            let cardSector = try readBytes(fd, at: 512, count: 512)
+            var model = boot?.machineModel
+            if model == nil, let layout = try? CardLayout.read({ try readBytes(fd, at: $0, count: $1) }) {
+                model = (try? BootInfo.read(layout: layout) { try readBytes(fd, at: $0, count: $1) })?.machineModel
+            }
+            try UpdateModels.check(image: imageSector, card: cardSector, model: model)
+        }.value
+    }
+
     private func removeStep(_ index: Int) {
         guard case .running(var run) = phase, run.steps.indices.contains(index) else { return }
         run.steps.remove(at: index)
@@ -1089,6 +1107,7 @@ public final class CardModel {
             }
             try await flash.checkUnchanged(image)
             fd = opened ? descriptor : try await flash.authorize(chosen.identity).descriptor
+            try await checkModels(image, fd: fd, boot: session?.boot ?? previews[chosen.identity])
             advance(to: 1)
             setStoppable(true)
             let writer = CardWriter()

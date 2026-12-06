@@ -109,11 +109,14 @@ public struct BootInfo: Equatable, Sendable {
     public static let cardInbox = "card-inbox"
 
     public var model: String?
+    /// The kernel's `Machine model:` exactly, as an image's update models list it.
+    public var machineModel: String?
     public var lastBoot: Date?
     public var features: Set<String>
 
-    public init(model: String? = nil, lastBoot: Date? = nil, features: Set<String> = []) {
+    public init(model: String? = nil, machineModel: String? = nil, lastBoot: Date? = nil, features: Set<String> = []) {
         self.model = model
+        self.machineModel = machineModel
         self.lastBoot = lastBoot
         self.features = features
     }
@@ -125,7 +128,8 @@ public struct BootInfo: Equatable, Sendable {
     public static func read(volume: URL) -> BootInfo {
         let log = volume.appendingPathComponent("gizlet.log")
         let date = (try? FileManager.default.attributesOfItem(atPath: log.path)[.modificationDate]) as? Date
-        return BootInfo(model: model(fromLog: readHead(log, limit: 1 << 20)), lastBoot: date,
+        let text = readHead(log, limit: 1 << 20)
+        return BootInfo(model: model(fromLog: text), machineModel: machineModel(fromLog: text), lastBoot: date,
                         features: features(readHead(volume.appendingPathComponent("features"), limit: 64 << 10)))
     }
 
@@ -133,18 +137,24 @@ public struct BootInfo: Equatable, Sendable {
     public static func read(layout: CardLayout, _ read: (UInt64, Int) throws -> Data) throws -> BootInfo {
         let log = try FATRootReader.file("gizlet.log", partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, limit: 1 << 20, read: read)
         let features = try FATRootReader.file("features", partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, limit: 64 << 10, read: read)
-        return BootInfo(model: model(fromLog: log), features: self.features(features))
+        return BootInfo(model: model(fromLog: log), machineModel: machineModel(fromLog: log), features: self.features(features))
     }
 
     /// The device tree's model, from the kernel's `Machine model:` line, without a
     /// leading "Game Console ".
     public static func model(fromLog log: Data?) -> String? {
+        guard var model = machineModel(fromLog: log) else { return nil }
+        if model.hasPrefix("Game Console ") { model = String(model.dropFirst("Game Console ".count)) }
+        return model.isEmpty ? nil : String(model.prefix(80))
+    }
+
+    /// The first `[ <time>] Machine model: <model>` line's model, as `flash.sh` reads it.
+    public static func machineModel(fromLog log: Data?) -> String? {
         guard let log else { return nil }
         for line in String(decoding: log, as: UTF8.self).split(whereSeparator: \.isNewline) {
-            guard let range = line.range(of: "] Machine model: "), line.hasPrefix("[") else { continue }
-            var model = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
-            if model.hasPrefix("Game Console ") { model = String(model.dropFirst("Game Console ".count)) }
-            return model.isEmpty ? nil : String(model.prefix(80))
+            guard line.hasPrefix("["), let range = line.range(of: "] Machine model: ") else { continue }
+            let model = String(line[range.upperBound...])
+            return model.isEmpty ? nil : model
         }
         return nil
     }
@@ -160,6 +170,20 @@ public struct BootInfo: Equatable, Sendable {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         return try? handle.read(upToCount: limit)
+    }
+}
+
+/// The boards an image's system may replace, from its second sector: a
+/// `GIZLET-UPDATE-MODELS-1` line, then one device-tree model per line. As
+/// Gizlet OS's `flash.sh` does, an update whose second sector differs from the
+/// card's must list the model the card's kernel reported in `gizlet.log`.
+public enum UpdateModels {
+    public static let marker = "GIZLET-UPDATE-MODELS-1"
+
+    public static func check(image: Data, card: Data, model: String?) throws {
+        let lines = String(decoding: image.filter { $0 != 0 }, as: UTF8.self).split(whereSeparator: \.isNewline).map(String.init)
+        guard lines.contains(marker), image != card else { return }
+        guard let model, !model.contains(where: \.isNewline), lines.dropFirst().contains(model) else { throw FlashError.updateModel }
     }
 }
 

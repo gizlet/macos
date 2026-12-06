@@ -227,6 +227,8 @@ public enum FlashError: Error, LocalizedError, Equatable {
     case verify(String)
     case updateIncompatible
     case updateBootFiles
+    /// The image's update models do not list the card's board and display.
+    case updateModel
 
     public var errorDescription: String? {
         switch self {
@@ -240,6 +242,7 @@ public enum FlashError: Error, LocalizedError, Equatable {
         case .verify(let message): message
         case .updateIncompatible: "The card and image need matching Gizlet OS partitions and the local profiles layout. Nothing was written."
         case .updateBootFiles: "Use the Gizlet OS update script to keep setup.ini and authorized_keys on the boot partition. Nothing was written."
+        case .updateModel: "Cannot verify that this image supports this card's board and display. Nothing was written."
         }
     }
 }

@@ -65,6 +65,11 @@ extension Localizer {
                             "请使用质子 OS 更新脚本保留启动分区上的 setup.ini 和 authorized_keys。没有写入任何内容。",
                             "起動パーティションのsetup.iniとauthorized_keysを保持するには、Gizlet OS更新スクリプトを使ってください。書き込みは行われませんでした。",
                             "請使用質子 OS 更新指令碼保留開機分割區上的 setup.ini 和 authorized_keys。沒有寫入任何內容。")
+            case .updateModel:
+                return self("Cannot verify that this image supports this card's board and display. Nothing was written. Keep this card and use a spare card for a fresh installation.",
+                            "无法确认这个镜像支持这张卡的主板和屏幕，没有写入任何内容。请保留这张卡，用另一张卡全新安装。",
+                            "このイメージがこのカードのボードとディスプレイに対応しているか確認できないため、書き込みは行われませんでした。このカードはそのままにし、別のカードに新規インストールしてください。",
+                            "無法確認這個映像檔支援這張卡的主機板和螢幕，沒有寫入任何內容。請保留這張卡，用另一張卡全新安裝。")
             case .release(let detail): return self("Cannot use the Gizlet OS release: \(detail)", "无法使用这个质子 OS 版本：\(detail)", "このGizlet OSリリースを使用できません：\(detail)", "無法使用這個質子 OS 版本：\(detail)")
             case .cardChanged:
                 return self("The card changed since it was confirmed; nothing was written. Choose the card and confirm again.",

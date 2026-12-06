@@ -387,7 +387,14 @@ public final class CardToolProcess: CardToolTransport, @unchecked Sendable {
         posix_spawn_file_actions_adddup2(&actions, stdinPipe[0], 0)
         posix_spawn_file_actions_adddup2(&actions, stdoutPipe[1], 1)
         posix_spawn_file_actions_adddup2(&actions, stderrPipe[1], 2)
-        if case .descriptor(let fd) = device { posix_spawn_file_actions_adddup2(&actions, fd, 3) }
+        // The card goes to descriptor 3. One numbered 3 or lower already is moved
+        // out of the way first, so the dup clears its close-on-exec flag.
+        var moved: Int32 = -1
+        if case .descriptor(let fd) = device {
+            if fd <= 3 { moved = fcntl(fd, F_DUPFD_CLOEXEC, 10) }
+            posix_spawn_file_actions_adddup2(&actions, moved >= 0 ? moved : fd, 3)
+        }
+        defer { if moved >= 0 { Darwin.close(moved) } }
         let cArguments: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) } + [nil]
         let variables: [String] = ["PATH=/usr/bin:/bin", "LC_ALL=C"]
         let environment: [UnsafeMutablePointer<CChar>?] = variables.map { strdup($0) } + [nil]

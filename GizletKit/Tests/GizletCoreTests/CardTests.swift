@@ -412,6 +412,7 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(boot.features == ["card-inbox", "other"])
         #expect(boot.supportsInbox)
         #expect(boot.model == "R36S V30")
+        #expect(boot.machineModel == "Game Console R36S V30")
         #expect(try FATRootReader.file("missing", partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, read: read) == nil)
     }
 
@@ -434,8 +435,20 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(throws: FlashError.self) { try CardLayout.parse(mbr: Data(count: 512)) }
     }
 
+    @Test func checksTheImagesUpdateModels() throws {
+        func sector(_ text: String) -> Data { var data = Data(text.utf8); data.append(Data(count: 512 - data.count)); return data }
+        let image = sector("GIZLET-UPDATE-MODELS-1\nGame Console R36S V30\nR36MAX2 (1024x768)\n")
+        try UpdateModels.check(image: image, card: sector("old"), model: "Game Console R36S V30")
+        try UpdateModels.check(image: image, card: image, model: nil)
+        try UpdateModels.check(image: sector("no list"), card: sector("old"), model: nil)
+        #expect(throws: FlashError.updateModel) { try UpdateModels.check(image: image, card: sector("old"), model: "Game Console R36S V20") }
+        #expect(throws: FlashError.updateModel) { try UpdateModels.check(image: image, card: sector("old"), model: nil) }
+        #expect(throws: FlashError.updateModel) { try UpdateModels.check(image: image, card: sector("old"), model: "GIZLET-UPDATE-MODELS-1") }
+    }
+
     @Test func readsTheModelAndFeatures() {
         #expect(BootInfo.model(fromLog: Data("[    0.000000] Machine model: R36MAX2 (1024x768)\n".utf8)) == "R36MAX2 (1024x768)")
+        #expect(BootInfo.machineModel(fromLog: Data("[    0.000000] Machine model: Game Console R36S V30\n".utf8)) == "Game Console R36S V30")
         #expect(BootInfo.model(fromLog: Data("Machine model: no timestamp\n".utf8)) == nil)
         #expect(BootInfo.features(Data("card-inbox\r\n# comment\n\n  x  \n".utf8)) == ["card-inbox", "x"])
     }
@@ -634,4 +647,83 @@ final class Seen: @unchecked Sendable {
     private var stored: [CardProgress] = []
     func add(_ progress: CardProgress) { lock.withLock { stored.append(progress) } }
     var values: [CardProgress] { lock.withLock { stored } }
+}
+
+/// Runs a stand-in for `gizlet-card` through the real process code: the card
+/// descriptor as descriptor 3, `--offset`, the JSON lines over pipes, standard
+/// error kept for the log, and a one-shot command.
+@Suite struct CardToolProcessTests {
+    static let script = """
+        #!/usr/bin/env python3
+        import json, os, sys
+        args = sys.argv[1:]
+        offset = int(args[args.index("--offset") + 1]) if "--offset" in args else 0
+        command = args[-1]
+        sys.stderr.write("stand-in started with %s\\n" % " ".join(args))
+        sys.stderr.flush()
+        if command == "grow":
+            print(json.dumps({"ok": True, "result": {"grown": True, "sectors": 62521344, "blocks": 7729152}}))
+            sys.exit(0)
+        for line in sys.stdin:
+            request = json.loads(line)
+            rid, op = request["id"], request["op"]
+            if op == "head":
+                print(json.dumps({"id": rid, "progress": {"done": 1, "total": 2, "name": "x"}}))
+                head = os.pread(3, 4, offset)
+                os.pwrite(3, b"OK", offset + 4)
+                print(json.dumps({"id": rid, "ok": True, "result": {"head": head.hex(), "fd": "--fd" in args}}))
+            elif op == "close":
+                print(json.dumps({"id": rid, "ok": True, "result": {"check": {"ok": True, "problems": []}}}))
+                sys.stdout.flush()
+                break
+            else:
+                print(json.dumps({"id": rid, "ok": False, "error": {"code": "invalid", "message": "unknown op " + op}}))
+            sys.stdout.flush()
+        """
+
+    struct Head: Decodable { var head: String; var fd: Bool }
+
+    func tool(in directory: URL) throws -> URL {
+        let url = directory.appendingPathComponent("gizlet-card")
+        try Data(Self.script.utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url
+    }
+
+    @Test func passesTheCardAsDescriptorThreeAndSpeaksJSONLines() async throws {
+        let directory = try temporaryDirectory()
+        let card = directory.appendingPathComponent("card.img")
+        var bytes = Data(count: 8192)
+        bytes.replaceSubrange(4096..<4100, with: Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        try bytes.write(to: card)
+        let fd = open(card.path, O_RDWR)
+        try #require(fd >= 0)
+        defer { close(fd) }
+        let process = try CardToolProcess(tool: try tool(in: directory), device: .descriptor(fd), offset: 4096)
+        let client = CardToolClient(transport: process)
+        let seen = Seen()
+        let head = try await client.call("head", [:], as: Head.self) { seen.add($0) }
+        #expect(head.head == "deadbeef")
+        #expect(head.fd)
+        #expect(seen.values.map(\.done) == [1])
+        await #expect(throws: CardToolError(code: "invalid", message: "unknown op nope")) { try await client.call("nope", [:], as: Head.self) }
+        #expect(try await client.close().check?.ok == true)
+        // It wrote through the descriptor it was given.
+        #expect(try Data(contentsOf: card).subdata(in: 4100..<4102) == Data("OK".utf8))
+        #expect(process.diagnostics.contains("--fd 3 --offset 4096 serve"))
+    }
+
+    @Test func runsAOneShotCommand() throws {
+        let directory = try temporaryDirectory()
+        let card = directory.appendingPathComponent("card.img")
+        try Data(count: 512).write(to: card)
+        let grown = try CardToolProcess.run(tool: try tool(in: directory), device: .path(card.path), command: ["grow"], as: CardGrowResult.self)
+        #expect(grown == CardGrowResult(grown: true, sectors: 62521344, blocks: 7729152))
+    }
+
+    @Test func reportsAHelperThatCannotStart() {
+        #expect(throws: CardToolError.self) {
+            try CardToolProcess(tool: URL(fileURLWithPath: "/nonexistent/gizlet-card"), device: .path("/dev/null"), offset: nil)
+        }
+    }
 }
