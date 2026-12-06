@@ -509,6 +509,13 @@ struct CardAppsView: View {
             system
             installed
             if card.supportsInbox { favorites }
+            if !card.otherInstalls.isEmpty {
+                SwiftUI.Section(l("Other Apps to Install", "其他要安装的应用", "その他のインストール予定", "其他要安裝的應用")) {
+                    ForEach(card.otherInstalls, id: \.id) { package in
+                        CardPendingInstallRow(package: package)
+                    }
+                }
+            }
             SwiftUI.Section { CardFailure() }
         }
         .formStyle(.grouped)
@@ -786,6 +793,41 @@ struct CardPackageRow: View {
         }
         parts.append(origin?.shortRepo ?? l("installed from a file", "文件安装", "ファイルからインストール", "檔案安裝"))
         if let update { parts.append(l("version \(update.version) available", "有新版本 \(update.version)", "新しいバージョン \(update.version)", "有新版本 \(update.version)")) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// A pending install with no other row: a local `.gzl`, or a change waiting on
+/// the card for an app that is neither installed nor a favorite.
+struct CardPendingInstallRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let package: StagedPackage
+
+    var body: some View {
+        let card = model.cardModel!
+        let name = package.name ?? model.handheldModel.name(of: package.id)
+        HStack(spacing: 10) {
+            GizletIcon(id: package.id, name: name)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            CardTag(text: l("Will install", "将安装", "インストール予定", "將安裝"), color: .green)
+            Button(l("Undo", "撤销", "取り消す", "復原")) { card.undo(package.id) }.disabled(!card.appsEditable || card.isBusy)
+        }
+    }
+
+    private var subtitle: String {
+        var parts = [package.version]
+        parts.append(package.kind == .service ? l("Service", "服务", "サービス", "服務") : l("App", "应用", "アプリ", "應用"))
+        if let store = package.store {
+            parts.append(store.repo.hasPrefix("github.com/") ? String(store.repo.dropFirst("github.com/".count)) : store.repo)
+        } else {
+            parts.append(l("from a file", "文件安装", "ファイルから", "檔案安裝"))
+        }
+        parts.append(l.bytes(package.size))
         return parts.joined(separator: " · ")
     }
 }

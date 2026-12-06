@@ -106,6 +106,16 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(throws: CardPlanError.sourceChanged("system-v0.5.1")) { try CardPlan.checkSources([changes[3]]) }
     }
 
+    @Test func listsPendingInstallsWithoutARowOfTheirOwn() {
+        let local = staged("io.gizlet.local", store: false)
+        let changes: [CardChange] = [.uninstall(id: "io.gizlet.hello", kind: .app), .install(staged("io.gizlet.installed")),
+                                     .install(staged("io.gizlet.favorite")), .install(local),
+                                     .install(staged("io.gizlet.waiting", source: false))]
+        let other = CardPlan.installsWithoutRow(changes, rows: ["io.gizlet.installed", "io.gizlet.favorite", "io.gizlet.hello"])
+        #expect(other.map(\.id) == ["io.gizlet.local", "io.gizlet.waiting"])
+        #expect(other[0].store == nil)
+    }
+
     @Test func confirmsAServiceUnlessThatServiceIsInstalled() {
         let contents = CardContents(freeBytes: 0, packages: [CardPackage(kind: .app, id: "io.gizlet.files", manifest: nil),
                                                              CardPackage(kind: .service, id: "io.gizlet.tailscale", manifest: nil)])

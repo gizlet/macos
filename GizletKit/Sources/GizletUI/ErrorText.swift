@@ -140,6 +140,11 @@ extension Localizer {
                             "写入后检查数据分区没有通过，详情记在日志里。\(problems.prefix(3).joined(separator: "；"))",
                             "書き込み後のデータパーティションの確認に失敗しました。詳細はログにあります。\(problems.prefix(3).joined(separator: "; "))",
                             "寫入後檢查資料分割區沒有通過，詳情記在日誌裡。\(problems.prefix(3).joined(separator: "；"))")
+            case .notEnoughSpace(let missing):
+                return self("The chosen apps do not fit on this card once installed: \(bytes(missing)) short. Nothing was written; choose fewer apps or a larger card.",
+                            "选中的应用装好后这张卡放不下，还差 \(bytes(missing))。没有写入任何内容；请少选几个应用，或者换一张更大的卡。",
+                            "選んだアプリはインストール後にこのカードに収まりません。\(bytes(missing)) 足りません。何も書き込んでいません。アプリを減らすか、大きいカードを使ってください。",
+                            "選中的應用裝好後這張卡放不下，還差 \(bytes(missing))。沒有寫入任何內容；請少選幾個應用，或者換一張更大的卡。")
             case .imageWithoutInbox:
                 return self("This image's system does not take apps from a computer; Gizlet OS 0.5.0 or later does.", "这个镜像的系统还不能从电脑放入应用，质子 OS 0.5.0 及以后的版本可以。", "このイメージのシステムはコンピュータからアプリを受け取れません。Gizlet OS 0.5.0 以降で可能です。", "這個映像檔的系統還不能從電腦放入應用，質子 OS 0.5.0 及以後的版本可以。")
             }

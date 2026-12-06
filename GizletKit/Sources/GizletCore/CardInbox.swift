@@ -372,9 +372,11 @@ public struct StagedPackage: Equatable, Sendable {
     public var source: URL?
     public var store: StoreReference?
     public var favorite: Bool
+    /// Its name from its manifest, when this Mac read it; not part of the plan.
+    public var name: String?
 
     public init(id: String, version: String, kind: PackageKind, file: String, size: UInt64, sha256: String, unpackedBytes: UInt64,
-                source: URL?, store: StoreReference?, favorite: Bool) {
+                source: URL?, store: StoreReference?, favorite: Bool, name: String? = nil) {
         self.id = id
         self.version = version
         self.kind = kind
@@ -385,6 +387,7 @@ public struct StagedPackage: Equatable, Sendable {
         self.source = source
         self.store = store
         self.favorite = favorite
+        self.name = name
     }
 
     public var change: PlanChange {
@@ -531,6 +534,15 @@ public enum CardPlan {
             case .uninstall: nil
             }
         })
+    }
+
+    /// The installs among `changes` of packages that have no row of their own
+    /// on the page, as `rows` lists the IDs that have: a local `.gzl`, or a
+    /// change waiting on the card, for an app neither installed nor a favorite.
+    public static func installsWithoutRow(_ changes: [CardChange], rows: Set<String>) -> [StagedPackage] {
+        changes.compactMap { change in
+            if case .install(let package) = change, !rows.contains(package.id) { package } else { nil }
+        }
     }
 
     /// A plain name for a file or folder directly inside the inbox, as `gizlet-card stage` takes them.

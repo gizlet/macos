@@ -244,6 +244,8 @@ struct CardToolEndToEndTests {
         let directory = try temporaryDirectory()
         let disk = try CardToolEndToEnd.makeCard(in: directory, dataBytes: 128 << 20, diskBytes: 512 << 20)
         let tool = try #require(CardToolEndToEnd.tool)
+        // What Erase and Write expects to be free, worked out before the card is written.
+        let estimate = try #require(try CardGrowth.freeBytes(image: disk, diskBytes: 512 << 20))
         let fd = open(disk.path, O_RDWR)
         try #require(fd >= 0)
         defer { close(fd) }
@@ -252,7 +254,11 @@ struct CardToolEndToEndTests {
         let layout = try CardLayout.read { try readBytes(fd, at: $0, count: $1) }
         #expect(layout.dataStart + layout.dataBytes == 512 << 20)
         let client = CardToolClient(transport: try CardToolProcess(tool: tool, device: .descriptor(fd), offset: layout.dataStart))
-        #expect(try await client.open().freeBytes > 256 << 20)
+        let free = try await client.open().freeBytes
+        #expect(free > 256 << 20)
+        // The estimate is low, but not by much.
+        #expect(estimate <= free)
+        #expect(estimate >= free * 95 / 100)
         _ = try await client.close()
         #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
     }

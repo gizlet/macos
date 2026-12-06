@@ -21,24 +21,17 @@ public final class CardModel {
         public var disk: DiskInfo
         public var layout: CardLayout
         public var boot: BootInfo
-        public var state: CardOpenState
         public var contents: CardContents
-        /// Set once `check` passed in this opening.
-        public var checked = false
-        /// What `check` found wrong; the card is then read-only.
-        public var problems: [String]?
+        /// The data partition's state when opened, and every check of this session.
+        public var health: CardHealth
 
+        public var state: CardOpenState { health.state }
         public var identity: DiskIdentity { disk.identity }
         public var target: CardTarget { CardTarget(info: contents.info) }
     }
 
     /// Why an opened card can only be viewed.
-    public enum ReadOnly: Equatable {
-        /// A desktop write was cut short: the handheld repairs it at its next start.
-        case interrupted
-        case errors
-        case writeProtected
-    }
+    public typealias ReadOnly = CardReadOnlyReason
 
     public struct Run: Equatable {
         public var title: String
@@ -117,7 +110,11 @@ public final class CardModel {
     /// The opened card, whose mounts stay blocked until it is closed.
     private var openedName: String?
     private var writer: CardWriter?
-    private var stopped = false
+    /// Stop for the write running now, honoured right before each step that changes the card.
+    private var stopFlag = CardStop()
+    /// Set while the helper copies into the inbox, which only stopping the helper interrupts.
+    private var helperWriting = false
+    private var helperStopped = false
     /// Closes the card once a running operation ends, when the page was left meanwhile.
     private var deferredClose = DeferredCardClose()
     /// Package files an erase-and-write copies to the new card while it runs.
@@ -293,7 +290,7 @@ public final class CardModel {
             self.client = client
             let state = try await client.open()
             let contents = try await client.info()
-            session = Session(disk: disk, layout: layout, boot: boot ?? BootInfo(), state: state, contents: contents)
+            session = Session(disk: disk, layout: layout, boot: boot ?? BootInfo(), contents: contents, health: CardHealth(state: state))
             loadPending()
             app.log.record("Card: opened \(disk.bsdName): data partition \(state.state)\(state.writable ? "" : ", read-only"), \(contents.packages.count) packages, \(contents.freeBytes) bytes free, features \(boot?.features.sorted().joined(separator: ",") ?? "unknown").")
         } catch {
@@ -376,16 +373,8 @@ public final class CardModel {
 
     // MARK: State
 
-    public var readOnly: ReadOnly? {
-        guard let session else { return nil }
-        switch session.state.state {
-        case "interrupted": return .interrupted
-        case "errors": return .errors
-        default: break
-        }
-        if session.problems != nil { return .errors }
-        return session.state.writable ? nil : .writeProtected
-    }
+    /// Read-only for the rest of the session once a check found problems.
+    public var readOnly: ReadOnly? { session?.health.readOnly }
 
     /// Whether this card's system applies changes written from a computer.
     public var supportsInbox: Bool { session?.boot.supportsInbox ?? false }
@@ -517,7 +506,17 @@ public final class CardModel {
     func staged(_ cached: CachedHandheldPackage, favorite: Bool) -> StagedPackage? {
         guard let url = cached.url, let checked = handheld.inspected[cached.sha256] else { return nil }
         return StagedPackage(id: cached.id, version: cached.version, kind: cached.packageKind, file: url.lastPathComponent, size: cached.size,
-                             sha256: cached.sha256, unpackedBytes: checked.unpackedBytes, source: url, store: cached.store, favorite: favorite)
+                             sha256: cached.sha256, unpackedBytes: checked.unpackedBytes, source: url, store: cached.store, favorite: favorite,
+                             name: handheld.name(of: cached.id))
+    }
+
+    /// Pending installs with no row of their own, listed by themselves with
+    /// Undo: a local `.gzl`, or a change waiting on the card, for an app that is
+    /// neither installed nor among the favorites listed.
+    public var otherInstalls: [StagedPackage] {
+        var rows = Set(session?.contents.packages.map(\.id) ?? [])
+        if supportsInbox { rows.formUnion(favoritesToAdd) }
+        return CardPlan.installsWithoutRow(orderedChanges, rows: rows)
     }
 
     /// The current profile's favorites that are not on the card.
@@ -560,7 +559,8 @@ public final class CardModel {
                 throw HandheldPackageProblem.invalid("the version \(manifest.version) has characters a card file name cannot hold")
             }
             let staged = StagedPackage(id: manifest.id, version: manifest.version, kind: manifest.kind, file: package.inboxName, size: package.size,
-                                       sha256: package.sha256, unpackedBytes: package.unpackedBytes, source: url, store: nil, favorite: false)
+                                       sha256: package.sha256, unpackedBytes: package.unpackedBytes, source: url, store: nil, favorite: false,
+                                       name: manifest.name(for: l.tag))
             add(staged, name: manifest.name(for: l.tag))
         } catch {
             notice = Notice(title: l("\(url.lastPathComponent) cannot go on this card", "不能把 \(url.lastPathComponent) 装进这张卡", "\(url.lastPathComponent) はこのカードに入れられません", "不能把 \(url.lastPathComponent) 裝進這張卡"),
@@ -680,7 +680,7 @@ public final class CardModel {
         if !stayOpen { steps.append(l("Eject", "推出", "取り出す", "推出")) }
         let name = session.disk.displayName
         let counts = counts
-        stopped = false
+        let stop = beginRun()
         phase = .running(Run(title: l("Writing to “\(name)”", "正在写入「\(name)」", "「\(name)」に書き込み中", "正在寫入「\(name)」"), steps: steps, current: 0, fraction: nil, stoppable: true))
         app.log.record("Card: writing \(ordered.count) changes to \(session.disk.bsdName).")
         var step = 0
@@ -690,6 +690,7 @@ public final class CardModel {
                 guard let image = systemImage else { throw FlashError.image("The system image is not ready") }
                 try await flash.checkUnchanged(image)
                 try await checkModels(image, fd: descriptor, boot: session.boot)
+                try stop.checkpoint()
                 try await writeImage(image, keepData: true, step: 0, verifyStep: nil)
                 let fd = descriptor, layout = session.layout
                 let boot = try await Task.detached { try BootInfo.read(layout: layout) { try readBytes(fd, at: $0, count: $1) } }.value
@@ -703,19 +704,21 @@ public final class CardModel {
             step += 1
             advance(to: step)
             let stage = try CardPlan.build(ordered, id: InboxPlan.newID(), from: fromLine, created: Date())
+            try stop.checkpoint()
+            helperWriting = true
+            defer { helperWriting = false }
             let result = try await client.stage(plan: stage.plan, files: stage.files, dirs: stage.dirs) { progress in
                 Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
             }
+            helperWriting = false
             app.log.record("Card: staged plan \(stage.plan?.id ?? "none"): \(stage.files.filter { $0.src == nil }.count + stage.dirs.filter { $0.src == nil }.count) entries kept, \(result.written) bytes copied, verified \(result.verified).")
             step += 1
             advance(to: step)
             step += 1
             advance(to: step)
             let check = try await client.check()
-            guard check.ok else {
-                app.log.record("Card: the data partition check after writing found problems: \(check.problems.joined(separator: "; "))")
-                throw CardPageError.checkFailed(check.problems)
-            }
+            record(check, after: "writing")
+            guard check.ok else { throw CardPageError.checkFailed(check.problems) }
             if stayOpen {
                 self.session?.contents = try await client.info()
                 loadPending()
@@ -778,12 +781,22 @@ public final class CardModel {
     private func requireCheck() async throws {
         guard let client else { throw CardToolError(code: "exited", message: "gizlet-card has closed the card") }
         let check = try await client.check()
-        session?.checked = check.ok
-        guard check.ok else {
-            session?.problems = check.problems
-            app.log.record("Card: the data partition check found problems: \(check.problems.joined(separator: "; "))")
-            throw CardPageError.dataErrors
-        }
+        record(check, after: nil)
+        guard check.ok else { throw CardPageError.dataErrors }
+    }
+
+    /// Notes a check's result: with problems, the card is read-only for the rest of the session.
+    private func record(_ check: CardCheck, after: String?) {
+        session?.health.record(check)
+        guard !check.ok else { return }
+        app.log.record("Card: the data partition check\(after.map { " after \($0)" } ?? "") found problems; the card is read-only until it is opened again: \(check.problems.joined(separator: "; "))")
+    }
+
+    /// A fresh Stop for the write starting now.
+    private func beginRun() -> CardStop {
+        stopFlag = CardStop()
+        helperStopped = false
+        return stopFlag
     }
 
     /// Writes an image to the opened card, keeping the data partition when asked.
@@ -808,22 +821,29 @@ public final class CardModel {
     }
 
     private func failRun(_ error: Error) {
-        let message = stopped
-            ? l("Stopped. The handheld does not carry out changes that were not completely written.", "已停止。没写完的更改，掌机不会执行。", "停止しました。書き込みが終わっていない変更は、携帯機で実行されません。", "已停止。沒寫完的更改，掌機不會執行。")
-            : app.l.describe(error)
+        let message: String
+        if stopFlag.isStopped && !stopFlag.changedCard {
+            message = l("Stopped before anything was written to the card.", "已停止，卡上没有写入任何内容。", "カードに何も書き込む前に停止しました。", "已停止，卡上沒有寫入任何內容。")
+        } else if stopFlag.isStopped {
+            message = l("Stopped. The handheld does not carry out changes that were not completely written.", "已停止。没写完的更改，掌机不会执行。", "停止しました。書き込みが終わっていない変更は、携帯機で実行されません。", "已停止。沒寫完的更改，掌機不會執行。")
+        } else {
+            message = app.l.describe(error)
+        }
         app.log.record("Card: writing stopped", error: error)
-        if stopped || (error as? CardToolError)?.code == "exited" { teardown() }
+        if helperStopped || (error as? CardToolError)?.code == "exited" { teardown() }
         phase = .failed(message)
     }
 
-    /// "Stop": ends the image write, or the helper while it copies. The plan is
+    /// "Stop": prevents every step that changes the card from starting, and
+    /// ends the image write, or the helper while it copies. The plan is
     /// renamed into place last, so the handheld never sees half of it.
     public func stop() {
         guard case .running(let run) = phase, run.stoppable else { return }
-        stopped = true
+        stopFlag.stop()
         if let writer {
             writer.cancel()
-        } else {
+        } else if helperWriting {
+            helperStopped = true
             client?.terminate()
         }
     }
@@ -949,8 +969,8 @@ public final class CardModel {
                       l("Check again", "再检查一遍", "もう一度確認", "再檢查一遍")]
         }
         steps.append(l("Eject", "推出", "取り出す", "推出"))
-        stopped = false
-        phase = .running(Run(title: l("Writing to “\(name)”", "正在写入「\(name)」", "「\(name)」に書き込み中", "正在寫入「\(name)」"), steps: steps, current: 0, fraction: nil, stoppable: false))
+        let stop = beginRun()
+        phase = .running(Run(title: l("Writing to “\(name)”", "正在写入「\(name)」", "「\(name)」に書き込み中", "正在寫入「\(name)」"), steps: steps, current: 0, fraction: nil, stoppable: true))
         var fd: Int32 = -1
         var helper: CardToolClient?
         // The packages stay in the handheld cache until they are on the card.
@@ -976,11 +996,21 @@ public final class CardModel {
             // Every package must still be there as it was checked before the card is erased.
             let packages = apps.map { CardChange.install($0) }
             try await Task.detached(priority: .userInitiated) { try CardPlan.checkSources(packages) }.value
+            // And they must fit, unpacked as the handheld installs them, on the card grown: else nothing is written.
+            if !apps.isEmpty {
+                let url = image.url, size = chosen.size
+                guard let free = try await Task.detached(priority: .userInitiated, operation: { try CardGrowth.freeBytes(image: url, diskBytes: size) }).value else {
+                    throw CardPageError.imageWithoutInbox
+                }
+                let space = CardSpace.estimate(free: free, changes: packages, inbox: [])
+                app.log.record("Card: the apps need \(space.stageBytes) bytes copied; about \(free) bytes are free once grown; \(space.shortfall) short.")
+                guard space.fits else { throw CardPageError.notEnoughSpace(space.shortfall) }
+            }
             app.log.record("Card: erasing \(chosen.bsdName) with \(image.releaseTag ?? "a local image") (\(image.size) bytes), \(apps.count) apps.")
             let opened = try await flash.authorize(chosen.identity)
             fd = opened.descriptor
+            try stop.checkpoint()
             advance(to: 1)
-            setStoppable(true)
             let writer = CardWriter()
             self.writer = writer
             let descriptor = fd, disk = opened.disk
@@ -1002,6 +1032,7 @@ public final class CardModel {
             var next = 3
             if grows, let tool {
                 advance(to: next)
+                try stop.checkpoint()
                 let grown = try await Task.detached(priority: .userInitiated) {
                     try CardToolProcess.run(tool: tool, device: .descriptor(descriptor), command: ["grow"], as: CardGrowResult.self)
                 }.value
@@ -1017,8 +1048,12 @@ public final class CardModel {
                 guard state.writable else { throw CardPageError.dataErrors }
                 let check = try await client.check()
                 guard check.ok else { throw CardPageError.checkFailed(check.problems) }
+                // The estimate before erasing was low; the grown card must hold them too.
+                let space = CardSpace.estimate(free: state.freeBytes, changes: packages, inbox: [])
+                guard space.fits else { throw CardPageError.notEnoughSpace(space.shortfall) }
                 next += 1
                 advance(to: next)
+                try stop.checkpoint()
                 let stage = try CardPlan.build(apps.map { .install($0) }, id: InboxPlan.newID(), from: fromLine, created: Date())
                 _ = try await client.stage(plan: stage.plan, files: stage.files, dirs: stage.dirs) { progress in
                     Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
@@ -1124,11 +1159,11 @@ public final class CardModel {
     /// Writes the boot and system areas only, as "Update Card" did, keeping the data partition.
     private func updateImageOnly(_ chosen: DiskInfo) async {
         let name = chosen.displayName
-        stopped = false
+        let stop = beginRun()
         phase = .running(Run(title: l("Updating “\(name)”", "正在更新「\(name)」", "「\(name)」を更新中", "正在更新「\(name)」"),
                              steps: [l("Check the image", "校验镜像", "イメージを検証", "驗證映像檔"), l("Update the boot and system areas", "更新启动和系统区域", "起動領域とシステム領域を更新", "更新啟動和系統區域"),
                                      l("Read back and compare", "读回比对", "読み戻して照合", "讀取比對"), l("Eject", "推出", "取り出す", "推出")],
-                             current: 0, fraction: nil, stoppable: false))
+                             current: 0, fraction: nil, stoppable: true))
         let opened = session != nil
         var fd: Int32 = -1
         defer {
@@ -1144,8 +1179,8 @@ public final class CardModel {
             try await flash.checkUnchanged(image)
             fd = opened ? descriptor : try await flash.authorize(chosen.identity).descriptor
             try await checkModels(image, fd: fd, boot: session?.boot ?? previews[chosen.identity])
+            try stop.checkpoint()
             advance(to: 1)
-            setStoppable(true)
             let writer = CardWriter()
             self.writer = writer
             let descriptorCopy = fd
@@ -1239,7 +1274,7 @@ public final class CardModel {
 
     /// Before the first file written in an opening, the data partition is checked.
     private func checkBeforeFileWrite() async throws {
-        guard session?.checked != true else { return }
+        guard session?.health.checked != true else { return }
         try await requireCheck()
     }
 
@@ -1374,12 +1409,15 @@ public enum CardPageError: Error, Equatable, LocalizedError {
     case checkFailed([String])
     /// The image's system does not apply changes from a computer.
     case imageWithoutInbox
+    /// The apps chosen for a new card do not fit on it by this many bytes; nothing was written.
+    case notEnoughSpace(UInt64)
 
     public var errorDescription: String? {
         switch self {
         case .dataErrors: "The data partition has errors; the desktop does not change it"
         case .checkFailed(let problems): "The data partition check failed: \(problems.joined(separator: "; "))"
         case .imageWithoutInbox: "This image's system does not take apps from a computer; Gizlet OS 0.5.0 or later does"
+        case .notEnoughSpace(let missing): "The chosen apps do not fit on this card: \(missing) bytes short"
         }
     }
 }
