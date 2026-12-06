@@ -116,6 +116,21 @@ struct CardFailure: View {
     }
 }
 
+/// Shown while the card is closed: the helper marks the data partition valid and checks it.
+struct CardClosingLabel: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        if model.cardModel.isClosing {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(l("Checking and closing the card…", "正在检查并关闭这张卡…", "カードを確認して閉じています…", "正在檢查並關閉這張卡…")).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
 /// A small colored tag: "Gizlet OS card", "Will install", "Downloaded".
 struct CardTag: View {
     var text: String
@@ -242,6 +257,7 @@ struct CardPickView: View {
             }
             SwiftUI.Section {
                 CardFailure()
+                CardClosingLabel()
                 if card.phase == .opening {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -486,6 +502,11 @@ struct CardSessionView: View {
                  "資料分割區有錯誤，桌面版不修改它。把卡插回掌機開機一次，讓掌機檢查修復。")
     case .writeProtected:
         return l("This card is write-protected; it can only be viewed.", "这张卡是写保护的，只能查看。", "このカードは書き込み禁止のため、表示のみできます。", "這張卡是寫入保護的，只能查看。")
+    case .stateUnknown:
+        return l("A write to this card failed and the card could not be read back, so what it holds now is not known. Eject it and open it again before changing it.",
+                 "写入这张卡时出错，之后也没能读回卡上的内容，现在不清楚卡上是什么状态。请推出后重新打开这张卡，再做修改。",
+                 "このカードへの書き込みに失敗し、その後カードを読み戻せなかったため、現在の内容がわかりません。変更する前に、取り出してから開き直してください。",
+                 "寫入這張卡時出錯，之後也沒能讀回卡上的內容，現在不清楚卡上是什麼狀態。請推出後重新打開這張卡，再做修改。")
     case nil:
         if card.session?.contents.planUnreadable == true {
             return l("The card has changes waiting from a newer Gizlet; this version cannot change them.", "卡上有更新版本的 Gizlet 写入的待执行更改，这个版本不能修改它们。", "新しいバージョンの Gizlet が書き込んだ待機中の変更があり、このバージョンでは変更できません。", "卡上有更新版本的 Gizlet 寫入的待執行更改，這個版本不能修改它們。")
@@ -663,6 +684,7 @@ struct CardAppsView: View {
                 }
             }
             Spacer()
+            CardClosingLabel()
             Button(l("Write Changes", "写入更改", "変更を書き込む", "寫入更改")) { Task { await card.writeChanges() } }
                 .buttonStyle(.borderedProminent)
                 .disabled(!card.canWrite)
@@ -931,6 +953,7 @@ struct CardFilesView: View {
                 Button(l("Eject", "推出", "取り出す", "推出")) { Task { await card.eject() } }.disabled(card.isBusy)
                 Text(l("Ejecting checks the data partition once more.", "推出时再检查一遍数据分区。", "取り出すときにデータパーティションをもう一度確認します。", "推出時再檢查一遍資料分割區。")).font(.caption).foregroundStyle(.secondary)
                 Spacer()
+                CardClosingLabel()
             }
             .padding(.horizontal, 16).padding(.bottom, 12)
         }

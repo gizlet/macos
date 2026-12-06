@@ -122,6 +122,11 @@ public final class CardModel {
     private var openedName: String?
     /// Counts openings and closings, so a result for one card session never lands in another.
     private var sessionGeneration = 0
+    /// Closes the opened card, one close at a time: a second one waits for the first.
+    private let closer = SingleFlight()
+
+    /// Whether the card is being closed: the helper marks the data partition valid and checks it.
+    public var isClosing: Bool { closer.isRunning }
     private var writer: CardWriter?
     /// Stop for the write running now, honoured right before each step that changes the card.
     private var stopFlag = CardStop()
@@ -175,7 +180,7 @@ public final class CardModel {
 
     public var isWriting: Bool {
         if case .running = phase { return true }
-        return fileProgress != nil
+        return fileProgress != nil || isClosing
     }
 
     public var isBusy: Bool {
@@ -202,7 +207,7 @@ public final class CardModel {
         if let confirming, flash.monitor.describe(confirming.disk.bsdName)?.identity != confirming.disk.identity {
             self.confirming = nil
         }
-        if let session, phase == .idle, fileProgress == nil, flash.monitor.describe(session.disk.bsdName)?.identity != session.identity {
+        if let session, phase == .idle, fileProgress == nil, !isClosing, flash.monitor.describe(session.disk.bsdName)?.identity != session.identity {
             lost()
         }
     }
@@ -348,7 +353,15 @@ public final class CardModel {
 
     /// Closes the opened card: the helper sets the valid flag again, checks the
     /// data partition and exits; then the card is ejected when asked.
+    /// Closes the opened card, or waits for the close already running: never two at once.
+    /// Closing counts as busy until it ends, so nothing else uses the card meanwhile.
     private func endSession(eject: Bool) async throws {
+        guard session != nil || closer.isRunning else { return }
+        defer { if !closer.isRunning { finishRun() } }
+        try await closer.run { [unowned self] in try await self.closeSession(eject: eject) }
+    }
+
+    private func closeSession(eject: Bool) async throws {
         guard let session else { return }
         var problems: [String]?
         var closeError: Error?
@@ -408,15 +421,23 @@ public final class CardModel {
     /// the plan again keeps them, so they need no copy on this Mac.
     private func loadPending() {
         guard let session else { return }
-        onCard = CardPlan.pending(on: session.contents).map { change in
-            // A package also in the handheld cache has its unpacked size known.
-            if case .install(var package) = change, let checked = handheld.inspected[package.sha256] {
-                package.unpackedBytes = checked.unpackedBytes
+        // A package also checked in the handheld cache has its unpacked size known; see `CardPlan.pending`.
+        onCard = CardPlan.pending(on: session.contents, unpackedSizes: handheld.inspected.mapValues(\.unpackedBytes))
+        changes = onCard
+    }
+
+    /// A cached package's unpacked size became known: waiting changes of it take it,
+    /// on the page and in what the card holds alike, so neither looks changed.
+    func unpackedSizeKnown(sha256: String, bytes: UInt64) {
+        func sized(_ list: [CardChange]) -> [CardChange] {
+            list.map { change in
+                guard case .install(var package) = change, package.sha256 == sha256, package.unpackedBytes != bytes else { return change }
+                package.unpackedBytes = bytes
                 return .install(package)
             }
-            return change
         }
-        changes = onCard
+        onCard = sized(onCard)
+        changes = sized(changes)
     }
 
     // MARK: Changes
@@ -705,6 +726,8 @@ public final class CardModel {
         phase = .running(Run(title: l("Writing to “\(name)”", "正在写入「\(name)」", "「\(name)」に書き込み中", "正在寫入「\(name)」"), steps: steps, current: 0, fraction: nil, stoppable: true))
         app.log.record("Card: writing \(ordered.count) changes to \(session.disk.bsdName).")
         var step = 0
+        // Set once staging may have changed the inbox: a failure after it re-reads the card.
+        var stageStarted = false
         do {
             try await Task.detached(priority: .userInitiated) { try CardPlan.checkSources(ordered) }.value
             // The system update goes on the card whole and as signed, or not at all.
@@ -738,6 +761,7 @@ public final class CardModel {
             let stage = try CardPlan.build(ordered, id: InboxPlan.newID(), from: fromLine, created: Date())
             try stop.checkpoint()
             helperWriting = true
+            stageStarted = true
             defer { helperWriting = false }
             let result = try await client.stage(plan: stage.plan, files: stage.files, dirs: stage.dirs) { progress in
                 Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
@@ -766,10 +790,31 @@ public final class CardModel {
             finishRun()
             return .written
         } catch {
+            // The page is still busy here: nothing else starts before the card is read back.
+            if stageStarted, !helperStopped, self.session != nil { await rereadAfterFailedWrite() }
             failRun(error)
         }
         finishRun()
         return .failed
+    }
+
+    /// After a write failed once staging had begun: reads what the card holds
+    /// now, which becomes the page's starting point if it changed. If it cannot
+    /// be read, the card is read-only until it is opened again.
+    private func rereadAfterFailedWrite() async {
+        guard let client, let before = session?.contents else { return }
+        do {
+            let contents = try await client.info()
+            guard session != nil else { return }
+            session?.contents = contents
+            if contents.plan != before.plan || contents.inbox != before.inbox || contents.planUnreadable != before.planUnreadable {
+                loadPending()
+                app.log.record("Card: the write failed after it changed the inbox; the page now shows what the card holds (plan \(contents.plan?.id ?? "none")).")
+            }
+        } catch {
+            session?.health.markStateUnknown()
+            app.log.record("Card: the card could not be read back after a failed write; it is read-only until it is opened again", error: error)
+        }
     }
 
     /// "Put it back in the handheld and start it: it uninstalls 1, then installs and updates 2, then updates the system."
@@ -1328,7 +1373,7 @@ public final class CardModel {
     /// "Add Files…": copies files and folders into the folder shown, each file
     /// written aside and renamed when complete. Links and special files are skipped.
     public func addFiles(_ urls: [URL]) async {
-        guard filesWritable, let client, listing.isReady, let path = listing.listedPath, fileProgress == nil, !urls.isEmpty else { return }
+        guard filesWritable, let client, listing.isReady, let path = listing.listedPath, !isBusy, !urls.isEmpty else { return }
         fileProgress = FileProgress(title: l("Checking the data partition", "正在检查数据分区", "データパーティションを確認中", "正在檢查資料分割區"))
         defer {
             fileProgress = nil
@@ -1391,7 +1436,7 @@ public final class CardModel {
     /// "Export To…": copies the selection into a folder on this Mac. A name
     /// taken there, or two names differing only in case, get " (2)".
     public func export(to directory: URL) async {
-        guard let client, fileProgress == nil, let targets = listing.targets(selectedFiles) else { return }
+        guard let client, !isBusy, let targets = listing.targets(selectedFiles) else { return }
         let path = targets.folder
         let names = targets.paths.map { String($0.dropFirst(path.count + 1)) }
         fileProgress = FileProgress(title: l("Exporting", "正在导出", "書き出し中", "正在匯出"))
@@ -1428,7 +1473,7 @@ public final class CardModel {
 
     /// "Delete": removes the selection from the card at once.
     public func deleteSelected() async {
-        guard filesWritable, let client, fileProgress == nil, let targets = listing.targets(selectedFiles) else { return }
+        guard filesWritable, let client, !isBusy, let targets = listing.targets(selectedFiles) else { return }
         let path = targets.folder
         let names = targets.paths.map { String($0.dropFirst(path.count + 1)) }
         fileProgress = FileProgress(title: l("Deleting", "正在删除", "削除中", "正在刪除"))

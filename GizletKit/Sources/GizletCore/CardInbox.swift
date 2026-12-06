@@ -555,7 +555,13 @@ public enum CardPlan {
     /// yet, as pending changes whose files are already in the inbox, kept there
     /// when the plan is written again. Changes it finished or turned down are
     /// gone, with their files.
-    public static func pending(on contents: CardContents) -> [CardChange] {
+    ///
+    /// A package's unpacked size, which the space check needs, is known only
+    /// when the same package (by SHA-256) is checked on this Mac:
+    /// `unpackedSizes`. `info` lists inbox files with their size alone, so for
+    /// any other package its compressed size stands in, and the estimate of
+    /// what installing it takes is low.
+    public static func pending(on contents: CardContents, unpackedSizes: [String: UInt64] = [:]) -> [CardChange] {
         guard let plan = contents.plan else { return [] }
         let present = Dictionary(contents.inbox.map { ($0.name, $0.bytes) }, uniquingKeysWith: { first, _ in first })
         return plan.changes.compactMap { change -> CardChange? in
@@ -572,7 +578,7 @@ public enum CardPlan {
                     store = StoreReference(repo: repo, repositoryID: repositoryID, channel: StoreChannel(rawValue: change.channel ?? "") ?? .stable)
                 }
                 return .install(StagedPackage(id: id, version: version, kind: change.kind == "service" ? .service : .app, file: file,
-                                              size: size, sha256: sha256, unpackedBytes: roundUpToBlock(size), source: nil,
+                                              size: size, sha256: sha256, unpackedBytes: unpackedSizes[sha256] ?? roundUpToBlock(size), source: nil,
                                               store: store, favorite: change.favorite ?? false))
             case "system":
                 guard let tag = change.tag, let bytes = present[SystemStage.directoryName(tag)] else { return nil }
@@ -590,6 +596,8 @@ public enum CardPlan {
 /// then, as the handheld uninstalls and then installs one package after
 /// another, each unpacked package beside what is there. Space an uninstall or
 /// an update frees is not counted: the card does not say how large an installed package is.
+/// A write that copies nothing (it only removes or keeps inbox entries) needs
+/// no margin, so it works on a nearly full card.
 public struct CardSpace: Equatable, Sendable {
     /// Kept free for the directories and extent blocks the writes add.
     public static let reserve: UInt64 = 16 << 20
@@ -615,17 +623,19 @@ public struct CardSpace: Equatable, Sendable {
                 break
             }
         }
-        var shortfall: Int64 = Int64(stage + reserve) - Int64(free)
+        // The margin covers what copying adds besides the files; nothing copied, none is needed.
+        let margin = stage > 0 ? reserve : 0
+        var shortfall: Int64 = Int64(stage + margin) - Int64(free)
         // After the inbox is written: install one by one, each package's file deleted once it is in.
         var available = Int64(free) - Int64(stage)
         for change in changes {
             switch change {
             case .install(let package):
-                shortfall = max(shortfall, Int64(package.unpackedBytes + reserve) - available)
+                shortfall = max(shortfall, Int64(package.unpackedBytes + margin) - available)
                 available -= Int64(package.unpackedBytes)
                 available += Int64(roundUpToBlock(package.size))
             case .system(let system):
-                shortfall = max(shortfall, Int64(system.bytes + reserve) - available)
+                shortfall = max(shortfall, Int64(system.bytes + margin) - available)
             case .uninstall:
                 break
             }

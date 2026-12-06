@@ -1,4 +1,32 @@
 import Foundation
+import Observation
+
+/// Runs one operation at a time: a caller while it runs waits for that run,
+/// and gets its result, instead of starting another. Closing a card goes
+/// through one, so a second close never races the first.
+@MainActor @Observable
+public final class SingleFlight {
+    private var running: Task<Void, Error>?
+
+    public init() {}
+
+    public var isRunning: Bool { running != nil }
+
+    public func run(_ operation: @escaping @MainActor () async throws -> Void) async throws {
+        if let running {
+            try await running.value
+            return
+        }
+        // The task cannot start before it is recorded: both run on the main actor,
+        // and nothing suspends in between. It clears itself the moment it ends.
+        let task = Task { @MainActor [weak self] in
+            defer { self?.running = nil }
+            try await operation()
+        }
+        running = task
+        try await task.value
+    }
+}
 
 /// When the opened card is closed after the TF Card page is left: at once
 /// when nothing is running, else as soon as the running operation ends, so
@@ -123,6 +151,9 @@ public enum CardReadOnlyReason: Equatable, Sendable {
     /// The data partition has errors, as `open` or a `check` this session found.
     case errors
     case writeProtected
+    /// A write changed the card and then could not be read back, so what it
+    /// holds is not known: read-only until it is opened again.
+    case stateUnknown
 }
 
 /// What this session knows of the data partition's health. A `check` that
@@ -133,14 +164,22 @@ public struct CardHealth: Equatable, Sendable {
     public private(set) var problems: [String]?
     /// Whether a check passed in this session, with none failing.
     public private(set) var checked = false
+    /// Set when the card could not be read back after a write changed it.
+    public private(set) var stateUnknown = false
 
     public init(state: CardOpenState) {
         self.state = state
     }
 
+    /// The card could not be read back after a write that changed it.
+    public mutating func markStateUnknown() {
+        stateUnknown = true
+        checked = false
+    }
+
     public mutating func record(_ check: CardCheck) {
         if check.ok {
-            checked = problems == nil
+            checked = problems == nil && !stateUnknown
         } else {
             problems = (problems ?? []) + (check.problems.isEmpty ? ["the check failed"] : check.problems)
             checked = false
@@ -154,6 +193,7 @@ public struct CardHealth: Equatable, Sendable {
         default: break
         }
         if problems != nil { return .errors }
+        if stateUnknown { return .stateUnknown }
         return state.writable ? nil : .writeProtected
     }
 }

@@ -118,7 +118,13 @@ public struct HandheldCache: Sendable {
 
     /// Removes everything in `folder` but the names in `keeping` and the
     /// protected package files with their records; then the folder, if empty.
+    /// A folder a download is writing in is left alone until it ends: its
+    /// `.part` file, and the package about to be renamed into place and recorded.
     private func removeFiles(in folder: URL, keeping: Set<String>, protecting: Set<URL>) {
+        HandheldDownloads.shared.ifIdle(folder) { removeFilesNow(in: folder, keeping: keeping, protecting: protecting) }
+    }
+
+    private func removeFilesNow(in folder: URL, keeping: Set<String>, protecting: Set<URL>) {
         let fm = FileManager.default
         let protected = Set(protecting.map { $0.standardizedFileURL.path })
         let names = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
@@ -166,6 +172,9 @@ public struct HandheldCache: Sendable {
             return cached
         }
         let folder = folder(offer.appID)
+        // Cleanup leaves the folder alone from before it is created until the record is written.
+        HandheldDownloads.shared.begin(folder)
+        defer { HandheldDownloads.shared.end(folder) }
         try FileManager.default.ensureDirectory(folder)
         let file = folder.appendingPathComponent(name)
         try await Downloader(session: session).download(url, to: file, size: size, sha256: sha256, limit: Self.packageLimit, progress: progress)
@@ -181,6 +190,36 @@ public struct HandheldCache: Sendable {
         record.url = file
         return record
     }
+}
+
+/// The cache folders handheld packages are downloading into now, across every
+/// `HandheldCache` of this process. Cleanup holds the same lock while it works
+/// in a folder, so a download never starts halfway through it, and skips a
+/// folder a download is writing in.
+final class HandheldDownloads: @unchecked Sendable {
+    static let shared = HandheldDownloads()
+    private let lock = NSLock()
+    private var active: [String: Int] = [:]
+
+    func begin(_ folder: URL) {
+        lock.withLock { active[key(folder), default: 0] += 1 }
+    }
+
+    func end(_ folder: URL) {
+        lock.withLock {
+            let key = key(folder)
+            if let count = active[key], count > 1 { active[key] = count - 1 } else { active[key] = nil }
+        }
+    }
+
+    func isActive(_ folder: URL) -> Bool { lock.withLock { active[key(folder)] != nil } }
+
+    /// Runs `body` unless a download is writing in `folder`; none starts meanwhile.
+    func ifIdle(_ folder: URL, _ body: () -> Void) {
+        lock.withLock { if active[key(folder)] == nil { body() } }
+    }
+
+    private func key(_ folder: URL) -> String { folder.standardizedFileURL.path }
 }
 
 // MARK: Favorites

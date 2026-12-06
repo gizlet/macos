@@ -215,3 +215,72 @@ import Testing
         #expect(CardSpace.estimate(free: 400 * mib, changes: packages, inbox: []).fits)
     }
 }
+
+@MainActor final class FlightProbe {
+    var runs = 0
+    var release: CheckedContinuation<Void, Never>?
+}
+
+@Suite struct SingleFlightTests {
+    /// A second close while one runs waits for it instead of starting another.
+    @Test @MainActor func runsOneAtATimeAndLetsLaterCallersWait() async throws {
+        let flight = SingleFlight()
+        let probe = FlightProbe()
+        let first = Task { @MainActor in
+            try await flight.run {
+                probe.runs += 1
+                await withCheckedContinuation { probe.release = $0 }
+            }
+        }
+        while probe.release == nil { await Task.yield() }
+        #expect(flight.isRunning)
+        let second = Task { @MainActor in try await flight.run { probe.runs += 1 } }
+        for _ in 0..<5 { await Task.yield() }
+        #expect(probe.runs == 1)
+        probe.release?.resume()
+        try await first.value
+        try await second.value
+        #expect(probe.runs == 1)
+        #expect(!flight.isRunning)
+        // Once it has ended, the next caller runs again.
+        try await flight.run { probe.runs += 1 }
+        #expect(probe.runs == 2)
+    }
+
+    @Test @MainActor func everyWaitingCallerGetsTheError() async {
+        let flight = SingleFlight()
+        let probe = FlightProbe()
+        let first = Task { @MainActor in
+            try await flight.run {
+                await withCheckedContinuation { probe.release = $0 }
+                throw CardToolError(code: "fs_errors", message: "check failed")
+            }
+        }
+        while probe.release == nil { await Task.yield() }
+        let second = Task { @MainActor in try await flight.run {} }
+        for _ in 0..<5 { await Task.yield() }
+        probe.release?.resume()
+        await #expect(throws: CardToolError.self) { try await first.value }
+        await #expect(throws: CardToolError.self) { try await second.value }
+        #expect(!flight.isRunning)
+    }
+}
+
+@Suite struct CardStateUnknownTests {
+    /// After a write that changed the card could not be read back, the card is
+    /// read-only for the session; a passing check does not lift it.
+    @Test func aCardThatCouldNotBeReadBackStaysReadOnly() {
+        var health = CardHealth(state: CardOpenState(state: "clean", writable: true, freeBytes: 1))
+        health.record(CardCheck(ok: true))
+        #expect(health.checked)
+        health.markStateUnknown()
+        #expect(health.readOnly == .stateUnknown)
+        #expect(!health.checked)
+        health.record(CardCheck(ok: true))
+        #expect(health.readOnly == .stateUnknown)
+        #expect(!health.checked)
+        // Problems found as well read as errors.
+        health.record(CardCheck(ok: false, problems: ["x"]))
+        #expect(health.readOnly == .errors)
+    }
+}

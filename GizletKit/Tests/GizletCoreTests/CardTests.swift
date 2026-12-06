@@ -164,6 +164,24 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(CardSpace.estimate(free: 1 << 30, changes: pending, inbox: inbox).stageBytes == 0)
     }
 
+    /// A waiting package's unpacked size comes from this Mac when it has checked
+    /// the same package; otherwise its compressed size stands in (a low estimate).
+    @Test func waitingPackagesTakeTheirUnpackedSizeWhenKnown() {
+        let cached = staged("io.gizlet.cached", size: 10 << 20)
+        var other = staged("io.gizlet.other", size: 6000)
+        other.sha256 = String(repeating: "b", count: 64)
+        let plan = InboxPlan(id: "p", from: "f", created: "c", changes: [cached.change, other.change])
+        let inbox = [CardInboxEntry(name: cached.file, bytes: cached.size), CardInboxEntry(name: other.file, bytes: other.size)]
+        let contents = CardContents(freeBytes: 1 << 30, plan: plan, inbox: inbox)
+        let pending = CardPlan.pending(on: contents, unpackedSizes: [cached.sha256: 200 << 20])
+        let sizes = pending.compactMap { change -> UInt64? in if case .install(let package) = change { package.unpackedBytes } else { nil } }
+        #expect(sizes == [200 << 20, roundUpToBlock(6000)])
+        // With the real size, 250 MiB free no longer looks like enough for it and a new 60 MiB one.
+        let more = staged("io.gizlet.more", size: 20 << 20, unpacked: 60 << 20)
+        #expect(!CardSpace.estimate(free: 250 << 20, changes: pending + [.install(more)], inbox: inbox).fits)
+        #expect(CardSpace.estimate(free: 250 << 20, changes: CardPlan.pending(on: contents) + [.install(more)], inbox: inbox).fits)
+    }
+
     @Test func resultsOfAnotherPlanDoNotSettleChanges() {
         let plan = InboxPlan(id: "p2", from: "f", created: "c", changes: [.uninstall("io.gizlet.hello", kind: .app)])
         let results = InboxResults(plan: "p1", finished: "2026-12-07T09:42:31Z", results: [.init(op: "uninstall", id: "io.gizlet.hello", status: "done")])
@@ -198,6 +216,27 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(space.shortfall == 70 * mib + CardSpace.reserve - 60 * mib)
         // With enough room each one fits as the previous one's file is deleted.
         #expect(CardSpace.estimate(free: 200 * mib, changes: changes, inbox: []).fits)
+    }
+
+    /// Nothing copied, no margin: on a nearly full card a write that only
+    /// removes the waiting plan, keeps entries or adds uninstalls still fits.
+    @Test func aWriteThatCopiesNothingNeedsNoMargin() {
+        let free: UInt64 = 3 * mib
+        #expect(CardSpace.estimate(free: free, changes: [], inbox: []).fits)
+        #expect(CardSpace.estimate(free: free, changes: [.uninstall(id: "io.gizlet.hello", kind: .app)], inbox: []).fits)
+        let kept = staged("io.gizlet.kept", size: 1 * mib, unpacked: 2 * mib, source: false)
+        let keptOnly = CardSpace.estimate(free: free, changes: [.install(kept)], inbox: [CardInboxEntry(name: kept.file, bytes: kept.size)])
+        #expect(keptOnly.stageBytes == 0)
+        #expect(keptOnly.fits)
+        // A kept package that cannot unpack is still short, by what it needs and no more.
+        let big = staged("io.gizlet.big", size: 1 * mib, unpacked: 5 * mib, source: false)
+        #expect(CardSpace.estimate(free: free, changes: [.install(big)], inbox: []).shortfall == 2 * mib)
+        // Copying a file brings the margin back.
+        let copy = staged("io.gizlet.new", size: 1 * mib, unpacked: 1 * mib)
+        let copied = CardSpace.estimate(free: free, changes: [.install(copy)], inbox: [])
+        #expect(!copied.fits)
+        // It also unpacks beside its own file, with the margin: 1 + 16 MiB against the 2 MiB left.
+        #expect(copied.shortfall == 1 * mib + CardSpace.reserve - (free - 1 * mib))
     }
 
     @Test func aSystemUpdateNeedsRoomForItsFilesAndTheirInstall() {
@@ -318,6 +357,46 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         cache.prune(keeping: ["io.gizlet.other"])
         #expect(cache.all().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    /// Cleanup leaves a folder a download is writing in alone: the `.part` file
+    /// and the package about to be recorded stay, and so does the folder.
+    @Test func cleanupLeavesADownloadingFolderAlone() throws {
+        let directory = try temporaryDirectory()
+        let cache = HandheldCache(directory: directory)
+        let folder = directory.appendingPathComponent("io.gizlet.live")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let old = "io.gizlet.live-1.0.0-\(gnu)-lite.gzl", new = "io.gizlet.live-1.0.1-\(gnu)-lite.gzl"
+        for name in [old, old + ".json", new + ".part", new] { try Data("x".utf8).write(to: folder.appendingPathComponent(name)) }
+        let current = CachedHandheldPackage(id: "io.gizlet.live", version: "1.0.0", kind: "app", size: 1, sha256: sha, repo: "github.com/gizlet/live",
+                                            repositoryID: 1, channel: .stable, url: folder.appendingPathComponent(old))
+        HandheldDownloads.shared.begin(folder)
+        cache.removeOlderVersions(of: "io.gizlet.live", keeping: current)
+        cache.prune(keeping: [])
+        cache.remove("io.gizlet.live")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 4)
+        HandheldDownloads.shared.end(folder)
+        #expect(!HandheldDownloads.shared.isActive(folder))
+        cache.removeOlderVersions(of: "io.gizlet.live", keeping: current)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted() == [old, old + ".json"])
+    }
+
+    /// A prune while a package downloads does not make the download fail.
+    @Test func aDownloadSurvivesCleanupWhileItRuns() async throws {
+        let directory = try temporaryDirectory()
+        let cache = HandheldCache(directory: directory)
+        let package = handheldPackage(version: "2.0.0", target: gnu)
+        let session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable": offer(package, version: "2.0.0", target: gnu)])
+        let folder = directory.appendingPathComponent("io.gizlet.live")
+        StubProtocol.onLoad["https://dl.test/live-2.0.0-\(gnu).gzl"] = {
+            // As collectGarbage or a refresh would, while the download is under way.
+            cache.prune(keeping: [])
+            cache.remove("io.gizlet.live")
+        }
+        let cached = try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session)
+        #expect(try Data(contentsOf: try #require(cached.url)) == package)
+        #expect(cache.package("io.gizlet.live") == cached)
+        #expect(!HandheldDownloads.shared.isActive(folder))
     }
 
     /// A file a pending card change copies outlives a newer version, an unstar and a prune.

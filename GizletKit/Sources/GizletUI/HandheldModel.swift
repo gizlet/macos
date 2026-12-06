@@ -148,6 +148,11 @@ public final class HandheldModel {
                 tasks[id] = nil
                 downloading[id] = nil
                 app.endHandheldDownload(id)
+                // Unstarred while it ran: cleanup left the folder alone meanwhile, so it goes now.
+                if !allFavorites().contains(id), !keptForCards.contains(id) {
+                    cache.remove(id, protecting: protectedFiles)
+                    packages[id] = nil
+                }
             }
             do {
                 await app.ensureSiteReady()
@@ -219,7 +224,12 @@ public final class HandheldModel {
         guard inspected[package.sha256] == nil, let url = package.url else { return }
         let id = package.id
         let checked = await Task.detached(priority: .userInitiated) { try? HandheldPackage.inspect(url, for: .r36, expectedID: id) }.value
-        if let checked { inspected[package.sha256] = checked }
+        if let checked { checkedPackage(checked, sha256: package.sha256) }
+    }
+
+    private func checkedPackage(_ checked: HandheldPackage, sha256: String) {
+        inspected[sha256] = checked
+        app.cardModel?.unpackedSizeKnown(sha256: sha256, bytes: checked.unpackedBytes)
     }
 
     private func inspect(_ package: CachedHandheldPackage) {
@@ -228,7 +238,7 @@ public final class HandheldModel {
         Task.detached(priority: .utility) {
             let checked = try? HandheldPackage.inspect(url, for: .r36, expectedID: id)
             await MainActor.run { [weak self] in
-                if let checked { self?.inspected[package.sha256] = checked }
+                if let checked { self?.checkedPackage(checked, sha256: package.sha256) }
             }
         }
     }
