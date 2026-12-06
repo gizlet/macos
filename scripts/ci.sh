@@ -12,10 +12,17 @@ mkdir -p build
 
 xcodebuild -version
 
-# SDL 3, which the app embeds for Settings → Controllers.
+# SDL 3, which the app embeds for Settings → Controllers, and its helpers.
 scripts/fetch-sdl.sh
 bash scripts/fetch-game-host.sh
 GIZLET_CARD_TOOL= bash scripts/fetch-card-tool.sh
+
+# e2fsprogs makes and checks the card images of the gizlet-card end-to-end tests.
+command -v brew >/dev/null || { echo 'error: Homebrew is needed to install e2fsprogs for the end-to-end tests' >&2; exit 1; }
+e2fsprogs=$(brew --prefix)/opt/e2fsprogs/sbin
+if [ ! -x "${e2fsprogs}/mke2fs" ] || [ ! -x "${e2fsprogs}/e2fsck" ]; then
+    HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install e2fsprogs
+fi
 
 # The project is generated from project.yml; a stale one fails the check.
 if command -v xcodegen >/dev/null; then
@@ -26,6 +33,12 @@ fi
 
 rm -rf "${derived}/tests.xcresult"
 set +e
+# TEST_RUNNER_ variables reach the tests without the prefix: the end-to-end
+# tests run the pinned gizlet-card and fail, not skip, when anything is missing.
+TEST_RUNNER_GIZLET_REQUIRE_CARD_E2E=1 \
+TEST_RUNNER_GIZLET_CARD_TOOL="${root}/build/card-tool/gizlet-card" \
+TEST_RUNNER_GIZLET_MKE2FS="${e2fsprogs}/mke2fs" \
+TEST_RUNNER_GIZLET_E2FSCK="${e2fsprogs}/e2fsck" \
 xcodebuild test \
     -project Gizlet.xcodeproj -scheme Gizlet \
     -destination "platform=macOS,arch=${arch}" \
@@ -34,7 +47,7 @@ xcodebuild test \
     CODE_SIGN_IDENTITY=- > build/ci-test.log 2>&1
 status=$?
 set -e
-grep -E '(Test run|✘|error:|\*\* TEST)' build/ci-test.log || true
+grep -E '(Test run|✘|error:|\*\* TEST|End to end)' build/ci-test.log || true
 [ "${status}" = 0 ] || { tail -n 80 build/ci-test.log; exit "${status}"; }
 
 # The universal Release build that releases sign.
@@ -59,15 +72,10 @@ sdl_archs=$(lipo -archs "${sdl}")
 [[ " ${sdl_archs} " == *" arm64 "* && " ${sdl_archs} " == *" x86_64 "* ]] || { echo "error: SDL3 is not universal: ${sdl_archs}" >&2; exit 1; }
 codesign --verify --strict "${app}"
 codesign --verify --strict "${app}/Contents/Frameworks/SDL3.framework"
-# gizlet-card, once scripts/fetch-card-tool.sh pins its release.
-if [ -f build/card-tool/gizlet-card ]; then
-    test -x "${app}/Contents/MacOS/gizlet-card"
-    codesign --verify --strict "${app}/Contents/MacOS/gizlet-card"
-    card_archs=$(lipo -archs "${app}/Contents/MacOS/gizlet-card")
-    [[ " ${card_archs} " == *" arm64 "* && " ${card_archs} " == *" x86_64 "* ]] || { echo "error: gizlet-card is not universal: ${card_archs}" >&2; exit 1; }
-else
-    echo '::warning::gizlet-card is not embedded: its release is not pinned yet.'
-fi
+test -x "${app}/Contents/MacOS/gizlet-card"
+codesign --verify --strict "${app}/Contents/MacOS/gizlet-card"
+card_archs=$(lipo -archs "${app}/Contents/MacOS/gizlet-card")
+[[ " ${card_archs} " == *" arm64 "* && " ${card_archs} " == *" x86_64 "* ]] || { echo "error: gizlet-card is not universal: ${card_archs}" >&2; exit 1; }
 
 # Release tooling.
 for script in scripts/*.sh; do bash -n "${script}"; done

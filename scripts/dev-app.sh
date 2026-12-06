@@ -19,9 +19,9 @@ rm -rf "${app}"
 mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
 cp "${binary}" "${app}/Contents/MacOS/Gizlet"
 install -m 755 "${root}/build/game-host/gizlet-game-host" "${app}/Contents/MacOS/gizlet-game-host"
-if [ -f "${root}/build/card-tool/gizlet-card" ]; then
-    install -m 755 "${root}/build/card-tool/gizlet-card" "${app}/Contents/MacOS/gizlet-card"
-fi
+install -m 755 "${root}/build/card-tool/gizlet-card" "${app}/Contents/MacOS/gizlet-card"
+# Its release is signed only by the linker, for arm64; signed here like the Xcode build does.
+codesign --force --options runtime --sign - "${app}/Contents/MacOS/gizlet-card"
 mkdir -p "${app}/Contents/Frameworks"
 ditto "${root}/build/sdl/SDL3.framework" "${app}/Contents/Frameworks/SDL3.framework"
 iconset=$(mktemp -d)/Gizlet.iconset

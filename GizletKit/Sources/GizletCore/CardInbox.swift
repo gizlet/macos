@@ -435,7 +435,8 @@ public enum CardChange: Equatable, Sendable {
     public static let systemKey = "\u{0}system"
 }
 
-/// What `stage` needs: the plan, and the host files and folders it does not have yet.
+/// What `stage` needs: the plan, and every file and folder it names, each
+/// copied from this Mac or, without a source, kept as the inbox has it.
 public struct StagePlan: Equatable, Sendable {
     public var plan: InboxPlan?
     public var files: [CardStageFile]
@@ -458,8 +459,10 @@ public enum CardPlanError: Error, Equatable, LocalizedError {
 
 public enum CardPlan {
     /// Orders the changes as every desktop writes them, all uninstalls, then all
-    /// installs, then at most one system update, and lists the host files to copy.
-    /// No changes give a nil plan, which removes `plan.json`.
+    /// installs, then at most one system update, and lists the files and folders
+    /// the plan names: copied from this Mac, or, for a change already waiting on
+    /// the card, kept as the inbox has it. No changes give a nil plan, which
+    /// removes `plan.json`.
     public static func build(_ changes: [CardChange], id: String, from: String, created: Date) throws -> StagePlan {
         var seen = Set<String>()
         for change in changes where !seen.insert(change.key).inserted {
@@ -474,13 +477,11 @@ public enum CardPlan {
             case .install(let package):
                 guard isInboxName(package.file) else { throw CardPlanError.badName(package.file) }
                 installs.append(package.change)
-                if let source = package.source {
-                    files.append(CardStageFile(name: package.file, src: source.path, size: package.size, sha256: package.sha256))
-                }
+                files.append(CardStageFile(name: package.file, src: package.source?.path, size: package.size, sha256: package.sha256))
             case .system(let system):
                 guard isInboxName(system.directory) else { throw CardPlanError.badName(system.directory) }
                 systems.append(.system(tag: system.tag))
-                if let source = system.source { dirs.append(CardStageDirectory(name: system.directory, src: source.path)) }
+                dirs.append(CardStageDirectory(name: system.directory, src: system.source?.path))
             }
         }
         let ordered = uninstalls + installs + systems
@@ -488,15 +489,16 @@ public enum CardPlan {
         return StagePlan(plan: plan, files: files, dirs: dirs)
     }
 
-    /// A plain name for a file or folder directly inside the inbox.
+    /// A plain name for a file or folder directly inside the inbox, as `gizlet-card stage` takes them.
     public static func isInboxName(_ name: String) -> Bool {
-        !name.isEmpty && name.utf8.count <= 255 && !name.hasPrefix(".") && name != "plan.json" && name != "results.json"
+        !name.isEmpty && name.utf8.count <= 240 && !name.hasPrefix(".") && !["plan.json", "plan.json.new", "results.json"].contains(name)
             && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.+".contains($0)) }
     }
 
     /// The changes of a plan on the card that the handheld has not carried out
-    /// yet, as pending changes whose files are already in the inbox. Changes it
-    /// finished or turned down are gone, with their files.
+    /// yet, as pending changes whose files are already in the inbox, kept there
+    /// when the plan is written again. Changes it finished or turned down are
+    /// gone, with their files.
     public static func pending(on contents: CardContents) -> [CardChange] {
         guard let plan = contents.plan else { return [] }
         let present = Dictionary(contents.inbox.map { ($0.name, $0.bytes) }, uniquingKeysWith: { first, _ in first })
@@ -517,8 +519,8 @@ public enum CardPlan {
                                               size: size, sha256: sha256, unpackedBytes: roundUpToBlock(size), source: nil,
                                               store: store, favorite: change.favorite ?? false))
             case "system":
-                guard let tag = change.tag, present[SystemStage.directoryName(tag)] != nil else { return nil }
-                return .system(SystemStage(tag: tag, source: nil, bytes: 0))
+                guard let tag = change.tag, let bytes = present[SystemStage.directoryName(tag)] else { return nil }
+                return .system(SystemStage(tag: tag, source: nil, bytes: bytes))
             default:
                 return nil
             }

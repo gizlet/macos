@@ -11,20 +11,12 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 output="$root/build/card-tool/gizlet-card"
 version=v0.1.0
 url=https://github.com/gizlet/card-tool/releases/download/${version}/gizlet-card-macos
-# PLACEHOLDER until gizlet/card-tool v0.1.0 is published: replace these zeros
-# with the SHA-256 of gizlet-card-macos from that release's SHA256SUMS.
-checksum=0000000000000000000000000000000000000000000000000000000000000000
-placeholder=0000000000000000000000000000000000000000000000000000000000000000
+checksum=cb417b57093888ba55ecb55f5855fe834b9d91f3b15e5f2f9e03d5d3c3e20f14
 
 mkdir -p "$(dirname "$output")"
 if [[ -n "${GIZLET_CARD_TOOL:-}" ]]; then
     install -m 755 "$GIZLET_CARD_TOOL" "$output"
     echo "Using the local gizlet-card at $GIZLET_CARD_TOOL (not the pinned ${version})." >&2
-    exit 0
-fi
-if [[ "$checksum" == "$placeholder" ]]; then
-    rm -f "$output"
-    echo "::warning::gizlet-card ${version} is not pinned yet (placeholder SHA-256 in scripts/fetch-card-tool.sh); building without it." >&2
     exit 0
 fi
 verify() { echo "$checksum  $1" | shasum -a 256 -c - >/dev/null; }

@@ -38,9 +38,10 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(plan.changes.map(\.op) == ["uninstall", "install", "install", "system"])
         #expect(plan.changes[1].id == "io.gizlet.live")
         #expect(plan.changes[3].dir == "system-v0.5.1")
-        // Only changes with a host source are copied.
-        #expect(built.files.map(\.name) == ["io.gizlet.live-1.0.0-\(gnu)-lite.gzl"])
-        #expect(built.dirs.map(\.name) == ["system-v0.5.1"])
+        // Every file and folder the plan names is listed: copied from this Mac, or kept from the inbox.
+        #expect(built.files.map(\.name) == ["io.gizlet.live-1.0.0-\(gnu)-lite.gzl", "io.gizlet.files-1.0.0-\(gnu)-lite.gzl"])
+        #expect(built.files.map(\.src) == ["/tmp/io.gizlet.live.gzl", nil])
+        #expect(built.dirs == [CardStageDirectory(name: "system-v0.5.1", src: "/tmp/bundle")])
     }
 
     @Test func writesTheContractsFields() throws {
@@ -75,6 +76,9 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         bad.file = "../plan.json"
         #expect(throws: CardPlanError.self) { try CardPlan.build([.install(bad)], id: "x", from: "f", created: Date()) }
         #expect(!CardPlan.isInboxName("plan.json"))
+        #expect(!CardPlan.isInboxName("plan.json.new"))
+        #expect(!CardPlan.isInboxName(String(repeating: "a", count: 241)))
+        #expect(CardPlan.isInboxName(String(repeating: "a", count: 240)))
         #expect(!CardPlan.isInboxName(".io.gizlet.live.gzl.part"))
         #expect(CardPlan.isInboxName("io.gizlet.live-0.2.3-dev.44-aarch64-unknown-linux-gnu-lite.gzl"))
     }
@@ -107,6 +111,13 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(busy.source == nil)
         #expect(busy.store?.repositoryID == 42)
         #expect(busy.favorite)
+        // Written again, they are kept as the inbox has them, without a copy on this Mac.
+        let again = try CardPlan.build(pending, id: "p2", from: "f", created: Date())
+        #expect(again.plan?.changes.map(\.op) == ["install", "system"])
+        #expect(again.files == [CardStageFile(name: busy.file, src: nil, size: busy.size, sha256: busy.sha256)])
+        #expect(again.dirs == [CardStageDirectory(name: "system-v0.5.1", src: nil)])
+        // A kept entry takes no room.
+        #expect(CardSpace.estimate(free: 1 << 30, changes: pending, inbox: inbox).stageBytes == 0)
     }
 
     @Test func resultsOfAnotherPlanDoNotSettleChanges() {
@@ -609,6 +620,11 @@ final class FakeCardTool: CardToolTransport, @unchecked Sendable {
         // A null plan removes plan.json.
         _ = try await client.stage(plan: nil, files: [], dirs: [])
         #expect(tool.requests.last?["plan"] is NSNull)
+        // Kept entries have no src at all.
+        _ = try await client.stage(plan: plan, files: [CardStageFile(name: "a.gzl", src: nil, size: 3, sha256: sha)], dirs: [CardStageDirectory(name: "system-v0.5.1", src: nil)])
+        let kept = try #require(tool.requests.last)
+        #expect(((kept["files"] as? [[String: Any]])?.first).map { Set($0.keys) } == ["name", "size", "sha256"])
+        #expect(((kept["dirs"] as? [[String: Any]])?.first).map { Set($0.keys) } == ["name"])
     }
 
     @Test func throwsTheHelpersErrors() async throws {

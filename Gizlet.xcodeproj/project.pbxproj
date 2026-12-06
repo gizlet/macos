@@ -203,22 +203,23 @@
 		};
 		A85D634716730F599FC35B45 /* Embed gizlet-card */ = {
 			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
 			inputFileListPaths = (
 			);
 			inputPaths = (
+				"$(SRCROOT)/build/card-tool/gizlet-card",
 			);
 			name = "Embed gizlet-card";
 			outputFileListPaths = (
 			);
 			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/gizlet-card",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -eu\ntool=\"$SRCROOT/build/card-tool/gizlet-card\"\nembedded=\"$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/gizlet-card\"\nif [ ! -f \"$tool\" ]; then\n    echo \"warning: build/card-tool/gizlet-card is missing; run scripts/fetch-card-tool.sh\"\n    rm -f \"$embedded\"\n    exit 0\nfi\ninstall -m 755 \"$tool\" \"$embedded\"\ncodesign --force --options runtime --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" \"$embedded\"\n";
+			shellScript = "set -eu\ninstall -m 755 \"$SCRIPT_INPUT_FILE_0\" \"$SCRIPT_OUTPUT_FILE_0\"\ncodesign --force --options runtime --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" \"$SCRIPT_OUTPUT_FILE_0\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

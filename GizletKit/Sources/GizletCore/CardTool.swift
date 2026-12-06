@@ -127,7 +127,7 @@ public struct CardPutResult: Decodable, Equatable, Sendable {
     public var skipped: [Skipped]
 }
 
-/// `stage`: how many files it wrote; they were all read back.
+/// `stage`: the bytes it copied (kept entries count 0); everything named was read back.
 public struct CardStageResult: Decodable, Equatable, Sendable {
     public var written: Int
     public var verified: Bool
@@ -145,14 +145,16 @@ public struct CardGrowResult: Decodable, Equatable, Sendable {
     public var blocks: UInt64?
 }
 
-/// A host file `stage` copies into `device/inbox/` under `name`.
+/// A host file `stage` copies into `device/inbox/` under `name`; without
+/// `src`, the file the inbox already has under that name, kept if it has this
+/// size and SHA-256.
 public struct CardStageFile: Encodable, Equatable, Sendable {
     public var name: String
-    public var src: String
+    public var src: String?
     public var size: UInt64
     public var sha256: String
 
-    public init(name: String, src: String, size: UInt64, sha256: String) {
+    public init(name: String, src: String?, size: UInt64, sha256: String) {
         self.name = name
         self.src = src
         self.size = size
@@ -160,12 +162,13 @@ public struct CardStageFile: Encodable, Equatable, Sendable {
     }
 }
 
-/// A host folder `stage` copies into `device/inbox/` under `name`.
+/// A host folder `stage` copies into `device/inbox/` under `name`; without
+/// `src`, the folder the inbox already has under that name, kept as it is.
 public struct CardStageDirectory: Encodable, Equatable, Sendable {
     public var name: String
-    public var src: String
+    public var src: String?
 
-    public init(name: String, src: String) {
+    public init(name: String, src: String?) {
         self.name = name
         self.src = src
     }

@@ -90,9 +90,21 @@ enum CardToolEndToEnd {
     }
 }
 
+/// CI sets `GIZLET_REQUIRE_CARD_E2E=1` (`TEST_RUNNER_GIZLET_REQUIRE_CARD_E2E` under xcodebuild),
+/// so a missing helper or e2fsprogs fails there instead of skipping the end-to-end tests.
+@Suite struct CardToolEndToEndRequirements {
+    @Test("End to end: the helper and e2fsprogs are there", .enabled(if: ProcessInfo.processInfo.environment["GIZLET_REQUIRE_CARD_E2E"] == "1"))
+    func toolsArePresent() {
+        #expect(CardToolEndToEnd.tool != nil, "gizlet-card is missing")
+        #expect(CardToolEndToEnd.e2fsprogs("mke2fs") != nil, "mke2fs is missing")
+        #expect(CardToolEndToEnd.e2fsprogs("e2fsck") != nil, "e2fsck is missing")
+    }
+}
+
 @Suite(.enabled(if: CardToolEndToEnd.available, "needs gizlet-card and mke2fs"), .serialized)
 struct CardToolEndToEndTests {
-    @Test func managesAppsAndFilesOnACardImage() async throws {
+    @Test("End to end: apps, waiting changes and files on a card image")
+    func managesAppsAndFilesOnACardImage() async throws {
         let directory = try temporaryDirectory()
         let disk = try CardToolEndToEnd.makeCard(in: directory)
         let tool = try #require(CardToolEndToEnd.tool)
@@ -124,13 +136,50 @@ struct CardToolEndToEndTests {
         contents = try await client.info()
         #expect(contents.plan == stage.plan)
         #expect(contents.inbox.contains { $0.name == package.inboxName && $0.bytes == package.size })
-        // Writing the same plan again, with its file, keeps the file; no plan removes it and the file.
-        _ = try await client.stage(plan: stage.plan, files: stage.files, dirs: stage.dirs)
-        #expect(try await client.info().inbox.contains { $0.name == package.inboxName })
+        // A system update beside it, as Update System stages one.
+        let bundle = directory.appendingPathComponent("bundle")
+        try FileManager.default.createDirectory(at: bundle.appendingPathComponent("runtime"), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: bundle.appendingPathComponent("manifest.json"))
+        try Data("sig".utf8).write(to: bundle.appendingPathComponent("manifest.json.sig"))
+        try Data(count: 10_000).write(to: bundle.appendingPathComponent("runtime/gizlet-runtime-1.sqfs"))
+        let withSystem = try CardPlan.build([.uninstall(id: "io.gizlet.hello", kind: .app), .install(change),
+                                             .system(SystemStage(tag: "v9.9.9", source: bundle, bytes: 1 << 20))],
+                                            id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date())
+        _ = try await client.stage(plan: withSystem.plan, files: withSystem.files, dirs: withSystem.dirs)
+        contents = try await client.info()
+        #expect(contents.inbox.contains { $0.name == "system-v9.9.9" })
+
+        // Reopened elsewhere: the waiting changes are kept as the inbox has them, with nothing copied.
+        let pending = CardPlan.pending(on: contents)
+        #expect(pending.map(\.key) == ["io.gizlet.hello", "io.gizlet.live", CardChange.systemKey])
+        let rewritten = try CardPlan.build(pending.filter { $0.key != "io.gizlet.hello" }, id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date())
+        #expect(rewritten.files.allSatisfy { $0.src == nil } && rewritten.dirs.allSatisfy { $0.src == nil })
+        let kept = try await client.stage(plan: rewritten.plan, files: rewritten.files, dirs: rewritten.dirs)
+        #expect(kept.written == 0)
+        #expect(kept.verified)
+        contents = try await client.info()
+        #expect(contents.plan == rewritten.plan)
+        #expect(contents.inbox.contains { $0.name == package.inboxName } && contents.inbox.contains { $0.name == "system-v9.9.9" })
+        // A kept file that is not what the plan says is refused, and nothing changes.
+        let zeros = String(repeating: "0", count: 64)
+        var wrong = try #require(rewritten.plan)
+        wrong.changes = wrong.changes.map { change in
+            var change = change
+            if change.op == "install" { change.sha256 = zeros }
+            return change
+        }
+        do {
+            _ = try await client.stage(plan: wrong, files: [CardStageFile(name: package.inboxName, src: nil, size: package.size, sha256: zeros)], dirs: rewritten.dirs)
+            Issue.record("kept a file with another checksum")
+        } catch let error as CardToolError {
+            #expect(error.code == "checksum")
+        }
+        #expect(try await client.info().plan == rewritten.plan)
+        // No plan removes it and every file.
         _ = try await client.stage(plan: nil, files: [], dirs: [])
         contents = try await client.info()
         #expect(contents.plan == nil)
-        #expect(!contents.inbox.contains { $0.name == package.inboxName })
+        #expect(!contents.inbox.contains { $0.name == package.inboxName || $0.name == "system-v9.9.9" })
 
         // Files: list, copy in (a name taken gets " (2)"), copy out, delete.
         let home = contents.profiles[0].home
@@ -165,7 +214,8 @@ struct CardToolEndToEndTests {
         #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
     }
 
-    @Test func refusesToStageMoreThanFits() async throws {
+    @Test("End to end: refuses to stage more than fits")
+    func refusesToStageMoreThanFits() async throws {
         let directory = try temporaryDirectory()
         let disk = try CardToolEndToEnd.makeCard(in: directory, dataBytes: 16 << 20)
         let tool = try #require(CardToolEndToEnd.tool)
@@ -189,7 +239,8 @@ struct CardToolEndToEndTests {
     }
 
     /// As a new card is: the image's 128 MiB data filesystem (one block group) grown over a larger card.
-    @Test func growsTheDataPartitionToTheEndOfTheCard() async throws {
+    @Test("End to end: grows the data partition to the end of the card")
+    func growsTheDataPartitionToTheEndOfTheCard() async throws {
         let directory = try temporaryDirectory()
         let disk = try CardToolEndToEnd.makeCard(in: directory, dataBytes: 128 << 20, diskBytes: 512 << 20)
         let tool = try #require(CardToolEndToEnd.tool)

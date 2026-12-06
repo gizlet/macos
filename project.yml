@@ -26,22 +26,16 @@ targets:
           set -eu
           install -m 755 "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
           codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" "$SCRIPT_OUTPUT_FILE_0"
-      # scripts/fetch-card-tool.sh puts the pinned gizlet-card in build/card-tool/.
-      # Until its release is pinned the build goes on without it, and TF Card
-      # writes images only; scripts/release.sh requires it.
+      # The card helper for the TF Card page; scripts/fetch-card-tool.sh puts the pinned release here.
       - name: Embed gizlet-card
-        basedOnDependencyAnalysis: false
+        inputFiles:
+          - $(SRCROOT)/build/card-tool/gizlet-card
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/gizlet-card
         script: |
           set -eu
-          tool="$SRCROOT/build/card-tool/gizlet-card"
-          embedded="$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/gizlet-card"
-          if [ ! -f "$tool" ]; then
-              echo "warning: build/card-tool/gizlet-card is missing; run scripts/fetch-card-tool.sh"
-              rm -f "$embedded"
-              exit 0
-          fi
-          install -m 755 "$tool" "$embedded"
-          codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" "$embedded"
+          install -m 755 "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
+          codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" "$SCRIPT_OUTPUT_FILE_0"
     dependencies:
       - package: GizletKit
         product: GizletUI
