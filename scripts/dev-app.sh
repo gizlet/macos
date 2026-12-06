@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Builds the launcher with SwiftPM alone (no Xcode needed) and wraps it in an
 # ad-hoc signed development bundle, build/dev/Gizlet Dev.app, with SDL 3 for
-# Settings → Controllers. Pass --open to start it. Releases are built from App/
-# with xcodebuild (scripts/release.sh).
+# Settings → Controllers and gizlet-card for the TF Card page. Pass --open to
+# start it. Releases are built from App/ with xcodebuild (scripts/release.sh).
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 version=${GIZLET_VERSION:-0.0.0}
 "${root}/scripts/fetch-sdl.sh" >/dev/null
 bash "${root}/scripts/fetch-game-host.sh"
+bash "${root}/scripts/fetch-card-tool.sh"
 cd "${root}/GizletKit"
 swift build -c debug --product GizletDev
 binary=$(swift build -c debug --show-bin-path)/GizletDev
@@ -18,6 +19,9 @@ rm -rf "${app}"
 mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
 cp "${binary}" "${app}/Contents/MacOS/Gizlet"
 install -m 755 "${root}/build/game-host/gizlet-game-host" "${app}/Contents/MacOS/gizlet-game-host"
+install -m 755 "${root}/build/card-tool/gizlet-card" "${app}/Contents/MacOS/gizlet-card"
+# Its release is signed only by the linker, for arm64; signed here like the Xcode build does.
+codesign --force --options runtime --sign - "${app}/Contents/MacOS/gizlet-card"
 mkdir -p "${app}/Contents/Frameworks"
 ditto "${root}/build/sdl/SDL3.framework" "${app}/Contents/Frameworks/SDL3.framework"
 iconset=$(mktemp -d)/Gizlet.iconset

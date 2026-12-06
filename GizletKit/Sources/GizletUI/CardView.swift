@@ -1,0 +1,1139 @@
+import AppKit
+import GizletCore
+import SwiftUI
+
+/// The TF Card page: the card list, an opened card's apps and files, a new
+/// card with favorite apps, and the steps of a write.
+struct CardView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        @Bindable var card = model.cardModel!
+        Group {
+            switch card.phase {
+            case .running(let run):
+                CardRunView(run: run)
+            case .done(let done):
+                CardDoneView(done: done)
+            default:
+                if card.session != nil {
+                    CardSessionView()
+                } else if card.mode == .erase {
+                    CardEraseView()
+                } else {
+                    CardPickView()
+                }
+            }
+        }
+        .navigationTitle(Page.card.title(l))
+        .task {
+            model.flashModel.start()
+            model.handheldModel.refresh()
+        }
+        .alert(confirmTitle, isPresented: Binding(get: { card.confirming != nil }, set: { if !$0 { card.confirming = nil } })) {
+            if card.confirming?.disk.isUnusuallyLarge == true {
+                TextField(card.confirming?.disk.bsdName ?? "", text: $card.typedName)
+            }
+            if case .updateSystem = card.confirming {
+                Button(l("Update System", "更新系统", "システムを更新", "更新系統")) { Task { await card.confirm() } }
+                    .disabled(card.confirming?.disk.isUnusuallyLarge == true && card.typedName != card.confirming?.disk.bsdName)
+            } else {
+                Button(l("Erase and Write", "清空并写入", "消去して書き込む", "清空並寫入"), role: .destructive) { Task { await card.confirm() } }
+                    .disabled(card.confirming?.disk.isUnusuallyLarge == true && card.typedName != card.confirming?.disk.bsdName)
+            }
+            Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) { card.confirming = nil }
+        } message: {
+            Text(confirmMessage)
+        }
+        .alert(l("Install the service “\(card.serviceRequest?.name ?? "")”?", "安装服务「\(card.serviceRequest?.name ?? "")」？", "サービス「\(card.serviceRequest?.name ?? "")」をインストールしますか？", "安裝服務「\(card.serviceRequest?.name ?? "")」？"),
+               isPresented: Binding(get: { card.serviceRequest != nil }, set: { if !$0 { card.serviceRequest = nil } })) {
+            Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) { card.serviceRequest = nil }
+            Button(l("Add to Changes", "加入更改", "変更に追加", "加入更改")) { card.confirmService() }
+        } message: {
+            Text(l("A service runs in the background on the handheld as root and may start at boot. As when installing a service from the Store, it needs your confirmation.\n\nOnce confirmed, the handheld does not ask again when it installs it.",
+                   "服务会在掌机后台以 root 身份运行，可能开机自启。和在商店里安装服务一样，需要你确认。\n\n确认后，掌机安装它时不会再问。",
+                   "サービスは携帯機のバックグラウンドで root として動作し、起動時に自動で始まることがあります。ストアでサービスをインストールするときと同じく、確認が必要です。\n\n確認すると、携帯機はインストール時にもう一度は尋ねません。",
+                   "服務會在掌機背景以 root 身分運行，可能開機自啟。和在商店裡安裝服務一樣，需要你確認。\n\n確認後，掌機安裝它時不會再問。"))
+        }
+        .alert(item: $card.notice) { notice in
+            Alert(title: Text(notice.title), message: Text(notice.message), dismissButton: .default(Text(l("OK", "好", "OK", "好"))))
+        }
+    }
+
+    private var confirmTitle: String {
+        let card = model.cardModel!
+        let name = card.confirming?.disk.displayName ?? ""
+        if case .updateSystem = card.confirming {
+            return l("Update the system of “\(name)”?", "更新「\(name)」的系统？", "「\(name)」のシステムを更新しますか？", "更新「\(name)」的系統？")
+        }
+        return l("Erase \(name)?", "清空\(name)？", "\(name)を消去しますか？", "清空\(name)？")
+    }
+
+    private var confirmMessage: String {
+        let card = model.cardModel!
+        guard let confirmation = card.confirming else { return "" }
+        let disk = confirmation.disk
+        let volumes = disk.volumeNames.isEmpty ? "" : l(" (\(disk.volumeNames.joined(separator: ", ")))", "（\(disk.volumeNames.joined(separator: "、"))）", "（\(disk.volumeNames.joined(separator: ", "))）", "（\(disk.volumeNames.joined(separator: "、"))）")
+        var text: String
+        switch confirmation {
+        case .updateSystem:
+            let tag = card.systemSource?.tag ?? ""
+            text = l("Writes Gizlet OS \(tag) to \(disk.bsdName), \(l.bytes(disk.size))\(volumes). Installed apps, profiles, saves, Wi-Fi networks and settings are kept. macOS asks for an administrator password to open it.",
+                     "把质子 OS \(tag) 写入 \(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)，保留已安装的应用、用户、存档、Wi-Fi 网络和设置。打开卡时 macOS 会要求输入管理员密码。",
+                     "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)に Gizlet OS \(tag) を書き込みます。インストール済みのアプリ、プロフィール、セーブデータ、Wi-Fiネットワーク、設定は保持されます。カードを開くときに macOS が管理者パスワードを求めます。",
+                     "把質子 OS \(tag) 寫入 \(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)，保留已安裝的應用、使用者、存檔、Wi-Fi 網路和設定。打開卡時 macOS 會要求輸入管理員密碼。")
+        case .erase:
+            text = l("Everything on \(disk.bsdName), \(l.bytes(disk.size))\(volumes), is erased and cannot be recovered. macOS asks for an administrator password to write it.",
+                     "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有数据都会被清除，无法恢复。写入时 macOS 会要求输入管理员密码。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)のデータはすべて消去され、復元できません。書き込み時にmacOSが管理者パスワードを求めます。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有資料都會被清除，無法恢復。寫入時 macOS 會要求輸入管理員密碼。")
+            if disk.volumeNames.contains("ROMS") {
+                text += l("\n\nThis looks like a stock ArkOS card; its games will be lost.", "\n\n这看起来是原厂 ArkOS 卡，上面的游戏会全部丢失。", "\n\n出荷時のArkOSカードと思われます。保存されているゲームは失われます。", "\n\n這看起來是原廠 ArkOS 卡，上面的遊戲會全部丟失。")
+            }
+        }
+        if disk.isUnusuallyLarge {
+            text += l("\n\nThis disk is over 256 GB, which a TF card rarely is. Type \(disk.bsdName) to confirm.",
+                      "\n\n这个磁盘超过 256 GB，TF 卡很少这么大。请输入 \(disk.bsdName) 以确认。", "\n\nこのディスクは256 GBを超えています。TFカードとしては大きいため、確認のため「\(disk.bsdName)」と入力してください。", "\n\n這個磁碟超過 256 GB，TF 卡很少這麼大。請輸入 \(disk.bsdName) 以確認。")
+        }
+        return text
+    }
+}
+
+// MARK: Shared pieces
+
+/// A message in the page with the action that clears it.
+struct CardFailure: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        if case .failed(let message) = model.cardModel.phase {
+            HStack(alignment: .top, spacing: 10) {
+                Label(message, systemImage: "xmark.octagon.fill").foregroundStyle(.red).textSelection(.enabled)
+                Spacer()
+                Button(l("OK", "好", "OK", "好")) { model.cardModel.dismissResult() }
+            }
+        }
+    }
+}
+
+/// Shown while the card is closed: the helper marks the data partition valid and checks it.
+struct CardClosingLabel: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        if model.cardModel.isClosing {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(l("Checking and closing the card…", "正在检查并关闭这张卡…", "カードを確認して閉じています…", "正在檢查並關閉這張卡…")).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// A small colored tag: "Gizlet OS card", "Will install", "Downloaded".
+struct CardTag: View {
+    var text: String
+    var color: Color = .secondary
+
+    var body: some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+            .foregroundStyle(color)
+    }
+}
+
+/// The cards in the reader, each marked as a Gizlet OS card or another card.
+struct CardList: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        let flash = model.flashModel!
+        SwiftUI.Section {
+            if flash.listedDisks.isEmpty {
+                Label(l("Insert the handheld’s TF card, using a card reader if needed.", "请插入掌机的 TF 卡，必要时使用读卡器。", "携帯機のTFカードを挿入してください。必要に応じてカードリーダーを使ってください。", "請插入掌機的 TF 卡，必要時使用讀卡機。"), systemImage: "sdcard")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(flash.listedDisks) { disk in
+                    DiskRow(disk: disk, selected: flash.selection == disk.bsdName)
+                        .contentShape(Rectangle())
+                        .onTapGesture { if flash.problem(disk) == nil && !model.cardModel.isBusy { flash.selection = disk.bsdName } }
+                }
+            }
+        } header: {
+            Text(l("Cards", "卡片", "カード", "卡片"))
+        } footer: {
+            Text(l("The startup disk and internal disks are never listed as choices.", "启动磁盘和内置磁盘永远不会作为可选项。", "起動ディスクと内蔵ディスクは選択肢に表示されません。", "啟動磁碟和內置磁碟永遠不會作為可選項。")).foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct DiskRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let disk: DiskInfo
+    let selected: Bool
+
+    var body: some View {
+        let flash = model.flashModel!
+        let problem = flash.problem(disk)
+        HStack(spacing: 12) {
+            Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                .foregroundStyle(problem == nil ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary))
+                .accessibilityHidden(true)
+            Image(systemName: disk.protocolName == "Secure Digital" ? "sdcard.fill" : "externaldrive.fill").font(.title2).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(disk.displayName) · \(l.bytes(disk.size))").font(.headline)
+                Text(details(problem)).font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if disk.isUnusuallyLarge, problem == nil {
+                Label(l("Over 256 GB", "超过 256 GB", "256 GB超", "超過 256 GB"), systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.caption)
+            }
+            if model.cardModel.isGizletCard(disk) {
+                CardTag(text: l("Gizlet OS card", "质子 OS 卡", "Gizlet OS カード", "質子 OS 卡"), color: .accentColor)
+            } else {
+                CardTag(text: l("Other card", "其他卡", "その他のカード", "其他卡"))
+            }
+        }
+        .opacity(problem == nil ? 1 : 0.55)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+    }
+
+    private func details(_ problem: String?) -> String {
+        var parts = [disk.bsdName]
+        if !disk.volumeNames.isEmpty {
+            parts.append(l("volume “\(disk.volumeNames.joined(separator: ", "))”", "卷「\(disk.volumeNames.joined(separator: "、"))」", "ボリューム「\(disk.volumeNames.joined(separator: "、"))」", "卷「\(disk.volumeNames.joined(separator: "、"))」"))
+        }
+        if let problem { parts.append(l("cannot be written: \(problem)", "不可写入：\(problem)", "書き込み不可：\(problem)", "不可寫入：\(problem)")) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// An app's icon from the Store record or the Mac install, else its initial.
+struct GizletIcon: View {
+    @Environment(AppModel.self) private var model
+    var id: String
+    var name: String
+    var size: CGFloat = 30
+
+    var body: some View {
+        AppIcon(file: model.handheldModel.icon(of: id), name: name, color: model.handheldModel.records[id]?.color, size: size)
+    }
+}
+
+// MARK: Choosing a card
+
+struct CardPickView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        let card = model.cardModel!
+        let flash = model.flashModel!
+        let disk = flash.selectedDisk.flatMap { flash.problem($0) == nil ? $0 : nil }
+        Form {
+            CardList()
+            if let disk, card.isGizletCard(disk) {
+                SwiftUI.Section(l("This Card", "这张卡", "このカード", "這張卡")) {
+                    let preview = card.preview(disk)
+                    LabeledContent(l("Handheld", "型号", "機種", "型號"), value: preview?.model ?? "—")
+                    LabeledContent(l("Last started", "上次开机", "前回の起動", "上次開機"),
+                                   value: preview?.lastBoot.map { $0.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(l.locale)) } ?? "—")
+                    Text(card.hasTool
+                         ? l("Open it to see and change the apps on it. That asks for an administrator password once; it is not asked again until the card is ejected.",
+                             "打开后可以查看和修改卡上的应用。需要输一次管理员密码，推出这张卡之前不会再问。",
+                             "開くとカードのアプリを確認・変更できます。管理者パスワードを一度入力すれば、カードを取り出すまで再び求められません。",
+                             "打開後可以查看和修改卡上的應用。需要輸一次管理員密碼，推出這張卡之前不會再問。")
+                         : l("This build has no gizlet-card, so it can only write images to cards.", "这个版本没有带 gizlet-card，只能把镜像写入卡。", "このビルドには gizlet-card がないため、カードにイメージを書き込むことしかできません。", "這個版本沒有帶 gizlet-card，只能把映像檔寫入卡。"))
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                .task(id: disk.identity) { await card.loadPreview(disk) }
+            }
+            SwiftUI.Section {
+                CardFailure()
+                CardClosingLabel()
+                if card.phase == .opening {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(l("Waiting for administrator authorization", "等待管理员授权", "管理者の承認を待っています", "等待管理員授權")).foregroundStyle(.secondary)
+                    }
+                }
+                HStack {
+                    Spacer()
+                    if let disk, card.isGizletCard(disk) {
+                        Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(disk) }
+                            .disabled(card.isBusy || card.systemSource == nil)
+                            .help(card.systemSource == nil ? l("Download a Gizlet OS image in Updates first.", "先在「更新」里下载质子 OS 镜像。", "先に「更新」で Gizlet OS イメージをダウンロードしてください。", "先在「更新」裡下載質子 OS 映像檔。") : "")
+                    }
+                    Button(l("Erase and Write…", "清空并写入…", "消去して書き込む…", "清空並寫入…")) { card.mode = .erase }
+                        .disabled(card.isBusy || disk == nil)
+                    if let disk, card.isGizletCard(disk) {
+                        Button(l("Open This Card…", "打开这张卡…", "このカードを開く…", "打開這張卡…")) { Task { await card.open(disk) } }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(card.isBusy || !card.hasTool)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+// MARK: A new card
+
+struct CardEraseView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    @State private var choosingFile = false
+
+    var body: some View {
+        @Bindable var card = model.cardModel!
+        let flash = model.flashModel!
+        let disk = flash.selectedDisk.flatMap { flash.problem($0) == nil ? $0 : nil }
+        Form {
+            CardImageSection(choosingFile: $choosingFile)
+            CardList()
+            CardFavoritesForErase()
+            SwiftUI.Section {
+                CardFailure()
+                HStack {
+                    Text(l("Checks the image, writes the card and reads it back to compare, then puts the apps in.", "先校验镜像，写入卡片并读回比对，再放入应用。", "イメージを検証し、カードに書き込んで読み戻して照合してから、アプリを入れます。", "先驗證映像檔，寫入卡片並讀取比對，再放入應用。"))
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(l("Back", "返回", "戻る", "返回")) { card.mode = .pick }
+                    Button(l("Erase and Write…", "清空并写入…", "消去して書き込む…", "清空並寫入…"), role: .destructive) {
+                        if let disk { card.requestErase(disk) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(disk == nil || card.isBusy || !flash.sourceReady)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.diskImage, .data], allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                _ = url.startAccessingSecurityScopedResource()
+                flash.source = .file(url)
+            }
+        }
+        .task(id: flash.cachedImage?.sha256) { await card.loadEraseImageFeatures() }
+    }
+}
+
+/// The image to write: a downloaded Gizlet OS image by handheld, or a local file.
+struct CardImageSection: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    @Binding var choosingFile: Bool
+
+    var body: some View {
+        @Bindable var flash = model.flashModel!
+        SwiftUI.Section(l("Image", "镜像", "イメージ", "映像檔")) {
+            let boards = flash.installed.keys.sorted { $0.id < $1.id }
+            Picker(l("Source", "来源", "入手元", "來源"), selection: Binding(get: {
+                if case .file = flash.source { return 1 }
+                return 0
+            }, set: { choice in
+                if choice == 0 { flash.source = .cached(boards.first ?? .r36s) } else { choosingFile = true }
+            })) {
+                Text(l("Downloaded Gizlet OS image", "已下载的质子 OS 镜像", "保存済みGizlet OSイメージ", "已下載的質子 OS 映像檔")).tag(0)
+                Text(l("Local file…", "本地文件…", "ローカルファイル…", "本地檔案…")).tag(1)
+            }
+            .pickerStyle(.radioGroup)
+            .disabled(flash.isBusy)
+            switch flash.source {
+            case .cached(let board):
+                if let tag = flash.installed[board]?.releaseTag, boards.count == 1 {
+                    LabeledContent(l("Image", "镜像", "イメージ", "映像檔"), value: "\(board.model.uppercased()) · \(tag)")
+                } else if !boards.isEmpty {
+                    Picker(l("Image", "镜像", "イメージ", "映像檔"), selection: Binding(get: { board }, set: { flash.source = .cached($0) })) {
+                        ForEach(boards, id: \.self) { option in
+                            Text("\(option.model.uppercased()) · \(flash.installed[option]?.releaseTag ?? "")").tag(option)
+                        }
+                    }.disabled(flash.isBusy)
+                } else {
+                    Text(l("Download a system image in Updates to use it here.", "在「更新」下载系统镜像后，即可在这里写入。", "「更新」でシステムイメージをダウンロードすると、ここで書き込めます。", "在「更新」下載系統映像檔後，即可在這裡寫入。")).foregroundStyle(.secondary)
+                    Button(l("Open Updates", "前往更新", "更新を開く", "前往更新")) { model.section = .updates }
+                }
+            case .file(let url):
+                LabeledContent(l("File", "文件", "ファイル", "檔案"), value: url.lastPathComponent)
+                if let prepared = flash.prepared, !prepared.isGizletR36S {
+                    Label(l("This image does not look like Gizlet OS for the R36S or R36MAX2.", "这个镜像看起来不是 R36S 或 R36MAX2 的质子 OS。", "このイメージはR36S・R36MAX2用のGizlet OSではない可能性があります。", "這個映像檔看起來不是 R36S 或 R36MAX2 的質子 OS。"), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+    }
+}
+
+/// "Apps written with the card": the profile's favorites with downloaded handheld packages.
+struct CardFavoritesForErase: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        @Bindable var card = model.cardModel!
+        let handheld = model.handheldModel!
+        let candidates = card.eraseCandidates
+        SwiftUI.Section {
+            Toggle(isOn: $card.includeFavorites) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(l("Also write favorite apps", "同时写入收藏的应用", "お気に入りのアプリも書き込む", "同時寫入收藏的應用")).font(.headline)
+                    Text(l("The handheld installs them at its first start and stars them on Home", "掌机第一次开机时自动安装，并在首页标 ★", "携帯機が最初の起動時にインストールし、ホームで ★ を付けます", "掌機第一次開機時自動安裝，並在首頁標 ★"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .disabled(!card.eraseCanIncludeApps)
+            if !card.eraseCanIncludeApps {
+                Text(card.hasTool
+                     ? l("This image's system cannot take apps from a computer; Gizlet OS 0.5.0 or later can.", "这个镜像的系统还不能从电脑放入应用，质子 OS 0.5.0 及以后的版本可以。", "このイメージのシステムはコンピュータからアプリを受け取れません。Gizlet OS 0.5.0 以降で可能です。", "這個映像檔的系統還不能從電腦放入應用，質子 OS 0.5.0 及以後的版本可以。")
+                     : l("This build has no gizlet-card, so it writes the image only.", "这个版本没有带 gizlet-card，只写入镜像。", "このビルドには gizlet-card がないため、イメージだけを書き込みます。", "這個版本沒有帶 gizlet-card，只寫入映像檔。"))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            ForEach(candidates, id: \.self) { id in
+                row(id).opacity(card.includeFavorites && card.eraseCanIncludeApps ? 1 : 0.4)
+            }
+            HStack {
+                let chosen = card.eraseCandidates.filter(card.isChosenForErase)
+                let bytes = chosen.compactMap { handheld.packages[$0]?.size }.reduce(0, +)
+                Text(card.includeFavorites && card.eraseCanIncludeApps
+                     ? l("\(chosen.count) chosen · \(l.bytes(bytes))", "已选 \(chosen.count) 个 · \(l.bytes(bytes))", "\(chosen.count) 個を選択 · \(l.bytes(bytes))", "已選 \(chosen.count) 個 · \(l.bytes(bytes))")
+                     : l("No apps written", "不写入应用", "アプリは書き込みません", "不寫入應用"))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(l("Star more in the Store", "在商店收藏更多", "ストアでお気に入りを増やす", "在商店收藏更多")) { model.section = .discover }
+                    .buttonStyle(.link)
+            }
+        } header: {
+            Text(l("Apps Written with the Card", "随卡写入的应用", "カードと一緒に書き込むアプリ", "隨卡寫入的應用"))
+        }
+    }
+
+    @ViewBuilder private func row(_ id: String) -> some View {
+        let card = model.cardModel!
+        let handheld = model.handheldModel!
+        let name = handheld.name(of: id)
+        let cached = handheld.packages[id]
+        let problem = cached.flatMap(card.fits) ?? (handheld.records[id]?.needsFullTier == true && cached == nil ? l("Needs a full-tier device", "需要 full 档的设备", "full ティアの機器が必要です", "需要 full 檔的裝置") : nil)
+        let ready = cached != nil && problem == nil && cached.map { handheld.inspected[$0.sha256] != nil } == true
+        HStack(spacing: 10) {
+            Toggle(name, isOn: Binding(get: { card.isChosenForErase(id) }, set: { card.setChosenForErase(id, $0) }))
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+                .disabled(!ready || !card.includeFavorites || !card.eraseCanIncludeApps)
+            GizletIcon(id: id, name: name)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name)
+                Text(subtitle(id, cached: cached, problem: problem)).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if problem != nil {
+                CardTag(text: l("This handheld cannot run it", "这台掌机装不了", "この携帯機では動きません", "這台掌機裝不了"))
+            } else if cached != nil {
+                CardTag(text: l("Downloaded", "已下载", "ダウンロード済み", "已下載"), color: .green)
+            } else if handheld.downloading[id] != nil {
+                CardTag(text: l("Downloading", "正在下载", "ダウンロード中", "正在下載"), color: .blue)
+            } else {
+                CardTag(text: l("Downloads when online", "联网后下载", "オンライン時にダウンロード", "連網後下載"))
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func subtitle(_ id: String, cached: CachedHandheldPackage?, problem: String?) -> String {
+        let handheld = model.handheldModel!
+        if let problem { return problem }
+        guard let cached else {
+            if let error = handheld.errors[id] { return error }
+            return handheld.downloading[id] != nil ? l("Downloading the handheld version…", "正在下载掌机版…", "携帯機版をダウンロード中…", "正在下載掌機版…") : l("Offline, not downloaded yet", "离线，还没下载", "オフラインのため未ダウンロード", "離線，還沒下載")
+        }
+        if cached.packageKind == .service {
+            return l("Service · \(cached.version) · \(l.bytes(cached.size)) · confirm when ticked", "服务 · \(cached.version) · \(l.bytes(cached.size)) · 勾选时确认", "サービス · \(cached.version) · \(l.bytes(cached.size)) · チェック時に確認", "服務 · \(cached.version) · \(l.bytes(cached.size)) · 勾選時確認")
+        }
+        return "\(cached.version) · \(l.bytes(cached.size))"
+    }
+}
+
+// MARK: An opened card
+
+struct CardSessionView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        @Bindable var card = model.cardModel!
+        VStack(spacing: 0) {
+            Picker(l("Show", "显示", "表示", "顯示"), selection: $card.tab) {
+                Text(l("Apps", "应用", "アプリ", "應用")).tag(CardModel.Tab.apps)
+                Text(l("Files", "文件", "ファイル", "檔案")).tag(CardModel.Tab.files)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .padding(.top, 12)
+            switch card.tab {
+            case .apps: CardAppsView()
+            case .files: CardFilesView()
+            }
+        }
+    }
+}
+
+/// Why an opened card can only be viewed, in words.
+@MainActor func readOnlyMessage(_ card: CardModel, _ l: Localizer) -> String? {
+    switch card.readOnly {
+    case .interrupted:
+        return l("A write from a computer to this card was cut short. Put the card in the handheld and start it once: it repairs the data partition. Then it can be changed here.",
+                 "上次从电脑写入这张卡时被打断了。把卡插回掌机开机一次，掌机会先修复数据分区，之后就能在这里修改。",
+                 "前回コンピュータからこのカードへの書き込みが中断されました。カードを携帯機に挿して一度起動すると、データパーティションが修復され、ここで変更できるようになります。",
+                 "上次從電腦寫入這張卡時被打斷了。把卡插回掌機開機一次，掌機會先修復資料分割區，之後就能在這裡修改。")
+    case .errors:
+        return l("The data partition has errors; the desktop does not change it. Put the card in the handheld and start it once to have it checked.",
+                 "数据分区有错误，桌面版不修改它。把卡插回掌机开机一次，让掌机检查修复。",
+                 "データパーティションにエラーがあるため、デスクトップ版では変更しません。カードを携帯機に挿して一度起動し、確認・修復してください。",
+                 "資料分割區有錯誤，桌面版不修改它。把卡插回掌機開機一次，讓掌機檢查修復。")
+    case .writeProtected:
+        return l("This card is write-protected; it can only be viewed.", "这张卡是写保护的，只能查看。", "このカードは書き込み禁止のため、表示のみできます。", "這張卡是寫入保護的，只能查看。")
+    case .stateUnknown:
+        return l("A write to this card failed and the card could not be read back, so what it holds now is not known. Eject it and open it again before changing it.",
+                 "写入这张卡时出错，之后也没能读回卡上的内容，现在不清楚卡上是什么状态。请推出后重新打开这张卡，再做修改。",
+                 "このカードへの書き込みに失敗し、その後カードを読み戻せなかったため、現在の内容がわかりません。変更する前に、取り出してから開き直してください。",
+                 "寫入這張卡時出錯，之後也沒能讀回卡上的內容，現在不清楚卡上是什麼狀態。請推出後重新打開這張卡，再做修改。")
+    case nil:
+        if card.session?.contents.planUnreadable == true {
+            return l("The card has changes waiting from a newer Gizlet; this version cannot change them.", "卡上有更新版本的 Gizlet 写入的待执行更改，这个版本不能修改它们。", "新しいバージョンの Gizlet が書き込んだ待機中の変更があり、このバージョンでは変更できません。", "卡上有更新版本的 Gizlet 寫入的待執行更改，這個版本不能修改它們。")
+        }
+        return nil
+    }
+}
+
+struct CardAppsView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    @State private var choosingPackage = false
+
+    var body: some View {
+        let card = model.cardModel!
+        Form {
+            summary
+            if let message = readOnlyMessage(card, l) {
+                SwiftUI.Section { Label(message, systemImage: "lock.fill").foregroundStyle(.orange) }
+            }
+            system
+            installed
+            if card.supportsInbox { favorites }
+            if !card.otherInstalls.isEmpty {
+                SwiftUI.Section(l("Other Apps to Install", "其他要安装的应用", "その他のインストール予定", "其他要安裝的應用")) {
+                    ForEach(card.otherInstalls, id: \.id) { package in
+                        CardPendingInstallRow(package: package)
+                    }
+                }
+            }
+            SwiftUI.Section { CardFailure() }
+        }
+        .formStyle(.grouped)
+        .safeAreaInset(edge: .bottom) { bar }
+        .fileImporter(isPresented: $choosingPackage, allowedContentTypes: [.gizletPackage, .zip], allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let url = urls.first { Task { await card.addPackage(url) } }
+        }
+    }
+
+    // MARK: Summary
+
+    @ViewBuilder private var summary: some View {
+        let card = model.cardModel!
+        if let session = card.session {
+            SwiftUI.Section("\(session.disk.displayName) · \(l.bytes(session.disk.size))") {
+                HStack(spacing: 0) {
+                    fact(l("Handheld", "掌机", "携帯機", "掌機"), session.contents.info?.model ?? session.boot.model ?? "—")
+                    Divider().frame(height: 32)
+                    fact(l("System", "系统", "システム", "系統"), card.cardSystem ?? (card.supportsInbox ? "—" : l("before 0.5.0", "早于 v0.5.0", "v0.5.0 より前", "早於 v0.5.0")))
+                    Divider().frame(height: 32)
+                    fact(l("Installed", "已装", "インストール済み", "已裝"), l("\(session.contents.packages.count)", "\(session.contents.packages.count) 个", "\(session.contents.packages.count) 個", "\(session.contents.packages.count) 個"))
+                    Divider().frame(height: 32)
+                    fact(l("Free space", "剩余空间", "空き容量", "剩餘空間"), l.bytes(session.contents.freeBytes))
+                }
+                .accessibilityElement(children: .combine)
+                if let results = session.contents.results { CardResultsRow(results: results) }
+            }
+        }
+    }
+
+    private func fact(_ title: String, _ value: String) -> some View {
+        VStack(spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.headline).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    // MARK: System
+
+    @ViewBuilder private var system: some View {
+        let card = model.cardModel!
+        let pending = card.change(for: CardChange.systemKey)
+        if card.session != nil, !card.supportsInbox, card.systemSource == nil {
+            SwiftUI.Section(l("System", "系统", "システム", "系統")) {
+                Label(l("This card's system cannot take app changes from a computer yet. Download a Gizlet OS image in Updates to update it (apps, saves and settings are kept); then they can be changed here.",
+                        "这张卡的系统还不支持从电脑修改应用。在「更新」里下载质子 OS 镜像后就能更新系统（应用、存档和设置都会保留），之后在这里就能修改。",
+                        "このカードのシステムは、まだコンピュータからのアプリ変更に対応していません。「更新」で Gizlet OS イメージをダウンロードすると、システムを更新できます（アプリ、セーブデータ、設定は保持されます）。その後ここで変更できます。",
+                        "這張卡的系統還不支援從電腦修改應用。在「更新」裡下載質子 OS 映像檔後就能更新系統（應用、存檔和設定都會保留），之後在這裡就能修改。"), systemImage: "info.circle")
+                    .foregroundStyle(.secondary)
+                Button(l("Open Updates", "前往更新", "更新を開く", "前往更新")) { model.section = .updates }
+            }
+        }
+        if let session = card.session, card.systemUpdateAvailable || pending != nil {
+            SwiftUI.Section(l("System", "系统", "システム", "系統")) {
+                if !card.supportsInbox {
+                    Label(l("This card's system cannot take app changes from a computer yet. Update the system first (apps, saves and settings are kept); then they can be changed here.",
+                            "这张卡的系统还不支持从电脑修改应用。先更新系统（应用、存档和设置都会保留），之后在这里就能修改。",
+                            "このカードのシステムは、まだコンピュータからのアプリ変更に対応していません。先にシステムを更新してください（アプリ、セーブデータ、設定は保持されます）。その後ここで変更できます。",
+                            "這張卡的系統還不支援從電腦修改應用。先更新系統（應用、存檔和設定都會保留），之後在這裡就能修改。"), systemImage: "info.circle")
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 10) {
+                    Text("g_").font(.system(size: 13, weight: .heavy, design: .rounded)).foregroundStyle(.white)
+                        .frame(width: 30, height: 30).background(.black, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    VStack(alignment: .leading, spacing: 1) {
+                        let to = pendingTag(pending) ?? card.systemSource?.tag ?? ""
+                        Text(l("Gizlet OS \(card.cardSystem ?? "") → \(to)", "质子 OS \(card.cardSystem ?? "") → \(to)", "Gizlet OS \(card.cardSystem ?? "") → \(to)", "質子 OS \(card.cardSystem ?? "") → \(to)"))
+                        Text(l("Downloaded · keeps apps, saves and settings", "已下载 · 保留应用、存档和设置", "ダウンロード済み · アプリ、セーブデータ、設定を保持", "已下載 · 保留應用、存檔和設定")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if pending != nil {
+                        CardTag(text: l("Will update the system", "将更新系统", "システムを更新予定", "將更新系統"), color: .orange)
+                    }
+                    if card.preparingSystem { ProgressView().controlSize(.small) }
+                    if !card.supportsInbox {
+                        Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(session.disk) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(card.isBusy || card.readOnly != nil)
+                    } else {
+                        Button(pending != nil ? l("Undo", "撤销", "取り消す", "復原") : l("Update System", "更新系统", "システムを更新", "更新系統")) {
+                            Task { await card.toggleSystem() }
+                        }
+                        .disabled(card.isBusy || !card.appsEditable)
+                    }
+                }
+            }
+        }
+    }
+
+    private func pendingTag(_ change: CardChange?) -> String? {
+        if case .system(let stage) = change { return stage.tag }
+        return nil
+    }
+
+    // MARK: Installed apps
+
+    @ViewBuilder private var installed: some View {
+        let card = model.cardModel!
+        SwiftUI.Section(l("Apps on the Card", "卡上的应用", "カードのアプリ", "卡上的應用")) {
+            if card.cardPackages.isEmpty {
+                Text(l("No apps are installed on this card.", "这张卡上还没有安装应用。", "このカードにはアプリがインストールされていません。", "這張卡上還沒有安裝應用。")).foregroundStyle(.secondary)
+            }
+            ForEach(card.cardPackages) { package in
+                CardPackageRow(package: package)
+            }
+            .opacity(card.supportsInbox ? 1 : 0.55)
+        }
+    }
+
+    // MARK: Favorites
+
+    @ViewBuilder private var favorites: some View {
+        let card = model.cardModel!
+        SwiftUI.Section(l("Add from Favorites", "从收藏添加", "お気に入りから追加", "從收藏添加")) {
+            if card.favoritesToAdd.isEmpty {
+                Text(l("Star gizlets in the Store to add them here.", "在商店收藏作品后，可以在这里添加。", "ストアでお気に入りにしたGizletをここで追加できます。", "在商店收藏作品後，可以在這裡添加。")).foregroundStyle(.secondary)
+            }
+            ForEach(card.favoritesToAdd, id: \.self) { id in
+                CardFavoriteRow(id: id)
+            }
+            Button(l("Open .gzl File…", "打开 .gzl 文件…", ".gzl ファイルを開く…", "打開 .gzl 檔案…")) { choosingPackage = true }
+                .disabled(!card.appsEditable || card.isBusy)
+        }
+    }
+
+    // MARK: Bar
+
+    private var bar: some View {
+        let card = model.cardModel!
+        let space = card.space
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(card.changeSummary).font(.headline)
+                if let space {
+                    if !space.fits {
+                        Text(l("\(l.bytes(space.shortfall)) short · \(l.bytes(space.free)) free", "空间不够，还差 \(l.bytes(space.shortfall)) · 剩余 \(l.bytes(space.free))", "\(l.bytes(space.shortfall)) 足りません · 空き \(l.bytes(space.free))", "空間不夠，還差 \(l.bytes(space.shortfall)) · 剩餘 \(l.bytes(space.free))"))
+                            .font(.caption).foregroundStyle(.red)
+                    } else if space.stageBytes > 0 {
+                        Text(l("Needs \(l.bytes(space.stageBytes)) · \(l.bytes(space.free)) free", "需要 \(l.bytes(space.stageBytes)) · 剩余 \(l.bytes(space.free))", "必要 \(l.bytes(space.stageBytes)) · 空き \(l.bytes(space.free))", "需要 \(l.bytes(space.stageBytes)) · 剩餘 \(l.bytes(space.free))"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text(l("\(l.bytes(space.free)) free", "剩余 \(l.bytes(space.free))", "空き \(l.bytes(space.free))", "剩餘 \(l.bytes(space.free))")).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Spacer()
+            CardClosingLabel()
+            Button(l("Write Changes", "写入更改", "変更を書き込む", "寫入更改")) { Task { await card.writeChanges() } }
+                .buttonStyle(.borderedProminent)
+                .disabled(!card.canWrite)
+            Button(l("Eject", "推出", "取り出す", "推出")) { Task { await card.eject() } }
+                .disabled(card.isBusy)
+                .help(l("Checks the data partition once more, then ejects the card.", "推出时再检查一遍数据分区。", "取り出す前にデータパーティションをもう一度確認します。", "推出時再檢查一遍資料分割區。"))
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(.bar)
+    }
+}
+
+/// "Last changes: 2 installed, 1 not installed", with why.
+struct CardResultsRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let results: InboxResults
+
+    var body: some View {
+        let failed = results.rejected
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(headline)
+                if let first = failed.first {
+                    Text("\(name(first))：\(reason(first))\(when)").font(.caption).foregroundStyle(.secondary)
+                } else if !results.deferred.isEmpty {
+                    Text(l("\(results.deferred.count) are done at the next start, as an app was running", "\(results.deferred.count) 个在下次开机时做，因为应用当时正在运行", "アプリが実行中だったため、\(results.deferred.count) 個は次回の起動時に行います", "\(results.deferred.count) 個在下次開機時做，因為應用當時正在運行"))
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if let date = results.date {
+                    Text(date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(l.locale))).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if !failed.isEmpty {
+                CardTag(text: l("\(failed.count) failed", "\(failed.count) 个失败", "\(failed.count) 個失敗", "\(failed.count) 個失敗"), color: .red)
+            }
+        }
+    }
+
+    private var headline: String {
+        let done = results.done.count, failed = results.rejected.count
+        if results.finished == nil {
+            return l("Last changes: \(done) done, the rest at the next start", "上次的更改：做完 \(done) 个，其余下次开机继续", "前回の変更：\(done) 個完了、残りは次回の起動時に", "上次的更改：做完 \(done) 個，其餘下次開機繼續")
+        }
+        if failed == 0 { return l("Last changes: all \(done) done", "上次的更改：\(done) 个都已完成", "前回の変更：\(done) 個すべて完了", "上次的更改：\(done) 個都已完成") }
+        return l("Last changes: \(done) done, \(failed) not done", "上次的更改：装好 \(done) 个，\(failed) 个没装上", "前回の変更：\(done) 個完了、\(failed) 個は失敗", "上次的更改：裝好 \(done) 個，\(failed) 個沒裝上")
+    }
+
+    private var when: String {
+        guard let date = results.date else { return "" }
+        let day = date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted).locale(l.locale))
+        return l(" · at the start on \(day)", " · \(day)开机时执行", " · \(day)の起動時に実行", " · \(day)開機時執行")
+    }
+
+    private func name(_ result: InboxResults.Result) -> String {
+        if result.op == "system" { return l("Gizlet OS \(result.tag ?? "")", "质子 OS \(result.tag ?? "")", "Gizlet OS \(result.tag ?? "")", "質子 OS \(result.tag ?? "")") }
+        let id = result.id ?? ""
+        let name = model.cardModel.session?.contents.package(id)?.name(for: l.tag) ?? model.handheldModel.name(of: id)
+        return [name, result.version].compactMap { $0 }.joined(separator: " ")
+    }
+
+    private func reason(_ result: InboxResults.Result) -> String {
+        switch result.code {
+        case "checksum": l("the file was damaged", "文件损坏", "ファイルが破損していました", "檔案損壞")
+        case "target": l("built for another kind of device", "不是给这种设备构建的", "別の種類の機器向けです", "不是給這種裝置建置的")
+        case "tier": l("needs a full-tier device", "需要 full 档的设备", "full ティアの機器が必要です", "需要 full 檔的裝置")
+        case "id": l("the package is another app", "包里是别的应用", "パッケージが別のアプリでした", "套件裡是別的應用")
+        case "origin": l("installed from another repository", "卡上的同名应用来自别的仓库", "別のリポジトリからインストール済みです", "卡上的同名應用來自別的儲存庫")
+        case "signature": l("the signature does not verify", "签名校验不通过", "署名を検証できません", "簽章驗證不通過")
+        case "space": l("not enough space", "空间不够", "空き容量が足りません", "空間不夠")
+        case "running": l("it was running", "当时正在运行", "実行中でした", "當時正在運行")
+        case "missing": l("its file was missing", "文件不见了", "ファイルがありませんでした", "檔案不見了")
+        case "invalid": l("not a valid package", "不是有效的包", "有効なパッケージではありません", "不是有效的套件")
+        default: result.message ?? l("it failed", "没有成功", "失敗しました", "沒有成功")
+        }
+    }
+}
+
+/// An installed app or service on the card, with Update and Uninstall.
+struct CardPackageRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let package: CardPackage
+
+    var body: some View {
+        let card = model.cardModel!
+        let origin = card.session?.contents.origins[package.id]
+        let pending = card.change(for: package.id)
+        let update = card.update(for: package)
+        let name = package.name(for: l.tag)
+        HStack(spacing: 10) {
+            GizletIcon(id: package.id, name: name)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
+                    Text(name)
+                    if origin?.channel == .dev { DevBadge(compact: true) }
+                }
+                Text(subtitle(origin: origin, update: update)).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            switch pending {
+            case .uninstall?:
+                CardTag(text: l("Will uninstall", "将卸载", "アンインストール予定", "將解除安裝"), color: .red)
+                Button(l("Undo", "撤销", "取り消す", "復原")) { card.undo(package.id) }.disabled(!card.appsEditable)
+            case .install(let staged)?:
+                CardTag(text: l("Will update to \(staged.version)", "将更新到 \(staged.version)", "\(staged.version) に更新予定", "將更新到 \(staged.version)"), color: .orange)
+                Button(l("Undo", "撤销", "取り消す", "復原")) { card.undo(package.id) }.disabled(!card.appsEditable)
+            default:
+                if card.supportsInbox {
+                    if card.isDownloadingUpdate(package.id) {
+                        ProgressView().controlSize(.small)
+                    } else if update != nil {
+                        Button(l("Update", "更新", "アップデート", "更新")) { card.update(package) }.disabled(!card.appsEditable || card.isBusy)
+                    }
+                    Button(l("Uninstall", "卸载", "アンインストール", "解除安裝")) { card.uninstall(package) }.disabled(!card.appsEditable || card.isBusy)
+                }
+            }
+        }
+    }
+
+    private func subtitle(origin: CardOrigin?, update: CardModel.UpdateOffer?) -> String {
+        var parts = [package.version]
+        if package.kind == .service {
+            parts.append(l("Service", "服务", "サービス", "服務"))
+        } else {
+            parts.append(origin?.category == "game" ? l("Game", "游戏", "ゲーム", "遊戲") : l("App", "应用", "アプリ", "應用"))
+        }
+        parts.append(origin?.shortRepo ?? l("installed from a file", "文件安装", "ファイルからインストール", "檔案安裝"))
+        if let update { parts.append(l("version \(update.version) available", "有新版本 \(update.version)", "新しいバージョン \(update.version)", "有新版本 \(update.version)")) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// A pending install with no other row: a local `.gzl`, or a change waiting on
+/// the card for an app that is neither installed nor a favorite.
+struct CardPendingInstallRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let package: StagedPackage
+
+    var body: some View {
+        let card = model.cardModel!
+        let name = package.name ?? model.handheldModel.name(of: package.id)
+        HStack(spacing: 10) {
+            GizletIcon(id: package.id, name: name)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            CardTag(text: l("Will install", "将安装", "インストール予定", "將安裝"), color: .green)
+            Button(l("Undo", "撤销", "取り消す", "復原")) { card.undo(package.id) }.disabled(!card.appsEditable || card.isBusy)
+        }
+    }
+
+    private var subtitle: String {
+        var parts = [package.version]
+        parts.append(package.kind == .service ? l("Service", "服务", "サービス", "服務") : l("App", "应用", "アプリ", "應用"))
+        if let store = package.store {
+            parts.append(store.repo.hasPrefix("github.com/") ? String(store.repo.dropFirst("github.com/".count)) : store.repo)
+        } else {
+            parts.append(l("from a file", "文件安装", "ファイルから", "檔案安裝"))
+        }
+        parts.append(l.bytes(package.size))
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// A favorite that is not on the card: Install from its downloaded package.
+struct CardFavoriteRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let id: String
+
+    var body: some View {
+        let card = model.cardModel!
+        let handheld = model.handheldModel!
+        let name = handheld.name(of: id)
+        let cached = handheld.packages[id]
+        let problem = cached.flatMap(card.fits) ?? (cached == nil && handheld.records[id]?.needsFullTier == true ? l("Needs a full-tier device", "需要 full 档的设备", "full ティアの機器が必要です", "需要 full 檔的裝置") : nil)
+        let pending = card.change(for: id)
+        HStack(spacing: 10) {
+            GizletIcon(id: id, name: name)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name)
+                Text(subtitle(cached: cached, problem: problem)).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if pending != nil {
+                CardTag(text: l("Will install", "将安装", "インストール予定", "將安裝"), color: .green)
+                Button(l("Undo", "撤销", "取り消す", "復原")) { card.undo(id) }.disabled(!card.appsEditable)
+            } else if problem != nil {
+                CardTag(text: l("This handheld cannot run it", "这台掌机装不了", "この携帯機では動きません", "這台掌機裝不了"))
+            } else if cached == nil {
+                if handheld.downloading[id] != nil {
+                    ProgressView().controlSize(.small)
+                } else {
+                    CardTag(text: l("Downloads when online", "联网后下载", "オンライン時にダウンロード", "連網後下載"))
+                }
+            } else {
+                Button(l("Install", "安装", "インストール", "安裝")) { card.install(favorite: id) }
+                    .disabled(!card.appsEditable || card.isBusy || cached.map { handheld.inspected[$0.sha256] == nil } ?? true)
+            }
+        }
+        .opacity(problem != nil || (cached == nil && pending == nil) ? 0.6 : 1)
+    }
+
+    private func subtitle(cached: CachedHandheldPackage?, problem: String?) -> String {
+        let handheld = model.handheldModel!
+        if let problem { return problem }
+        guard let cached else {
+            if handheld.downloading[id] != nil { return l("Downloading the handheld version…", "正在下载掌机版…", "携帯機版をダウンロード中…", "正在下載掌機版…") }
+            return handheld.errors[id] ?? l("Offline, not downloaded yet", "离线，还没下载", "オフラインのため未ダウンロード", "離線，還沒下載")
+        }
+        let kind = cached.packageKind == .service ? l("Service", "服务", "サービス", "服務")
+            : handheld.records[id]?.category == "game" ? l("Game", "游戏", "ゲーム", "遊戲") : l("App", "应用", "アプリ", "應用")
+        return "\(cached.version) · \(kind) · \(l.bytes(cached.size))"
+    }
+}
+
+// MARK: Files
+
+struct CardFilesView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    @State private var deleting = false
+
+    var body: some View {
+        @Bindable var card = model.cardModel!
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                List(selection: Binding(get: { card.profileID }, set: { id in if let id { Task { await card.selectProfile(id) } } })) {
+                    SwiftUI.Section(l("Profiles", "用户", "プロフィール", "使用者")) {
+                        ForEach(card.profiles) { profile in
+                            Label(profile.name.isEmpty ? l("Default", "默认", "デフォルト", "預設") : profile.name, systemImage: "person.crop.circle").tag(profile.id)
+                        }
+                    }
+                }
+                .listStyle(.sidebar)
+                .frame(width: 180)
+                Divider()
+                VStack(spacing: 0) {
+                    toolbar
+                    Divider()
+                    table
+                    Divider()
+                    HStack {
+                        Text(l("Double-click a folder to open it", "双击文件夹进入", "フォルダをダブルクリックして開く", "按兩下資料夾進入"))
+                        Spacer()
+                        Text(l("Data partition: \(l.bytes(card.session?.contents.freeBytes ?? 0)) free", "数据分区剩余 \(l.bytes(card.session?.contents.freeBytes ?? 0))", "データパーティションの空き \(l.bytes(card.session?.contents.freeBytes ?? 0))", "資料分割區剩餘 \(l.bytes(card.session?.contents.freeBytes ?? 0))"))
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                }
+            }
+            .background(.background)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator))
+            .padding(16)
+            .overlay { if let progress = card.fileProgress { progressOverlay(progress) } }
+            if let message = readOnlyMessage(card, l) ?? (card.supportsInbox ? nil : l("This card's system is older: files can be copied from it, but not to it, until its system is updated.", "这张卡的系统较旧：更新系统之前，只能从卡上拷出文件，不能拷进去。", "このカードのシステムは古いため、システムを更新するまではファイルをコピーして取り出すことしかできません。", "這張卡的系統較舊：更新系統之前，只能從卡上拷出檔案，不能拷進去。")) {
+                Label(message, systemImage: "lock.fill").foregroundStyle(.orange).padding(.horizontal, 16)
+            }
+            HStack {
+                Button(l("Eject", "推出", "取り出す", "推出")) { Task { await card.eject() } }.disabled(card.isBusy)
+                Text(l("Ejecting checks the data partition once more.", "推出时再检查一遍数据分区。", "取り出すときにデータパーティションをもう一度確認します。", "推出時再檢查一遍資料分割區。")).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                CardClosingLabel()
+            }
+            .padding(.horizontal, 16).padding(.bottom, 12)
+        }
+        .confirmationDialog(l("Delete \(card.selectedFiles.count) items from the card?", "从卡上删除 \(card.selectedFiles.count) 项？", "カードから \(card.selectedFiles.count) 項目を削除しますか？", "從卡上刪除 \(card.selectedFiles.count) 項？"), isPresented: $deleting) {
+            Button(l("Delete", "删除", "削除", "刪除"), role: .destructive) { Task { await card.deleteSelected() } }
+        } message: {
+            Text(l("They are deleted from the card at once and cannot be recovered.", "它们会立即从卡上删除，无法恢复。", "カードからすぐに削除され、元に戻せません。", "它們會立即從卡上刪除，無法恢復。"))
+        }
+    }
+
+    private var toolbar: some View {
+        let card = model.cardModel!
+        return HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                Button(card.profile.map { $0.name.isEmpty ? l("Default", "默认", "デフォルト", "預設") : $0.name } ?? "—") { Task { await card.goUp(to: 0) } }
+                    .buttonStyle(.link)
+                ForEach(Array(card.folder.enumerated()), id: \.offset) { index, part in
+                    Text("›").foregroundStyle(.secondary)
+                    Button(part) { Task { await card.goUp(to: index + 1) } }.buttonStyle(.link).disabled(index + 1 == card.folder.count)
+                }
+            }
+            .lineLimit(1)
+            Spacer()
+            Button(l("Add Files…", "添加文件…", "ファイルを追加…", "添加檔案…")) { chooseFiles() }
+                .disabled(!card.filesWritable || card.isBusy || !card.filesReady)
+            Button(l("Export To…", "导出到…", "書き出す…", "匯出到…")) { chooseExportFolder() }
+                .disabled(card.selectedFiles.isEmpty || card.isBusy || !card.filesReady)
+            Button(l("Delete", "删除", "削除", "刪除")) { deleting = true }
+                .disabled(card.selectedFiles.isEmpty || !card.filesWritable || card.isBusy || !card.filesReady)
+        }
+        .padding(10)
+    }
+
+    private var table: some View {
+        @Bindable var card = model.cardModel!
+        return Table(card.entries, selection: $card.selectedFiles) {
+            TableColumn(l("Name", "名称", "名前", "名稱")) { entry in
+                Label(entry.name, systemImage: entry.isDirectory ? "folder.fill" : "doc")
+            }
+            TableColumn(l("Size", "大小", "サイズ", "大小")) { entry in
+                Text(entry.isDirectory ? "—" : l.bytes(entry.bytes)).foregroundStyle(.secondary).monospacedDigit()
+            }
+            .width(min: 70, ideal: 90, max: 120)
+            TableColumn(l("Modified", "修改时间", "変更日", "修改時間")) { entry in
+                Text(entry.modified.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(l.locale))).foregroundStyle(.secondary)
+            }
+            .width(min: 110, ideal: 150, max: 200)
+        }
+        .contextMenu(forSelectionType: String.self) { _ in
+            EmptyView()
+        } primaryAction: { names in
+            guard names.count == 1, let entry = card.entries.first(where: { names.contains($0.name) }), entry.isDirectory else { return }
+            Task { await card.enter(entry) }
+        }
+        .overlay {
+            if let error = card.fileError {
+                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary).padding()
+            } else if card.profile != nil, !card.filesReady {
+                ProgressView().controlSize(.small)
+            } else if card.entries.isEmpty, card.profile != nil {
+                Text(l("This folder is empty", "这个文件夹是空的", "このフォルダは空です", "這個資料夾是空的")).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func progressOverlay(_ progress: CardModel.FileProgress) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(progress.title).font(.headline).lineLimit(2)
+            if let fraction = progress.fraction {
+                ProgressView(value: fraction) { EmptyView() } currentValueLabel: { Text(fraction.formatted(.percent.precision(.fractionLength(0)))) }
+            } else {
+                ProgressView().progressViewStyle(.linear)
+            }
+        }
+        .padding(18)
+        .frame(width: 360)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .shadow(radius: 12)
+    }
+
+    private func chooseFiles() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.treatsFilePackagesAsDirectories = false
+        panel.prompt = l("Add", "添加", "追加", "添加")
+        panel.message = l("Choose files or folders to copy to the card.", "选择要拷进卡的文件或文件夹。", "カードにコピーするファイルまたはフォルダを選んでください。", "選擇要拷進卡的檔案或資料夾。")
+        let card = model.cardModel!
+        panel.begin { response in
+            guard response == .OK else { return }
+            let urls = panel.urls
+            Task { @MainActor in await card.addFiles(urls) }
+        }
+    }
+
+    private func chooseExportFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = l("Export", "导出", "書き出す", "匯出")
+        panel.message = l("Choose the folder on this Mac to copy them into.", "选择这台 Mac 上要拷到的文件夹。", "コピー先となるこの Mac のフォルダを選んでください。", "選擇這台 Mac 上要拷到的資料夾。")
+        let card = model.cardModel!
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in await card.export(to: url) }
+        }
+    }
+}
+
+// MARK: Writing
+
+struct CardRunView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let run: CardModel.Run
+
+    var body: some View {
+        Form {
+            SwiftUI.Section(run.title) {
+                ForEach(Array(run.steps.enumerated()), id: \.offset) { index, step in
+                    HStack(spacing: 10) {
+                        Group {
+                            if index < run.current {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                            } else if index == run.current {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "circle").foregroundStyle(.tertiary)
+                            }
+                        }
+                        .frame(width: 18)
+                        Text(step).fontWeight(index == run.current ? .semibold : .regular).foregroundStyle(index > run.current ? .secondary : .primary)
+                        Spacer()
+                        if index == run.current, let fraction = run.fraction {
+                            Text(fraction.formatted(.percent.precision(.fractionLength(0)))).monospacedDigit().foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                ProgressView(value: progress)
+            }
+            SwiftUI.Section {
+                HStack {
+                    Button(l("Stop", "停止", "停止", "停止"), role: .destructive) { model.cardModel.stop() }
+                        .disabled(!run.stoppable)
+                    Text(l("Nothing is written if a check fails. If writing is stopped or the card is removed, the handheld does not carry out these changes.",
+                           "检查不通过时不写；写到一半停止或拔卡，掌机不会执行这次的更改。",
+                           "確認に失敗した場合は書き込みません。途中で停止したりカードを抜いたりした場合、携帯機はこの変更を実行しません。",
+                           "檢查不通過時不寫；寫到一半停止或拔卡，掌機不會執行這次的更改。"))
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var progress: Double {
+        guard !run.steps.isEmpty else { return 0 }
+        return min(1, (Double(run.current) + (run.fraction ?? 0)) / Double(run.steps.count))
+    }
+}
+
+struct CardDoneView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let done: CardModel.Done
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "checkmark.circle.fill").font(.system(size: 54)).foregroundStyle(.green)
+            Text(done.title).font(.title3.bold()).multilineTextAlignment(.center)
+            Text(done.detail).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 460)
+            Button(l("Done", "完成", "完了", "完成")) { model.cardModel.dismissResult() }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .padding(.top, 6)
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}

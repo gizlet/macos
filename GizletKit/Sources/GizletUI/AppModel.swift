@@ -5,14 +5,20 @@ import Observation
 import SwiftUI
 
 /// The launcher's pages: the Store's Discover, Games and Apps, what is installed,
-/// updates, writing cards, and Settings (from the profile button or ⌘,).
+/// updates, the TF card page that writes and manages cards, and Settings (from
+/// the profile button or ⌘,).
 public enum Page: String, CaseIterable, Identifiable, Hashable {
-    case discover, games, apps, library, updates, flash, logs, settings
+    case discover, games, apps, library, updates, card, logs, settings
     public var id: String { rawValue }
 
     /// The pages in the sidebar, in its two groups.
     static let store: [Page] = [.discover, .games, .apps]
-    static let device: [Page] = [.library, .updates, .flash, .logs]
+    static let device: [Page] = [.library, .updates, .card, .logs]
+
+    /// A page by name, as `GIZLET_PAGE` gives it; `flash` is the TF card page's earlier name.
+    public init?(name: String) {
+        if name == "flash" { self = .card } else if let page = Page(rawValue: name) { self = page } else { return nil }
+    }
 }
 
 /// A message for the window's alert.
@@ -50,12 +56,16 @@ public final class AppModel {
         var fraction: Double?
         var installing = false
         var cancelling = false
+        /// A handheld package for cards, kept on this Mac; `id` is `handheld:<app id>`.
+        var handheld = false
     }
 
     private(set) var storeDownloads: [StoreDownload] = []
     private var downloadTasks: [String: Task<InstalledApp, Error>] = [:]
 
-    public var section: Page = .discover
+    public var section: Page = .discover {
+        didSet { if section != oldValue { cardModel?.pageChanged(to: section) } }
+    }
     public private(set) var apps: [InstalledApp] = []
     /// Where each installed Store app came from, with its update channel, read with `apps`.
     public private(set) var storeOrigins: [String: StoreOrigin] = [:]
@@ -77,6 +87,8 @@ public final class AppModel {
 
     public var storeModel: StoreModel!
     public var flashModel: FlashModel!
+    public var cardModel: CardModel!
+    public var handheldModel: HandheldModel!
     public var updateModel: UpdateModel!
 
     public var l: Localizer { Localizer.resolve(settings.language) }
@@ -103,10 +115,12 @@ public final class AppModel {
             notice = Notice(title: "Gizlet", message: l.describe(error))
             log.record("Could not load the active profile", error: error)
         }
-        if let page = ProcessInfo.processInfo.environment["GIZLET_PAGE"].flatMap(Page.init(rawValue:)) { section = page }
+        if let page = ProcessInfo.processInfo.environment["GIZLET_PAGE"].flatMap(Page.init(name:)) { section = page }
         loadProfile()
         storeModel = StoreModel(app: self, client: client)
         flashModel = FlashModel(app: self)
+        handheldModel = HandheldModel(app: self)
+        cardModel = CardModel(app: self)
         updateModel = UpdateModel(app: self)
         log.record("Gizlet Launcher \(updateModel.currentVersion) on \(ProcessInfo.processInfo.operatingSystemVersionString) (\(platform.targets.joined(separator: ", "))).")
         refreshRunning()
@@ -200,9 +214,19 @@ public final class AppModel {
     public func isFavorite(_ id: String) -> Bool { settings.favorites.contains(id) }
 
     public func toggleFavorite(_ id: String) {
+        setFavorite(id, !isFavorite(id))
+    }
+
+    /// Stars or unstars a gizlet for the current profile, the same stars in the
+    /// Library and the Store. A starred gizlet with a handheld package has it
+    /// downloaded for cards; one no profile stars any more has it removed.
+    public func setFavorite(_ id: String, _ starred: Bool) {
+        guard isFavorite(id) != starred else { return }
         update { settings in
-            if let index = settings.favorites.firstIndex(of: id) { settings.favorites.remove(at: index) } else { settings.favorites.append(id) }
+            if starred { settings.favorites.append(id) } else { settings.favorites.removeAll { $0 == id } }
         }
+        guard isFavorite(id) == starred else { return }
+        handheldModel?.favoriteChanged(id, starred: starred)
     }
 
     public func isRunning(_ id: String) -> Bool { runningIDs.contains(id) }
@@ -293,8 +317,14 @@ public final class AppModel {
 
     public func uninstall(_ id: String) {
         do {
+            // A Store gizlet keeps its star, which also puts it on cards, so its
+            // name and icon are kept before they go; one from a file loses its star.
+            let keepsStar = storeOrigins[id] != nil
+            if keepsStar, let installed = apps.first(where: { $0.id == id }), let origin = storeOrigins[id], isFavorite(id) {
+                handheldModel.remember(installed, origin: origin)
+            }
             try replacing(id) { try store.uninstall(id, isRunning: liveRunning) }
-            if settings.favorites.contains(id) { update { $0.favorites.removeAll { $0 == id } } }
+            if !keepsStar, isFavorite(id) { setFavorite(id, false) }
             appUpdates.removeValue(forKey: id)
             refreshApps()
         } catch {
@@ -413,7 +443,28 @@ public final class AppModel {
     func cancelStoreDownload(_ id: String) {
         guard let index = storeDownloads.firstIndex(where: { $0.id == id && !$0.installing && !$0.cancelling }) else { return }
         storeDownloads[index].cancelling = true
-        downloadTasks[id]?.cancel()
+        if storeDownloads[index].handheld {
+            handheldModel.cancel(String(id.dropFirst(Self.handheldPrefix.count)))
+        } else {
+            downloadTasks[id]?.cancel()
+        }
+    }
+
+    private static let handheldPrefix = "handheld:"
+
+    func beginHandheldDownload(_ id: String, name: String) {
+        guard !storeDownloads.contains(where: { $0.id == Self.handheldPrefix + id }) else { return }
+        storeDownloads.append(StoreDownload(id: Self.handheldPrefix + id, name: name, handheld: true))
+    }
+
+    func progressHandheldDownload(_ id: String, _ fraction: Double) {
+        if let index = storeDownloads.firstIndex(where: { $0.id == Self.handheldPrefix + id && !$0.cancelling }) {
+            storeDownloads[index].fraction = fraction
+        }
+    }
+
+    func endHandheldDownload(_ id: String) {
+        storeDownloads.removeAll { $0.id == Self.handheldPrefix + id }
     }
 
     // MARK: Gizlet Site
@@ -428,6 +479,7 @@ public final class AppModel {
             Task {
                 await existing.value
                 self.updateModel.start()
+                self.handheldModel.refresh(force: true)
             }
         } else if !hasCompletedInitialDetection && siteResolver.needsInitialDetection() {
             let task = Task { await self.runInitialSiteDetection() }
@@ -435,9 +487,11 @@ public final class AppModel {
             Task {
                 await task.value
                 self.updateModel.start()
+                self.handheldModel.refresh(force: true)
             }
         } else {
             updateModel.start()
+            handheldModel.refresh(force: true)
             if !hasCompletedInitialDetection && !site.isOverride && siteResolver.needsRefresh() {
                 Task { await self.refreshSite(force: false) }
             }

@@ -1,0 +1,245 @@
+import Foundation
+import GizletCore
+import Observation
+
+/// Store favorites and their handheld packages: starring a gizlet keeps its
+/// name, repository and icon for offline display and downloads its newest
+/// handheld package in the background, so it can go on a card without a
+/// connection. Unstarred in every profile, the package and the record go.
+@MainActor @Observable
+public final class HandheldModel {
+    unowned let app: AppModel
+    let cache: HandheldCache
+    let favorites: FavoriteGizlets
+
+    /// The cached handheld package of each gizlet, by ID.
+    public private(set) var packages: [String: CachedHandheldPackage] = [:]
+    /// Each cached package as checked, by SHA-256: its manifest and unpacked size.
+    public private(set) var inspected: [String: HandheldPackage] = [:]
+    /// What is kept of each starred Store gizlet, by ID.
+    public private(set) var records: [String: FavoriteGizlet] = [:]
+    /// Downloads in progress, with how far each is when known.
+    public private(set) var downloading: [String: Double?] = [:]
+    public private(set) var errors: [String: String] = [:]
+    /// Gizlets the Store has no `lite` handheld package for.
+    public private(set) var unavailable: Set<String> = []
+    private var tasks: [String: Task<Void, Never>] = [:]
+    /// Packages downloaded for a card's updates this run, kept although not starred.
+    private var keptForCards: Set<String> = []
+    private var lastRefresh: Date?
+
+    init(app: AppModel) {
+        self.app = app
+        cache = HandheldCache(root: app.root)
+        favorites = FavoriteGizlets(root: app.root)
+        reload()
+    }
+
+    func reload() {
+        packages = cache.all()
+        records = favorites.all()
+        for package in packages.values { inspect(package) }
+    }
+
+    /// Every ID starred in some profile on this Mac.
+    func allFavorites() -> Set<String> {
+        Set(app.profiles.list().flatMap { ProfileStore(directory: app.profiles.directory($0.id)).loadSettings().favorites })
+            .union(app.settings.favorites)
+    }
+
+    /// The name to show for a gizlet that may not be installed.
+    func name(of id: String) -> String {
+        if let record = records[id] { return record.name(for: app.l.tag) }
+        if let installed = app.apps.first(where: { $0.id == id }) { return installed.manifest.name(for: app.l.tag) }
+        return id
+    }
+
+    /// Where a gizlet's handheld package comes from: its Mac install's Store
+    /// origin and channel, else the starred record's.
+    func source(of id: String) -> (repo: String, channel: StoreChannel)? {
+        if let origin = app.storeOrigins[id] { return (origin.repo, origin.channel) }
+        if let record = records[id] { return (record.repo, record.channel) }
+        return nil
+    }
+
+    // MARK: Stars
+
+    /// Stars or unstars a Store gizlet for the current profile.
+    public func toggle(_ summary: StoreSummary) {
+        let id = summary.appID
+        guard isValidAppID(id) else { return }
+        if app.isFavorite(id) {
+            app.setFavorite(id, false)
+            return
+        }
+        let info = app.storeModel.details[summary.repo]?.summary ?? summary
+        let channel = app.storeOrigins[id]?.channel ?? info.installChannel
+        do {
+            try favorites.save(FavoriteGizlet(info, channel: channel), for: id)
+        } catch {
+            app.log.record("Could not keep \(id)'s Store record", error: error)
+        }
+        records = favorites.all()
+        if let icon = info.iconURL { saveIcon(icon, for: id) }
+        app.setFavorite(id, true)
+    }
+
+    /// After the current profile's stars changed: downloads the newly starred,
+    /// and drops what no profile stars any more.
+    func favoriteChanged(_ id: String, starred: Bool) {
+        if starred {
+            if records[id]?.handheld != false { start(id) }
+            return
+        }
+        guard !allFavorites().contains(id), !keptForCards.contains(id) else { return }
+        tasks[id]?.cancel()
+        cache.remove(id, protecting: protectedFiles)
+        favorites.remove(id)
+        packages[id] = nil
+        errors[id] = nil
+        records = favorites.all()
+    }
+
+    /// Keeps the Store record of an installed app that keeps its star after being
+    /// uninstalled from this Mac, so it still shows and goes on cards.
+    func remember(_ app: InstalledApp, origin: StoreOrigin) {
+        guard records[app.id] == nil else { return }
+        let record = FavoriteGizlet(repo: origin.repo, name: app.manifest.name, names: app.manifest.names, color: app.manifest.color,
+                                    channel: origin.channel)
+        try? favorites.save(record, for: app.id)
+        if let icon = app.icon, let data = try? Data(contentsOf: icon) { try? favorites.saveIcon(data, for: app.id) }
+        records = favorites.all()
+    }
+
+    private func saveIcon(_ url: URL, for id: String) {
+        let site = app.site
+        let store = favorites
+        guard site.allows(url) else { return }
+        Task.detached {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 30
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+            try? store.saveIcon(data, for: id)
+        }
+    }
+
+    /// The icon to show for a gizlet without the Store.
+    func icon(of id: String) -> URL? {
+        favorites.savedIcon(id) ?? app.apps.first { $0.id == id }?.icon
+    }
+
+    // MARK: Downloads
+
+    /// Downloads `id`'s newest handheld package in the background, unless it is
+    /// cached already. With `repo`, for an update of a card's app that may not be
+    /// starred: kept until the Launcher quits.
+    func start(_ id: String, repo: String? = nil, channel: StoreChannel? = nil) {
+        if repo != nil { keptForCards.insert(id) }
+        let known = repo.map { (repo: $0, channel: channel ?? .stable) }
+        guard tasks[id] == nil, let source = known ?? source(of: id) else { return }
+        let name = name(of: id)
+        downloading[id] = .some(nil)
+        errors[id] = nil
+        app.beginHandheldDownload(id, name: name)
+        let cache = cache
+        tasks[id] = Task {
+            defer {
+                tasks[id] = nil
+                downloading[id] = nil
+                app.endHandheldDownload(id)
+                // Unstarred while it ran: cleanup left the folder alone meanwhile, so it goes now.
+                if !allFavorites().contains(id), !keptForCards.contains(id) {
+                    cache.remove(id, protecting: protectedFiles)
+                    packages[id] = nil
+                }
+            }
+            do {
+                await app.ensureSiteReady()
+                let package = try await cache.update(repo: source.repo, channel: source.channel, site: app.site) { done, total in
+                    guard let total, total > 0 else { return }
+                    let fraction = min(1, Double(done) / Double(total))
+                    Task { @MainActor [weak self] in
+                        guard self?.downloading[id] != nil else { return }
+                        self?.downloading[id] = fraction
+                        self?.app.progressHandheldDownload(id, fraction)
+                    }
+                }
+                try Task.checkCancellation()
+                // Unstarred while it downloaded: nothing is kept but what a pending change copies.
+                guard allFavorites().contains(id) || keptForCards.contains(id) else {
+                    cache.remove(id, protecting: protectedFiles)
+                    return
+                }
+                cache.removeOlderVersions(of: id, keeping: package, protecting: protectedFiles)
+                packages[id] = package
+                unavailable.remove(id)
+                await inspectNow(package)
+                app.cardModel?.packageArrived(id)
+            } catch HandheldCacheError.noHandheldPackage {
+                unavailable.insert(id)
+            } catch is CancellationError {
+            } catch let error as URLError where error.code == .cancelled {
+            } catch {
+                errors[id] = app.l.describe(error)
+                app.log.record("Could not download \(id)'s handheld package", error: error)
+            }
+        }
+    }
+
+    func cancel(_ id: String) {
+        tasks[id]?.cancel()
+    }
+
+    /// Package files pending card changes or a running erase-and-write copy: never deleted until then.
+    var protectedFiles: Set<URL> { app.cardModel?.protectedFiles ?? [] }
+
+    /// Once card changes are written or dropped: removes the packages no profile
+    /// stars and the older versions that were kept only for them.
+    func collectGarbage() {
+        let protected = protectedFiles
+        let kept = allFavorites().union(keptForCards)
+        cache.prune(keeping: kept, protecting: protected)
+        for (id, package) in cache.all() where kept.contains(id) {
+            cache.removeOlderVersions(of: id, keeping: package, protecting: protected)
+        }
+        packages = cache.all().filter { kept.contains($0.key) }
+    }
+
+    /// At launch and when the TF Card page opens: every starred gizlet's
+    /// package is brought to the newest version of its channel, and packages
+    /// no profile stars any more are removed. At most once a minute unless `force`.
+    func refresh(force: Bool = false) {
+        if !force, let lastRefresh, Date().timeIntervalSince(lastRefresh) < 60 { return }
+        lastRefresh = Date()
+        let starred = allFavorites()
+        cache.prune(keeping: starred.union(keptForCards), protecting: protectedFiles)
+        packages = cache.all().filter { starred.union(keptForCards).contains($0.key) }
+        for id in starred.sorted() where source(of: id) != nil && records[id]?.handheld != false {
+            start(id)
+        }
+    }
+
+    private func inspectNow(_ package: CachedHandheldPackage) async {
+        guard inspected[package.sha256] == nil, let url = package.url else { return }
+        let id = package.id
+        let checked = await Task.detached(priority: .userInitiated) { try? HandheldPackage.inspect(url, for: .r36, expectedID: id) }.value
+        if let checked { checkedPackage(checked, sha256: package.sha256) }
+    }
+
+    private func checkedPackage(_ checked: HandheldPackage, sha256: String) {
+        inspected[sha256] = checked
+        app.cardModel?.unpackedSizeKnown(sha256: sha256, bytes: checked.unpackedBytes)
+    }
+
+    private func inspect(_ package: CachedHandheldPackage) {
+        guard inspected[package.sha256] == nil, let url = package.url else { return }
+        let id = package.id
+        Task.detached(priority: .utility) {
+            let checked = try? HandheldPackage.inspect(url, for: .r36, expectedID: id)
+            await MainActor.run { [weak self] in
+                if let checked { self?.checkedPackage(checked, sha256: package.sha256) }
+            }
+        }
+    }
+}

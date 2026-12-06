@@ -26,6 +26,16 @@ targets:
           set -eu
           install -m 755 "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
           codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" "$SCRIPT_OUTPUT_FILE_0"
+      # The card helper for the TF Card page; scripts/fetch-card-tool.sh puts the pinned release here.
+      - name: Embed gizlet-card
+        inputFiles:
+          - $(SRCROOT)/build/card-tool/gizlet-card
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/gizlet-card
+        script: |
+          set -eu
+          install -m 755 "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
+          codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" "$SCRIPT_OUTPUT_FILE_0"
     dependencies:
       - package: GizletKit
         product: GizletUI

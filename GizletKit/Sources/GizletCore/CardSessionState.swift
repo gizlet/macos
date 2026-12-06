@@ -1,0 +1,260 @@
+import Foundation
+import Observation
+
+/// Runs one operation at a time: a caller while it runs waits for that run,
+/// and gets its result, instead of starting another. Closing a card goes
+/// through one, so a second close never races the first.
+@MainActor @Observable
+public final class SingleFlight {
+    private var running: Task<Void, Error>?
+
+    public init() {}
+
+    public var isRunning: Bool { running != nil }
+
+    public func run(_ operation: @escaping @MainActor () async throws -> Void) async throws {
+        if let running {
+            try await running.value
+            return
+        }
+        // The task cannot start before it is recorded: both run on the main actor,
+        // and nothing suspends in between. It clears itself the moment it ends.
+        let task = Task { @MainActor [weak self] in
+            defer { self?.running = nil }
+            try await operation()
+        }
+        running = task
+        try await task.value
+    }
+}
+
+/// When the opened card is closed after the TF Card page is left: at once
+/// when nothing is running, else as soon as the running operation ends, so
+/// the helper, the raw descriptor and the blocked mounts never outlive the page.
+public struct DeferredCardClose: Equatable, Sendable {
+    public private(set) var pending = false
+
+    public init() {}
+
+    /// The page was left; true when the card is to be closed now.
+    public mutating func pageLeft(busy: Bool) -> Bool {
+        pending = busy
+        return !busy
+    }
+
+    /// The page was opened again before the operation ended: the card stays open.
+    public mutating func pageOpened() {
+        pending = false
+    }
+
+    /// An operation ended; true when the card is to be closed now.
+    public mutating func operationEnded(busy: Bool, onPage: Bool) -> Bool {
+        guard pending, !busy else { return false }
+        pending = false
+        return !onPage
+    }
+}
+
+/// The folder the file browser shows and what it lists. Moving to another
+/// folder clears the entries at once; a listing counts only for the folder it
+/// was asked for, the newest asking; and actions act on the folder the entries
+/// came from, never one moved to since.
+public struct CardFolderListing: Equatable, Sendable {
+    /// The folder shown, relative to the data partition.
+    public private(set) var path: String?
+    public private(set) var entries: [CardFileEntry] = []
+    /// The folder `entries` were listed from; nil while a listing is pending.
+    public private(set) var listedPath: String?
+    private var request = 0
+
+    public init() {}
+
+    /// Whether the entries are the shown folder's, so actions may use them.
+    public var isReady: Bool { path != nil && listedPath == path }
+
+    /// Shows `path`, without entries until its listing arrives; returns the
+    /// token that listing is applied with.
+    public mutating func show(_ path: String?) -> Int {
+        self.path = path
+        entries = []
+        listedPath = nil
+        request += 1
+        return request
+    }
+
+    /// Applies a listing asked for with `token`; false, changing nothing, when
+    /// another folder or a newer listing was asked for since.
+    @discardableResult
+    public mutating func apply(_ entries: [CardFileEntry], token: Int) -> Bool {
+        guard token == request, let path else { return false }
+        self.entries = entries
+        listedPath = path
+        return true
+    }
+
+    /// Whether `token` is the newest listing asked for.
+    public func isCurrent(_ token: Int) -> Bool { token == request }
+
+    /// A listing that failed: the folder stays without entries.
+    public mutating func fail(token: Int) {
+        guard token == request else { return }
+        entries = []
+        listedPath = nil
+    }
+
+    /// The full paths of the selected entries in the folder they were listed
+    /// from; nil while that is not the folder shown.
+    public func targets(_ selection: Set<String>) -> (folder: String, paths: [String])? {
+        guard isReady, let folder = listedPath else { return nil }
+        let names = entries.map(\.name).filter(selection.contains)
+        guard !names.isEmpty else { return nil }
+        return (folder, names.map { "\(folder)/\($0)" })
+    }
+
+    /// The subfolder `entry` opens, when it is a folder of this listing.
+    public func subfolder(_ entry: CardFileEntry) -> String? {
+        guard isReady, let folder = listedPath, entry.isDirectory, entries.contains(entry) else { return nil }
+        return "\(folder)/\(entry.name)"
+    }
+}
+
+/// Stop for a running card write. It is honoured right before every step
+/// that changes the card, so Stop pressed while a write is still preparing
+/// writes nothing at all.
+public final class CardStop: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    private var changed = false
+
+    public init() {}
+
+    public func stop() { lock.withLock { stopped = true } }
+
+    public var isStopped: Bool { lock.withLock { stopped } }
+
+    /// Whether a step that changes the card has started.
+    public var changedCard: Bool { lock.withLock { changed } }
+
+    /// Called right before a step that changes the card: throws once Stop was pressed.
+    public func checkpoint() throws {
+        try lock.withLock {
+            if stopped { throw FlashError.cancelled }
+            changed = true
+        }
+    }
+}
+
+/// Why an opened card can only be viewed.
+public enum CardReadOnlyReason: Equatable, Sendable {
+    /// A desktop write was cut short: the handheld repairs it at its next start.
+    case interrupted
+    /// The data partition has errors, as `open` or a `check` this session found.
+    case errors
+    case writeProtected
+    /// A write changed the card and then could not be read back, so what it
+    /// holds is not known: read-only until it is opened again.
+    case stateUnknown
+}
+
+/// What this session knows of the data partition's health. A `check` that
+/// finds problems makes the card read-only for the rest of the session; a
+/// later check that passes does not lift it.
+public struct CardHealth: Equatable, Sendable {
+    public var state: CardOpenState
+    public private(set) var problems: [String]?
+    /// Whether a check passed in this session, with none failing.
+    public private(set) var checked = false
+    /// Set when the card could not be read back after a write changed it.
+    public private(set) var stateUnknown = false
+
+    public init(state: CardOpenState) {
+        self.state = state
+    }
+
+    /// The card could not be read back after a write that changed it.
+    public mutating func markStateUnknown() {
+        stateUnknown = true
+        checked = false
+    }
+
+    public mutating func record(_ check: CardCheck) {
+        if check.ok {
+            checked = problems == nil && !stateUnknown
+        } else {
+            problems = (problems ?? []) + (check.problems.isEmpty ? ["the check failed"] : check.problems)
+            checked = false
+        }
+    }
+
+    public var readOnly: CardReadOnlyReason? {
+        switch state.state {
+        case "interrupted": return .interrupted
+        case "errors": return .errors
+        default: break
+        }
+        if problems != nil { return .errors }
+        if stateUnknown { return .stateUnknown }
+        return state.writable ? nil : .writeProtected
+    }
+}
+
+/// What a new card holds after `gizlet-card grow`, worked out from the image
+/// before the card is erased, as Ext4Grow lays it out: partition 3 to the last
+/// whole MiB of the card, and the image's one-group data filesystem grown by
+/// whole block groups, without moving a block.
+public enum CardGrowth {
+    /// The free bytes a card of `diskBytes` has for apps once `image` is written
+    /// to it and grown: what Erase and Write checks the chosen apps against before
+    /// erasing. Nil unless the image is laid out as a Gizlet OS card.
+    public static func freeBytes(image: URL, diskBytes: UInt64) throws -> UInt64? {
+        let handle = try FileHandle(forReadingFrom: image)
+        defer { try? handle.close() }
+        guard let mbr = try handle.read(upToCount: 512), let layout = try? CardLayout.parse(mbr: mbr) else { return nil }
+        try handle.seek(toOffset: layout.dataStart + 1024)
+        guard let superblock = try handle.read(upToCount: 1024) else { return nil }
+        let sectors = grownSectors(start: layout.dataStart / 512, sectors: layout.dataBytes / 512, diskBytes: diskBytes)
+        return freeBytesAfterGrowing(superblock: superblock, sectors: sectors)
+    }
+
+    /// Partition 3's sectors after growing, on a card of `diskBytes`.
+    public static func grownSectors(start: UInt64, sectors: UInt64, diskBytes: UInt64) -> UInt64 {
+        let disk = diskBytes / 512
+        let aligned = disk / 2048 * 2048
+        guard aligned > start, disk > start + sectors + 2048 else { return sectors }
+        let grown = min(aligned - start, 0xFFFF_FFFF - start)
+        return max(grown, sectors)
+    }
+
+    /// What `gizlet-card open` will report free (`free_bytes`, the handheld's
+    /// `statvfs` `f_bavail`) in the image's data filesystem once grown to
+    /// `sectors`, counted low: its free blocks now, plus each new block group's
+    /// blocks less an inode table, two bitmaps and two blocks for a superblock
+    /// and descriptor copy, less one more group's metadata for a last group too
+    /// small to keep; then less the reserved blocks, which growing scales with
+    /// the filesystem, and the kernel's own reserve (2% of the blocks, at most
+    /// 4096). Nil unless `superblock` is an ext4 superblock.
+    public static func freeBytesAfterGrowing(superblock sb: Data, sectors: UInt64) -> UInt64? {
+        guard sb.count >= 1024, sb.u16(0x38) == 0xEF53 else { return nil }
+        let blockSize = UInt64(1024) << UInt64(min(sb.u32(0x18), 6))
+        let wide = sb.u32(0x60) & 0x80 != 0
+        let blocks = UInt64(sb.u32(0x04)) | (wide ? UInt64(sb.u32(0x150)) << 32 : 0)
+        let reserved = UInt64(sb.u32(0x08)) | (wide ? UInt64(sb.u32(0x154)) << 32 : 0)
+        var free = UInt64(sb.u32(0x0C)) | (wide ? UInt64(sb.u32(0x158)) << 32 : 0)
+        let perGroup = UInt64(sb.u32(0x20))
+        let tableBlocks = (UInt64(sb.u32(0x28)) * UInt64(sb.u16(0x58)) + blockSize - 1) / blockSize
+        guard blocks > 0 else { return nil }
+        var total = blocks
+        let target = sectors * 512 / blockSize
+        if perGroup > 0, target > blocks {
+            let added = target - blocks
+            let groups = (added + perGroup - 1) / perGroup
+            let overhead = groups * (tableBlocks + 4) + tableBlocks + 54
+            free += added > overhead ? added - overhead : 0
+            total = target
+        }
+        let scaledReserve = (reserved * total + blocks - 1) / blocks
+        let kernelReserve = min((total * 2 + 99) / 100, 4096)
+        let unavailable = scaledReserve + kernelReserve
+        return (free > unavailable ? free - unavailable : 0) * blockSize
+    }
+}

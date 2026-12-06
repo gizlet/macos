@@ -1,0 +1,321 @@
+import Foundation
+
+/// A handheld package kept on this Mac to put on cards offline:
+/// `device/store/handheld/<id>/<id>-<version>-<target>-<tier>.gzl`, with
+/// `<file>.json` holding the fields of its `install` change.
+public struct CachedHandheldPackage: Codable, Equatable, Sendable {
+    public var id: String
+    public var version: String
+    public var kind: String
+    public var size: UInt64
+    public var sha256: String
+    public var repo: String
+    public var repositoryID: UInt64
+    public var channel: StoreChannel
+    /// The package file, beside its record; not part of the record.
+    public var url: URL?
+
+    enum CodingKeys: String, CodingKey {
+        case id, version, kind, size, sha256, repo, channel
+        case repositoryID = "repository_id"
+    }
+
+    public init(id: String, version: String, kind: String, size: UInt64, sha256: String, repo: String, repositoryID: UInt64,
+                channel: StoreChannel, url: URL? = nil) {
+        self.id = id
+        self.version = version
+        self.kind = kind
+        self.size = size
+        self.sha256 = sha256
+        self.repo = repo
+        self.repositoryID = repositoryID
+        self.channel = channel
+        self.url = url
+    }
+
+    public var packageKind: PackageKind { kind == "service" ? .service : .app }
+    public var file: String { url?.lastPathComponent ?? "" }
+    public var store: StoreReference { StoreReference(repo: repo, repositoryID: repositoryID, channel: channel) }
+}
+
+public enum HandheldCacheError: Error, Equatable, LocalizedError {
+    case noHandheldPackage
+    case badOffer(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .noHandheldPackage: "There is no handheld package"
+        case .badOffer(let detail): "The Gizlet Store offered a handheld package this version cannot use: \(detail)"
+        }
+    }
+}
+
+/// The newest handheld package of each favorite gizlet, downloaded in the
+/// background so it can be written to a card offline. One version per gizlet.
+public struct HandheldCache: Sendable {
+    /// The most a handheld package may be, as for Store installs.
+    public static let packageLimit: UInt64 = 1 << 30
+
+    public let directory: URL
+
+    public init(root: DataRoot) {
+        directory = root.store.appendingPathComponent("handheld", isDirectory: true)
+    }
+
+    public init(directory: URL) {
+        self.directory = directory
+    }
+
+    func folder(_ id: String) -> URL { directory.appendingPathComponent(id, isDirectory: true) }
+
+    /// Every complete cached package, by ID.
+    public func all() -> [String: CachedHandheldPackage] {
+        let ids = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        var found: [String: CachedHandheldPackage] = [:]
+        for id in ids where isValidAppID(id) {
+            if let package = package(id) { found[id] = package }
+        }
+        return found
+    }
+
+    /// The cached package of `id`: a record whose file is there with its size.
+    public func package(_ id: String) -> CachedHandheldPackage? {
+        guard isValidAppID(id) else { return nil }
+        let folder = folder(id)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        let candidates = names.filter { $0.hasSuffix(".gzl.json") }.compactMap { name -> CachedHandheldPackage? in
+            let record = folder.appendingPathComponent(name)
+            let file = folder.appendingPathComponent(String(name.dropLast(".json".count)))
+            guard let data = try? Data(contentsOf: record), var package = try? JSONDecoder().decode(CachedHandheldPackage.self, from: data),
+                  package.id == id, isSHA256Hex(package.sha256),
+                  let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+                  attributes[.type] as? FileAttributeType == .typeRegular, attributes[.size] as? UInt64 == package.size else { return nil }
+            package.url = file
+            return package
+        }
+        return candidates.max { GizletVersion.compare($0.version, $1.version) < 0 }
+    }
+
+    /// Removes the cached package of `id`, except package files in
+    /// `protecting` (with their records): a pending card change copies them.
+    public func remove(_ id: String, protecting: Set<URL> = []) {
+        guard isValidAppID(id) else { return }
+        removeFiles(in: folder(id), keeping: [], protecting: protecting)
+    }
+
+    /// Removes every cached package whose ID is not in `keeping`, except package files in `protecting`.
+    public func prune(keeping: Set<String>, protecting: Set<URL> = []) {
+        for id in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] where !keeping.contains(id) {
+            removeFiles(in: directory.appendingPathComponent(id), keeping: [], protecting: protecting)
+        }
+    }
+
+    /// Removes the versions of `id` other than `current`, except package files in `protecting`.
+    public func removeOlderVersions(of id: String, keeping current: CachedHandheldPackage, protecting: Set<URL> = []) {
+        guard isValidAppID(id), current.id == id, !current.file.isEmpty else { return }
+        removeFiles(in: folder(id), keeping: [current.file, current.file + ".json"], protecting: protecting)
+    }
+
+    /// Removes everything in `folder` but the names in `keeping` and the
+    /// protected package files with their records; then the folder, if empty.
+    /// A folder a download is writing in is left alone until it ends: its
+    /// `.part` file, and the package about to be renamed into place and recorded.
+    private func removeFiles(in folder: URL, keeping: Set<String>, protecting: Set<URL>) {
+        HandheldDownloads.shared.ifIdle(folder) { removeFilesNow(in: folder, keeping: keeping, protecting: protecting) }
+    }
+
+    private func removeFilesNow(in folder: URL, keeping: Set<String>, protecting: Set<URL>) {
+        let fm = FileManager.default
+        let protected = Set(protecting.map { $0.standardizedFileURL.path })
+        let names = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+        for name in names where !keeping.contains(name) {
+            let file = folder.appendingPathComponent(name)
+            let package = name.hasSuffix(".json") ? folder.appendingPathComponent(String(name.dropLast(".json".count))) : file
+            if protected.contains(package.standardizedFileURL.path) { continue }
+            try? fm.removeItem(at: file)
+        }
+        if ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).isEmpty { try? fm.removeItem(at: folder) }
+    }
+
+    /// Asks the Store for `repo`'s newest handheld package on `channel`, for
+    /// `aarch64-unknown-linux-gnu` and then `-musl`, `lite`, and downloads it
+    /// unless it is cached already. It must match the Store's size and SHA-256
+    /// and pass the handheld's checks. Older versions stay until
+    /// `removeOlderVersions`, which spares the files pending card changes copy.
+    public func update(repo: String, channel: StoreChannel, site: GizletSite, session: URLSession = .shared,
+                       progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }) async throws -> CachedHandheldPackage {
+        let client = StoreClient(site: site, platform: CardTarget.r36.platform, session: session)
+        let offer: StoreOffer
+        do {
+            offer = try await client.offer(repo, channel: channel)
+        } catch let error as StoreAPIError where ["no_compatible_package", "not_found"].contains(error.code) {
+            throw HandheldCacheError.noHandheldPackage
+        }
+        return try await download(offer, channel: channel, site: site, session: session, progress: progress)
+    }
+
+    func download(_ offer: StoreOffer, channel: StoreChannel, site: GizletSite, session: URLSession,
+                  progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> CachedHandheldPackage {
+        let package = offer.package
+        guard isValidAppID(offer.appID) else { throw HandheldCacheError.badOffer("id \(offer.appID)") }
+        guard let repositoryID = offer.repositoryID else { throw HandheldCacheError.badOffer("no repository id") }
+        guard offer.kind == "app" || offer.kind == "service" else { throw HandheldCacheError.badOffer("kind \(offer.kind)") }
+        guard CardTarget.r36.runs(target: package.target, tier: package.tier), package.tier == "lite" else {
+            throw HandheldCacheError.badOffer("\(package.target) \(package.tier)")
+        }
+        guard let rawURL = package.url, let sha256 = package.sha256, let size = package.size else { throw StoreInstallError.notReady }
+        let url = site.assetURL(for: rawURL)
+        guard isSHA256Hex(sha256), size > 0, size <= Self.packageLimit, site.allows(url) else { throw StoreInstallError.badPackage }
+        let name = HandheldPackage.fileName(id: offer.appID, version: offer.version, target: package.target, tier: package.tier)
+        guard CardPlan.isInboxName(name) else { throw HandheldCacheError.badOffer("version \(offer.version)") }
+        if let cached = self.package(offer.appID), cached.sha256 == sha256, cached.channel == channel, cached.repo == offer.repo {
+            return cached
+        }
+        let folder = folder(offer.appID)
+        // Cleanup leaves the folder alone from before it is created until the record is written.
+        HandheldDownloads.shared.begin(folder)
+        defer { HandheldDownloads.shared.end(folder) }
+        try FileManager.default.ensureDirectory(folder)
+        let file = folder.appendingPathComponent(name)
+        try await Downloader(session: session).download(url, to: file, size: size, sha256: sha256, limit: Self.packageLimit, progress: progress)
+        do {
+            _ = try HandheldPackage.inspect(file, for: .r36, expectedID: offer.appID)
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
+        }
+        var record = CachedHandheldPackage(id: offer.appID, version: offer.version, kind: offer.kind, size: size, sha256: sha256,
+                                           repo: offer.repo, repositoryID: repositoryID, channel: channel)
+        try writeAtomically(JSONEncoder.sorted.encode(record), to: folder.appendingPathComponent(name + ".json"))
+        record.url = file
+        return record
+    }
+}
+
+/// The cache folders handheld packages are downloading into now, across every
+/// `HandheldCache` of this process. Cleanup holds the same lock while it works
+/// in a folder, so a download never starts halfway through it, and skips a
+/// folder a download is writing in.
+final class HandheldDownloads: @unchecked Sendable {
+    static let shared = HandheldDownloads()
+    private let lock = NSLock()
+    private var active: [String: Int] = [:]
+
+    func begin(_ folder: URL) {
+        lock.withLock { active[key(folder), default: 0] += 1 }
+    }
+
+    func end(_ folder: URL) {
+        lock.withLock {
+            let key = key(folder)
+            if let count = active[key], count > 1 { active[key] = count - 1 } else { active[key] = nil }
+        }
+    }
+
+    func isActive(_ folder: URL) -> Bool { lock.withLock { active[key(folder)] != nil } }
+
+    /// Runs `body` unless a download is writing in `folder`; none starts meanwhile.
+    func ifIdle(_ folder: URL, _ body: () -> Void) {
+        lock.withLock { if active[key(folder)] == nil { body() } }
+    }
+
+    private func key(_ folder: URL) -> String { folder.standardizedFileURL.path }
+}
+
+// MARK: Favorites
+
+/// What the Launcher keeps of a starred Store gizlet so it shows without the
+/// Store: its repository, names, color, the channel a new install follows, and
+/// its icon. Device-wide in `device/store/favorites.json` and
+/// `device/store/favorites/<id>.icon`; each profile's stars stay in its own settings.
+public struct FavoriteGizlet: Codable, Equatable, Sendable {
+    public var repo: String
+    public var name: String
+    public var names: [String: String]?
+    public var color: String?
+    public var category: String?
+    public var channel: StoreChannel
+    /// Whether the Store listed a `lite` handheld package for it when it was starred.
+    public var handheld: Bool?
+    /// The targets and tiers of its release when it was starred.
+    public var targets: [String]?
+    public var tiers: [String]?
+
+    public init(repo: String, name: String, names: [String: String]? = nil, color: String? = nil, category: String? = nil,
+                channel: StoreChannel = .stable, handheld: Bool? = nil, targets: [String]? = nil, tiers: [String]? = nil) {
+        self.repo = repo
+        self.name = name
+        self.names = names
+        self.color = color
+        self.category = category
+        self.channel = channel
+        self.handheld = handheld
+        self.targets = targets
+        self.tiers = tiers
+    }
+
+    public init(_ summary: StoreSummary, channel: StoreChannel) {
+        self.init(repo: summary.repo, name: summary.name, names: summary.names, color: summary.color, category: summary.category,
+                  channel: channel, handheld: summary.hasHandheldPackage, targets: summary.targets, tiers: summary.tiers)
+    }
+
+    /// Whether it has handheld packages only for `full`-tier devices, which the R36 is not.
+    public var needsFullTier: Bool {
+        handheld == false && (targets ?? []).contains { CardTarget.r36.targets.contains($0) } && (tiers ?? []).contains("full")
+    }
+
+    public func name(for language: String) -> String { localized(names ?? [:], language) ?? name }
+}
+
+extension StoreSummary {
+    /// Whether its release lists a package an R36 handheld runs.
+    public var hasHandheldPackage: Bool {
+        let tiers = tiers ?? ["lite"]
+        return (targets ?? []).contains { target in tiers.contains { CardTarget.r36.runs(target: target, tier: $0) } }
+    }
+}
+
+public struct FavoriteGizlets: Sendable {
+    public static let iconLimit = 512 << 10
+    let file: URL
+    let icons: URL
+
+    public init(root: DataRoot) {
+        file = root.store.appendingPathComponent("favorites.json")
+        icons = root.store.appendingPathComponent("favorites", isDirectory: true)
+    }
+
+    public func all() -> [String: FavoriteGizlet] {
+        guard let data = try? Data(contentsOf: file),
+              let all = try? JSONDecoder().decode([String: FavoriteGizlet].self, from: data) else { return [:] }
+        return all.filter { isValidAppID($0.key) }
+    }
+
+    public func save(_ gizlet: FavoriteGizlet, for id: String) throws {
+        guard isValidAppID(id) else { return }
+        var all = all()
+        all[id] = gizlet
+        try writeAtomically(JSONEncoder.sorted.encode(all), to: file)
+    }
+
+    public func remove(_ id: String) {
+        var all = all()
+        guard all.removeValue(forKey: id) != nil else { return }
+        try? writeAtomically(JSONEncoder.sorted.encode(all), to: file)
+        try? FileManager.default.removeItem(at: icon(id))
+    }
+
+    public func icon(_ id: String) -> URL { icons.appendingPathComponent("\(id).icon") }
+
+    /// The saved icon, when there is one.
+    public func savedIcon(_ id: String) -> URL? {
+        let url = icon(id)
+        return isValidAppID(id) && FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Keeps a copy of the gizlet's icon, at most 512 KiB.
+    public func saveIcon(_ data: Data, for id: String) throws {
+        guard isValidAppID(id), !data.isEmpty, data.count <= Self.iconLimit else { return }
+        try writeAtomically(data, to: icon(id))
+    }
+}

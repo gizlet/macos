@@ -206,6 +206,7 @@ struct HeroCard: View {
                     HStack(spacing: 14) {
                         AppIcon(remote: item.iconURL, name: item.name, color: item.color, size: 58)
                         StoreActionButton(item: item, large: true)
+                        FavoriteStar(item: item, onDark: true)
                     }
                 }
                 .padding(.horizontal, 34)
@@ -239,7 +240,10 @@ struct EditorialCard: View {
                 Text(item.name(for: l.tag)).font(.system(size: 28, weight: .semibold)).lineLimit(2).minimumScaleFactor(0.75)
                 Text(item.description(for: l.tag) ?? "").font(.body).foregroundStyle(.secondary).lineLimit(3)
                 Spacer(minLength: 8)
-                StoreActionButton(item: item)
+                HStack(spacing: 8) {
+                    StoreActionButton(item: item)
+                    FavoriteStar(item: item)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .layoutPriority(1)
@@ -283,6 +287,7 @@ struct GameCard: View {
                 }
                 Spacer(minLength: 6)
                 StoreActionButton(item: item)
+                FavoriteStar(item: item)
             }
         }
         .frame(width: width)
@@ -329,6 +334,7 @@ struct ListGrid: View {
                         }
                         Spacer(minLength: 8)
                         StoreActionButton(item: item)
+                        FavoriteStar(item: item)
                     }
                     .padding(.vertical, 12)
                     Divider().padding(.leading, 78)
@@ -356,7 +362,7 @@ struct FlashPromo: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button(l("Flash a Card", "刷写卡片", "カードに書き込む", "刷寫卡片")) { model.section = .flash }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
+            Button(l("Open TF Card", "打开 TF 卡页", "TF カードを開く", "打開 TF 卡頁")) { model.section = .card }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
         }
         .padding(26)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -474,6 +480,7 @@ struct StoreDetailView: View {
                         }
                         Spacer()
                         StoreActionButton(item: summary, large: true, channel: newChannel)
+                        FavoriteButton(item: info)
                     }
                     .padding(30)
                 }
@@ -483,6 +490,8 @@ struct StoreDetailView: View {
                 .environment(\.colorScheme, .dark)
 
                 facts(detail)
+
+                HandheldNote(item: info)
 
                 channelRow(info)
 
@@ -521,8 +530,8 @@ struct StoreDetailView: View {
                         }
                     }
                     if detail.package(for: model.platform) == nil && !model.storeModel.runsHere(info) {
-                        Label(l("No Mac version yet. It runs on Gizlet OS handhelds; write Gizlet OS to an R36S or R36MAX2 card in Flash.",
-                                "暂无 Mac 版。它运行在质子 OS 掌机上，可以在“刷机”中把质子 OS 写入 R36S 或 R36MAX2 的卡。", "Mac版はまだありません。Gizlet OS搭載の携帯ゲーム機で動作します。「カード書き込み」からR36S・R36MAX2にGizlet OSを書き込めます。", "暫無 Mac 版。它運行在質子 OS 掌機上，可以在“刷寫”中把質子 OS 寫入 R36S 或 R36MAX2 的卡。"), systemImage: "gamecontroller")
+                        Label(l("No Mac version yet. It runs on Gizlet OS handhelds; write Gizlet OS to an R36S or R36MAX2 card on the TF Card page.",
+                                "暂无 Mac 版。它运行在质子 OS 掌机上，可以在「TF 卡」页把质子 OS 写入 R36S 或 R36MAX2 的卡。", "Mac版はまだありません。Gizlet OS搭載の携帯ゲーム機で動作します。「TF カード」ページからR36S・R36MAX2にGizlet OSを書き込めます。", "暫無 Mac 版。它運行在質子 OS 掌機上，可以在「TF 卡」頁把質子 OS 寫入 R36S 或 R36MAX2 的卡。"), systemImage: "gamecontroller")
                             .foregroundStyle(.secondary)
                     }
                     if let share = summary.shareURL {
@@ -607,5 +616,92 @@ struct StoreDetailView: View {
             }
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: Favorites
+
+/// ★ on a Store card: stars the gizlet for the current profile, the same stars
+/// as the Library's. A starred gizlet's handheld package is kept on this Mac for cards.
+struct FavoriteStar: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let item: StoreSummary
+    var onDark = false
+
+    var body: some View {
+        let starred = model.isFavorite(item.appID)
+        Button { model.handheldModel.toggle(item) } label: {
+            Image(systemName: starred ? "star.fill" : "star")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(starred ? AnyShapeStyle(.yellow) : onDark ? AnyShapeStyle(.white.opacity(0.85)) : AnyShapeStyle(.secondary))
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(starred ? l("Remove from Favorites", "取消收藏", "お気に入りから削除", "取消收藏") : l("Add to Favorites", "收藏", "お気に入りに追加", "收藏"))
+        .accessibilityLabel(starred ? l("Remove \(item.name(for: l.tag)) from Favorites", "取消收藏\(item.name(for: l.tag))", "\(item.name(for: l.tag))をお気に入りから削除", "取消收藏\(item.name(for: l.tag))")
+                                    : l("Add \(item.name(for: l.tag)) to Favorites", "收藏\(item.name(for: l.tag))", "\(item.name(for: l.tag))をお気に入りに追加", "收藏\(item.name(for: l.tag))"))
+        .accessibilityAddTraits(starred ? .isSelected : [])
+    }
+}
+
+/// "★ Favorite" on a gizlet's page.
+struct FavoriteButton: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let item: StoreSummary
+
+    var body: some View {
+        let starred = model.isFavorite(item.appID)
+        Button { model.handheldModel.toggle(item) } label: {
+            Label(starred ? l("Favorite", "已收藏", "お気に入り済み", "已收藏") : l("Add to Favorites", "收藏", "お気に入りに追加", "收藏"),
+                  systemImage: starred ? "star.fill" : "star")
+                .fontWeight(.semibold)
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .controlSize(.large)
+        .tint(starred ? .yellow : nil)
+        .help(starred ? l("Remove from Favorites", "取消收藏", "お気に入りから削除", "取消收藏") : l("Add to Favorites", "收藏", "お気に入りに追加", "收藏"))
+        .accessibilityAddTraits(starred ? .isSelected : [])
+    }
+}
+
+/// On a gizlet's page with a handheld version: whether its handheld package is
+/// on this Mac for cards, or that starring it puts it there.
+struct HandheldNote: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let item: StoreSummary
+
+    var body: some View {
+        let handheld = model.handheldModel!
+        let id = item.appID
+        if item.hasHandheldPackage || handheld.packages[id] != nil {
+            Label(text(handheld), systemImage: "sdcard")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func text(_ handheld: HandheldModel) -> String {
+        let id = item.appID
+        guard model.isFavorite(id) else {
+            return l("Star it to put it on a handheld’s card on the TF Card page.", "收藏后，可以在「TF 卡」页把它装进掌机。", "お気に入りにすると、「TF カード」ページで携帯機のカードに入れられます。", "收藏後，可以在「TF 卡」頁把它裝進掌機。")
+        }
+        if let package = handheld.packages[id] {
+            return l("The handheld version \(package.version) is downloaded (\(l.bytes(package.size))). Insert the handheld’s TF card to put it on the card on the TF Card page.",
+                     "掌机版 \(package.version) 已下载（\(l.bytes(package.size))）。插上掌机的 TF 卡，就能在「TF 卡」页把它装进卡里。",
+                     "携帯機版 \(package.version) をダウンロードしました（\(l.bytes(package.size))）。携帯機の TF カードを挿すと、「TF カード」ページでカードに入れられます。",
+                     "掌機版 \(package.version) 已下載（\(l.bytes(package.size))）。插上掌機的 TF 卡，就能在「TF 卡」頁把它裝進卡裡。")
+        }
+        if handheld.downloading[id] != nil {
+            return l("Downloading the handheld version…", "正在下载掌机版…", "携帯機版をダウンロード中…", "正在下載掌機版…")
+        }
+        if let error = handheld.errors[id] {
+            return l("The handheld version is not downloaded yet: \(error). It downloads when online.", "掌机版还没下载：\(error)。联网后会自动下载。", "携帯機版はまだダウンロードされていません：\(error)。オンラインになると自動でダウンロードします。", "掌機版還沒下載：\(error)。連網後會自動下載。")
+        }
+        return l("The handheld version downloads when online.", "联网后会下载掌机版。", "オンラインになると携帯機版をダウンロードします。", "連網後會下載掌機版。")
     }
 }

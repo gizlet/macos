@@ -280,7 +280,8 @@ private final class SiteStubProtocol: URLProtocol {
             var networkKey: UInt64
             init(now: Date, networkKey: UInt64) { self.now = now; self.networkKey = networkKey }
         }
-        let state = Clock(now: Date(), networkKey: 100)
+        // Whole seconds: a file's modification date set to it reads back exactly, never a moment later.
+        let state = Clock(now: Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down)), networkKey: 100)
         let makeResolver = {
             SiteResolver(root: root, environment: [:], session: session, networkKey: { state.networkKey }, now: { state.now })
         }

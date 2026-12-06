@@ -1,0 +1,650 @@
+import Foundation
+
+// MARK: What is on the card
+
+/// A package's `manifest.json` on the card, read leniently: a card may hold
+/// packages from Store versions this one does not know.
+public struct CardManifest: Decodable, Equatable, Sendable {
+    public var id: String?
+    public var name: String?
+    public var names: [String: String]?
+    public var version: String?
+    public var color: String?
+    public var kind: String?
+    public var target: String?
+    public var tier: String?
+
+    public func name(for language: String) -> String? { localized(names ?? [:], language) ?? name }
+}
+
+/// An installed app or service, from `device/packages/<kind>s/<id>/manifest.json`.
+public struct CardPackage: Decodable, Equatable, Sendable, Identifiable {
+    public var kind: PackageKind
+    public var id: String
+    public var manifest: CardManifest?
+
+    public init(kind: PackageKind, id: String, manifest: CardManifest?) {
+        self.kind = kind
+        self.id = id
+        self.manifest = manifest
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        kind = (try? container.decode(String.self, forKey: .kind)) == "service" ? .service : .app
+        id = try container.decode(String.self, forKey: .id)
+        manifest = try? container.decodeIfPresent(CardManifest.self, forKey: .manifest)
+    }
+
+    enum CodingKeys: String, CodingKey { case kind, id, manifest }
+
+    public var version: String { manifest?.version ?? "" }
+    public func name(for language: String) -> String { manifest?.name(for: language) ?? id }
+}
+
+/// Where the handheld recorded a Store package came from, in `device/store/origins.json`.
+public struct CardOrigin: Decodable, Equatable, Sendable {
+    public var repo: String
+    public var category: String?
+    public var repositoryID: UInt64?
+    public var version: String?
+    public var tag: String?
+    public var sha256: String?
+    public var channel: StoreChannel
+
+    enum CodingKeys: String, CodingKey {
+        case repo, category, version, tag, sha256, channel
+        case repositoryID = "repository_id"
+    }
+
+    public init(repo: String, category: String? = nil, repositoryID: UInt64? = nil, version: String? = nil, channel: StoreChannel = .stable) {
+        self.repo = repo
+        self.category = category
+        self.repositoryID = repositoryID
+        self.version = version
+        self.channel = channel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try container.decode(String.self, forKey: .repo)
+        category = try? container.decodeIfPresent(String.self, forKey: .category)
+        repositoryID = try? container.decodeIfPresent(UInt64.self, forKey: .repositoryID)
+        version = try? container.decodeIfPresent(String.self, forKey: .version)
+        tag = try? container.decodeIfPresent(String.self, forKey: .tag)
+        sha256 = try? container.decodeIfPresent(String.self, forKey: .sha256)
+        channel = (try? container.decodeIfPresent(StoreChannel.self, forKey: .channel)) ?? .stable
+    }
+
+    /// `owner/repo` for display.
+    public var shortRepo: String { repo.hasPrefix("github.com/") ? String(repo.dropFirst("github.com/".count)) : repo }
+}
+
+/// `device/info.json`, which the handheld rewrites at every boot and change.
+public struct CardDeviceInfo: Decodable, Equatable, Sendable {
+    public var schema: Int?
+    public var updated: String?
+    public var model: String?
+    public var targets: [String]?
+    public var tier: String?
+    public var base: String?
+    public var launcher: String?
+    public var runtime: String?
+    public var systemChannel: String?
+    public var inbox: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case schema, updated, model, targets, tier, base, launcher, runtime, inbox
+        case systemChannel = "system_channel"
+    }
+
+    public init(model: String? = nil, targets: [String]? = nil, tier: String? = nil, base: String? = nil, inbox: Int? = nil) {
+        self.model = model
+        self.targets = targets
+        self.tier = tier
+        self.base = base
+        self.inbox = inbox
+    }
+}
+
+/// One entry of `device/inbox/`.
+public struct CardInboxEntry: Decodable, Equatable, Sendable {
+    public var name: String
+    public var bytes: UInt64
+
+    public init(name: String, bytes: UInt64) {
+        self.name = name
+        self.bytes = bytes
+    }
+}
+
+/// A profile on the card, from `profiles/<id>/profile.ini`.
+public struct CardProfile: Decodable, Equatable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+
+    /// The folder the file browser shows: the profile's `/home` on the handheld.
+    public var home: String { "profiles/\(id)/home" }
+}
+
+/// `info`: everything the card page shows about the data partition.
+public struct CardContents: Decodable, Equatable, Sendable {
+    public var freeBytes: UInt64
+    public var packages: [CardPackage]
+    public var origins: [String: CardOrigin]
+    public var info: CardDeviceInfo?
+    /// `plan.json`, when one is there; `planUnreadable` when it is there but this version cannot read it.
+    public var plan: InboxPlan?
+    public var planUnreadable = false
+    public var results: InboxResults?
+    public var inbox: [CardInboxEntry]
+    public var profiles: [CardProfile]
+
+    enum CodingKeys: String, CodingKey {
+        case packages, origins, info, plan, results, inbox, profiles
+        case freeBytes = "free_bytes"
+    }
+
+    public init(freeBytes: UInt64, packages: [CardPackage] = [], origins: [String: CardOrigin] = [:], info: CardDeviceInfo? = nil,
+                plan: InboxPlan? = nil, results: InboxResults? = nil, inbox: [CardInboxEntry] = [], profiles: [CardProfile] = []) {
+        self.freeBytes = freeBytes
+        self.packages = packages
+        self.origins = origins
+        self.info = info
+        self.plan = plan
+        self.results = results
+        self.inbox = inbox
+        self.profiles = profiles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        freeBytes = try container.decode(UInt64.self, forKey: .freeBytes)
+        packages = (try? container.decodeIfPresent(LossyList<CardPackage>.self, forKey: .packages))?.items ?? []
+        // One record this version cannot read does not hide the others.
+        origins = (try? container.decodeIfPresent(LossyMap<CardOrigin>.self, forKey: .origins))?.items ?? [:]
+        info = try? container.decodeIfPresent(CardDeviceInfo.self, forKey: .info)
+        if container.contains(.plan), (try? container.decodeNil(forKey: .plan)) == false {
+            let plan = try? container.decode(InboxPlan.self, forKey: .plan)
+            self.plan = plan?.schema == InboxPlan.schema ? plan : nil
+            planUnreadable = self.plan == nil
+        }
+        results = try? container.decodeIfPresent(InboxResults.self, forKey: .results)
+        inbox = (try? container.decodeIfPresent([CardInboxEntry].self, forKey: .inbox)) ?? []
+        profiles = ((try? container.decodeIfPresent([CardProfile].self, forKey: .profiles)) ?? []).filter { Profiles.isValidID($0.id) }
+    }
+
+    /// The installed package with this ID, app or service.
+    public func package(_ id: String) -> CardPackage? { packages.first { $0.id == id } }
+
+    /// Whether putting a package of `kind` with `id` on the card needs the user
+    /// to confirm a root service: every service does, unless that very service
+    /// is installed already. An installed app with the same ID does not count.
+    public func needsServiceConfirmation(id: String, kind: PackageKind) -> Bool {
+        kind == .service && !packages.contains { $0.id == id && $0.kind == .service }
+    }
+}
+
+private struct LossyList<Element: Decodable>: Decodable {
+    var items: [Element] = []
+
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        while !container.isAtEnd {
+            if let item = try? container.decode(Element.self) {
+                items.append(item)
+            } else {
+                _ = try? container.decode(Skip.self)
+            }
+        }
+    }
+
+    private struct Skip: Decodable {}
+}
+
+private struct LossyMap<Value: Decodable>: Decodable {
+    var items: [String: Value] = [:]
+
+    struct Key: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: Key.self)
+        for key in container.allKeys {
+            if let value = try? container.decode(Value.self, forKey: key) { items[key.stringValue] = value }
+        }
+    }
+}
+
+// MARK: plan.json
+
+/// `device/inbox/plan.json`: the changes the handheld makes at its next boot.
+public struct InboxPlan: Codable, Equatable, Sendable {
+    public static let schema = 1
+
+    public var schema: Int
+    public var id: String
+    public var from: String?
+    public var created: String?
+    public var changes: [PlanChange]
+
+    public init(id: String, from: String, created: String, changes: [PlanChange]) {
+        schema = Self.schema
+        self.id = id
+        self.from = from
+        self.created = created
+        self.changes = changes
+    }
+
+    /// `YYYYMMDDTHHMMSSZ-` and four random lowercase hex digits, new for every write.
+    public static func newID(at date: Date = Date(), random: UInt16 = UInt16.random(in: 0...UInt16.max)) -> String {
+        "\(compactTime(date))-\(String(format: "%04x", random))"
+    }
+
+    static func compactTime(_ date: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let c = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        return String(format: "%04d%02d%02dT%02d%02d%02dZ", c.year!, c.month!, c.day!, c.hour!, c.minute!, c.second!)
+    }
+
+    public static func timestamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        return formatter.string(from: date)
+    }
+}
+
+/// One change of a plan: `uninstall`, `install` (a new install or an update) or `system`.
+public struct PlanChange: Codable, Equatable, Sendable {
+    public var op: String
+    public var id: String?
+    public var kind: String?
+    public var file: String?
+    public var version: String?
+    public var size: UInt64?
+    public var sha256: String?
+    public var repo: String?
+    public var repositoryID: UInt64?
+    public var channel: String?
+    public var favorite: Bool?
+    public var tag: String?
+    public var dir: String?
+
+    enum CodingKeys: String, CodingKey {
+        case op, id, kind, file, version, size, sha256, repo, channel, favorite, tag, dir
+        case repositoryID = "repository_id"
+    }
+
+    public static func uninstall(_ id: String, kind: PackageKind) -> PlanChange {
+        PlanChange(op: "uninstall", id: id, kind: kind.rawValue)
+    }
+
+    public static func system(tag: String) -> PlanChange {
+        PlanChange(op: "system", tag: tag, dir: SystemStage.directoryName(tag))
+    }
+}
+
+// MARK: results.json
+
+/// `device/inbox/results.json`: how the handheld carried out the latest plan.
+public struct InboxResults: Decodable, Equatable, Sendable {
+    public struct Result: Decodable, Equatable, Sendable {
+        public var op: String
+        public var id: String?
+        public var version: String?
+        public var tag: String?
+        public var status: String
+        public var code: String?
+        public var message: String?
+        public var at: String?
+    }
+
+    public var schema: Int?
+    public var plan: String
+    public var from: String?
+    public var started: String?
+    public var finished: String?
+    public var results: [Result]
+
+    public init(plan: String, finished: String?, results: [Result]) {
+        self.plan = plan
+        self.finished = finished
+        self.results = results
+    }
+
+    public var done: [Result] { results.filter { $0.status == "done" } }
+    public var rejected: [Result] { results.filter { $0.status == "rejected" } }
+    public var deferred: [Result] { results.filter { $0.status == "deferred" } }
+
+    /// When the handheld finished, or started when it has not finished yet.
+    public var date: Date? {
+        let formatter = ISO8601DateFormatter()
+        return (finished ?? started).flatMap(formatter.date(from:))
+    }
+
+    /// Whether the handheld finished or turned down a change of `plan`, so its file is gone.
+    public func settled(_ change: PlanChange, in plan: InboxPlan) -> Bool {
+        guard self.plan == plan.id else { return false }
+        return results.contains { result in
+            result.op == change.op && (result.status == "done" || result.status == "rejected")
+                && (change.op == "system" ? result.tag == change.tag : result.id == change.id)
+        }
+    }
+}
+
+extension InboxResults.Result {
+    public init(op: String, id: String? = nil, version: String? = nil, tag: String? = nil, status: String, code: String? = nil, message: String? = nil) {
+        self.op = op
+        self.id = id
+        self.version = version
+        self.tag = tag
+        self.status = status
+        self.code = code
+        self.message = message
+    }
+}
+
+// MARK: Changes
+
+/// A package the card will install: a file from the handheld cache or a local
+/// `.gzl`, or one already in the inbox from an earlier write (`source` nil).
+public struct StagedPackage: Equatable, Sendable {
+    public var id: String
+    public var version: String
+    public var kind: PackageKind
+    /// Its name in `device/inbox/`.
+    public var file: String
+    public var size: UInt64
+    public var sha256: String
+    /// What it takes once unpacked, in 4 KiB blocks.
+    public var unpackedBytes: UInt64
+    public var source: URL?
+    public var store: StoreReference?
+    public var favorite: Bool
+    /// Its name from its manifest, when this Mac read it; not part of the plan.
+    public var name: String?
+
+    public init(id: String, version: String, kind: PackageKind, file: String, size: UInt64, sha256: String, unpackedBytes: UInt64,
+                source: URL?, store: StoreReference?, favorite: Bool, name: String? = nil) {
+        self.id = id
+        self.version = version
+        self.kind = kind
+        self.file = file
+        self.size = size
+        self.sha256 = sha256
+        self.unpackedBytes = unpackedBytes
+        self.source = source
+        self.store = store
+        self.favorite = favorite
+        self.name = name
+    }
+
+    public var change: PlanChange {
+        PlanChange(op: "install", id: id, kind: kind.rawValue, file: file, version: version, size: size, sha256: sha256,
+                   repo: store?.repo, repositoryID: store?.repositoryID, channel: store?.channel.rawValue, favorite: favorite ? true : nil)
+    }
+}
+
+/// The Store repository a package comes from; a local file has none.
+public struct StoreReference: Equatable, Hashable, Sendable {
+    public var repo: String
+    public var repositoryID: UInt64
+    public var channel: StoreChannel
+
+    public init(repo: String, repositoryID: UInt64, channel: StoreChannel) {
+        self.repo = repo
+        self.repositoryID = repositoryID
+        self.channel = channel
+    }
+}
+
+/// An offline system update: the release's signed manifest with its Runtime
+/// and Launcher, staged as `system-<tag>/`.
+public struct SystemStage: Equatable, Sendable {
+    public var tag: String
+    /// The folder on this Mac laid out as `<site>/assets/releases/<tag>/`; nil when it is already in the inbox.
+    public var source: URL?
+    public var bytes: UInt64
+
+    public init(tag: String, source: URL?, bytes: UInt64) {
+        self.tag = tag
+        self.source = source
+        self.bytes = bytes
+    }
+
+    public var directory: String { Self.directoryName(tag) }
+    public static func directoryName(_ tag: String) -> String { "system-\(tag)" }
+}
+
+/// One pending change on the card page.
+public enum CardChange: Equatable, Sendable {
+    case uninstall(id: String, kind: PackageKind)
+    case install(StagedPackage)
+    case system(SystemStage)
+
+    /// What the change is keyed by: the package ID, or `system`.
+    public var key: String {
+        switch self {
+        case .uninstall(let id, _): id
+        case .install(let package): package.id
+        case .system: Self.systemKey
+        }
+    }
+
+    public static let systemKey = "\u{0}system"
+}
+
+/// What `stage` needs: the plan, and every file and folder it names, each
+/// copied from this Mac or, without a source, kept as the inbox has it.
+public struct StagePlan: Equatable, Sendable {
+    public var plan: InboxPlan?
+    public var files: [CardStageFile]
+    public var dirs: [CardStageDirectory]
+}
+
+public enum CardPlanError: Error, Equatable, LocalizedError {
+    case twoSystemUpdates
+    case duplicate(String)
+    case badName(String)
+    /// A file or folder a change copies from this Mac is gone or changed; nothing was written.
+    case sourceChanged(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .twoSystemUpdates: "Only one system update can be written at a time"
+        case .duplicate(let id): "\(id) has two changes"
+        case .badName(let name): "\(name) is not a safe inbox name"
+        case .sourceChanged(let name): "\(name) is no longer on this Mac as it was checked; nothing was written"
+        }
+    }
+}
+
+public enum CardPlan {
+    /// Orders the changes as every desktop writes them, all uninstalls, then all
+    /// installs, then at most one system update, and lists the files and folders
+    /// the plan names: copied from this Mac, or, for a change already waiting on
+    /// the card, kept as the inbox has it. No changes give a nil plan, which
+    /// removes `plan.json`.
+    public static func build(_ changes: [CardChange], id: String, from: String, created: Date) throws -> StagePlan {
+        var seen = Set<String>()
+        for change in changes where !seen.insert(change.key).inserted {
+            throw change.key == CardChange.systemKey ? CardPlanError.twoSystemUpdates : CardPlanError.duplicate(change.key)
+        }
+        var uninstalls: [PlanChange] = [], installs: [PlanChange] = [], systems: [PlanChange] = []
+        var files: [CardStageFile] = [], dirs: [CardStageDirectory] = []
+        for change in changes {
+            switch change {
+            case .uninstall(let id, let kind):
+                uninstalls.append(.uninstall(id, kind: kind))
+            case .install(let package):
+                guard isInboxName(package.file) else { throw CardPlanError.badName(package.file) }
+                installs.append(package.change)
+                files.append(CardStageFile(name: package.file, src: package.source?.path, size: package.size, sha256: package.sha256))
+            case .system(let system):
+                guard isInboxName(system.directory) else { throw CardPlanError.badName(system.directory) }
+                systems.append(.system(tag: system.tag))
+                dirs.append(CardStageDirectory(name: system.directory, src: system.source?.path))
+            }
+        }
+        let ordered = uninstalls + installs + systems
+        let plan = ordered.isEmpty ? nil : InboxPlan(id: id, from: from, created: InboxPlan.timestamp(created), changes: ordered)
+        return StagePlan(plan: plan, files: files, dirs: dirs)
+    }
+
+    /// Checks, before anything is written, that every file and folder the
+    /// changes copy from this Mac is still there as it was checked: each
+    /// package with its size and SHA-256, each system update with its manifest.
+    public static func checkSources(_ changes: [CardChange]) throws {
+        let fm = FileManager.default
+        for change in changes {
+            switch change {
+            case .install(let package):
+                guard let source = package.source else { continue }
+                let attributes = try? fm.attributesOfItem(atPath: source.path)
+                guard attributes?[.type] as? FileAttributeType == .typeRegular, attributes?[.size] as? UInt64 == package.size,
+                      (try? sha256(of: source)) == package.sha256 else { throw CardPlanError.sourceChanged(package.file) }
+            case .system(let system):
+                guard let source = system.source else { continue }
+                var isDirectory: ObjCBool = false
+                guard fm.fileExists(atPath: source.path, isDirectory: &isDirectory), isDirectory.boolValue,
+                      fm.fileExists(atPath: source.appendingPathComponent("manifest.json").path) else { throw CardPlanError.sourceChanged(system.directory) }
+            case .uninstall:
+                continue
+            }
+        }
+    }
+
+    /// The files and folders on this Mac the changes copy, which must stay until they are written or dropped.
+    public static func sources(of changes: [CardChange]) -> Set<URL> {
+        Set(changes.compactMap { change -> URL? in
+            switch change {
+            case .install(let package): package.source?.standardizedFileURL
+            case .system(let system): system.source?.standardizedFileURL
+            case .uninstall: nil
+            }
+        })
+    }
+
+    /// The installs among `changes` of packages that have no row of their own
+    /// on the page, as `rows` lists the IDs that have: a local `.gzl`, or a
+    /// change waiting on the card, for an app neither installed nor a favorite.
+    public static func installsWithoutRow(_ changes: [CardChange], rows: Set<String>) -> [StagedPackage] {
+        changes.compactMap { change in
+            if case .install(let package) = change, !rows.contains(package.id) { package } else { nil }
+        }
+    }
+
+    /// A plain name for a file or folder directly inside the inbox, as `gizlet-card stage` takes them.
+    public static func isInboxName(_ name: String) -> Bool {
+        !name.isEmpty && name.utf8.count <= 240 && !name.hasPrefix(".") && !["plan.json", "plan.json.new", "results.json"].contains(name)
+            && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.+".contains($0)) }
+    }
+
+    /// The changes of a plan on the card that the handheld has not carried out
+    /// yet, as pending changes whose files are already in the inbox, kept there
+    /// when the plan is written again. Changes it finished or turned down are
+    /// gone, with their files.
+    ///
+    /// A package's unpacked size, which the space check needs, is known only
+    /// when the same package (by SHA-256) is checked on this Mac:
+    /// `unpackedSizes`. `info` lists inbox files with their size alone, so for
+    /// any other package its compressed size stands in, and the estimate of
+    /// what installing it takes is low.
+    public static func pending(on contents: CardContents, unpackedSizes: [String: UInt64] = [:]) -> [CardChange] {
+        guard let plan = contents.plan else { return [] }
+        let present = Dictionary(contents.inbox.map { ($0.name, $0.bytes) }, uniquingKeysWith: { first, _ in first })
+        return plan.changes.compactMap { change -> CardChange? in
+            if contents.results?.settled(change, in: plan) == true { return nil }
+            switch change.op {
+            case "uninstall":
+                guard let id = change.id else { return nil }
+                return .uninstall(id: id, kind: change.kind == "service" ? .service : .app)
+            case "install":
+                guard let id = change.id, let file = change.file, let size = change.size, let sha256 = change.sha256,
+                      let version = change.version, present[file] == size else { return nil }
+                var store: StoreReference?
+                if let repo = change.repo, let repositoryID = change.repositoryID {
+                    store = StoreReference(repo: repo, repositoryID: repositoryID, channel: StoreChannel(rawValue: change.channel ?? "") ?? .stable)
+                }
+                return .install(StagedPackage(id: id, version: version, kind: change.kind == "service" ? .service : .app, file: file,
+                                              size: size, sha256: sha256, unpackedBytes: unpackedSizes[sha256] ?? roundUpToBlock(size), source: nil,
+                                              store: store, favorite: change.favorite ?? false))
+            case "system":
+                guard let tag = change.tag, let bytes = present[SystemStage.directoryName(tag)] else { return nil }
+                return .system(SystemStage(tag: tag, source: nil, bytes: bytes))
+            default:
+                return nil
+            }
+        }
+    }
+}
+
+// MARK: Space
+
+/// Whether the changes fit on the card: their files in the inbox first, and
+/// then, as the handheld uninstalls and then installs one package after
+/// another, each unpacked package beside what is there. Space an uninstall or
+/// an update frees is not counted: the card does not say how large an installed package is.
+/// A write that copies nothing (it only removes or keeps inbox entries) needs
+/// no margin, so it works on a nearly full card.
+public struct CardSpace: Equatable, Sendable {
+    /// Kept free for the directories and extent blocks the writes add.
+    public static let reserve: UInt64 = 16 << 20
+
+    /// What the inbox files that are not on the card yet take.
+    public var stageBytes: UInt64
+    /// How many more bytes the card would need; 0 when everything fits.
+    public var shortfall: UInt64
+    public var free: UInt64
+
+    public var fits: Bool { shortfall == 0 }
+
+    public static func estimate(free: UInt64, changes: [CardChange], inbox: [CardInboxEntry]) -> CardSpace {
+        let present = Dictionary(inbox.map { ($0.name, $0.bytes) }, uniquingKeysWith: { first, _ in first })
+        var stage: UInt64 = 0
+        for change in changes {
+            switch change {
+            case .install(let package) where package.source != nil && present[package.file] != package.size:
+                stage += roundUpToBlock(package.size)
+            case .system(let system) where system.source != nil && present[system.directory] == nil:
+                stage += system.bytes
+            default:
+                break
+            }
+        }
+        // The margin covers what copying adds besides the files; nothing copied, none is needed.
+        let margin = stage > 0 ? reserve : 0
+        var shortfall: Int64 = Int64(stage + margin) - Int64(free)
+        // After the inbox is written: install one by one, each package's file deleted once it is in.
+        var available = Int64(free) - Int64(stage)
+        for change in changes {
+            switch change {
+            case .install(let package):
+                shortfall = max(shortfall, Int64(package.unpackedBytes + margin) - available)
+                available -= Int64(package.unpackedBytes)
+                available += Int64(roundUpToBlock(package.size))
+            case .system(let system):
+                shortfall = max(shortfall, Int64(system.bytes + margin) - available)
+            case .uninstall:
+                break
+            }
+        }
+        return CardSpace(stageBytes: stage, shortfall: UInt64(max(0, shortfall)), free: free)
+    }
+}
+
+/// `bytes` rounded up to whole 4 KiB blocks, as the card's ext4 stores them.
+public func roundUpToBlock(_ bytes: UInt64, block: UInt64 = 4096) -> UInt64 {
+    (bytes + block - 1) / block * block
+}

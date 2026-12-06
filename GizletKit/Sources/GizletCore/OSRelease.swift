@@ -70,6 +70,11 @@ public struct OSReleaseFeed: Sendable {
     }
 
     public func latestImages() async throws -> [OSBoard: OSImageRelease] {
+        try await latestRelease().images
+    }
+
+    /// The newest release's images and, when its manifest has one, its offline system update.
+    public func latestRelease() async throws -> (images: [OSBoard: OSImageRelease], system: OSSystemBundle?) {
         struct Latest: Decodable {
             var tag: String
             var manifest_url: URL
@@ -121,7 +126,54 @@ public struct OSReleaseFeed: Sendable {
         guard (signatureResponse as? HTTPURLResponse)?.statusCode == 200 else {
             throw FlashError.release("the release manifest's signature cannot be downloaded")
         }
-        return try images(manifest: manifest, signature: String(decoding: signature, as: UTF8.self), base: base)
+        let text = String(decoding: signature, as: UTF8.self)
+        let images = try images(manifest: manifest, signature: text, base: base)
+        return (images, try? system(manifest: manifest, signature: text, base: base))
+    }
+
+    /// The offline system update of release `tag`, from `<site>/assets/releases/<tag>/`.
+    public func release(tag: String) async throws -> OSSystemBundle {
+        guard ReleaseVersion(tag)?.tag == tag, let origin = GizletSite.originURL(for: latestURL) else {
+            throw FlashError.release("invalid release \(tag)")
+        }
+        let base = origin.appendingPathComponent("assets/releases/\(tag)", isDirectory: true)
+        let (manifest, manifestResponse) = try await session.data(for: URLRequest(url: base.appendingPathComponent("manifest.json"), cachePolicy: .reloadIgnoringLocalCacheData))
+        guard (manifestResponse as? HTTPURLResponse)?.statusCode == 200 else { throw FlashError.release("the release manifest cannot be downloaded") }
+        let (signature, signatureResponse) = try await session.data(for: URLRequest(url: base.appendingPathComponent("manifest.json.sig"), cachePolicy: .reloadIgnoringLocalCacheData))
+        guard (signatureResponse as? HTTPURLResponse)?.statusCode == 200 else { throw FlashError.release("the release manifest's signature cannot be downloaded") }
+        return try system(manifest: manifest, signature: String(decoding: signature, as: UTF8.self), base: base)
+    }
+
+    /// Checks the signature and reads `ota.runtime` and `ota.launcher`: the files
+    /// a handheld installs as a system update, with their size and SHA-256.
+    public func system(manifest: Data, signature: String, base: URL) throws -> OSSystemBundle {
+        do {
+            try verifier.verify(manifest, armored: signature)
+        } catch {
+            throw FlashError.release("the release manifest is not signed by Gizlet (\(error.localizedDescription))")
+        }
+        struct Manifest: Decodable {
+            struct File: Decodable { var path: String; var sha256: String; var bytes: UInt64 }
+            struct OTA: Decodable { var runtime: File; var launcher: File }
+            var schema_version: Int
+            var tag: String
+            var ota: OTA
+        }
+        guard let decoded = try? JSONDecoder().decode(Manifest.self, from: manifest), decoded.schema_version == 1,
+              ReleaseVersion(decoded.tag)?.tag == decoded.tag else {
+            throw FlashError.release("the release has no system update")
+        }
+        guard base.lastPathComponent == decoded.tag else { throw FlashError.release("the manifest is for \(decoded.tag), not \(base.lastPathComponent)") }
+        let files = try [decoded.ota.runtime, decoded.ota.launcher].map { file -> OSSystemBundle.File in
+            guard relativePathProblem(file.path) == nil, !file.path.hasPrefix("manifest.json"),
+                  file.path.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "/._-".contains($0)) }),
+                  isSHA256Hex(file.sha256), file.bytes > 0, file.bytes <= 4 << 30 else {
+                throw FlashError.release("the release's system update names an invalid file")
+            }
+            return OSSystemBundle.File(path: file.path, sha256: file.sha256, bytes: file.bytes)
+        }
+        guard files[0].path != files[1].path else { throw FlashError.release("the release's system update names one file twice") }
+        return OSSystemBundle(tag: decoded.tag, manifest: manifest, signature: signature, base: base, runtime: files[0], launcher: files[1])
     }
 
     /// Checks the signature, the tag against the version folder, the image path,
@@ -175,6 +227,8 @@ public enum FlashError: Error, LocalizedError, Equatable {
     case verify(String)
     case updateIncompatible
     case updateBootFiles
+    /// The image's update models do not list the card's board and display.
+    case updateModel
 
     public var errorDescription: String? {
         switch self {
@@ -188,6 +242,7 @@ public enum FlashError: Error, LocalizedError, Equatable {
         case .verify(let message): message
         case .updateIncompatible: "The card and image need matching Gizlet OS partitions and the local profiles layout. Nothing was written."
         case .updateBootFiles: "Use the Gizlet OS update script to keep setup.ini and authorized_keys on the boot partition. Nothing was written."
+        case .updateModel: "Cannot verify that this image supports this card's board and display. Nothing was written."
         }
     }
 }
