@@ -41,6 +41,17 @@ public final class CardModel {
         public var stoppable: Bool
     }
 
+    /// How Write Changes ended.
+    public enum WriteOutcome: Equatable {
+        /// Written, checked and ejected.
+        case written
+        /// An older card's system was updated; it stays open so its apps can be changed.
+        case stayedOpen
+        /// Nothing was started: no changes, a read-only card, or not enough space.
+        case notStarted
+        case failed
+    }
+
     public struct Done: Equatable {
         public var title: String
         public var detail: String
@@ -109,6 +120,8 @@ public final class CardModel {
     private var descriptor: Int32 = -1
     /// The opened card, whose mounts stay blocked until it is closed.
     private var openedName: String?
+    /// Counts openings and closings, so a result for one card session never lands in another.
+    private var sessionGeneration = 0
     private var writer: CardWriter?
     /// Stop for the write running now, honoured right before each step that changes the card.
     private var stopFlag = CardStop()
@@ -280,10 +293,10 @@ public final class CardModel {
         openedName = disk.bsdName
         do {
             let layout = try await Task.detached { try CardLayout.read { try readBytes(fd, at: $0, count: $1) } }.value
-            var boot = preview
-            if boot == nil {
-                boot = try? await Task.detached { try BootInfo.read(layout: layout) { try readBytes(fd, at: $0, count: $1) } }.value
-            }
+            // The boot partition is read afresh, through the opened card: a system written
+            // since the preview changes its features. Only the preview knows when it last started.
+            var boot = (try? await Task.detached { try BootInfo.read(layout: layout) { try readBytes(fd, at: $0, count: $1) } }.value) ?? preview
+            if boot != nil, boot?.lastBoot == nil { boot?.lastBoot = preview?.lastBoot }
             let process = try CardToolProcess(tool: tool, device: .descriptor(fd), offset: layout.dataStart)
             let client = CardToolClient(transport: process)
             self.process = process
@@ -291,6 +304,7 @@ public final class CardModel {
             let state = try await client.open()
             let contents = try await client.info()
             session = Session(disk: disk, layout: layout, boot: boot ?? BootInfo(), contents: contents, health: CardHealth(state: state))
+            sessionGeneration += 1
             loadPending()
             app.log.record("Card: opened \(disk.bsdName): data partition \(state.state)\(state.writable ? "" : ", read-only"), \(contents.packages.count) packages, \(contents.freeBytes) bytes free, features \(boot?.features.sorted().joined(separator: ",") ?? "unknown").")
         } catch {
@@ -318,6 +332,7 @@ public final class CardModel {
         if let openedName { flash.release(openedName) }
         openedName = nil
         session = nil
+        sessionGeneration += 1
         changes = []
         onCard = []
         handheld.collectGarbage()
@@ -550,10 +565,13 @@ public final class CardModel {
     public func addPackage(_ url: URL) async {
         guard appsEditable, let session else { return }
         let target = session.target
+        let generation = sessionGeneration
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         do {
             let package = try await Task.detached(priority: .userInitiated) { try HandheldPackage.inspect(url, for: target) }.value
+            // Checked for this card: dropped if it was closed, or another opened, meanwhile.
+            guard generation == sessionGeneration, appsEditable else { return }
             let manifest = package.manifest
             guard CardPlan.isInboxName(package.inboxName) else {
                 throw HandheldPackageProblem.invalid("the version \(manifest.version) has characters a card file name cannot hold")
@@ -621,7 +639,9 @@ public final class CardModel {
     }
 
     public var canWrite: Bool {
-        guard session != nil, isModified, !isBusy, space?.fits == true else { return false }
+        guard let session, isModified, !isBusy, space?.fits == true else { return false }
+        // A plan from a newer Launcher is never replaced, not even by a system update.
+        guard !session.contents.planUnreadable else { return false }
         if appsEditable { return true }
         // An older system: only its update may be written, and then apps can be changed.
         return readOnly == nil && changes.allSatisfy { if case .system(let stage) = $0 { stage.source != nil } else { false } }
@@ -664,8 +684,9 @@ public final class CardModel {
     /// "Write Changes": a new system first, then check the data partition, put
     /// the packages and the plan in the inbox, check again and eject. An older
     /// card whose system was just updated stays open so its apps can be changed.
-    public func writeChanges() async {
-        guard canWrite, let session, let client else { return }
+    @discardableResult
+    public func writeChanges() async -> WriteOutcome {
+        guard canWrite, let session, let client else { return .notStarted }
         let ordered = orderedChanges
         let newSystem = ordered.contains { if case .system(let stage) = $0 { stage.source != nil } else { false } }
         let stayOpen = !supportsInbox
@@ -686,6 +707,15 @@ public final class CardModel {
         var step = 0
         do {
             try await Task.detached(priority: .userInitiated) { try CardPlan.checkSources(ordered) }.value
+            // The system update goes on the card whole and as signed, or not at all.
+            for case .system(let system) in ordered where system.source != nil {
+                do {
+                    try await flash.verifyBundle(system.tag)
+                } catch {
+                    undo(CardChange.systemKey)
+                    throw error
+                }
+            }
             if newSystem {
                 guard let image = systemImage else { throw FlashError.image("The system image is not ready") }
                 try await flash.checkUnchanged(image)
@@ -695,6 +725,8 @@ public final class CardModel {
                 let fd = descriptor, layout = session.layout
                 let boot = try await Task.detached { try BootInfo.read(layout: layout) { try readBytes(fd, at: $0, count: $1) } }.value
                 self.session?.boot.features = boot.features
+                // A preview read before the write would make the card look older when it is opened again.
+                previews[session.identity] = self.session?.boot
                 app.log.record("Card: system areas written; features \(boot.features.sorted().joined(separator: ",")).")
                 guard boot.supportsInbox else { throw CardPageError.imageWithoutInbox }
                 step += 1
@@ -724,17 +756,20 @@ public final class CardModel {
                 loadPending()
                 phase = .idle
                 finishRun()
-                return
+                return .stayedOpen
             }
             step += 1
             advance(to: step)
             try await endSession(eject: true)
             phase = .done(Done(title: l("The changes are written to “\(name)” and checked", "更改已写入「\(name)」，并检查过", "変更を「\(name)」に書き込み、確認しました", "更改已寫入「\(name)」，並檢查過"),
                                detail: doneDetail(counts)))
+            finishRun()
+            return .written
         } catch {
             failRun(error)
         }
         finishRun()
+        return .failed
     }
 
     /// "Put it back in the handheld and start it: it uninstalls 1, then installs and updates 2, then updates the system."
@@ -957,6 +992,7 @@ public final class CardModel {
     /// favorites in its inbox, for the handheld to install at its first start.
     func eraseAndWrite(_ chosen: DiskInfo) async {
         let apps = includeFavorites && eraseCanIncludeApps ? erasePackages : []
+        previews[chosen.identity] = nil
         let name = chosen.displayName
         var steps = [l("Check the image", "校验镜像", "イメージを検証", "驗證映像檔"), l("Write the card", "写入卡片", "カードに書き込む", "寫入卡片"),
                      l("Read back and compare", "读回比对", "読み戻して照合", "讀取比對")]
@@ -1129,15 +1165,25 @@ public final class CardModel {
                 return
             }
         }
-        if session != nil, readOnly == nil, systemSource != nil {
+        // A card holding a newer Launcher's plan keeps it: only its boot and system areas are written.
+        if session != nil, readOnly == nil, systemSource != nil, session?.contents.planUnreadable != true {
             if change(for: CardChange.systemKey) == nil { await toggleSystem() }
             guard change(for: CardChange.systemKey) != nil else {
                 // The bundle could not be prepared; the notice says why.
-                try? await endSession(eject: false)
+                if fromList { try? await endSession(eject: false) }
                 return
             }
-            await writeChanges()
-            if fromList, session != nil, case .idle = phase {
+            let outcome = await writeChanges()
+            if outcome == .notStarted {
+                let reason = space.flatMap { $0.fits ? nil : app.l.describe(CardPageError.notEnoughSpace($0.shortfall)) }
+                    ?? readOnlyMessage(self, l)
+                    ?? l("The system update could not be written; nothing was changed.", "系统更新没能写入，卡没有任何改动。", "システム更新を書き込めませんでした。何も変更していません。", "系統更新沒能寫入，卡沒有任何改動。")
+                app.log.record("Card: the system update was not written: \(reason)")
+                if fromList { try? await endSession(eject: false) }
+                phase = .failed(reason)
+                return
+            }
+            if fromList, outcome == .stayedOpen, session != nil {
                 // An older card stays open after its update; from the card list it is ejected.
                 let name = chosen.displayName
                 do {
@@ -1159,6 +1205,7 @@ public final class CardModel {
     /// Writes the boot and system areas only, as "Update Card" did, keeping the data partition.
     private func updateImageOnly(_ chosen: DiskInfo) async {
         let name = chosen.displayName
+        previews[chosen.identity] = nil
         let stop = beginRun()
         phase = .running(Run(title: l("Updating “\(name)”", "正在更新「\(name)」", "「\(name)」を更新中", "正在更新「\(name)」"),
                              steps: [l("Check the image", "校验镜像", "イメージを検証", "驗證映像檔"), l("Update the boot and system areas", "更新启动和系统区域", "起動領域とシステム領域を更新", "更新啟動和系統區域"),

@@ -184,6 +184,11 @@ public final class FlashModel {
         return installed
     }
 
+    /// Checks the system update of `tag` on this Mac against its signed manifest; a damaged one is removed.
+    func verifyBundle(_ tag: String) async throws {
+        try await bundles.verify(tag, feed: OSReleaseFeed(site: app.site))
+    }
+
     var sourceReady: Bool {
         if case .cached(let board) = source { return installed[board] != nil && transfers[board] == nil }
         return true

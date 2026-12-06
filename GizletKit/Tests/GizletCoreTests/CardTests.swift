@@ -618,6 +618,16 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         let files = try FileManager.default.subpathsOfDirectory(atPath: folder.path).sorted()
         #expect(files == ["launcher", "launcher/gizlet-launcher-0.5.1.gizlet", "manifest.json", "manifest.json.sig", "runtime", "runtime/gizlet-runtime-1.sqfs"])
         #expect(try Data(contentsOf: folder.appendingPathComponent("manifest.json")) == signed)
+        // Checked before it goes on a card: as signed, then damaged and removed.
+        try await cache.verify("v0.5.1", feed: OSReleaseFeed(key: key2))
+        await #expect(throws: FlashError.self) { try await cache.verify("v0.5.1", feed: OSReleaseFeed(key: key)) }
+        #expect(cache.installed("v0.5.1") == nil)
+        _ = try await cache.install(bundle, session: session)
+        try Data(repeating: 9, count: 3000).write(to: folder.appendingPathComponent("runtime/gizlet-runtime-1.sqfs"))
+        await #expect(throws: FlashError.self) { try await cache.verify("v0.5.1", feed: OSReleaseFeed(key: key2)) }
+        #expect(cache.installed("v0.5.1") == nil)
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        _ = try await cache.install(bundle, session: session)
         // Installing again with another release kept leaves both; the lock file stays.
         #expect(try await cache.install(bundle, keeping: ["v0.4.9"], session: session) == folder)
         #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(".lock").path))

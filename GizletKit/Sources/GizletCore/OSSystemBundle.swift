@@ -91,6 +91,32 @@ public struct OSBundleCache: Sendable {
         return folder
     }
 
+    /// Checks the bundle of `tag` on this Mac as a handheld will before it is
+    /// put on a card: the manifest's signature, and the Runtime's and
+    /// Launcher's sizes and SHA-256. A damaged bundle is removed, so the next
+    /// Update System downloads it again.
+    public func verify(_ tag: String, feed: OSReleaseFeed) async throws {
+        guard let installed = installed(tag) else { throw FlashError.release("the system update of \(tag) is not on this Mac; choose Update System again") }
+        let folder = installed.folder
+        do {
+            let manifest = try Data(contentsOf: folder.appendingPathComponent("manifest.json"))
+            let signature = try String(contentsOf: folder.appendingPathComponent("manifest.json.sig"), encoding: .utf8)
+            let bundle = try feed.system(manifest: manifest, signature: signature, base: URL(fileURLWithPath: folder.path, isDirectory: true))
+            for file in [bundle.runtime, bundle.launcher] {
+                let url = folder.appendingPathComponent(file.path)
+                let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+                guard attributes[.type] as? FileAttributeType == .typeRegular, attributes[.size] as? UInt64 == file.bytes,
+                      try sha256(of: url) == file.sha256 else { throw FlashError.release("\(file.path) does not match the signed manifest") }
+            }
+        } catch {
+            let lock = try await acquireLock()
+            defer { releaseLock(lock) }
+            try? FileManager.default.removeItem(at: receipt(tag))
+            try? FileManager.default.removeItem(at: folder)
+            throw FlashError.release("the downloaded system update of \(tag) is damaged and was removed; choose Update System again to download it (\(error.localizedDescription))")
+        }
+    }
+
     /// Removes the bundles not in `kept`, receipt first, and what an install cut short left. Called with the lock held.
     private func prune(keeping kept: Set<String>) {
         let fm = FileManager.default
