@@ -509,6 +509,16 @@ struct CardAppsView: View {
             system
             installed
             if card.supportsInbox { favorites }
+            if card.isModified, !card.changesWithoutHostCopy.isEmpty {
+                SwiftUI.Section {
+                    let names = card.changesWithoutHostCopy.joined(separator: l(", ", "、", "、", "、"))
+                    Label(l("Waiting on the card from an earlier write, without its file on this Mac: \(names). Undo these to write new changes, or leave the card as it is.",
+                            "这些是之前写进卡、还没执行的更改，这台 Mac 上没有它们的文件：\(names)。要写入新的更改，请先撤销它们；也可以不改动这张卡。",
+                            "以前の書き込みでカードに待機中の変更で、この Mac にファイルがありません：\(names)。新しい変更を書き込むには、これらを取り消してください。カードをそのままにしておくこともできます。",
+                            "這些是之前寫進卡、還沒執行的更改，這台 Mac 上沒有它們的檔案：\(names)。要寫入新的更改，請先復原它們；也可以不改動這張卡。"), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+            }
             SwiftUI.Section { CardFailure() }
         }
         .formStyle(.grouped)

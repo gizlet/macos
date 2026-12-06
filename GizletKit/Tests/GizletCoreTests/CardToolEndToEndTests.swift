@@ -42,7 +42,6 @@ enum CardToolEndToEnd {
         try Data("name = 小明\ncreated = 1796000000\n".utf8).write(to: root.appendingPathComponent("profiles/\(profile)/profile.ini"))
         try Data("la la la\n".utf8).write(to: home.appendingPathComponent("晴天.txt"))
         try Data("A\n".utf8).write(to: home.appendingPathComponent("A.txt"))
-        try Data("a\n".utf8).write(to: home.appendingPathComponent("a.txt"))
 
         let data = directory.appendingPathComponent("data.img")
         let mke2fs = try #require(e2fsprogs("mke2fs"))
@@ -125,8 +124,8 @@ struct CardToolEndToEndTests {
         contents = try await client.info()
         #expect(contents.plan == stage.plan)
         #expect(contents.inbox.contains { $0.name == package.inboxName && $0.bytes == package.size })
-        // Writing the same plan again keeps the file; no plan removes it and the file.
-        _ = try await client.stage(plan: stage.plan, files: [], dirs: [])
+        // Writing the same plan again, with its file, keeps the file; no plan removes it and the file.
+        _ = try await client.stage(plan: stage.plan, files: stage.files, dirs: stage.dirs)
         #expect(try await client.info().inbox.contains { $0.name == package.inboxName })
         _ = try await client.stage(plan: nil, files: [], dirs: [])
         contents = try await client.info()
@@ -140,14 +139,21 @@ struct CardToolEndToEndTests {
         try Data("new".utf8).write(to: song)
         let put = try await client.put(song, into: "\(home)/music")
         #expect(put.files == 1)
+        // a.txt beside A.txt: ext4 tells them apart, so it keeps its name. (This Mac's
+        // disk does not, so it comes from another folder.)
+        let lower = directory.appendingPathComponent("lower")
+        try FileManager.default.createDirectory(at: lower, withIntermediateDirectories: false)
+        try Data("a\n".utf8).write(to: lower.appendingPathComponent("a.txt"))
+        _ = try await client.put(lower.appendingPathComponent("a.txt"), into: "\(home)/music")
         let names = try await client.list("\(home)/music").map(\.name).sorted()
-        #expect(names.contains("晴天 (2).txt"))
+        #expect(names == ["A.txt", "a.txt", "晴天 (2).txt", "晴天.txt"].sorted())
         let out = directory.appendingPathComponent("out")
         let got = try await client.get("\(home)/music", to: out)
         #expect(got.files == 4)
         // a.txt and A.txt differ only in case: both come out, one as " (2)".
         let exported = try FileManager.default.contentsOfDirectory(atPath: out.path)
         #expect(exported.count == 4)
+        #expect(exported.contains { $0 == "a (2).txt" || $0 == "A (2).txt" })
         try await client.remove("\(home)/music/晴天 (2).txt")
         #expect(try await client.list("\(home)/music").count == 3)
         await #expect(throws: CardToolError.self) { try await client.list("device") }
@@ -182,9 +188,10 @@ struct CardToolEndToEndTests {
         #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
     }
 
+    /// As a new card is: the image's 128 MiB data filesystem (one block group) grown over a larger card.
     @Test func growsTheDataPartitionToTheEndOfTheCard() async throws {
         let directory = try temporaryDirectory()
-        let disk = try CardToolEndToEnd.makeCard(in: directory, dataBytes: 64 << 20, diskBytes: 256 << 20)
+        let disk = try CardToolEndToEnd.makeCard(in: directory, dataBytes: 128 << 20, diskBytes: 512 << 20)
         let tool = try #require(CardToolEndToEnd.tool)
         let fd = open(disk.path, O_RDWR)
         try #require(fd >= 0)
@@ -192,9 +199,9 @@ struct CardToolEndToEndTests {
         let grown = try CardToolProcess.run(tool: tool, device: .descriptor(fd), command: ["grow"], as: CardGrowResult.self)
         #expect(grown.grown)
         let layout = try CardLayout.read { try readBytes(fd, at: $0, count: $1) }
-        #expect(layout.dataStart + layout.dataBytes == 256 << 20)
+        #expect(layout.dataStart + layout.dataBytes == 512 << 20)
         let client = CardToolClient(transport: try CardToolProcess(tool: tool, device: .descriptor(fd), offset: layout.dataStart))
-        #expect(try await client.open().freeBytes > 128 << 20)
+        #expect(try await client.open().freeBytes > 256 << 20)
         _ = try await client.close()
         #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
     }

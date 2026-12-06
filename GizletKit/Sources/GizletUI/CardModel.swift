@@ -380,17 +380,45 @@ public final class CardModel {
     /// File writes need the same system as app changes.
     public var filesWritable: Bool { readOnly == nil && supportsInbox }
 
+    /// The changes the card has waiting, each with its file on this Mac when
+    /// there is one: `gizlet-card stage` keeps a file already in the inbox only
+    /// when it is given again, so a plan is rewritten from host copies.
     private func loadPending() {
         guard let session else { return }
         onCard = CardPlan.pending(on: session.contents).map { change in
-            // A package also in the handheld cache has its unpacked size known.
-            if case .install(var package) = change, let checked = handheld.inspected[package.sha256] {
-                package.unpackedBytes = checked.unpackedBytes
+            switch change {
+            case .install(var package):
+                if let cached = handheld.packages.values.first(where: { $0.sha256 == package.sha256 && $0.size == package.size }) {
+                    package.source = cached.url
+                    if let checked = handheld.inspected[cached.sha256] { package.unpackedBytes = checked.unpackedBytes }
+                }
                 return .install(package)
+            case .system(var stage):
+                if let bundle = flash.bundles.installed(stage.tag) {
+                    stage.source = bundle.folder
+                    stage.bytes = bundle.bytes
+                }
+                return .system(stage)
+            case .uninstall:
+                return change
             }
-            return change
         }
         changes = onCard
+    }
+
+    /// Waiting changes whose file is on the card but not on this Mac: a new
+    /// plan cannot keep them, so they must be undone before writing.
+    public var changesWithoutHostCopy: [String] {
+        changes.compactMap { change in
+            switch change {
+            case .install(let package) where package.source == nil:
+                return session?.contents.package(package.id)?.name(for: l.tag) ?? handheld.name(of: package.id)
+            case .system(let stage) where stage.source == nil:
+                return l("Gizlet OS \(stage.tag)", "质子 OS \(stage.tag)", "Gizlet OS \(stage.tag)", "質子 OS \(stage.tag)")
+            default:
+                return nil
+            }
+        }
     }
 
     // MARK: Changes
@@ -594,7 +622,7 @@ public final class CardModel {
     }
 
     public var canWrite: Bool {
-        guard session != nil, isModified, !isBusy, space?.fits == true else { return false }
+        guard session != nil, isModified, !isBusy, space?.fits == true, changesWithoutHostCopy.isEmpty else { return false }
         if appsEditable { return true }
         // An older system: only its update may be written, and then apps can be changed.
         return readOnly == nil && changes.allSatisfy { if case .system(let stage) = $0 { stage.source != nil } else { false } }
