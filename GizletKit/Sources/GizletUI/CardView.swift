@@ -913,11 +913,11 @@ struct CardFilesView: View {
             .lineLimit(1)
             Spacer()
             Button(l("Add Files…", "添加文件…", "ファイルを追加…", "添加檔案…")) { chooseFiles() }
-                .disabled(!card.filesWritable || card.isBusy || card.profile == nil)
+                .disabled(!card.filesWritable || card.isBusy || !card.filesReady)
             Button(l("Export To…", "导出到…", "書き出す…", "匯出到…")) { chooseExportFolder() }
-                .disabled(card.selectedFiles.isEmpty || card.isBusy)
+                .disabled(card.selectedFiles.isEmpty || card.isBusy || !card.filesReady)
             Button(l("Delete", "删除", "削除", "刪除")) { deleting = true }
-                .disabled(card.selectedFiles.isEmpty || !card.filesWritable || card.isBusy)
+                .disabled(card.selectedFiles.isEmpty || !card.filesWritable || card.isBusy || !card.filesReady)
         }
         .padding(10)
     }
@@ -946,6 +946,8 @@ struct CardFilesView: View {
         .overlay {
             if let error = card.fileError {
                 Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary).padding()
+            } else if card.profile != nil, !card.filesReady {
+                ProgressView().controlSize(.small)
             } else if card.entries.isEmpty, card.profile != nil {
                 Text(l("This folder is empty", "这个文件夹是空的", "このフォルダは空です", "這個資料夾是空的")).foregroundStyle(.secondary)
             }

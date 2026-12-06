@@ -169,8 +169,10 @@ public final class FlashModel {
         }
     }
 
-    /// The releases of the cached images, whose system updates are kept.
-    private var keptBundleTags: Set<String> { Set(installed.values.compactMap(\.releaseTag)) }
+    /// The releases of the cached images, and of a system update a pending card change copies, whose bundles are kept.
+    private var keptBundleTags: Set<String> {
+        Set(installed.values.compactMap(\.releaseTag)).union(app.cardModel?.protectedSystemTags ?? [])
+    }
 
     /// The offline system update of release `tag` on this Mac, downloading it first if it is not.
     func systemBundle(_ tag: String) async throws -> (folder: URL, bytes: UInt64) {

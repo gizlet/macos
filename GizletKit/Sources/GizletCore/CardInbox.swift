@@ -181,6 +181,13 @@ public struct CardContents: Decodable, Equatable, Sendable {
 
     /// The installed package with this ID, app or service.
     public func package(_ id: String) -> CardPackage? { packages.first { $0.id == id } }
+
+    /// Whether putting a package of `kind` with `id` on the card needs the user
+    /// to confirm a root service: every service does, unless that very service
+    /// is installed already. An installed app with the same ID does not count.
+    public func needsServiceConfirmation(id: String, kind: PackageKind) -> Bool {
+        kind == .service && !packages.contains { $0.id == id && $0.kind == .service }
+    }
 }
 
 private struct LossyList<Element: Decodable>: Decodable {
@@ -447,12 +454,15 @@ public enum CardPlanError: Error, Equatable, LocalizedError {
     case twoSystemUpdates
     case duplicate(String)
     case badName(String)
+    /// A file or folder a change copies from this Mac is gone or changed; nothing was written.
+    case sourceChanged(String)
 
     public var errorDescription: String? {
         switch self {
         case .twoSystemUpdates: "Only one system update can be written at a time"
         case .duplicate(let id): "\(id) has two changes"
         case .badName(let name): "\(name) is not a safe inbox name"
+        case .sourceChanged(let name): "\(name) is no longer on this Mac as it was checked; nothing was written"
         }
     }
 }
@@ -487,6 +497,40 @@ public enum CardPlan {
         let ordered = uninstalls + installs + systems
         let plan = ordered.isEmpty ? nil : InboxPlan(id: id, from: from, created: InboxPlan.timestamp(created), changes: ordered)
         return StagePlan(plan: plan, files: files, dirs: dirs)
+    }
+
+    /// Checks, before anything is written, that every file and folder the
+    /// changes copy from this Mac is still there as it was checked: each
+    /// package with its size and SHA-256, each system update with its manifest.
+    public static func checkSources(_ changes: [CardChange]) throws {
+        let fm = FileManager.default
+        for change in changes {
+            switch change {
+            case .install(let package):
+                guard let source = package.source else { continue }
+                let attributes = try? fm.attributesOfItem(atPath: source.path)
+                guard attributes?[.type] as? FileAttributeType == .typeRegular, attributes?[.size] as? UInt64 == package.size,
+                      (try? sha256(of: source)) == package.sha256 else { throw CardPlanError.sourceChanged(package.file) }
+            case .system(let system):
+                guard let source = system.source else { continue }
+                var isDirectory: ObjCBool = false
+                guard fm.fileExists(atPath: source.path, isDirectory: &isDirectory), isDirectory.boolValue,
+                      fm.fileExists(atPath: source.appendingPathComponent("manifest.json").path) else { throw CardPlanError.sourceChanged(system.directory) }
+            case .uninstall:
+                continue
+            }
+        }
+    }
+
+    /// The files and folders on this Mac the changes copy, which must stay until they are written or dropped.
+    public static func sources(of changes: [CardChange]) -> Set<URL> {
+        Set(changes.compactMap { change -> URL? in
+            switch change {
+            case .install(let package): package.source?.standardizedFileURL
+            case .system(let system): system.source?.standardizedFileURL
+            case .uninstall: nil
+            }
+        })
     }
 
     /// A plain name for a file or folder directly inside the inbox, as `gizlet-card stage` takes them.

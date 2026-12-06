@@ -118,7 +118,10 @@ public final class CardModel {
     private var openedName: String?
     private var writer: CardWriter?
     private var stopped = false
-    private var closeWhenIdle = false
+    /// Closes the card once a running operation ends, when the page was left meanwhile.
+    private var deferredClose = DeferredCardClose()
+    /// Package files an erase-and-write copies to the new card while it runs.
+    private var writingFiles: Set<URL> = []
     /// What the boot partitions of the cards in the list said, read while they were mounted.
     private var previews: [DiskIdentity: BootInfo] = [:]
 
@@ -144,7 +147,11 @@ public final class CardModel {
     // Files
     public private(set) var profileID: String?
     public private(set) var folder: [String] = []
-    public private(set) var entries: [CardFileEntry] = []
+    /// The folder shown and its entries, which actions use only once they are that folder's.
+    private var listing = CardFolderListing()
+    public var entries: [CardFileEntry] { listing.entries }
+    /// Whether the entries shown are the folder's, so its files can be acted on.
+    public var filesReady: Bool { listing.isReady }
     public var selectedFiles: Set<String> = []
     public private(set) var fileProgress: FileProgress?
     public private(set) var fileError: String?
@@ -207,10 +214,11 @@ public final class CardModel {
     }
 
     func pageChanged(to page: Page) {
-        guard page != .card else { return }
-        if isBusy {
-            closeWhenIdle = true
-        } else if session != nil {
+        guard page != .card else {
+            deferredClose.pageOpened()
+            return
+        }
+        if deferredClose.pageLeft(busy: isBusy), session != nil {
             Task { await closeQuietly() }
         }
         if case .done = phase { phase = .idle }
@@ -230,12 +238,22 @@ public final class CardModel {
         }
     }
 
+    /// Ends every busy operation: closes the card when the page was left
+    /// meanwhile, and lets a waiting Launcher update go on.
     private func finishRun() {
-        if closeWhenIdle, app.section != .card {
-            closeWhenIdle = false
-            if session != nil { Task { await closeQuietly() } }
+        if deferredClose.operationEnded(busy: isBusy, onPage: app.section == .card), session != nil {
+            Task { await closeQuietly() }
         }
         app.updateModel.finishWhenIdle()
+    }
+
+    /// The files on this Mac that pending changes, or an erase-and-write running
+    /// now, copy to a card: the handheld cache keeps them until then.
+    public var protectedFiles: Set<URL> { CardPlan.sources(of: changes).union(writingFiles) }
+
+    /// The releases whose system update a pending change copies from this Mac.
+    public var protectedSystemTags: Set<String> {
+        Set(changes.compactMap { if case .system(let stage) = $0, stage.source != nil { stage.tag } else { nil } })
     }
 
     // MARK: Opening
@@ -244,6 +262,7 @@ public final class CardModel {
     public func open(_ disk: DiskInfo) async {
         guard session == nil, !isBusy, let tool else { return }
         phase = .opening
+        defer { finishRun() }
         do {
             try await startSession(disk, tool: tool)
             phase = .idle
@@ -304,12 +323,13 @@ public final class CardModel {
         session = nil
         changes = []
         onCard = []
+        handheld.collectGarbage()
         systemImage = nil
         cardUpdates = [:]
         awaitingUpdate = []
         profileID = nil
         folder = []
-        entries = []
+        _ = listing.show(nil)
         selectedFiles = []
         fileError = nil
     }
@@ -417,6 +437,16 @@ public final class CardModel {
     public func undo(_ key: String) {
         changes.removeAll { $0.key == key }
         if key == CardChange.systemKey { systemImage = nil }
+        handheld.collectGarbage()
+    }
+
+    /// Adds an install, asking first when it puts a root service on the card that is not there already.
+    private func add(_ staged: StagedPackage, name: String) {
+        if session?.contents.needsServiceConfirmation(id: staged.id, kind: staged.kind) ?? (staged.kind == .service) {
+            serviceRequest = ServiceRequest(name: name, change: .install(staged))
+        } else {
+            set(.install(staged))
+        }
     }
 
     /// The changes in the order the handheld makes them.
@@ -455,7 +485,7 @@ public final class CardModel {
     public func update(_ package: CardPackage) {
         guard appsEditable, let offer = update(for: package), let origin = session?.contents.origins[package.id] else { return }
         if let cached = offer.package, let staged = staged(cached, favorite: false) {
-            set(.install(staged))
+            add(staged, name: package.name(for: l.tag))
             return
         }
         awaitingUpdate.insert(package.id)
@@ -468,7 +498,7 @@ public final class CardModel {
     func packageArrived(_ id: String) {
         guard awaitingUpdate.remove(id) != nil, let package = session?.contents.package(id), appsEditable,
               let offer = update(for: package), let cached = offer.package, let staged = staged(cached, favorite: false) else { return }
-        set(.install(staged))
+        add(staged, name: package.name(for: l.tag))
     }
 
     /// Why a cached package cannot go on this card; nil when it can.
@@ -507,11 +537,7 @@ public final class CardModel {
     /// Installs a favorite from its downloaded package; a service is confirmed first.
     public func install(favorite id: String) {
         guard appsEditable, let cached = handheld.packages[id], fits(cached) == nil, let staged = staged(cached, favorite: true) else { return }
-        if staged.kind == .service {
-            serviceRequest = ServiceRequest(name: handheld.name(of: id), change: .install(staged))
-        } else {
-            set(.install(staged))
-        }
+        add(staged, name: handheld.name(of: id))
     }
 
     public func confirmService() {
@@ -535,11 +561,7 @@ public final class CardModel {
             }
             let staged = StagedPackage(id: manifest.id, version: manifest.version, kind: manifest.kind, file: package.inboxName, size: package.size,
                                        sha256: package.sha256, unpackedBytes: package.unpackedBytes, source: url, store: nil, favorite: false)
-            if manifest.kind == .service && session.contents.package(manifest.id) == nil {
-                serviceRequest = ServiceRequest(name: manifest.name(for: l.tag), change: .install(staged))
-            } else {
-                set(.install(staged))
-            }
+            add(staged, name: manifest.name(for: l.tag))
         } catch {
             notice = Notice(title: l("\(url.lastPathComponent) cannot go on this card", "不能把 \(url.lastPathComponent) 装进这张卡", "\(url.lastPathComponent) はこのカードに入れられません", "不能把 \(url.lastPathComponent) 裝進這張卡"),
                             message: app.l.describe(error))
@@ -574,7 +596,10 @@ public final class CardModel {
         }
         guard let source = systemSource, readOnly == nil, !preparingSystem else { return }
         preparingSystem = true
-        defer { preparingSystem = false }
+        defer {
+            preparingSystem = false
+            finishRun()
+        }
         do {
             let bundle = try await flash.systemBundle(source.tag)
             systemImage = source.image
@@ -660,6 +685,7 @@ public final class CardModel {
         app.log.record("Card: writing \(ordered.count) changes to \(session.disk.bsdName).")
         var step = 0
         do {
+            try await Task.detached(priority: .userInitiated) { try CardPlan.checkSources(ordered) }.value
             if newSystem {
                 guard let image = systemImage else { throw FlashError.image("The system image is not ready") }
                 try await flash.checkUnchanged(image)
@@ -927,10 +953,14 @@ public final class CardModel {
         phase = .running(Run(title: l("Writing to “\(name)”", "正在写入「\(name)」", "「\(name)」に書き込み中", "正在寫入「\(name)」"), steps: steps, current: 0, fraction: nil, stoppable: false))
         var fd: Int32 = -1
         var helper: CardToolClient?
+        // The packages stay in the handheld cache until they are on the card.
+        writingFiles = CardPlan.sources(of: apps.map { .install($0) })
         defer {
             helper?.terminate()
             if fd >= 0 { close(fd) }
             flash.release(chosen.bsdName)
+            writingFiles = []
+            handheld.collectGarbage()
         }
         do {
             let image = try await flash.prepare { [weak self] _, fraction in
@@ -943,6 +973,9 @@ public final class CardModel {
                 guard image.isGizletR36S, await flash.features(of: image).contains(BootInfo.cardInbox) else { throw CardPageError.imageWithoutInbox }
             }
             if !grows { removeStep(growIndex) }
+            // Every package must still be there as it was checked before the card is erased.
+            let packages = apps.map { CardChange.install($0) }
+            try await Task.detached(priority: .userInitiated) { try CardPlan.checkSources(packages) }.value
             app.log.record("Card: erasing \(chosen.bsdName) with \(image.releaseTag ?? "a local image") (\(image.size) bytes), \(apps.count) apps.")
             let opened = try await flash.authorize(chosen.identity)
             fd = opened.descriptor
@@ -1047,6 +1080,7 @@ public final class CardModel {
     /// system with its Runtime and Launcher. Without the helper, or with a data
     /// partition that cannot be written, only the boot and system areas are written.
     func updateSystem(_ chosen: DiskInfo) async {
+        defer { finishRun() }
         let fromList = session == nil
         if session == nil, let tool, systemSource != nil {
             phase = .opening
@@ -1162,8 +1196,9 @@ public final class CardModel {
         await reloadFolder()
     }
 
+    /// Opens a folder of the listing shown, not one of a folder left since.
     public func enter(_ entry: CardFileEntry) async {
-        guard entry.isDirectory else { return }
+        guard listing.subfolder(entry) != nil else { return }
         folder.append(entry.name)
         await reloadFolder()
     }
@@ -1175,22 +1210,23 @@ public final class CardModel {
         await reloadFolder()
     }
 
+    /// Lists the folder shown. Its entries are cleared at once, file actions
+    /// wait for the listing, and a listing for a folder left since is dropped.
     func reloadFolder() async {
         selectedFiles = []
-        guard let client, let path = currentPath else {
-            entries = []
-            return
-        }
+        let path = currentPath
+        let token = listing.show(path)
+        fileError = nil
+        guard let client, let path else { return }
         do {
-            let listed = try await client.list(path)
-            guard path == currentPath else { return }
-            entries = listed.sorted { first, second in
+            let listed = try await client.list(path).sorted { first, second in
                 if first.isDirectory != second.isDirectory { return first.isDirectory }
                 return first.name.localizedStandardCompare(second.name) == .orderedAscending
             }
-            fileError = nil
+            listing.apply(listed, token: token)
         } catch {
-            entries = []
+            guard listing.isCurrent(token) else { return }
+            listing.fail(token: token)
             fileError = app.l.describe(error)
         }
     }
@@ -1210,7 +1246,7 @@ public final class CardModel {
     /// "Add Files…": copies files and folders into the folder shown, each file
     /// written aside and renamed when complete. Links and special files are skipped.
     public func addFiles(_ urls: [URL]) async {
-        guard filesWritable, let client, let path = currentPath, fileProgress == nil, !urls.isEmpty else { return }
+        guard filesWritable, let client, listing.isReady, let path = listing.listedPath, fileProgress == nil, !urls.isEmpty else { return }
         fileProgress = FileProgress(title: l("Checking the data partition", "正在检查数据分区", "データパーティションを確認中", "正在檢查資料分割區"))
         defer {
             fileProgress = nil
@@ -1273,10 +1309,14 @@ public final class CardModel {
     /// "Export To…": copies the selection into a folder on this Mac. A name
     /// taken there, or two names differing only in case, get " (2)".
     public func export(to directory: URL) async {
-        guard let client, let path = currentPath, fileProgress == nil, !selectedFiles.isEmpty else { return }
-        let names = entries.map(\.name).filter(selectedFiles.contains)
+        guard let client, fileProgress == nil, let targets = listing.targets(selectedFiles) else { return }
+        let path = targets.folder
+        let names = targets.paths.map { String($0.dropFirst(path.count + 1)) }
         fileProgress = FileProgress(title: l("Exporting", "正在导出", "書き出し中", "正在匯出"))
-        defer { fileProgress = nil }
+        defer {
+            fileProgress = nil
+            finishRun()
+        }
         let accessing = directory.startAccessingSecurityScopedResource()
         defer { if accessing { directory.stopAccessingSecurityScopedResource() } }
         var files = 0, skipped = 0
@@ -1306,8 +1346,9 @@ public final class CardModel {
 
     /// "Delete": removes the selection from the card at once.
     public func deleteSelected() async {
-        guard filesWritable, let client, let path = currentPath, fileProgress == nil, !selectedFiles.isEmpty else { return }
-        let names = entries.map(\.name).filter(selectedFiles.contains)
+        guard filesWritable, let client, fileProgress == nil, let targets = listing.targets(selectedFiles) else { return }
+        let path = targets.folder
+        let names = targets.paths.map { String($0.dropFirst(path.count + 1)) }
         fileProgress = FileProgress(title: l("Deleting", "正在删除", "削除中", "正在刪除"))
         defer {
             fileProgress = nil

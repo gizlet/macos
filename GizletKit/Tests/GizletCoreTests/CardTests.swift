@@ -83,6 +83,40 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(CardPlan.isInboxName("io.gizlet.live-0.2.3-dev.44-aarch64-unknown-linux-gnu-lite.gzl"))
     }
 
+    @Test func checksEverySourceBeforeWriting() throws {
+        let directory = try temporaryDirectory()
+        let file = try write(handheldPackage(), to: directory, name: "live.gzl")
+        var package = staged("io.gizlet.live", size: UInt64(try Data(contentsOf: file).count))
+        package.source = file
+        package.sha256 = try GizletCore.sha256(of: file)
+        let bundle = directory.appendingPathComponent("bundle")
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: false)
+        try Data("{}".utf8).write(to: bundle.appendingPathComponent("manifest.json"))
+        let kept = staged("io.gizlet.kept", source: false)
+        let changes: [CardChange] = [.uninstall(id: "io.gizlet.hello", kind: .app), .install(package), .install(kept),
+                                     .system(SystemStage(tag: "v0.5.1", source: bundle, bytes: 1))]
+        try CardPlan.checkSources(changes)
+        #expect(CardPlan.sources(of: changes) == [file.standardizedFileURL, bundle.standardizedFileURL])
+        // Replaced since it was checked, or gone.
+        try handheldPackage(version: "0.9.2").write(to: file)
+        #expect(throws: CardPlanError.sourceChanged(package.file)) { try CardPlan.checkSources(changes) }
+        try FileManager.default.removeItem(at: file)
+        #expect(throws: CardPlanError.sourceChanged(package.file)) { try CardPlan.checkSources([.install(package)]) }
+        try FileManager.default.removeItem(at: bundle.appendingPathComponent("manifest.json"))
+        #expect(throws: CardPlanError.sourceChanged("system-v0.5.1")) { try CardPlan.checkSources([changes[3]]) }
+    }
+
+    @Test func confirmsAServiceUnlessThatServiceIsInstalled() {
+        let contents = CardContents(freeBytes: 0, packages: [CardPackage(kind: .app, id: "io.gizlet.files", manifest: nil),
+                                                             CardPackage(kind: .service, id: "io.gizlet.tailscale", manifest: nil)])
+        // An app with the same ID does not make a service safe.
+        #expect(contents.needsServiceConfirmation(id: "io.gizlet.files", kind: .service))
+        #expect(contents.needsServiceConfirmation(id: "io.gizlet.new", kind: .service))
+        #expect(!contents.needsServiceConfirmation(id: "io.gizlet.tailscale", kind: .service))
+        #expect(!contents.needsServiceConfirmation(id: "io.gizlet.files", kind: .app))
+        #expect(!contents.needsServiceConfirmation(id: "io.gizlet.tailscale", kind: .app))
+    }
+
     @Test func planIDsAreTimeAndFourHexDigits() {
         let id = InboxPlan.newID(at: Date(timeIntervalSince1970: 1_796_635_812), random: 0x7f3a)
         #expect(id == "20261207T093012Z-7f3a")
@@ -264,10 +298,39 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=dev": offer(second, version: "0.9.2", target: gnu)])
         let newer = try await cache.update(repo: "github.com/gizlet/live", channel: .dev, site: site, session: session)
         #expect(newer.version == "0.9.2")
-        let files = try FileManager.default.contentsOfDirectory(atPath: directory.appendingPathComponent("io.gizlet.live").path).sorted()
+        #expect(cache.package("io.gizlet.live") == newer)
+        let folder = directory.appendingPathComponent("io.gizlet.live")
+        // The older version stays until it is removed explicitly.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 4)
+        cache.removeOlderVersions(of: "io.gizlet.live", keeping: newer)
+        let files = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
         #expect(files == ["io.gizlet.live-0.9.2-\(gnu)-lite.gzl", "io.gizlet.live-0.9.2-\(gnu)-lite.gzl.json"])
         cache.prune(keeping: ["io.gizlet.other"])
         #expect(cache.all().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    /// A file a pending card change copies outlives a newer version, an unstar and a prune.
+    @Test func keepsFilesPendingChangesCopy() async throws {
+        let directory = try temporaryDirectory()
+        let cache = HandheldCache(directory: directory)
+        var session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable": offer(handheldPackage(version: "1.0.0", target: gnu), version: "1.0.0", target: gnu)])
+        let old = try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session)
+        let pending = try #require(old.url)
+        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable": offer(handheldPackage(version: "1.0.1", target: gnu), version: "1.0.1", target: gnu)])
+        let new = try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session)
+        cache.removeOlderVersions(of: "io.gizlet.live", keeping: new, protecting: [pending])
+        #expect(FileManager.default.fileExists(atPath: pending.path))
+        #expect(FileManager.default.fileExists(atPath: pending.path + ".json"))
+        cache.remove("io.gizlet.live", protecting: [pending])
+        #expect(FileManager.default.fileExists(atPath: pending.path))
+        #expect(!FileManager.default.fileExists(atPath: try #require(new.url).path))
+        cache.prune(keeping: [], protecting: [pending])
+        #expect(FileManager.default.fileExists(atPath: pending.path))
+        // Once the change is written or dropped, it goes.
+        cache.prune(keeping: [])
+        #expect(!FileManager.default.fileExists(atPath: pending.path))
+        #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("io.gizlet.live").path))
     }
 
     @Test func refusesADamagedDownloadOrAPackageThatIsNotTheApp() async throws {
@@ -533,11 +596,22 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         ])
         let root = try temporaryDirectory()
         let cache = OSBundleCache(root: root)
-        let folder = try await cache.install(bundle, session: session)
+        // Two installs of one release at once: one downloads, the other waits and finds it complete.
+        let runtimeURL = base.appendingPathComponent("runtime/gizlet-runtime-1.sqfs").absoluteString
+        let before = StubProtocol.requests.filter { $0.url?.absoluteString == runtimeURL }.count
+        async let one = cache.install(bundle, session: session)
+        async let two = cache.install(bundle, session: session)
+        let (folder, other) = try await (one, two)
+        #expect(folder == other)
+        #expect(StubProtocol.requests.filter { $0.url?.absoluteString == runtimeURL }.count == before + 1)
         #expect(cache.installed("v0.5.1")?.folder == folder)
         let files = try FileManager.default.subpathsOfDirectory(atPath: folder.path).sorted()
         #expect(files == ["launcher", "launcher/gizlet-launcher-0.5.1.gizlet", "manifest.json", "manifest.json.sig", "runtime", "runtime/gizlet-runtime-1.sqfs"])
         #expect(try Data(contentsOf: folder.appendingPathComponent("manifest.json")) == signed)
+        // Installing again with another release kept leaves both; the lock file stays.
+        #expect(try await cache.install(bundle, keeping: ["v0.4.9"], session: session) == folder)
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(".lock").path))
+        #expect(cache.installed("v0.5.1") != nil)
     }
 }
 

@@ -93,7 +93,7 @@ public final class HandheldModel {
         }
         guard !allFavorites().contains(id), !keptForCards.contains(id) else { return }
         tasks[id]?.cancel()
-        cache.remove(id)
+        cache.remove(id, protecting: protectedFiles)
         favorites.remove(id)
         packages[id] = nil
         errors[id] = nil
@@ -161,11 +161,12 @@ public final class HandheldModel {
                     }
                 }
                 try Task.checkCancellation()
-                // Unstarred while it downloaded: nothing is kept.
+                // Unstarred while it downloaded: nothing is kept but what a pending change copies.
                 guard allFavorites().contains(id) || keptForCards.contains(id) else {
-                    cache.remove(id)
+                    cache.remove(id, protecting: protectedFiles)
                     return
                 }
+                cache.removeOlderVersions(of: id, keeping: package, protecting: protectedFiles)
                 packages[id] = package
                 unavailable.remove(id)
                 await inspectNow(package)
@@ -185,6 +186,21 @@ public final class HandheldModel {
         tasks[id]?.cancel()
     }
 
+    /// Package files pending card changes or a running erase-and-write copy: never deleted until then.
+    var protectedFiles: Set<URL> { app.cardModel?.protectedFiles ?? [] }
+
+    /// Once card changes are written or dropped: removes the packages no profile
+    /// stars and the older versions that were kept only for them.
+    func collectGarbage() {
+        let protected = protectedFiles
+        let kept = allFavorites().union(keptForCards)
+        cache.prune(keeping: kept, protecting: protected)
+        for (id, package) in cache.all() where kept.contains(id) {
+            cache.removeOlderVersions(of: id, keeping: package, protecting: protected)
+        }
+        packages = cache.all().filter { kept.contains($0.key) }
+    }
+
     /// At launch and when the TF Card page opens: every starred gizlet's
     /// package is brought to the newest version of its channel, and packages
     /// no profile stars any more are removed. At most once a minute unless `force`.
@@ -192,8 +208,8 @@ public final class HandheldModel {
         if !force, let lastRefresh, Date().timeIntervalSince(lastRefresh) < 60 { return }
         lastRefresh = Date()
         let starred = allFavorites()
-        cache.prune(keeping: starred.union(keptForCards))
-        packages = cache.all()
+        cache.prune(keeping: starred.union(keptForCards), protecting: protectedFiles)
+        packages = cache.all().filter { starred.union(keptForCards).contains($0.key) }
         for id in starred.sorted() where source(of: id) != nil && records[id]?.handheld != false {
             start(id)
         }

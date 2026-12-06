@@ -96,23 +96,46 @@ public struct HandheldCache: Sendable {
         return candidates.max { GizletVersion.compare($0.version, $1.version) < 0 }
     }
 
-    /// Removes the cached package of `id`.
-    public func remove(_ id: String) {
+    /// Removes the cached package of `id`, except package files in
+    /// `protecting` (with their records): a pending card change copies them.
+    public func remove(_ id: String, protecting: Set<URL> = []) {
         guard isValidAppID(id) else { return }
-        try? FileManager.default.removeItem(at: folder(id))
+        removeFiles(in: folder(id), keeping: [], protecting: protecting)
     }
 
-    /// Removes every cached package whose ID is not in `keeping`.
-    public func prune(keeping: Set<String>) {
+    /// Removes every cached package whose ID is not in `keeping`, except package files in `protecting`.
+    public func prune(keeping: Set<String>, protecting: Set<URL> = []) {
         for id in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] where !keeping.contains(id) {
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent(id))
+            removeFiles(in: directory.appendingPathComponent(id), keeping: [], protecting: protecting)
         }
+    }
+
+    /// Removes the versions of `id` other than `current`, except package files in `protecting`.
+    public func removeOlderVersions(of id: String, keeping current: CachedHandheldPackage, protecting: Set<URL> = []) {
+        guard isValidAppID(id), current.id == id, !current.file.isEmpty else { return }
+        removeFiles(in: folder(id), keeping: [current.file, current.file + ".json"], protecting: protecting)
+    }
+
+    /// Removes everything in `folder` but the names in `keeping` and the
+    /// protected package files with their records; then the folder, if empty.
+    private func removeFiles(in folder: URL, keeping: Set<String>, protecting: Set<URL>) {
+        let fm = FileManager.default
+        let protected = Set(protecting.map { $0.standardizedFileURL.path })
+        let names = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+        for name in names where !keeping.contains(name) {
+            let file = folder.appendingPathComponent(name)
+            let package = name.hasSuffix(".json") ? folder.appendingPathComponent(String(name.dropLast(".json".count))) : file
+            if protected.contains(package.standardizedFileURL.path) { continue }
+            try? fm.removeItem(at: file)
+        }
+        if ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).isEmpty { try? fm.removeItem(at: folder) }
     }
 
     /// Asks the Store for `repo`'s newest handheld package on `channel`, for
     /// `aarch64-unknown-linux-gnu` and then `-musl`, `lite`, and downloads it
     /// unless it is cached already. It must match the Store's size and SHA-256
-    /// and pass the handheld's checks; older versions are removed once it is in.
+    /// and pass the handheld's checks. Older versions stay until
+    /// `removeOlderVersions`, which spares the files pending card changes copy.
     public func update(repo: String, channel: StoreChannel, site: GizletSite, session: URLSession = .shared,
                        progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }) async throws -> CachedHandheldPackage {
         let client = StoreClient(site: site, platform: CardTarget.r36.platform, session: session)
@@ -155,9 +178,6 @@ public struct HandheldCache: Sendable {
         var record = CachedHandheldPackage(id: offer.appID, version: offer.version, kind: offer.kind, size: size, sha256: sha256,
                                            repo: offer.repo, repositoryID: repositoryID, channel: channel)
         try writeAtomically(JSONEncoder.sorted.encode(record), to: folder.appendingPathComponent(name + ".json"))
-        for other in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where other != name && other != name + ".json" {
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(other))
-        }
         record.url = file
         return record
     }

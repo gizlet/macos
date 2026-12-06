@@ -143,6 +143,11 @@ extension Localizer {
             case .imageWithoutInbox:
                 return self("This image's system does not take apps from a computer; Gizlet OS 0.5.0 or later does.", "这个镜像的系统还不能从电脑放入应用，质子 OS 0.5.0 及以后的版本可以。", "このイメージのシステムはコンピュータからアプリを受け取れません。Gizlet OS 0.5.0 以降で可能です。", "這個映像檔的系統還不能從電腦放入應用，質子 OS 0.5.0 及以後的版本可以。")
             }
+        case CardPlanError.sourceChanged(let name):
+            return self("\(name) is no longer on this Mac as it was checked, so nothing was written. Undo the change and add it again.",
+                        "这台 Mac 上的 \(name) 已经不是检查时的样子了，没有写入任何内容。请撤销这项更改后重新添加。",
+                        "この Mac の \(name) が確認時と変わっているため、何も書き込んでいません。変更を取り消して、もう一度追加してください。",
+                        "這台 Mac 上的 \(name) 已經不是檢查時的樣子了，沒有寫入任何內容。請復原這項更改後重新添加。")
         case let error as CardPlanError:
             return self(error.localizedDescription, "更改清单有问题：\(error.localizedDescription)", "変更リストに問題があります：\(error.localizedDescription)", "更改清單有問題：\(error.localizedDescription)")
         case let error as SignatureError:

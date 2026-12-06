@@ -53,12 +53,19 @@ public struct OSBundleCache: Sendable {
     }
 
     /// Downloads the bundle's files, checking each against the signed manifest,
-    /// and keeps it as the only bundle besides those of `keeping`.
+    /// and keeps it as the only bundle besides those of `keeping`. Installs and
+    /// pruning hold the cache's lock, across processes too: a second install of
+    /// the same release waits, then finds it complete.
     public func install(_ bundle: OSSystemBundle, keeping: Set<String> = [], session: URLSession = .shared,
                         progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }) async throws -> URL {
-        let fm = FileManager.default
         if let existing = installed(bundle.tag) { return existing.folder }
-        try fm.ensureDirectory(root)
+        let lock = try await acquireLock()
+        defer { releaseLock(lock) }
+        if let existing = installed(bundle.tag) {
+            prune(keeping: keeping.union([bundle.tag]))
+            return existing.folder
+        }
+        let fm = FileManager.default
         let staging = root.appendingPathComponent(".incoming-\(bundle.tag)", isDirectory: true)
         try fm.ensureDirectory(staging)
         try bundle.manifest.write(to: staging.appendingPathComponent("manifest.json"))
@@ -76,14 +83,50 @@ public struct OSBundleCache: Sendable {
             try? fm.removeItem(at: staging.appendingPathComponent(file.path + ".part"))
         }
         let folder = root.appendingPathComponent(bundle.tag, isDirectory: true)
+        try? fm.removeItem(at: receipt(bundle.tag))
         try? fm.removeItem(at: folder)
         try fm.moveItem(at: staging, to: folder)
         try writeAtomically(JSONEncoder().encode(Receipt(tag: bundle.tag, bytes: bundle.bytes)), to: receipt(bundle.tag))
-        let kept = keeping.union([bundle.tag])
-        for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
-            let tag = name.hasSuffix(".json") ? String(name.dropLast(5)) : name
-            if !kept.contains(tag) { try? fm.removeItem(at: root.appendingPathComponent(name)) }
-        }
+        prune(keeping: keeping.union([bundle.tag]))
         return folder
+    }
+
+    /// Removes the bundles not in `kept`, receipt first, and what an install cut short left. Called with the lock held.
+    private func prune(keeping kept: Set<String>) {
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] where name != Self.lockName {
+            let tag = name.hasSuffix(".json") ? String(name.dropLast(5)) : name
+            guard !kept.contains(tag) else { continue }
+            if !name.hasSuffix(".json") { try? fm.removeItem(at: receipt(tag)) }
+            try? fm.removeItem(at: root.appendingPathComponent(name))
+        }
+    }
+
+    static let lockName = ".lock"
+
+    /// Takes the cache's lock, waiting for another install without blocking a thread.
+    private func acquireLock() async throws -> Int32 {
+        try FileManager.default.ensureDirectory(root)
+        let descriptor = open(root.appendingPathComponent(Self.lockName).path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR else {
+                let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                close(descriptor)
+                throw error
+            }
+            do {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            } catch {
+                close(descriptor)
+                throw error
+            }
+        }
+        return descriptor
+    }
+
+    private func releaseLock(_ descriptor: Int32) {
+        flock(descriptor, LOCK_UN)
+        close(descriptor)
     }
 }
