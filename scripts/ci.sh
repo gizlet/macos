@@ -15,6 +15,7 @@ xcodebuild -version
 # SDL 3, which the app embeds for Settings → Controllers.
 scripts/fetch-sdl.sh
 bash scripts/fetch-game-host.sh
+GIZLET_CARD_TOOL= bash scripts/fetch-card-tool.sh
 
 # The project is generated from project.yml; a stale one fails the check.
 if command -v xcodegen >/dev/null; then
@@ -58,6 +59,15 @@ sdl_archs=$(lipo -archs "${sdl}")
 [[ " ${sdl_archs} " == *" arm64 "* && " ${sdl_archs} " == *" x86_64 "* ]] || { echo "error: SDL3 is not universal: ${sdl_archs}" >&2; exit 1; }
 codesign --verify --strict "${app}"
 codesign --verify --strict "${app}/Contents/Frameworks/SDL3.framework"
+# gizlet-card, once scripts/fetch-card-tool.sh pins its release.
+if [ -f build/card-tool/gizlet-card ]; then
+    test -x "${app}/Contents/MacOS/gizlet-card"
+    codesign --verify --strict "${app}/Contents/MacOS/gizlet-card"
+    card_archs=$(lipo -archs "${app}/Contents/MacOS/gizlet-card")
+    [[ " ${card_archs} " == *" arm64 "* && " ${card_archs} " == *" x86_64 "* ]] || { echo "error: gizlet-card is not universal: ${card_archs}" >&2; exit 1; }
+else
+    echo '::warning::gizlet-card is not embedded: its release is not pinned yet.'
+fi
 
 # Release tooling.
 for script in scripts/*.sh; do bash -n "${script}"; done

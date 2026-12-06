@@ -233,7 +233,7 @@ private struct StoreSettings: View {
             ForEach(model.storeDownloads) { download in
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(download.name)
+                        Text(download.handheld ? l("\(download.name) · Handheld version", "\(download.name) · 掌机版", "\(download.name) · 携帯機版", "\(download.name) · 掌機版") : download.name)
                         if download.cancelling {
                             Text(l("Cancelling…", "正在取消…", "キャンセル中…", "正在取消…")).foregroundStyle(.secondary)
                         } else if download.installing {

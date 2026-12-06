@@ -9,7 +9,7 @@ extension Page {
         case .apps: l("Apps", "应用", "アプリ", "應用")
         case .library: l("Library", "游戏库", "ライブラリ", "遊戲庫")
         case .updates: l("Updates", "更新", "更新", "更新")
-        case .flash: l("Flash", "刷机", "カード書き込み", "刷寫")
+        case .card: l("TF Card", "TF 卡", "TF カード", "TF 卡")
         case .logs: l("Logs", "日志", "ログ", "日誌")
         case .settings: l("Settings", "设置", "設定", "設定")
         }
@@ -22,7 +22,7 @@ extension Page {
         case .apps: "square.grid.2x2"
         case .library: "books.vertical"
         case .updates: "arrow.down.app"
-        case .flash: "sdcard"
+        case .card: "sdcard"
         case .logs: "doc.text"
         case .settings: "gearshape"
         }
@@ -67,7 +67,7 @@ struct RootView: View {
             case .apps: ShelfPage(shelf: .apps)
             case .library: LibraryView()
             case .updates: UpdatesView()
-            case .flash: FlashView()
+            case .card: CardView()
             case .logs: LogsView()
             case .settings: SettingsView()
             }

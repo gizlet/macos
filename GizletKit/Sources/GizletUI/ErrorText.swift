@@ -72,7 +72,7 @@ extension Localizer {
             case .cancelled: return self("Cancelled", "已取消", "キャンセルしました", "已取消")
             case .authorization: return self("Administrator authorization was not given; nothing was written", "没有获得管理员授权，没有写入任何内容", "管理者の承認が得られなかったため、書き込みは行われませんでした", "沒有獲得管理員授權，沒有寫入任何內容")
             case .image(let detail), .disk(let detail), .write(let detail), .verify(let detail):
-                return self(detail, "刷机失败：\(detail)", "カードへの書き込みに失敗しました：\(detail)", "刷寫失敗：\(detail)")
+                return self(detail, "写卡失败：\(detail)", "カードへの書き込みに失敗しました：\(detail)", "寫卡失敗：\(detail)")
             }
         case let error as ProfileError:
             switch error {
@@ -82,6 +82,64 @@ extension Localizer {
             case .isCurrent: return self("The profile in use cannot be deleted; switch to another one first", "不能删除正在使用的 Profile，请先切换到其他 Profile", "使用中のプロフィールは削除できません。先に別のプロフィールに切り替えてください", "不能刪除正在使用的 Profile，請先切換到其他 Profile")
             case .io(let detail): return self(detail, "文件操作失败：\(detail)", "ファイル操作に失敗しました：\(detail)", "檔案操作失敗：\(detail)")
             }
+        case let error as CardToolError:
+            switch error.code {
+            case "no_space":
+                if let needed = error.needed, let free = error.free {
+                    return self("Not enough space on the card: \(bytes(needed)) needed, \(bytes(free)) free. Nothing was changed.",
+                                "卡上的空间不够：需要 \(bytes(needed))，剩余 \(bytes(free))。没有做任何更改。",
+                                "カードの空き容量が足りません：必要 \(bytes(needed))、空き \(bytes(free))。何も変更していません。",
+                                "卡上的空間不夠：需要 \(bytes(needed))，剩餘 \(bytes(free))。沒有做任何更改。")
+                }
+                return self("Not enough space on the card. Nothing was changed.", "卡上的空间不够，没有做任何更改。", "カードの空き容量が足りません。何も変更していません。", "卡上的空間不夠，沒有做任何更改。")
+            case "interrupted":
+                return self("A write from a computer to this card was cut short. Put the card in the handheld and start it once.", "上次从电脑写入这张卡时被打断了。把卡插回掌机开机一次。", "前回コンピュータからの書き込みが中断されました。カードを携帯機に挿して一度起動してください。", "上次從電腦寫入這張卡時被打斷了。把卡插回掌機開機一次。")
+            case "fs_errors":
+                return self("The data partition has errors; the desktop does not change it.", "数据分区有错误，桌面版不修改它。", "データパーティションにエラーがあるため、デスクトップ版では変更しません。", "資料分割區有錯誤，桌面版不修改它。")
+            case "exists":
+                return self("That name is already taken on the card: \(error.message)", "卡上已经有这个名字：\(error.message)", "カードにその名前がすでにあります：\(error.message)", "卡上已經有這個名字：\(error.message)")
+            case "not_found":
+                return self("Not found on the card: \(error.message)", "卡上没有找到：\(error.message)", "カードに見つかりません：\(error.message)", "卡上沒有找到：\(error.message)")
+            case "checksum":
+                return self("A file changed or was damaged while it was copied; nothing was changed. Try again. (\(error.message))", "文件在拷贝时变了或损坏了，没有做任何更改，请重试。（\(error.message)）", "コピー中にファイルが変わったか破損したため、何も変更していません。もう一度お試しください。（\(error.message)）", "檔案在拷貝時變了或損壞了，沒有做任何更改，請重試。（\(error.message)）")
+            case "unsupported":
+                return self("This card's data partition uses features gizlet-card does not support: \(error.message)", "这张卡的数据分区用了 gizlet-card 不支持的功能：\(error.message)", "このカードのデータパーティションは gizlet-card が対応していない機能を使っています：\(error.message)", "這張卡的資料分割區用了 gizlet-card 不支援的功能：\(error.message)")
+            case "missing":
+                return self("This build has no gizlet-card, so it cannot open cards.", "这个版本没有带 gizlet-card，不能打开卡。", "このビルドには gizlet-card がないため、カードを開けません。", "這個版本沒有帶 gizlet-card，不能打開卡。")
+            case "exited":
+                return self("gizlet-card stopped; the card was closed. \(error.message)", "gizlet-card 停止了，卡已关闭。\(error.message)", "gizlet-card が停止したため、カードを閉じました。\(error.message)", "gizlet-card 停止了，卡已關閉。\(error.message)")
+            default:
+                return self(error.message, "读写卡失败：\(error.message)", "カードの読み書きに失敗しました：\(error.message)", "讀寫卡失敗：\(error.message)")
+            }
+        case let error as HandheldPackageProblem:
+            switch error {
+            case .invalid(let detail): return self("Not a valid package: \(detail)", "不是有效的软件包：\(detail)", "無効なパッケージです：\(detail)", "不是有效的軟體套件：\(detail)")
+            case .target(let target): return self("Built for \(target), which this handheld does not run", "这个包是为 \(target) 构建的，这台掌机运行不了", "\(target) 向けのパッケージのため、この携帯機では動きません", "這個套件是為 \(target) 建置的，這台掌機運行不了")
+            case .tier: return self("Needs a full-tier device", "需要 full 档的设备", "full ティアの機器が必要です", "需要 full 檔的裝置")
+            case .id(let expected, let found): return self("The package is \(found), not \(expected)", "包里是 \(found)，不是 \(expected)", "パッケージは \(expected) ではなく \(found) です", "套件裡是 \(found)，不是 \(expected)")
+            }
+        case let error as HandheldCacheError:
+            switch error {
+            case .noHandheldPackage: return self("There is no handheld version", "没有掌机版", "携帯機版はありません", "沒有掌機版")
+            case .badOffer(let detail): return self("The Gizlet Store offered a handheld package this version cannot use: \(detail)", "Gizlet 商店给的掌机包这个版本用不了：\(detail)", "Gizletストアが提供した携帯機パッケージはこのバージョンでは使えません：\(detail)", "Gizlet 商店給的掌機套件這個版本用不了：\(detail)")
+            }
+        case let error as CardPageError:
+            switch error {
+            case .dataErrors:
+                return self("The data partition has errors; the desktop does not change it. Put the card in the handheld and start it once to have it checked.",
+                            "数据分区有错误，桌面版不修改它。把卡插回掌机开机一次，让掌机检查修复。",
+                            "データパーティションにエラーがあるため、デスクトップ版では変更しません。カードを携帯機に挿して一度起動し、確認・修復してください。",
+                            "資料分割區有錯誤，桌面版不修改它。把卡插回掌機開機一次，讓掌機檢查修復。")
+            case .checkFailed(let problems):
+                return self("The data partition check failed after writing; the details are in the log. \(problems.prefix(3).joined(separator: "; "))",
+                            "写入后检查数据分区没有通过，详情记在日志里。\(problems.prefix(3).joined(separator: "；"))",
+                            "書き込み後のデータパーティションの確認に失敗しました。詳細はログにあります。\(problems.prefix(3).joined(separator: "; "))",
+                            "寫入後檢查資料分割區沒有通過，詳情記在日誌裡。\(problems.prefix(3).joined(separator: "；"))")
+            case .imageWithoutInbox:
+                return self("This image's system does not take apps from a computer; Gizlet OS 0.5.0 or later does.", "这个镜像的系统还不能从电脑放入应用，质子 OS 0.5.0 及以后的版本可以。", "このイメージのシステムはコンピュータからアプリを受け取れません。Gizlet OS 0.5.0 以降で可能です。", "這個映像檔的系統還不能從電腦放入應用，質子 OS 0.5.0 及以後的版本可以。")
+            }
+        case let error as CardPlanError:
+            return self(error.localizedDescription, "更改清单有问题：\(error.localizedDescription)", "変更リストに問題があります：\(error.localizedDescription)", "更改清單有問題：\(error.localizedDescription)")
         case let error as SignatureError:
             return self(error.localizedDescription, "签名校验失败：\(error.localizedDescription)", "署名の検証に失敗しました：\(error.localizedDescription)", "簽章驗證失敗：\(error.localizedDescription)")
         default:

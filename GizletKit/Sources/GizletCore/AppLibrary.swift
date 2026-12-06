@@ -256,21 +256,7 @@ public final class AppLibrary: @unchecked Sendable {
         }
 
         let listed = String(decoding: try Data(contentsOf: destination.appendingPathComponent("CHECKSUMS")), as: UTF8.self)
-        sums.removeValue(forKey: "CHECKSUMS")
-        var unchecked = sums
-        for line in listed.split(whereSeparator: \.isNewline) where !line.trimmingCharacters(in: .whitespaces).isEmpty {
-            guard let separator = line.range(of: "  ") else { throw PackageError.invalid("bad CHECKSUMS line \(line)") }
-            let sum = line[..<separator.lowerBound].lowercased()
-            let path = String(line[separator.upperBound...])
-            if let actual = unchecked.removeValue(forKey: path) {
-                guard actual == sum else { throw PackageError.invalid("\(path) does not match its checksum") }
-            } else if sums[path] != nil {
-                throw PackageError.invalid("\(path) is listed twice in CHECKSUMS")
-            } else {
-                throw PackageError.invalid("\(path) is listed in CHECKSUMS but missing")
-            }
-        }
-        if let path = unchecked.keys.sorted().first { throw PackageError.invalid("\(path) is not listed in CHECKSUMS") }
+        try verifyChecksums(listed, actual: sums)
 
         let manifest = try Manifest.parse(Data(contentsOf: destination.appendingPathComponent("manifest.json")))
         let entry = destination.appendingPathComponent(manifest.entry)
@@ -281,4 +267,26 @@ public final class AppLibrary: @unchecked Sendable {
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: entry.path)
         return manifest
     }
+}
+
+/// Checks a package's files against its `CHECKSUMS` (`<sha256>  <path>` lines):
+/// every file but `CHECKSUMS` listed once, with its digest. `actual` maps each
+/// file's path to its SHA-256.
+func verifyChecksums(_ listed: String, actual: [String: String]) throws {
+    var sums = actual
+    sums.removeValue(forKey: "CHECKSUMS")
+    var unchecked = sums
+    for line in listed.split(whereSeparator: \.isNewline) where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+        guard let separator = line.range(of: "  ") else { throw PackageError.invalid("bad CHECKSUMS line \(line)") }
+        let sum = line[..<separator.lowerBound].lowercased()
+        let path = String(line[separator.upperBound...])
+        if let digest = unchecked.removeValue(forKey: path) {
+            guard digest == sum else { throw PackageError.invalid("\(path) does not match its checksum") }
+        } else if sums[path] != nil {
+            throw PackageError.invalid("\(path) is listed twice in CHECKSUMS")
+        } else {
+            throw PackageError.invalid("\(path) is listed in CHECKSUMS but missing")
+        }
+    }
+    if let path = unchecked.keys.sorted().first { throw PackageError.invalid("\(path) is not listed in CHECKSUMS") }
 }

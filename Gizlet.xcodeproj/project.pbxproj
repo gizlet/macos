@@ -118,6 +118,7 @@
 				AF613A72C30ED8BA865AAED4 /* Frameworks */,
 				47822EE6DED50BEA7F8D3C5C /* Embed Frameworks */,
 				768181DBF5C4C109EF99DDFB /* Embed the hosted game player */,
+				A85D634716730F599FC35B45 /* Embed gizlet-card */,
 			);
 			buildRules = (
 			);
@@ -199,6 +200,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -eu\ninstall -m 755 \"$SCRIPT_INPUT_FILE_0\" \"$SCRIPT_OUTPUT_FILE_0\"\ncodesign --force --options runtime --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" \"$SCRIPT_OUTPUT_FILE_0\"\n";
+		};
+		A85D634716730F599FC35B45 /* Embed gizlet-card */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed gizlet-card";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\ntool=\"$SRCROOT/build/card-tool/gizlet-card\"\nembedded=\"$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/gizlet-card\"\nif [ ! -f \"$tool\" ]; then\n    echo \"warning: build/card-tool/gizlet-card is missing; run scripts/fetch-card-tool.sh\"\n    rm -f \"$embedded\"\n    exit 0\nfi\ninstall -m 755 \"$tool\" \"$embedded\"\ncodesign --force --options runtime --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" \"$embedded\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

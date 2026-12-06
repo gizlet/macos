@@ -1,0 +1,1323 @@
+import AppKit
+import GizletCore
+import Observation
+
+/// The TF Card page: writes Gizlet OS to a card (with the profile's favorite
+/// apps if asked), and opens a Gizlet OS card to manage it offline. Opening
+/// asks for an administrator password once: `authopen` gives the whole disk,
+/// and the bundled `gizlet-card` reads and writes its ext4 data partition
+/// through that descriptor until the card is ejected or the page is left.
+///
+/// App changes are only recorded: the packages and `plan.json` go into
+/// `device/inbox/`, and the handheld carries them out at its next start. The
+/// file browser writes each profile's home folder at once.
+@MainActor @Observable
+public final class CardModel {
+    public enum Mode: Equatable { case pick, erase }
+    public enum Tab: Hashable { case apps, files }
+
+    /// An opened card, as the page shows it.
+    public struct Session: Equatable {
+        public var disk: DiskInfo
+        public var layout: CardLayout
+        public var boot: BootInfo
+        public var state: CardOpenState
+        public var contents: CardContents
+        /// Set once `check` passed in this opening.
+        public var checked = false
+        /// What `check` found wrong; the card is then read-only.
+        public var problems: [String]?
+
+        public var identity: DiskIdentity { disk.identity }
+        public var target: CardTarget { CardTarget(info: contents.info) }
+    }
+
+    /// Why an opened card can only be viewed.
+    public enum ReadOnly: Equatable {
+        /// A desktop write was cut short: the handheld repairs it at its next start.
+        case interrupted
+        case errors
+        case writeProtected
+    }
+
+    public struct Run: Equatable {
+        public var title: String
+        public var steps: [String]
+        public var current: Int
+        public var fraction: Double?
+        public var stoppable: Bool
+    }
+
+    public struct Done: Equatable {
+        public var title: String
+        public var detail: String
+    }
+
+    public enum Phase: Equatable {
+        case idle
+        case opening
+        case running(Run)
+        case done(Done)
+        case failed(String)
+    }
+
+    public enum Confirmation: Equatable {
+        case erase(DiskInfo)
+        case updateSystem(DiskInfo)
+
+        var disk: DiskInfo {
+            switch self {
+            case .erase(let disk), .updateSystem(let disk): disk
+            }
+        }
+    }
+
+    /// A service waiting for the user to confirm it may run as root on the handheld.
+    public struct ServiceRequest: Identifiable, Equatable {
+        public let id = UUID()
+        public var name: String
+        /// The change to add once confirmed; nil for a favorite chosen for a new card.
+        var change: CardChange?
+        var favorite: String?
+    }
+
+    public struct FileProgress: Equatable {
+        public var title: String
+        public var fraction: Double?
+    }
+
+    /// An available update of an app on the card.
+    public struct UpdateOffer: Equatable {
+        public var version: String
+        /// The package on this Mac, once downloaded.
+        public var package: CachedHandheldPackage?
+    }
+
+    unowned let app: AppModel
+    var flash: FlashModel { app.flashModel }
+    var handheld: HandheldModel { app.handheldModel }
+    var l: Localizer { app.l }
+
+    public var mode = Mode.pick
+    public var tab = Tab.apps
+    public private(set) var phase = Phase.idle
+    public private(set) var session: Session?
+    public var confirming: Confirmation? {
+        didSet { if confirming != oldValue { typedName = "" } }
+    }
+    public var typedName = ""
+    public var serviceRequest: ServiceRequest?
+    /// A message for the page's alert: a package that cannot go on the card, files skipped.
+    public var notice: Notice?
+
+    // Opened card
+    private var client: CardToolClient?
+    private var process: CardToolProcess?
+    private var descriptor: Int32 = -1
+    /// The opened card, whose mounts stay blocked until it is closed.
+    private var openedName: String?
+    private var writer: CardWriter?
+    private var stopped = false
+    private var closeWhenIdle = false
+    /// What the boot partitions of the cards in the list said, read while they were mounted.
+    private var previews: [DiskIdentity: BootInfo] = [:]
+
+    // App changes
+    /// The changes on the page, in the order they were made.
+    public private(set) var changes: [CardChange] = []
+    /// The changes the card had waiting when it was opened.
+    public private(set) var onCard: [CardChange] = []
+    /// The image written with a new system update.
+    private var systemImage: PreparedImage?
+    public private(set) var preparingSystem = false
+    /// Store updates of the card's apps, asked for its target and each app's channel.
+    public private(set) var cardUpdates: [String: StoreUpdateStatus] = [:]
+    /// Apps whose update is downloading, to be added as changes once it is in.
+    private var awaitingUpdate: Set<String> = []
+
+    // New card
+    public var includeFavorites = true
+    public var uncheckedFavorites: Set<String> = []
+    public var checkedServices: Set<String> = []
+    public private(set) var eraseImageFeatures: Set<String>?
+
+    // Files
+    public private(set) var profileID: String?
+    public private(set) var folder: [String] = []
+    public private(set) var entries: [CardFileEntry] = []
+    public var selectedFiles: Set<String> = []
+    public private(set) var fileProgress: FileProgress?
+    public private(set) var fileError: String?
+
+    init(app: AppModel) {
+        self.app = app
+    }
+
+    var tool: URL? { CardToolProcess.bundled }
+    public var hasTool: Bool { tool != nil }
+
+    public var isWriting: Bool {
+        if case .running = phase { return true }
+        return fileProgress != nil
+    }
+
+    public var isBusy: Bool {
+        if phase == .opening { return true }
+        return isWriting || preparingSystem
+    }
+
+    // MARK: Card list
+
+    /// A Gizlet OS card has the `GIZLETBOOT` boot partition.
+    public func isGizletCard(_ disk: DiskInfo) -> Bool { disk.volumeNames.contains("GIZLETBOOT") }
+
+    /// The model and last start of a Gizlet OS card, from its mounted boot partition.
+    public func preview(_ disk: DiskInfo) -> BootInfo? { previews[disk.identity] }
+
+    func loadPreview(_ disk: DiskInfo) async {
+        guard isGizletCard(disk), previews[disk.identity] == nil,
+              let volume = disk.volumes.first(where: { $0.name == "GIZLETBOOT" })?.mountPoint else { return }
+        let info = await Task.detached(priority: .userInitiated) { BootInfo.read(volume: volume) }.value
+        previews[disk.identity] = info
+    }
+
+    func disksChanged() {
+        if let confirming, flash.monitor.describe(confirming.disk.bsdName)?.identity != confirming.disk.identity {
+            self.confirming = nil
+        }
+        if let session, phase == .idle, fileProgress == nil, flash.monitor.describe(session.disk.bsdName)?.identity != session.identity {
+            lost()
+        }
+    }
+
+    func diskDisappeared(_ name: String) {
+        if confirming?.disk.bsdName == name { confirming = nil }
+        if session?.disk.bsdName == name, !isWriting { lost() }
+    }
+
+    /// The opened card was taken out.
+    private func lost() {
+        app.log.record("Card: the opened card was removed.")
+        teardown()
+        notice = Notice(title: l("The card was removed", "卡被拔出了", "カードが取り外されました", "卡被拔出了"),
+                        message: l("Changes not written yet are gone. If it was being written, put it back and open it again before using it.",
+                                   "还没写入的更改已丢弃。如果拔出时正在写入，请插回并重新打开这张卡后再使用。",
+                                   "書き込んでいない変更は破棄されました。書き込み中に取り外した場合は、挿し直して開き直してから使ってください。",
+                                   "還沒寫入的更改已捨棄。如果拔出時正在寫入，請插回並重新打開這張卡後再使用。"))
+    }
+
+    func pageChanged(to page: Page) {
+        guard page != .card else { return }
+        if isBusy {
+            closeWhenIdle = true
+        } else if session != nil {
+            Task { await closeQuietly() }
+        }
+        if case .done = phase { phase = .idle }
+        if case .failed = phase { phase = .idle }
+        mode = .pick
+    }
+
+    /// Leaving the page closes the opened card: the helper marks the data
+    /// partition valid, checks it and exits. The card stays in the reader.
+    private func closeQuietly() async {
+        do {
+            try await endSession(eject: false)
+        } catch {
+            app.log.record("Card: closing on leaving the page failed", error: error)
+            notice = Notice(title: l("The card was not closed cleanly", "这张卡没有正常关闭", "カードを正常に閉じられませんでした", "這張卡沒有正常關閉"),
+                            message: app.l.describe(error))
+        }
+    }
+
+    private func finishRun() {
+        if closeWhenIdle, app.section != .card {
+            closeWhenIdle = false
+            if session != nil { Task { await closeQuietly() } }
+        }
+        app.updateModel.finishWhenIdle()
+    }
+
+    // MARK: Opening
+
+    /// "Open This Card…": one administrator password, then the card's apps, system and files.
+    public func open(_ disk: DiskInfo) async {
+        guard session == nil, !isBusy, let tool else { return }
+        phase = .opening
+        do {
+            try await startSession(disk, tool: tool)
+            phase = .idle
+            tab = .apps
+            mode = .pick
+            afterOpen()
+        } catch {
+            app.log.record("Card: could not open \(disk.bsdName)", error: error)
+            phase = .failed(app.l.describe(error))
+        }
+    }
+
+    private func startSession(_ chosen: DiskInfo, tool: URL) async throws {
+        await loadPreview(chosen)
+        let preview = previews[chosen.identity]
+        let (disk, fd) = try await flash.authorize(chosen.identity)
+        descriptor = fd
+        openedName = disk.bsdName
+        do {
+            let layout = try await Task.detached { try CardLayout.read { try readBytes(fd, at: $0, count: $1) } }.value
+            var boot = preview
+            if boot == nil {
+                boot = try? await Task.detached { try BootInfo.read(layout: layout) { try readBytes(fd, at: $0, count: $1) } }.value
+            }
+            let process = try CardToolProcess(tool: tool, device: .descriptor(fd), offset: layout.dataStart)
+            let client = CardToolClient(transport: process)
+            self.process = process
+            self.client = client
+            let state = try await client.open()
+            let contents = try await client.info()
+            session = Session(disk: disk, layout: layout, boot: boot ?? BootInfo(), state: state, contents: contents)
+            loadPending()
+            app.log.record("Card: opened \(disk.bsdName): data partition \(state.state)\(state.writable ? "" : ", read-only"), \(contents.packages.count) packages, \(contents.freeBytes) bytes free, features \(boot?.features.sorted().joined(separator: ",") ?? "unknown").")
+        } catch {
+            if let process { app.log.record("Card: gizlet-card said: \(process.diagnostics.suffix(1000))") }
+            teardown()
+            throw error
+        }
+    }
+
+    private func afterOpen() {
+        handheld.refresh()
+        Task { await checkCardUpdates() }
+        if let first = session?.contents.profiles.first { Task { await selectProfile(first.id) } }
+    }
+
+    /// Stops the helper, closes the descriptor and lets macOS mount the card again.
+    private func teardown() {
+        client?.terminate()
+        client = nil
+        process = nil
+        if descriptor >= 0 {
+            close(descriptor)
+            descriptor = -1
+        }
+        if let openedName { flash.release(openedName) }
+        openedName = nil
+        session = nil
+        changes = []
+        onCard = []
+        systemImage = nil
+        cardUpdates = [:]
+        awaitingUpdate = []
+        profileID = nil
+        folder = []
+        entries = []
+        selectedFiles = []
+        fileError = nil
+    }
+
+    /// Closes the opened card: the helper sets the valid flag again, checks the
+    /// data partition and exits; then the card is ejected when asked.
+    private func endSession(eject: Bool) async throws {
+        guard let session else { return }
+        var problems: [String]?
+        var closeError: Error?
+        if let client {
+            do {
+                let result = try await client.close()
+                if let check = result.check, !check.ok { problems = check.problems }
+            } catch {
+                closeError = error
+            }
+        }
+        let name = session.disk.bsdName
+        let identity = session.identity
+        teardown()
+        if let problems {
+            app.log.record("Card: the data partition check after closing found problems: \(problems.joined(separator: "; "))")
+            throw CardPageError.checkFailed(problems)
+        }
+        if let closeError { throw closeError }
+        if eject, flash.monitor.describe(name)?.identity == identity {
+            try await flash.monitor.eject(name)
+        }
+    }
+
+    /// "Eject": closes the card, checking it once more, and ejects it.
+    public func eject() async {
+        guard let session, !isBusy else { return }
+        let name = session.disk.displayName
+        do {
+            try await endSession(eject: true)
+            app.log.record("Card: ejected \(name).")
+        } catch {
+            app.log.record("Card: eject failed", error: error)
+            phase = .failed(app.l.describe(error))
+        }
+    }
+
+    // MARK: State
+
+    public var readOnly: ReadOnly? {
+        guard let session else { return nil }
+        switch session.state.state {
+        case "interrupted": return .interrupted
+        case "errors": return .errors
+        default: break
+        }
+        if session.problems != nil { return .errors }
+        return session.state.writable ? nil : .writeProtected
+    }
+
+    /// Whether this card's system applies changes written from a computer.
+    public var supportsInbox: Bool { session?.boot.supportsInbox ?? false }
+
+    /// Whether apps can be changed: a writable data partition, a system that
+    /// applies the inbox, and no waiting plan from a newer desktop version.
+    public var appsEditable: Bool {
+        guard let session else { return false }
+        return readOnly == nil && supportsInbox && !session.contents.planUnreadable
+    }
+
+    /// File writes need the same system as app changes.
+    public var filesWritable: Bool { readOnly == nil && supportsInbox }
+
+    private func loadPending() {
+        guard let session else { return }
+        onCard = CardPlan.pending(on: session.contents).map { change in
+            // A package also in the handheld cache has its unpacked size known.
+            if case .install(var package) = change, let checked = handheld.inspected[package.sha256] {
+                package.unpackedBytes = checked.unpackedBytes
+                return .install(package)
+            }
+            return change
+        }
+        changes = onCard
+    }
+
+    // MARK: Changes
+
+    public func change(for key: String) -> CardChange? { changes.first { $0.key == key } }
+
+    /// Whether the change was already waiting on the card when it was opened.
+    public func isOnCard(_ key: String) -> Bool { onCard.contains { $0.key == key } }
+
+    /// Whether the page's changes differ from what the card has waiting.
+    public var isModified: Bool { changes != onCard }
+
+    private func set(_ change: CardChange) {
+        if let index = changes.firstIndex(where: { $0.key == change.key }) {
+            changes[index] = change
+        } else {
+            changes.append(change)
+        }
+    }
+
+    /// Undoes the change of `key`, including one waiting on the card.
+    public func undo(_ key: String) {
+        changes.removeAll { $0.key == key }
+        if key == CardChange.systemKey { systemImage = nil }
+    }
+
+    /// The changes in the order the handheld makes them.
+    var orderedChanges: [CardChange] {
+        changes.filter { if case .uninstall = $0 { true } else { false } }
+            + changes.filter { if case .install = $0 { true } else { false } }
+            + changes.filter { if case .system = $0 { true } else { false } }
+    }
+
+    public func uninstall(_ package: CardPackage) {
+        guard appsEditable else { return }
+        set(.uninstall(id: package.id, kind: package.kind))
+    }
+
+    /// The installed apps by name.
+    public var cardPackages: [CardPackage] {
+        (session?.contents.packages ?? []).sorted { $0.name(for: l.tag).localizedStandardCompare($1.name(for: l.tag)) == .orderedAscending }
+    }
+
+    /// An update of a Store app on the card: online, the newest version of its
+    /// channel for the card's target; offline, a newer package downloaded on this Mac.
+    public func update(for package: CardPackage) -> UpdateOffer? {
+        guard let session, let origin = session.contents.origins[package.id] else { return nil }
+        let cached = handheld.packages[package.id].flatMap { cached -> CachedHandheldPackage? in
+            guard cached.repo.lowercased() == origin.repo.lowercased(), cached.channel == origin.channel,
+                  GizletVersion.compare(cached.version, package.version) > 0, fits(cached) == nil else { return nil }
+            return cached
+        }
+        if let status = cardUpdates[package.id], let version = status.version, !status.isDowngrade {
+            return UpdateOffer(version: version, package: cached?.version == version ? cached : nil)
+        }
+        return cached.map { UpdateOffer(version: $0.version, package: $0) }
+    }
+
+    /// Updates a card app from its downloaded package, or downloads it first.
+    public func update(_ package: CardPackage) {
+        guard appsEditable, let offer = update(for: package), let origin = session?.contents.origins[package.id] else { return }
+        if let cached = offer.package, let staged = staged(cached, favorite: false) {
+            set(.install(staged))
+            return
+        }
+        awaitingUpdate.insert(package.id)
+        handheld.start(package.id, repo: origin.repo, channel: origin.channel)
+    }
+
+    public func isDownloadingUpdate(_ id: String) -> Bool { awaitingUpdate.contains(id) && handheld.downloading[id] != nil }
+
+    /// A package downloaded for a waiting update.
+    func packageArrived(_ id: String) {
+        guard awaitingUpdate.remove(id) != nil, let package = session?.contents.package(id), appsEditable,
+              let offer = update(for: package), let cached = offer.package, let staged = staged(cached, favorite: false) else { return }
+        set(.install(staged))
+    }
+
+    /// Why a cached package cannot go on this card; nil when it can.
+    public func fits(_ cached: CachedHandheldPackage) -> String? {
+        guard let checked = handheld.inspected[cached.sha256] else { return nil }
+        let target = session?.target ?? .r36
+        if !target.targets.contains(checked.manifest.target) {
+            return l("Built for \(checked.manifest.target)", "为 \(checked.manifest.target) 构建", "\(checked.manifest.target) 向けです", "為 \(checked.manifest.target) 建置")
+        }
+        if !target.runs(target: checked.manifest.target, tier: checked.manifest.tier) {
+            return l("Needs a full-tier device", "需要 full 档的设备", "full ティアの機器が必要です", "需要 full 檔的裝置")
+        }
+        return nil
+    }
+
+    func staged(_ cached: CachedHandheldPackage, favorite: Bool) -> StagedPackage? {
+        guard let url = cached.url, let checked = handheld.inspected[cached.sha256] else { return nil }
+        return StagedPackage(id: cached.id, version: cached.version, kind: cached.packageKind, file: url.lastPathComponent, size: cached.size,
+                             sha256: cached.sha256, unpackedBytes: checked.unpackedBytes, source: url, store: cached.store, favorite: favorite)
+    }
+
+    /// The current profile's favorites that are not on the card.
+    public var favoritesToAdd: [String] {
+        let installed = Set(session?.contents.packages.map(\.id) ?? [])
+        return app.settings.favorites.filter { !installed.contains($0) && hasHandheldVersion($0) }
+    }
+
+    /// Whether a favorite has or may have a handheld package.
+    func hasHandheldVersion(_ id: String) -> Bool {
+        if handheld.packages[id] != nil || handheld.downloading[id] != nil { return true }
+        if handheld.unavailable.contains(id) { return handheld.records[id]?.needsFullTier ?? false }
+        if let record = handheld.records[id] { return record.handheld != false || record.needsFullTier }
+        return handheld.source(of: id) != nil
+    }
+
+    /// Installs a favorite from its downloaded package; a service is confirmed first.
+    public func install(favorite id: String) {
+        guard appsEditable, let cached = handheld.packages[id], fits(cached) == nil, let staged = staged(cached, favorite: true) else { return }
+        if staged.kind == .service {
+            serviceRequest = ServiceRequest(name: handheld.name(of: id), change: .install(staged))
+        } else {
+            set(.install(staged))
+        }
+    }
+
+    public func confirmService() {
+        guard let request = serviceRequest else { return }
+        serviceRequest = nil
+        if let change = request.change { set(change) }
+        if let id = request.favorite { checkedServices.insert(id) }
+    }
+
+    /// "Open .gzl File…": checks the package as the handheld will before it becomes a change.
+    public func addPackage(_ url: URL) async {
+        guard appsEditable, let session else { return }
+        let target = session.target
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let package = try await Task.detached(priority: .userInitiated) { try HandheldPackage.inspect(url, for: target) }.value
+            let manifest = package.manifest
+            guard CardPlan.isInboxName(package.inboxName) else {
+                throw HandheldPackageProblem.invalid("the version \(manifest.version) has characters a card file name cannot hold")
+            }
+            let staged = StagedPackage(id: manifest.id, version: manifest.version, kind: manifest.kind, file: package.inboxName, size: package.size,
+                                       sha256: package.sha256, unpackedBytes: package.unpackedBytes, source: url, store: nil, favorite: false)
+            if manifest.kind == .service && session.contents.package(manifest.id) == nil {
+                serviceRequest = ServiceRequest(name: manifest.name(for: l.tag), change: .install(staged))
+            } else {
+                set(.install(staged))
+            }
+        } catch {
+            notice = Notice(title: l("\(url.lastPathComponent) cannot go on this card", "不能把 \(url.lastPathComponent) 装进这张卡", "\(url.lastPathComponent) はこのカードに入れられません", "不能把 \(url.lastPathComponent) 裝進這張卡"),
+                            message: app.l.describe(error))
+        }
+    }
+
+    // MARK: System
+
+    /// The downloaded image a system update writes, with its release.
+    public var systemSource: (image: PreparedImage, tag: String)? {
+        guard let image = flash.cachedImage, let tag = image.releaseTag, image.isGizletR36S else { return nil }
+        return (image, tag)
+    }
+
+    /// The card's system release, when the handheld recorded it.
+    public var cardSystem: String? { session?.contents.info?.base }
+
+    /// Whether the downloaded image is newer than the card's system.
+    public var systemUpdateAvailable: Bool {
+        guard let tag = systemSource?.tag, let new = ReleaseVersion(tag) else { return false }
+        // An older system says no version; it is older than any image that takes changes.
+        guard let base = cardSystem.flatMap(ReleaseVersion.init) else { return !supportsInbox }
+        return new > base
+    }
+
+    /// "Update System": a change that writes the image's boot and system areas
+    /// and stages the same release's Runtime and Launcher in the inbox.
+    public func toggleSystem() async {
+        if change(for: CardChange.systemKey) != nil {
+            undo(CardChange.systemKey)
+            return
+        }
+        guard let source = systemSource, readOnly == nil, !preparingSystem else { return }
+        preparingSystem = true
+        defer { preparingSystem = false }
+        do {
+            let bundle = try await flash.systemBundle(source.tag)
+            systemImage = source.image
+            set(.system(SystemStage(tag: source.tag, source: bundle.folder, bytes: bundle.bytes)))
+        } catch {
+            notice = Notice(title: l("The system update cannot be prepared", "系统更新还不能用", "システム更新を準備できません", "系統更新還不能用"),
+                            message: l("\(source.tag)'s Runtime and Launcher are not on this Mac and could not be downloaded: \(app.l.describe(error))",
+                                       "这台 Mac 上没有 \(source.tag) 的 Runtime 和 Launcher 更新包，也无法下载：\(app.l.describe(error))",
+                                       "このMacに \(source.tag) の Runtime と Launcher がなく、ダウンロードもできません：\(app.l.describe(error))",
+                                       "這台 Mac 上沒有 \(source.tag) 的 Runtime 和 Launcher 更新包，也無法下載：\(app.l.describe(error))"))
+        }
+    }
+
+    // MARK: Space
+
+    public var space: CardSpace? {
+        guard let session else { return nil }
+        return CardSpace.estimate(free: session.contents.freeBytes, changes: orderedChanges, inbox: session.contents.inbox)
+    }
+
+    public var canWrite: Bool {
+        guard session != nil, isModified, !isBusy, space?.fits == true else { return false }
+        if appsEditable { return true }
+        // An older system: only its update may be written, and then apps can be changed.
+        return readOnly == nil && changes.allSatisfy { if case .system(let stage) = $0 { stage.source != nil } else { false } }
+    }
+
+    struct Counts {
+        var uninstall = 0, install = 0, update = 0, system = false
+        var packages: Int { install + update }
+    }
+
+    var counts: Counts {
+        var counts = Counts()
+        for change in changes {
+            switch change {
+            case .uninstall: counts.uninstall += 1
+            case .install(let package):
+                if session?.contents.package(package.id) != nil { counts.update += 1 } else { counts.install += 1 }
+            case .system: counts.system = true
+            }
+        }
+        return counts
+    }
+
+    /// "Changes: uninstall 1 · install 2 · update 1 · update system".
+    public var changeSummary: String {
+        let counts = counts
+        guard !changes.isEmpty else { return l("No changes yet", "还没有更改", "まだ変更はありません", "還沒有更改") }
+        var parts: [String] = []
+        if counts.uninstall > 0 { parts.append(l("uninstall \(counts.uninstall)", "卸载 \(counts.uninstall)", "アンインストール \(counts.uninstall)", "解除安裝 \(counts.uninstall)")) }
+        if counts.install > 0 { parts.append(l("install \(counts.install)", "安装 \(counts.install)", "インストール \(counts.install)", "安裝 \(counts.install)")) }
+        if counts.update > 0 { parts.append(l("update \(counts.update)", "更新 \(counts.update)", "アップデート \(counts.update)", "更新 \(counts.update)")) }
+        if counts.system { parts.append(l("update system", "更新系统", "システムを更新", "更新系統")) }
+        return l("Changes: ", "更改：", "変更：", "更改：") + parts.joined(separator: " · ")
+    }
+
+    // MARK: Writing changes
+
+    var fromLine: String { "Gizlet for macOS \(app.updateModel.currentVersion)" }
+
+    /// "Write Changes": a new system first, then check the data partition, put
+    /// the packages and the plan in the inbox, check again and eject. An older
+    /// card whose system was just updated stays open so its apps can be changed.
+    public func writeChanges() async {
+        guard canWrite, let session, let client else { return }
+        let ordered = orderedChanges
+        let newSystem = ordered.contains { if case .system(let stage) = $0 { stage.source != nil } else { false } }
+        let stayOpen = !supportsInbox
+        let packages = ordered.filter { if case .install(let package) = $0 { package.source != nil } else { false } }.count
+        var steps: [String] = []
+        if newSystem { steps.append(l("Update the boot and system areas", "更新启动和系统区域", "起動領域とシステム領域を更新", "更新啟動和系統區域")) }
+        steps.append(l("Check the data partition", "检查数据分区", "データパーティションを確認", "檢查資料分割區"))
+        steps.append(packages > 0 ? l("Copy \(packages) packages", "放入 \(packages) 个包", "パッケージ \(packages) 個をコピー", "放入 \(packages) 個套件")
+                                  : l("No packages to copy", "没有要放入的包", "コピーするパッケージはありません", "沒有要放入的套件"))
+        steps.append(l("Write the list of changes", "写入更改清单", "変更リストを書き込む", "寫入更改清單"))
+        steps.append(l("Check again", "再检查一遍", "もう一度確認", "再檢查一遍"))
+        if !stayOpen { steps.append(l("Eject", "推出", "取り出す", "推出")) }
+        let name = session.disk.displayName
+        let counts = counts
+        stopped = false
+        phase = .running(Run(title: l("Writing to “\(name)”", "正在写入「\(name)」", "「\(name)」に書き込み中", "正在寫入「\(name)」"), steps: steps, current: 0, fraction: nil, stoppable: true))
+        app.log.record("Card: writing \(ordered.count) changes to \(session.disk.bsdName).")
+        var step = 0
+        do {
+            if newSystem {
+                guard let image = systemImage else { throw FlashError.image("The system image is not ready") }
+                try await flash.checkUnchanged(image)
+                try await writeImage(image, keepData: true, step: 0, verifyStep: nil)
+                let fd = descriptor, layout = session.layout
+                let boot = try await Task.detached { try BootInfo.read(layout: layout) { try readBytes(fd, at: $0, count: $1) } }.value
+                self.session?.boot.features = boot.features
+                app.log.record("Card: system areas written; features \(boot.features.sorted().joined(separator: ",")).")
+                guard boot.supportsInbox else { throw CardPageError.imageWithoutInbox }
+                step += 1
+            }
+            advance(to: step)
+            try await requireCheck()
+            step += 1
+            advance(to: step)
+            let stage = try CardPlan.build(ordered, id: InboxPlan.newID(), from: fromLine, created: Date())
+            let result = try await client.stage(plan: stage.plan, files: stage.files, dirs: stage.dirs) { progress in
+                Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
+            }
+            app.log.record("Card: staged plan \(stage.plan?.id ?? "none"), \(result.written) files written, verified \(result.verified).")
+            step += 1
+            advance(to: step)
+            step += 1
+            advance(to: step)
+            let check = try await client.check()
+            guard check.ok else {
+                app.log.record("Card: the data partition check after writing found problems: \(check.problems.joined(separator: "; "))")
+                throw CardPageError.checkFailed(check.problems)
+            }
+            if stayOpen {
+                self.session?.contents = try await client.info()
+                loadPending()
+                phase = .idle
+                finishRun()
+                return
+            }
+            step += 1
+            advance(to: step)
+            try await endSession(eject: true)
+            phase = .done(Done(title: l("The changes are written to “\(name)” and checked", "更改已写入「\(name)」，并检查过", "変更を「\(name)」に書き込み、確認しました", "更改已寫入「\(name)」，並檢查過"),
+                               detail: doneDetail(counts)))
+        } catch {
+            failRun(error)
+        }
+        finishRun()
+    }
+
+    /// "Put it back in the handheld and start it: it uninstalls 1, then installs and updates 2, then updates the system."
+    private func doneDetail(_ counts: Counts) -> String {
+        var bits: [String] = []
+        if counts.uninstall > 0 { bits.append(l("uninstalls \(counts.uninstall)", "先卸载 \(counts.uninstall) 个", "\(counts.uninstall) 個をアンインストールし", "先解除安裝 \(counts.uninstall) 個")) }
+        if counts.packages > 0 {
+            bits.append(bits.isEmpty ? l("installs and updates \(counts.packages)", "安装和更新 \(counts.packages) 个", "\(counts.packages) 個をインストール・更新し", "安裝和更新 \(counts.packages) 個")
+                                     : l("then installs and updates \(counts.packages)", "再安装和更新 \(counts.packages) 个", "次に \(counts.packages) 個をインストール・更新し", "再安裝和更新 \(counts.packages) 個"))
+        }
+        if counts.system {
+            bits.append(bits.isEmpty ? l("updates the system", "更新系统", "システムを更新します", "更新系統")
+                                     : l("and last updates the system", "最后更新系统", "最後にシステムを更新します", "最後更新系統"))
+        }
+        guard !bits.isEmpty else {
+            return l("Put it back in the handheld. It has no changes waiting.", "插回掌机即可，卡上没有等待执行的更改。", "携帯機に戻してください。待機中の変更はありません。", "插回掌機即可，卡上沒有等待執行的更改。")
+        }
+        return l("Put it back in the handheld and start it: it \(bits.joined(separator: ", ")). No connection needed.",
+                 "插回掌机开机，掌机会\(bits.joined(separator: "，"))。不用联网。",
+                 "携帯機に戻して起動すると、\(bits.joined(separator: "、"))。ネット接続は不要です。",
+                 "插回掌機開機，掌機會\(bits.joined(separator: "，"))。不用連網。")
+    }
+
+    private func advance(to step: Int) {
+        guard case .running(var run) = phase else { return }
+        run.current = step
+        run.fraction = nil
+        phase = .running(run)
+    }
+
+    private func setFraction(_ fraction: Double?) {
+        guard case .running(var run) = phase else { return }
+        run.fraction = fraction
+        phase = .running(run)
+    }
+
+    private func setStoppable(_ stoppable: Bool) {
+        guard case .running(var run) = phase else { return }
+        run.stoppable = stoppable
+        phase = .running(run)
+    }
+
+    /// Checks the data partition before a write; with problems the card becomes read-only.
+    private func requireCheck() async throws {
+        guard let client else { throw CardToolError(code: "exited", message: "gizlet-card has closed the card") }
+        let check = try await client.check()
+        session?.checked = check.ok
+        guard check.ok else {
+            session?.problems = check.problems
+            app.log.record("Card: the data partition check found problems: \(check.problems.joined(separator: "; "))")
+            throw CardPageError.dataErrors
+        }
+    }
+
+    /// Writes an image to the opened card, keeping the data partition when asked.
+    private func writeImage(_ image: PreparedImage, keepData: Bool, step: Int, verifyStep: Int?) async throws {
+        guard let session else { throw FlashError.cardChanged }
+        let writer = CardWriter()
+        self.writer = writer
+        defer { self.writer = nil }
+        let fd = descriptor, blockSize = session.disk.blockSize, capacity = session.disk.size
+        let reporter = ProgressThrottle { [weak self] phase, fraction in
+            Task { @MainActor in
+                guard let self else { return }
+                if phase == .verifying, let verifyStep { self.advance(to: verifyStep) }
+                self.setFraction(fraction)
+            }
+        }
+        try await Task.detached(priority: .userInitiated) {
+            try writer.write(image, to: fd, blockSize: blockSize, capacity: capacity, keepData: keepData) { phase, done, total in
+                reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
+            }
+        }.value
+    }
+
+    private func failRun(_ error: Error) {
+        let message = stopped
+            ? l("Stopped. The handheld does not carry out changes that were not completely written.", "已停止。没写完的更改，掌机不会执行。", "停止しました。書き込みが終わっていない変更は、携帯機で実行されません。", "已停止。沒寫完的更改，掌機不會執行。")
+            : app.l.describe(error)
+        app.log.record("Card: writing stopped", error: error)
+        if stopped || (error as? CardToolError)?.code == "exited" { teardown() }
+        phase = .failed(message)
+    }
+
+    /// "Stop": ends the image write, or the helper while it copies. The plan is
+    /// renamed into place last, so the handheld never sees half of it.
+    public func stop() {
+        guard case .running(let run) = phase, run.stoppable else { return }
+        stopped = true
+        if let writer {
+            writer.cancel()
+        } else {
+            client?.terminate()
+        }
+    }
+
+    /// "Done" after a write or a failure.
+    public func dismissResult() {
+        guard !isWriting else { return }
+        phase = .idle
+        if session == nil { mode = .pick }
+    }
+
+    // MARK: Store updates of the card's apps
+
+    /// Asks the Store for updates of the card's Store apps, each on its channel,
+    /// for the card's target and tier. Offline, only downloaded packages count.
+    func checkCardUpdates() async {
+        guard let session else { return }
+        let items = session.contents.packages.compactMap { package -> StoreClient.InstalledItem? in
+            guard let origin = session.contents.origins[package.id] else { return nil }
+            return StoreClient.InstalledItem(repo: origin.repo, repositoryID: origin.repositoryID, id: package.id, version: package.version, channel: origin.channel)
+        }
+        guard !items.isEmpty else { return }
+        await app.ensureSiteReady()
+        let client = StoreClient(site: app.site, platform: session.target.platform)
+        do {
+            let statuses = try await client.updates(items)
+            guard self.session?.identity == session.identity else { return }
+            cardUpdates = Dictionary(statuses.filter(\.hasUpdate).map { ($0.appID, $0) }, uniquingKeysWith: { $1 })
+        } catch {
+            cardUpdates = [:]
+        }
+    }
+
+    // MARK: New cards and system updates
+
+    public func requestErase(_ disk: DiskInfo) {
+        guard problem(disk) == nil, !isBusy, session == nil else { return }
+        confirming = .erase(disk)
+    }
+
+    public func requestSystemUpdate(_ disk: DiskInfo) {
+        guard problem(disk) == nil, !isBusy, isGizletCard(disk) || session?.disk.bsdName == disk.bsdName else { return }
+        confirming = .updateSystem(disk)
+    }
+
+    func problem(_ disk: DiskInfo) -> String? { flash.problem(disk) }
+
+    /// After the confirmation dialog: the write it asked about.
+    public func confirm() async {
+        guard let confirmation = confirming else { return }
+        confirming = nil
+        guard let current = flash.monitor.describe(confirmation.disk.bsdName), current.identity == confirmation.disk.identity else {
+            phase = .failed(app.l.describe(FlashError.cardChanged))
+            return
+        }
+        switch confirmation {
+        case .erase(let disk): await eraseAndWrite(disk)
+        case .updateSystem(let disk): await updateSystem(disk)
+        }
+    }
+
+    /// The favorites a new card can take, in the order starred.
+    public var eraseCandidates: [String] {
+        app.settings.favorites.filter(hasHandheldVersion)
+    }
+
+    /// Whether a favorite goes on the new card: downloaded, an R36 runs it, ticked, and a service confirmed.
+    public func isChosenForErase(_ id: String) -> Bool {
+        guard includeFavorites, let cached = handheld.packages[id], handheld.inspected[cached.sha256] != nil, fits(cached) == nil else { return false }
+        if cached.packageKind == .service { return checkedServices.contains(id) }
+        return !uncheckedFavorites.contains(id)
+    }
+
+    public func setChosenForErase(_ id: String, _ chosen: Bool) {
+        guard let cached = handheld.packages[id] else { return }
+        if cached.packageKind == .service {
+            if chosen {
+                serviceRequest = ServiceRequest(name: handheld.name(of: id), change: nil, favorite: id)
+            } else {
+                checkedServices.remove(id)
+            }
+        } else if chosen {
+            uncheckedFavorites.remove(id)
+        } else {
+            uncheckedFavorites.insert(id)
+        }
+    }
+
+    var erasePackages: [StagedPackage] {
+        eraseCandidates.filter(isChosenForErase).compactMap { id in handheld.packages[id].flatMap { staged($0, favorite: true) } }
+    }
+
+    /// The image's features, read once the page shows it.
+    func loadEraseImageFeatures() async {
+        guard let image = flash.cachedImage ?? flash.prepared else {
+            eraseImageFeatures = nil
+            return
+        }
+        eraseImageFeatures = await flash.features(of: image)
+    }
+
+    /// Whether the chosen image can take apps on a new card.
+    public var eraseCanIncludeApps: Bool {
+        guard hasTool else { return false }
+        if case .file = flash.source { return true }
+        return eraseImageFeatures?.contains(BootInfo.cardInbox) == true
+    }
+
+    /// "Erase and Write": checks the image, writes and reads back the card,
+    /// grows the data partition over the whole card and puts the chosen
+    /// favorites in its inbox, for the handheld to install at its first start.
+    func eraseAndWrite(_ chosen: DiskInfo) async {
+        let apps = includeFavorites && eraseCanIncludeApps ? erasePackages : []
+        let name = chosen.displayName
+        var steps = [l("Check the image", "校验镜像", "イメージを検証", "驗證映像檔"), l("Write the card", "写入卡片", "カードに書き込む", "寫入卡片"),
+                     l("Read back and compare", "读回比对", "読み戻して照合", "讀取比對")]
+        let growIndex = steps.count
+        steps.append(l("Extend the data partition over the card", "把数据分区扩到整张卡", "データパーティションをカード全体に広げる", "把資料分割區擴到整張卡"))
+        if !apps.isEmpty {
+            steps += [l("Check the data partition", "检查数据分区", "データパーティションを確認", "檢查資料分割區"),
+                      l("Copy \(apps.count) packages", "放入 \(apps.count) 个包", "パッケージ \(apps.count) 個をコピー", "放入 \(apps.count) 個套件"),
+                      l("Write the list of changes", "写入更改清单", "変更リストを書き込む", "寫入更改清單"),
+                      l("Check again", "再检查一遍", "もう一度確認", "再檢查一遍")]
+        }
+        steps.append(l("Eject", "推出", "取り出す", "推出"))
+        stopped = false
+        phase = .running(Run(title: l("Writing to “\(name)”", "正在写入「\(name)」", "「\(name)」に書き込み中", "正在寫入「\(name)」"), steps: steps, current: 0, fraction: nil, stoppable: false))
+        var fd: Int32 = -1
+        var helper: CardToolClient?
+        defer {
+            helper?.terminate()
+            if fd >= 0 { close(fd) }
+            flash.release(chosen.bsdName)
+        }
+        do {
+            let image = try await flash.prepare { [weak self] _, fraction in
+                Task { @MainActor in self?.setFraction(fraction) }
+            }
+            try await flash.checkUnchanged(image)
+            let tool = self.tool
+            let grows = image.isGizletR36S && tool != nil
+            if !apps.isEmpty {
+                guard image.isGizletR36S, await flash.features(of: image).contains(BootInfo.cardInbox) else { throw CardPageError.imageWithoutInbox }
+            }
+            if !grows { removeStep(growIndex) }
+            app.log.record("Card: erasing \(chosen.bsdName) with \(image.releaseTag ?? "a local image") (\(image.size) bytes), \(apps.count) apps.")
+            let opened = try await flash.authorize(chosen.identity)
+            fd = opened.descriptor
+            advance(to: 1)
+            setStoppable(true)
+            let writer = CardWriter()
+            self.writer = writer
+            let descriptor = fd, disk = opened.disk
+            let reporter = ProgressThrottle { [weak self] phase, fraction in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if phase == .verifying, case .running(let run) = self.phase, run.current == 1 { self.advance(to: 2) }
+                    self.setFraction(fraction)
+                }
+            }
+            try await Task.detached(priority: .userInitiated) {
+                try writer.write(image, to: descriptor, blockSize: disk.blockSize, capacity: disk.size) { phase, done, total in
+                    reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
+                }
+            }.value
+            self.writer = nil
+            setStoppable(false)
+            app.log.record("Card: card written and verified.")
+            var next = 3
+            if grows, let tool {
+                advance(to: next)
+                let grown = try await Task.detached(priority: .userInitiated) {
+                    try CardToolProcess.run(tool: tool, device: .descriptor(descriptor), command: ["grow"], as: CardGrowResult.self)
+                }.value
+                app.log.record("Card: data partition \(grown.grown ? "grown to \(grown.sectors ?? 0) sectors" : "left as it is").")
+                next += 1
+            }
+            if !apps.isEmpty, let tool {
+                advance(to: next)
+                let layout = try await Task.detached { try CardLayout.read { try readBytes(descriptor, at: $0, count: $1) } }.value
+                let client = CardToolClient(transport: try CardToolProcess(tool: tool, device: .descriptor(descriptor), offset: layout.dataStart))
+                helper = client
+                let state = try await client.open()
+                guard state.writable else { throw CardPageError.dataErrors }
+                let check = try await client.check()
+                guard check.ok else { throw CardPageError.checkFailed(check.problems) }
+                next += 1
+                advance(to: next)
+                let stage = try CardPlan.build(apps.map { .install($0) }, id: InboxPlan.newID(), from: fromLine, created: Date())
+                _ = try await client.stage(plan: stage.plan, files: stage.files, dirs: stage.dirs) { progress in
+                    Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
+                }
+                next += 1
+                advance(to: next)
+                next += 1
+                advance(to: next)
+                let close = try await client.close()
+                helper = nil
+                if let check = close.check, !check.ok { throw CardPageError.checkFailed(check.problems) }
+                next += 1
+            }
+            advance(to: next)
+            close(fd)
+            fd = -1
+            if flash.monitor.describe(chosen.bsdName)?.identity == chosen.identity {
+                try await flash.monitor.eject(chosen.bsdName)
+            }
+            phase = .done(Done(title: l("“\(name)” is written and verified", "「\(name)」已写入并校验", "「\(name)」への書き込みと検証が完了しました", "「\(name)」已寫入並驗證"),
+                               detail: apps.isEmpty
+                                   ? l("You can remove the card and put it in your handheld.", "可以取出并插入掌机。", "カードを取り外して携帯機に挿入できます。", "可以取出並插入掌機。")
+                                   : l("Put it in the handheld: at its first start it installs \(apps.count) apps and stars them on Home.",
+                                       "插进掌机开机，掌机第一次开机时会装好 \(apps.count) 个应用，并在首页标 ★。",
+                                       "携帯機に挿して起動すると、最初の起動時に \(apps.count) 個のアプリをインストールし、ホームで ★ を付けます。",
+                                       "插進掌機開機，掌機第一次開機時會裝好 \(apps.count) 個應用，並在首頁標 ★。")))
+            mode = .pick
+        } catch {
+            writer = nil
+            failRun(error)
+        }
+        finishRun()
+    }
+
+    private func removeStep(_ index: Int) {
+        guard case .running(var run) = phase, run.steps.indices.contains(index) else { return }
+        run.steps.remove(at: index)
+        phase = .running(run)
+    }
+
+    /// "Update System…" from the card list: opens the card and writes the new
+    /// system with its Runtime and Launcher. Without the helper, or with a data
+    /// partition that cannot be written, only the boot and system areas are written.
+    func updateSystem(_ chosen: DiskInfo) async {
+        let fromList = session == nil
+        if session == nil, let tool, systemSource != nil {
+            phase = .opening
+            do {
+                try await startSession(chosen, tool: tool)
+                phase = .idle
+            } catch {
+                app.log.record("Card: could not open \(chosen.bsdName) to update it", error: error)
+                phase = .failed(app.l.describe(error))
+                finishRun()
+                return
+            }
+        }
+        if session != nil, readOnly == nil, systemSource != nil {
+            if change(for: CardChange.systemKey) == nil { await toggleSystem() }
+            guard change(for: CardChange.systemKey) != nil else {
+                // The bundle could not be prepared; the notice says why.
+                try? await endSession(eject: false)
+                return
+            }
+            await writeChanges()
+            if fromList, session != nil, case .idle = phase {
+                // An older card stays open after its update; from the card list it is ejected.
+                let name = chosen.displayName
+                do {
+                    try await endSession(eject: true)
+                    phase = .done(Done(title: l("“\(name)” is updated", "「\(name)」已更新", "「\(name)」を更新しました", "「\(name)」已更新"),
+                                       detail: l("Your apps, saves and settings were kept. At its next start the handheld installs the new Runtime and Launcher.",
+                                                 "应用、存档和设置都保留了。掌机下次开机时会装好新的 Runtime 和 Launcher。",
+                                                 "アプリ、セーブデータ、設定はそのままです。次回の起動時に新しい Runtime と Launcher がインストールされます。",
+                                                 "應用、存檔和設定都保留了。掌機下次開機時會裝好新的 Runtime 和 Launcher。")))
+                } catch {
+                    failRun(error)
+                }
+            }
+            return
+        }
+        await updateImageOnly(chosen)
+    }
+
+    /// Writes the boot and system areas only, as "Update Card" did, keeping the data partition.
+    private func updateImageOnly(_ chosen: DiskInfo) async {
+        let name = chosen.displayName
+        stopped = false
+        phase = .running(Run(title: l("Updating “\(name)”", "正在更新「\(name)」", "「\(name)」を更新中", "正在更新「\(name)」"),
+                             steps: [l("Check the image", "校验镜像", "イメージを検証", "驗證映像檔"), l("Update the boot and system areas", "更新启动和系统区域", "起動領域とシステム領域を更新", "更新啟動和系統區域"),
+                                     l("Read back and compare", "读回比对", "読み戻して照合", "讀取比對"), l("Eject", "推出", "取り出す", "推出")],
+                             current: 0, fraction: nil, stoppable: false))
+        let opened = session != nil
+        var fd: Int32 = -1
+        defer {
+            if !opened {
+                if fd >= 0 { close(fd) }
+                flash.release(chosen.bsdName)
+            }
+        }
+        do {
+            let image = try await flash.prepare { [weak self] _, fraction in
+                Task { @MainActor in self?.setFraction(fraction) }
+            }
+            try await flash.checkUnchanged(image)
+            fd = opened ? descriptor : try await flash.authorize(chosen.identity).descriptor
+            advance(to: 1)
+            setStoppable(true)
+            let writer = CardWriter()
+            self.writer = writer
+            let descriptorCopy = fd
+            let reporter = ProgressThrottle { [weak self] phase, fraction in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if phase == .verifying, case .running(let run) = self.phase, run.current == 1 { self.advance(to: 2) }
+                    self.setFraction(fraction)
+                }
+            }
+            try await Task.detached(priority: .userInitiated) {
+                try writer.write(image, to: descriptorCopy, blockSize: chosen.blockSize, capacity: chosen.size, keepData: true) { phase, done, total in
+                    reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
+                }
+            }.value
+            self.writer = nil
+            advance(to: 3)
+            if opened {
+                try await endSession(eject: true)
+            } else {
+                close(fd)
+                fd = -1
+                if flash.monitor.describe(chosen.bsdName)?.identity == chosen.identity { try await flash.monitor.eject(chosen.bsdName) }
+            }
+            phase = .done(Done(title: l("“\(name)” is updated", "「\(name)」已更新", "「\(name)」を更新しました", "「\(name)」已更新"),
+                               detail: l("Your data was kept, and the card is safe to remove.", "数据已保留，可以安全取出。", "データは保持されています。カードを取り出せます。", "資料已保留，可以安全取出。")))
+        } catch {
+            writer = nil
+            failRun(error)
+        }
+        finishRun()
+    }
+
+    // MARK: Files
+
+    public var profiles: [CardProfile] { session?.contents.profiles ?? [] }
+    public var profile: CardProfile? { profiles.first { $0.id == profileID } }
+
+    /// The folder shown, relative to the card's data partition.
+    var currentPath: String? {
+        guard let profile else { return nil }
+        return ([profile.home] + folder).joined(separator: "/")
+    }
+
+    public func selectProfile(_ id: String) async {
+        profileID = id
+        folder = []
+        await reloadFolder()
+    }
+
+    public func enter(_ entry: CardFileEntry) async {
+        guard entry.isDirectory else { return }
+        folder.append(entry.name)
+        await reloadFolder()
+    }
+
+    /// Goes back to the folder `depth` levels below the home folder.
+    public func goUp(to depth: Int) async {
+        guard depth < folder.count else { return }
+        folder = Array(folder.prefix(depth))
+        await reloadFolder()
+    }
+
+    func reloadFolder() async {
+        selectedFiles = []
+        guard let client, let path = currentPath else {
+            entries = []
+            return
+        }
+        do {
+            let listed = try await client.list(path)
+            guard path == currentPath else { return }
+            entries = listed.sorted { first, second in
+                if first.isDirectory != second.isDirectory { return first.isDirectory }
+                return first.name.localizedStandardCompare(second.name) == .orderedAscending
+            }
+            fileError = nil
+        } catch {
+            entries = []
+            fileError = app.l.describe(error)
+        }
+    }
+
+    private func refreshFree() async {
+        guard let client, let contents = try? await client.info() else { return }
+        session?.contents.freeBytes = contents.freeBytes
+        session?.contents.inbox = contents.inbox
+    }
+
+    /// Before the first file written in an opening, the data partition is checked.
+    private func checkBeforeFileWrite() async throws {
+        guard session?.checked != true else { return }
+        try await requireCheck()
+    }
+
+    /// "Add Files…": copies files and folders into the folder shown, each file
+    /// written aside and renamed when complete. Links and special files are skipped.
+    public func addFiles(_ urls: [URL]) async {
+        guard filesWritable, let client, let path = currentPath, fileProgress == nil, !urls.isEmpty else { return }
+        fileProgress = FileProgress(title: l("Checking the data partition", "正在检查数据分区", "データパーティションを確認中", "正在檢查資料分割區"))
+        defer {
+            fileProgress = nil
+            finishRun()
+        }
+        do {
+            try await checkBeforeFileWrite()
+            await refreshFree()
+            let needed = await Task.detached(priority: .userInitiated) { hostBytes(urls) }.value
+            let free = session?.contents.freeBytes ?? 0
+            if needed + CardSpace.reserve > free {
+                let missing = needed + CardSpace.reserve - free
+                notice = Notice(title: l("Not enough space on the card", "卡上的空间不够", "カードの空き容量が足りません", "卡上的空間不夠"),
+                                message: l("These need \(l.bytes(needed)); the card has \(l.bytes(free)) free, \(l.bytes(missing)) short. Nothing was copied.",
+                                           "这些文件需要 \(l.bytes(needed))，卡上剩余 \(l.bytes(free))，还差 \(l.bytes(missing))。没有拷入任何文件。",
+                                           "必要な容量は \(l.bytes(needed))、カードの空きは \(l.bytes(free)) で、\(l.bytes(missing)) 足りません。何もコピーしていません。",
+                                           "這些檔案需要 \(l.bytes(needed))，卡上剩餘 \(l.bytes(free))，還差 \(l.bytes(missing))。沒有拷入任何檔案。"))
+                return
+            }
+            var files = 0
+            var skipped: [CardPutResult.Skipped] = []
+            for url in urls {
+                fileProgress = FileProgress(title: l("Copying “\(url.lastPathComponent)” to the card", "正在把「\(url.lastPathComponent)」拷进卡", "「\(url.lastPathComponent)」をカードにコピー中", "正在把「\(url.lastPathComponent)」拷進卡"))
+                let accessing = url.startAccessingSecurityScopedResource()
+                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                let result = try await client.put(url, into: path) { progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, var current = self.fileProgress else { return }
+                        current.fraction = progress.fraction
+                        self.fileProgress = current
+                    }
+                }
+                files += result.files
+                skipped += result.skipped
+            }
+            app.log.record("Card: copied \(files) files into \(path), skipped \(skipped.count).")
+            if !skipped.isEmpty { notice = skippedNotice(copied: files, skipped: skipped) }
+        } catch {
+            app.log.record("Card: copying to the card failed", error: error)
+            notice = Notice(title: l("Copying stopped", "拷贝没有完成", "コピーが完了しませんでした", "拷貝沒有完成"), message: app.l.describe(error))
+        }
+        await refreshFree()
+        await reloadFolder()
+    }
+
+    private func skippedNotice(copied: Int, skipped: [CardPutResult.Skipped]) -> Notice {
+        let count = skipped.count
+        let reasons = Set(skipped.map(\.reason)).sorted().map { reason -> String in
+            switch reason {
+            case "link": l("links", "链接", "リンク", "連結")
+            case "special": l("special files", "特殊文件", "特殊ファイル", "特殊檔案")
+            case "too_long": l("names over 255 bytes", "名字超过 255 字节", "255 バイトを超える名前", "名字超過 255 位元組")
+            default: l("system files", "系统文件", "システムファイル", "系統檔案")
+            }
+        }
+        return Notice(title: l("Copied \(copied) files, skipped \(count)", "拷入了 \(copied) 个文件，跳过了 \(count) 个", "\(copied) 個のファイルをコピーし、\(count) 個をスキップしました", "拷入了 \(copied) 個檔案，跳過了 \(count) 個"),
+                      message: l("Skipped: \(reasons.joined(separator: ", ")).", "跳过的是：\(reasons.joined(separator: "、"))。", "スキップしたもの：\(reasons.joined(separator: "、"))。", "跳過的是：\(reasons.joined(separator: "、"))。"))
+    }
+
+    /// "Export To…": copies the selection into a folder on this Mac. A name
+    /// taken there, or two names differing only in case, get " (2)".
+    public func export(to directory: URL) async {
+        guard let client, let path = currentPath, fileProgress == nil, !selectedFiles.isEmpty else { return }
+        let names = entries.map(\.name).filter(selectedFiles.contains)
+        fileProgress = FileProgress(title: l("Exporting", "正在导出", "書き出し中", "正在匯出"))
+        defer { fileProgress = nil }
+        let accessing = directory.startAccessingSecurityScopedResource()
+        defer { if accessing { directory.stopAccessingSecurityScopedResource() } }
+        var files = 0, skipped = 0
+        do {
+            for name in names {
+                fileProgress = FileProgress(title: l("Exporting “\(name)”", "正在导出「\(name)」", "「\(name)」を書き出し中", "正在匯出「\(name)」"))
+                let destination = availableName(name, in: directory)
+                let result = try await client.get("\(path)/\(name)", to: destination) { progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, var current = self.fileProgress else { return }
+                        current.fraction = progress.fraction
+                        self.fileProgress = current
+                    }
+                }
+                files += result.files
+                skipped += result.skipped
+            }
+            app.log.record("Card: exported \(files) files from \(path), skipped \(skipped).")
+            if skipped > 0 {
+                notice = Notice(title: l("Exported \(files) files, skipped \(skipped)", "导出了 \(files) 个文件，跳过了 \(skipped) 个", "\(files) 個のファイルを書き出し、\(skipped) 個をスキップしました", "匯出了 \(files) 個檔案，跳過了 \(skipped) 個"),
+                                message: l("Links and special files are not copied.", "链接和特殊文件不会拷出来。", "リンクと特殊ファイルはコピーされません。", "連結和特殊檔案不會拷出來。"))
+            }
+        } catch {
+            notice = Notice(title: l("Exporting stopped", "导出没有完成", "書き出しが完了しませんでした", "匯出沒有完成"), message: app.l.describe(error))
+        }
+    }
+
+    /// "Delete": removes the selection from the card at once.
+    public func deleteSelected() async {
+        guard filesWritable, let client, let path = currentPath, fileProgress == nil, !selectedFiles.isEmpty else { return }
+        let names = entries.map(\.name).filter(selectedFiles.contains)
+        fileProgress = FileProgress(title: l("Deleting", "正在删除", "削除中", "正在刪除"))
+        defer {
+            fileProgress = nil
+            finishRun()
+        }
+        do {
+            try await checkBeforeFileWrite()
+            for name in names { try await client.remove("\(path)/\(name)") }
+            app.log.record("Card: deleted \(names.count) items in \(path).")
+        } catch {
+            notice = Notice(title: l("Deleting stopped", "删除没有完成", "削除が完了しませんでした", "刪除沒有完成"), message: app.l.describe(error))
+        }
+        await refreshFree()
+        await reloadFolder()
+    }
+}
+
+/// Errors of the card page's own checks.
+public enum CardPageError: Error, Equatable, LocalizedError {
+    /// `check` found problems before a write: nothing is changed.
+    case dataErrors
+    /// `check` found problems after a write.
+    case checkFailed([String])
+    /// The image's system does not apply changes from a computer.
+    case imageWithoutInbox
+
+    public var errorDescription: String? {
+        switch self {
+        case .dataErrors: "The data partition has errors; the desktop does not change it"
+        case .checkFailed(let problems): "The data partition check failed: \(problems.joined(separator: "; "))"
+        case .imageWithoutInbox: "This image's system does not take apps from a computer; Gizlet OS 0.5.0 or later does"
+        }
+    }
+}

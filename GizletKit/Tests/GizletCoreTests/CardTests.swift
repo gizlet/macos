@@ -1,0 +1,637 @@
+import Foundation
+@testable import GizletCore
+import Testing
+
+let gnu = CardTarget.gnu
+let sha = String(repeating: "a", count: 64)
+
+func handheldManifest(id: String = "io.gizlet.live", version: String = "0.9.1", target: String = gnu, tier: String = "lite", kind: String? = nil) -> String {
+    let kindField = kind.map { #", "kind": "\#($0)""# } ?? ""
+    let schema = kind == nil ? 1 : 2
+    return #"{"schema": \#(schema), "id": "\#(id)", "name": "Live", "version": "\#(version)", "target": "\#(target)", "tier": "\#(tier)", "entry": "bin/live"\#(kindField)}"#
+}
+
+func handheldPackage(id: String = "io.gizlet.live", version: String = "0.9.1", target: String = gnu, tier: String = "lite", kind: String? = nil) -> Data {
+    makePackage(manifest: handheldManifest(id: id, version: version, target: target, tier: tier, kind: kind),
+                files: [ZipFile(name: "bin/live", data: Data(repeating: 7, count: 10_000), mode: 0o100755)])
+}
+
+func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, source: Bool = true, store: Bool = true, kind: PackageKind = .app) -> StagedPackage {
+    StagedPackage(id: id, version: "1.0.0", kind: kind, file: "\(id)-1.0.0-\(gnu)-lite.gzl", size: size, sha256: sha, unpackedBytes: unpacked,
+                  source: source ? URL(fileURLWithPath: "/tmp/\(id).gzl") : nil,
+                  store: store ? StoreReference(repo: "github.com/gizlet/\(id)", repositoryID: 42, channel: .stable) : nil, favorite: store)
+}
+
+@Suite struct CardPlanTests {
+    @Test func ordersUninstallsThenInstallsThenTheSystem() throws {
+        let changes: [CardChange] = [
+            .system(SystemStage(tag: "v0.5.1", source: URL(fileURLWithPath: "/tmp/bundle"), bytes: 1 << 20)),
+            .install(staged("io.gizlet.live")),
+            .uninstall(id: "io.gizlet.hello", kind: .app),
+            .install(staged("io.gizlet.files", source: false, store: false, kind: .service)),
+        ]
+        let created = Date(timeIntervalSince1970: 1_796_635_812)
+        let built = try CardPlan.build(changes, id: "20261207T093012Z-7f3a", from: "Gizlet for macOS 0.2.0", created: created)
+        let plan = try #require(built.plan)
+        #expect(plan.schema == 1)
+        #expect(plan.created == "2026-12-07T09:30:12Z")
+        #expect(plan.changes.map(\.op) == ["uninstall", "install", "install", "system"])
+        #expect(plan.changes[1].id == "io.gizlet.live")
+        #expect(plan.changes[3].dir == "system-v0.5.1")
+        // Only changes with a host source are copied.
+        #expect(built.files.map(\.name) == ["io.gizlet.live-1.0.0-\(gnu)-lite.gzl"])
+        #expect(built.dirs.map(\.name) == ["system-v0.5.1"])
+    }
+
+    @Test func writesTheContractsFields() throws {
+        let built = try CardPlan.build([.install(staged("io.gizlet.live")), .install(staged("io.gizlet.local", store: false)), .uninstall(id: "io.gizlet.svc", kind: .service)],
+                                       id: "x", from: "f", created: Date())
+        let object = try JSONSerialization.jsonObject(with: JSONEncoder.sorted.encode(built.plan)) as! [String: Any]
+        let changes = object["changes"] as! [[String: Any]]
+        #expect(changes[0] as NSDictionary == ["op": "uninstall", "id": "io.gizlet.svc", "kind": "service"] as NSDictionary)
+        let store = changes[1]
+        #expect(store["repository_id"] as? Int == 42)
+        #expect(store["repo"] as? String == "github.com/gizlet/io.gizlet.live")
+        #expect(store["channel"] as? String == "stable")
+        #expect(store["favorite"] as? Bool == true)
+        #expect(store["kind"] as? String == "app")
+        #expect(store["size"] as? Int == 10 << 20)
+        // A local file has no repo, repository_id or channel, and no favorite.
+        let local = changes[2]
+        #expect(local["repo"] == nil && local["repository_id"] == nil && local["channel"] == nil && local["favorite"] == nil)
+    }
+
+    @Test func noChangesRemoveThePlan() throws {
+        let built = try CardPlan.build([], id: "x", from: "f", created: Date())
+        #expect(built.plan == nil)
+        #expect(built.files.isEmpty)
+    }
+
+    @Test func refusesTwoChangesForOneAppAndUnsafeNames() {
+        #expect(throws: CardPlanError.duplicate("io.gizlet.live")) {
+            try CardPlan.build([.uninstall(id: "io.gizlet.live", kind: .app), .install(staged("io.gizlet.live"))], id: "x", from: "f", created: Date())
+        }
+        var bad = staged("io.gizlet.live")
+        bad.file = "../plan.json"
+        #expect(throws: CardPlanError.self) { try CardPlan.build([.install(bad)], id: "x", from: "f", created: Date()) }
+        #expect(!CardPlan.isInboxName("plan.json"))
+        #expect(!CardPlan.isInboxName(".io.gizlet.live.gzl.part"))
+        #expect(CardPlan.isInboxName("io.gizlet.live-0.2.3-dev.44-aarch64-unknown-linux-gnu-lite.gzl"))
+    }
+
+    @Test func planIDsAreTimeAndFourHexDigits() {
+        let id = InboxPlan.newID(at: Date(timeIntervalSince1970: 1_796_635_812), random: 0x7f3a)
+        #expect(id == "20261207T093012Z-7f3a")
+        #expect(InboxPlan.newID().range(of: #"^\d{8}T\d{6}Z-[0-9a-f]{4}$"#, options: .regularExpression) != nil)
+    }
+
+    @Test func carriesOverWhatTheHandheldHasNotDone() throws {
+        let plan = InboxPlan(id: "p1", from: "f", created: "c", changes: [
+            .uninstall("io.gizlet.hello", kind: .app),
+            staged("io.gizlet.live").change,
+            staged("io.gizlet.gone").change,
+            staged("io.gizlet.busy").change,
+            .system(tag: "v0.5.1"),
+        ])
+        let results = InboxResults(plan: "p1", finished: nil, results: [
+            .init(op: "uninstall", id: "io.gizlet.hello", status: "done"),
+            .init(op: "install", id: "io.gizlet.live", version: "1.0.0", status: "rejected", code: "tier"),
+            .init(op: "install", id: "io.gizlet.busy", version: "1.0.0", status: "deferred", code: "running"),
+        ])
+        let inbox = [CardInboxEntry(name: staged("io.gizlet.busy").file, bytes: 10 << 20), CardInboxEntry(name: "system-v0.5.1", bytes: 4096)]
+        let contents = CardContents(freeBytes: 1 << 30, plan: plan, results: results, inbox: inbox)
+        let pending = CardPlan.pending(on: contents)
+        // Done and rejected changes are gone; one whose file is missing cannot be kept.
+        #expect(pending.map(\.key) == ["io.gizlet.busy", CardChange.systemKey])
+        guard case .install(let busy) = pending[0] else { Issue.record("not an install"); return }
+        #expect(busy.source == nil)
+        #expect(busy.store?.repositoryID == 42)
+        #expect(busy.favorite)
+    }
+
+    @Test func resultsOfAnotherPlanDoNotSettleChanges() {
+        let plan = InboxPlan(id: "p2", from: "f", created: "c", changes: [.uninstall("io.gizlet.hello", kind: .app)])
+        let results = InboxResults(plan: "p1", finished: "2026-12-07T09:42:31Z", results: [.init(op: "uninstall", id: "io.gizlet.hello", status: "done")])
+        #expect(CardPlan.pending(on: CardContents(freeBytes: 0, plan: plan, results: results)).count == 1)
+    }
+}
+
+@Suite struct CardSpaceTests {
+    let mib: UInt64 = 1 << 20
+
+    @Test func countsOnlyFilesNotOnTheCard() {
+        let present = staged("io.gizlet.old")
+        let changes: [CardChange] = [.install(staged("io.gizlet.live", size: 10 * mib)), .install(present), .uninstall(id: "io.gizlet.hello", kind: .app)]
+        let space = CardSpace.estimate(free: 1024 * mib, changes: changes, inbox: [CardInboxEntry(name: present.file, bytes: present.size)])
+        #expect(space.stageBytes == 10 * mib)
+        #expect(space.fits)
+    }
+
+    @Test func needsRoomForTheFilesFirst() {
+        let space = CardSpace.estimate(free: 50 * mib, changes: [.install(staged("io.gizlet.big", size: 60 * mib, unpacked: 60 * mib))], inbox: [])
+        #expect(!space.fits)
+        // The file and the reserve, less what is free; then it would still need its unpacked copy beside it.
+        #expect(space.shortfall >= 26 * mib)
+    }
+
+    @Test func needsRoomToUnpackEachPackageInTurn() {
+        // 100 MiB free: the files (2 × 20 MiB) fit, but the first unpacks to 70 MiB beside them.
+        let changes: [CardChange] = [.install(staged("io.gizlet.a", size: 20 * mib, unpacked: 70 * mib)), .install(staged("io.gizlet.b", size: 20 * mib, unpacked: 10 * mib))]
+        let space = CardSpace.estimate(free: 100 * mib, changes: changes, inbox: [])
+        #expect(space.stageBytes == 40 * mib)
+        #expect(!space.fits)
+        #expect(space.shortfall == 70 * mib + CardSpace.reserve - 60 * mib)
+        // With enough room each one fits as the previous one's file is deleted.
+        #expect(CardSpace.estimate(free: 200 * mib, changes: changes, inbox: []).fits)
+    }
+
+    @Test func aSystemUpdateNeedsRoomForItsFilesAndTheirInstall() {
+        let system = CardChange.system(SystemStage(tag: "v0.5.1", source: URL(fileURLWithPath: "/tmp/b"), bytes: 80 * mib))
+        let tight = CardSpace.estimate(free: 120 * mib, changes: [system], inbox: [])
+        #expect(!tight.fits)
+        #expect(CardSpace.estimate(free: 200 * mib, changes: [system], inbox: []).fits)
+        // Already staged, it needs no copy.
+        let staged = CardChange.system(SystemStage(tag: "v0.5.1", source: nil, bytes: 0))
+        #expect(CardSpace.estimate(free: 20 * mib, changes: [staged], inbox: [CardInboxEntry(name: "system-v0.5.1", bytes: 4096)]).stageBytes == 0)
+    }
+}
+
+@Suite struct HandheldPackageTests {
+    @Test func checksAPackageAsTheHandheldDoes() throws {
+        let directory = try temporaryDirectory()
+        let url = try write(handheldPackage(), to: directory, name: "live.gzl")
+        let package = try HandheldPackage.inspect(url, for: .r36, expectedID: "io.gizlet.live")
+        #expect(package.manifest.id == "io.gizlet.live")
+        #expect(package.inboxName == "io.gizlet.live-0.9.1-aarch64-unknown-linux-gnu-lite.gzl")
+        #expect(package.sha256 == (try GizletCore.sha256(of: url)))
+        // manifest.json, bin/, bin/live and CHECKSUMS, each in whole blocks, and the package's folder.
+        #expect(package.unpackedBytes >= 4 * 4096 + 8192)
+        #expect(try HandheldPackage.inspect(try write(handheldPackage(target: CardTarget.musl), to: directory, name: "musl.gzl"), for: .r36).manifest.target == CardTarget.musl)
+    }
+
+    @Test func refusesAnotherTargetTierOrID() throws {
+        let directory = try temporaryDirectory()
+        #expect(throws: HandheldPackageProblem.target("x86_64-apple-darwin")) {
+            try HandheldPackage.inspect(try write(handheldPackage(target: "x86_64-apple-darwin"), to: directory, name: "mac.gzl"), for: .r36)
+        }
+        let full = try write(handheldPackage(tier: "full"), to: directory, name: "full.gzl")
+        #expect(throws: HandheldPackageProblem.tier) { try HandheldPackage.inspect(full, for: .r36) }
+        #expect(try HandheldPackage.inspect(full, for: CardTarget(info: CardDeviceInfo(targets: [gnu], tier: "full"))).manifest.tier == "full")
+        #expect(throws: HandheldPackageProblem.id(expected: "io.gizlet.other", found: "io.gizlet.live")) {
+            try HandheldPackage.inspect(try write(handheldPackage(), to: directory, name: "id.gzl"), for: .r36, expectedID: "io.gizlet.other")
+        }
+    }
+
+    @Test func refusesFilesThatDoNotMatchChecksums() throws {
+        let directory = try temporaryDirectory()
+        let tampered = makePackage(manifest: handheldManifest(), files: [ZipFile(name: "bin/live", data: Data("a".utf8), mode: 0o100755)],
+                                   checksums: "\(String(repeating: "0", count: 64))  bin/live\n\(sha256(of: Data(handheldManifest().utf8)))  manifest.json\n")
+        #expect(throws: HandheldPackageProblem.invalid("bin/live does not match its checksum")) {
+            try HandheldPackage.inspect(try write(tampered, to: directory, name: "bad.gzl"), for: .r36)
+        }
+        let missing = makeZip([ZipFile(name: "manifest.json", data: Data(handheldManifest().utf8)), ZipFile(name: "bin/live", data: Data("a".utf8))])
+        #expect(throws: HandheldPackageProblem.invalid("no CHECKSUMS")) { try HandheldPackage.inspect(try write(missing, to: directory, name: "none.gzl"), for: .r36) }
+    }
+
+    @Test func aCardWithoutInfoIsAnR36() {
+        #expect(CardTarget(info: nil) == .r36)
+        #expect(CardTarget(info: CardDeviceInfo(targets: [], tier: "weird")) == .r36)
+        #expect(CardTarget(info: CardDeviceInfo(targets: ["riscv64gc-unknown-linux-gnu"], tier: "full")).platform.targets == ["riscv64gc-unknown-linux-gnu"])
+    }
+}
+
+@Suite(.serialized) struct HandheldCacheTests {
+    let site = GizletSite(origin: URL(string: "https://store.test")!, isOverride: true, mirrors: .empty, preferences: SitePreferences(), location: nil)
+    let installURL = "https://store.test/api/v1/gizlets/github.com/gizlet/live/install"
+
+    func offer(_ package: Data, version: String = "0.9.1", target: String = CardTarget.musl, kind: String = "app") -> StubProtocol.Response {
+        let url = "https://dl.test/live-\(version)-\(target).gzl"
+        StubProtocol.responses[url] = .init(status: 200, body: package)
+        let body = """
+            {"repo": "github.com/gizlet/live", "repository_id": 901234567, "id": "io.gizlet.live", "name": "Live", "kind": "\(kind)",
+             "version": "\(version)", "tag": "v\(version)",
+             "package": {"file": "x.gzl", "target": "\(target)", "tier": "lite", "size": \(package.count), "sha256": "\(sha256(of: package))", "url": "\(url)"}}
+            """
+        return .init(status: 200, body: Data(body.utf8))
+    }
+
+    var noGNU: StubProtocol.Response {
+        .init(status: 404, body: Data(#"{"error": {"code": "no_compatible_package", "message": "none"}}"#.utf8))
+    }
+
+    @Test func downloadsTheMuslPackageWhenThereIsNoGNUOne() async throws {
+        let directory = try temporaryDirectory()
+        let cache = HandheldCache(directory: directory)
+        let package = handheldPackage(target: CardTarget.musl)
+        let session = StubProtocol.session([
+            "\(installURL)?target=\(gnu)&tier=lite&channel=stable": noGNU,
+            "\(installURL)?target=\(CardTarget.musl)&tier=lite&channel=stable": offer(package),
+        ])
+        let cached = try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session)
+        let name = "io.gizlet.live-0.9.1-\(CardTarget.musl)-lite.gzl"
+        #expect(cached.file == name)
+        #expect(cached.repositoryID == 901234567)
+        #expect(cached.channel == .stable)
+        #expect(cache.package("io.gizlet.live") == cached)
+        let record = try JSONSerialization.jsonObject(with: Data(contentsOf: directory.appendingPathComponent("io.gizlet.live/\(name).json"))) as! [String: Any]
+        #expect(Set(record.keys) == ["id", "version", "kind", "size", "sha256", "repo", "repository_id", "channel"])
+        #expect(try Data(contentsOf: try #require(cached.url)) == package)
+    }
+
+    @Test func keepsOnlyTheNewestVersionAndRemovesOnRequest() async throws {
+        let directory = try temporaryDirectory()
+        let cache = HandheldCache(directory: directory)
+        let first = handheldPackage(version: "0.9.1", target: gnu)
+        var session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=dev": offer(first, version: "0.9.1", target: gnu)])
+        _ = try await cache.update(repo: "github.com/gizlet/live", channel: .dev, site: site, session: session)
+        // The same package again is not downloaded again.
+        let download = "https://dl.test/live-0.9.1-\(gnu).gzl"
+        let downloads = StubProtocol.requests.filter { $0.url?.absoluteString == download }.count
+        _ = try await cache.update(repo: "github.com/gizlet/live", channel: .dev, site: site, session: session)
+        #expect(StubProtocol.requests.filter { $0.url?.absoluteString == download }.count == downloads)
+        let second = handheldPackage(version: "0.9.2", target: gnu)
+        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=dev": offer(second, version: "0.9.2", target: gnu)])
+        let newer = try await cache.update(repo: "github.com/gizlet/live", channel: .dev, site: site, session: session)
+        #expect(newer.version == "0.9.2")
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.appendingPathComponent("io.gizlet.live").path).sorted()
+        #expect(files == ["io.gizlet.live-0.9.2-\(gnu)-lite.gzl", "io.gizlet.live-0.9.2-\(gnu)-lite.gzl.json"])
+        cache.prune(keeping: ["io.gizlet.other"])
+        #expect(cache.all().isEmpty)
+    }
+
+    @Test func refusesADamagedDownloadOrAPackageThatIsNotTheApp() async throws {
+        let directory = try temporaryDirectory()
+        let cache = HandheldCache(directory: directory)
+        let good = handheldPackage(version: "0.9.3", target: gnu)
+        var response = offer(good, version: "0.9.3", target: gnu)
+        var damaged = good
+        damaged[damaged.count / 2] ^= 0xFF
+        StubProtocol.responses["https://dl.test/live-0.9.3-\(gnu).gzl"] = .init(status: 200, body: damaged)
+        var session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable": response])
+        await #expect(throws: DownloadError.checksumMismatch) { try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session) }
+        // The Store's checksum matches, but the package inside is another app.
+        let other = handheldPackage(id: "io.gizlet.other", version: "0.9.4", target: gnu)
+        response = offer(other, version: "0.9.4", target: gnu)
+        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable": response])
+        await #expect(throws: HandheldPackageProblem.id(expected: "io.gizlet.live", found: "io.gizlet.other")) {
+            try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session)
+        }
+        #expect(cache.package("io.gizlet.live") == nil)
+    }
+
+    @Test func saysWhenThereIsNoHandheldPackage() async throws {
+        let cache = HandheldCache(directory: try temporaryDirectory())
+        let session = StubProtocol.session([
+            "\(installURL)?target=\(gnu)&tier=lite&channel=stable": noGNU,
+            "\(installURL)?target=\(CardTarget.musl)&tier=lite&channel=stable": noGNU,
+        ])
+        await #expect(throws: HandheldCacheError.noHandheldPackage) { try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session) }
+    }
+
+    @Test func keepsStarredStoreRecordsWithTheirIcons() throws {
+        let root = DataRoot(url: try temporaryDirectory())
+        let favorites = FavoriteGizlets(root: root)
+        var summary = try JSONDecoder().decode(StoreSummary.self, from: Data(#"{"repo": "github.com/gizlet/garden", "id": "io.gizlet.garden", "name": "Pixel Garden", "targets": ["aarch64-unknown-linux-gnu"], "tiers": ["full"]}"#.utf8))
+        try favorites.save(FavoriteGizlet(summary, channel: .stable), for: summary.appID)
+        try favorites.saveIcon(Data([1, 2, 3]), for: summary.appID)
+        let record = try #require(favorites.all()["io.gizlet.garden"])
+        #expect(record.handheld == false)
+        #expect(record.needsFullTier)
+        #expect(favorites.savedIcon("io.gizlet.garden") != nil)
+        summary.tiers = ["lite", "full"]
+        #expect(summary.hasHandheldPackage)
+        favorites.remove("io.gizlet.garden")
+        #expect(favorites.all().isEmpty)
+        #expect(favorites.savedIcon("io.gizlet.garden") == nil)
+    }
+}
+
+@Suite struct CardContentsTests {
+    @Test func readsInfoResultsAndKeepsWhatItCannotRead() throws {
+        let json = """
+            {"free_bytes": 19542101196,
+             "packages": [{"kind": "app", "id": "io.gizlet.hello", "manifest": {"id": "io.gizlet.hello", "name": "hello", "version": "0.1.0", "names": {"zh-CN": "你好"}}},
+                          {"kind": "service", "id": "io.gizlet.tailscale", "manifest": {"schema": 2, "kind": "service", "version": "0.2.0-dev.14"}},
+                          {"id": 7}],
+             "origins": {"io.gizlet.tailscale": {"repo": "github.com/gizlet/tailscale", "category": "app", "repository_id": 5, "version": "0.2.0-dev.14", "tag": "t", "sha256": "s", "channel": "dev"},
+                         "io.gizlet.bad": {"nope": true}},
+             "info": {"schema": 1, "model": "R36S V30", "targets": ["aarch64-unknown-linux-gnu"], "tier": "lite", "base": "v0.5.0", "inbox": 1},
+             "plan": null,
+             "results": {"schema": 1, "plan": "20261207T093012Z-7f3a", "from": "Gizlet for macOS 0.2.0", "started": "2026-12-07T09:41:02Z", "finished": "2026-12-07T09:42:31Z",
+                         "results": [{"op": "uninstall", "id": "io.gizlet.hello", "status": "done", "at": "x"},
+                                     {"op": "install", "id": "io.gizlet.live", "version": "0.9.1", "status": "done", "at": "x"},
+                                     {"op": "system", "tag": "v0.5.1", "status": "rejected", "code": "signature", "message": "bundle signature does not verify", "at": "x"}]},
+             "inbox": [{"name": "results.json", "bytes": 512}],
+             "profiles": [{"id": "0123456789abcdef", "name": "小明"}, {"id": "../etc", "name": "x"}]}
+            """
+        let contents = try JSONDecoder().decode(CardContents.self, from: Data(json.utf8))
+        #expect(contents.freeBytes == 19542101196)
+        #expect(contents.packages.map(\.id) == ["io.gizlet.hello", "io.gizlet.tailscale"])
+        #expect(contents.packages[0].name(for: "zh-CN") == "你好")
+        #expect(contents.packages[1].kind == .service)
+        #expect(contents.origins.keys.sorted() == ["io.gizlet.tailscale"])
+        #expect(contents.origins["io.gizlet.tailscale"]?.channel == .dev)
+        #expect(contents.origins["io.gizlet.tailscale"]?.shortRepo == "gizlet/tailscale")
+        #expect(contents.info?.base == "v0.5.0")
+        #expect(contents.plan == nil && !contents.planUnreadable)
+        let results = try #require(contents.results)
+        #expect(results.done.count == 2)
+        #expect(results.rejected.first?.code == "signature")
+        #expect(results.date == ISO8601DateFormatter().date(from: "2026-12-07T09:42:31Z"))
+        #expect(contents.profiles == [CardProfile(id: "0123456789abcdef", name: "小明")])
+        #expect(contents.profiles[0].home == "profiles/0123456789abcdef/home")
+    }
+
+    @Test func aPlanOfANewerSchemaIsKeptAsUnreadable() throws {
+        let json = #"{"free_bytes": 1, "plan": {"schema": 2, "id": "x", "changes": []}}"#
+        let contents = try JSONDecoder().decode(CardContents.self, from: Data(json.utf8))
+        #expect(contents.plan == nil)
+        #expect(contents.planUnreadable)
+    }
+}
+
+@Suite struct BootPartitionTests {
+    /// A card's first 3 MiB: the MBR, then a FAT16 boot partition from 1 MiB
+    /// with `features` and a two-cluster `gizlet.log`.
+    static func card(features: String = "card-inbox\nother\n") -> Data {
+        var disk = Data(count: 3 << 20)
+        func put16(_ value: Int, _ offset: Int) { disk[offset] = UInt8(value & 0xFF); disk[offset + 1] = UInt8(value >> 8 & 0xFF) }
+        func put32(_ value: UInt32, _ offset: Int) { for i in 0..<4 { disk[offset + i] = UInt8(value >> (8 * UInt32(i)) & 0xFF) } }
+        put32(0x3633_5030, 440)
+        disk[510] = 0x55
+        disk[511] = 0xAA
+        for (entry, type, start, count) in [(446, UInt8(0x0E), UInt32(2048), UInt32(2048)), (462, 0x83, 4096, 1024), (478, 0x83, 6144, 4096)] {
+            disk[entry + 4] = type
+            put32(start, entry + 8)
+            put32(count, entry + 12)
+        }
+        let boot = 1 << 20
+        put16(512, boot + 11); disk[boot + 13] = 4; put16(1, boot + 14); disk[boot + 16] = 2; put16(512, boot + 17); put16(2048, boot + 19); put16(16, boot + 22)
+        let root = boot + 33 * 512
+        let data = root + 512 * 32
+        func longName(_ name: String, at offset: Int) {
+            disk[offset] = 0x41
+            disk[offset + 11] = 0x0F
+            let units = Array(name.utf16) + [0] + Array(repeating: UInt16(0xFFFF), count: 13)
+            for (i, position) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30].enumerated() { put16(Int(units[i]), offset + position) }
+        }
+        func shortName(_ name: String, cluster: Int, size: Int, at offset: Int) {
+            disk.replaceSubrange(offset..<(offset + 11), with: Data(name.utf8))
+            disk[offset + 11] = 0x20
+            put16(cluster, offset + 26)
+            put32(UInt32(size), offset + 28)
+        }
+        // A volume label first, as mkfs writes one.
+        shortName("GIZLETBOOT ", cluster: 0, size: 0, at: root)
+        disk[root + 11] = 0x08
+        let featureBytes = Data(features.utf8)
+        longName("features", at: root + 32)
+        shortName("FEATURES   ", cluster: 2, size: featureBytes.count, at: root + 64)
+        disk.replaceSubrange((data)..<(data + featureBytes.count), with: featureBytes)
+        var log = Data(String(repeating: "[    0.100000] filler line of the kernel log\n", count: 50).utf8)
+        log.append(Data("[    0.000000] Machine model: Game Console R36S V30\n".utf8))
+        longName("gizlet.log", at: root + 96)
+        shortName("GIZLET  LOG", cluster: 3, size: log.count, at: root + 128)
+        let cluster = 4 * 512
+        disk.replaceSubrange((data + cluster)..<(data + cluster + log.count), with: log)
+        let fat = boot + 512
+        put16(0xFFFF, fat + 2 * 2)
+        put16(4, fat + 3 * 2)
+        put16(0xFFFF, fat + 4 * 2)
+        return disk
+    }
+
+    @Test func readsTheLayoutAndBootFilesWithoutMounting() throws {
+        let disk = Self.card()
+        let read: (UInt64, Int) throws -> Data = { offset, count in disk.subdata(in: Int(offset)..<min(disk.count, Int(offset) + count)) }
+        let layout = try CardLayout.read(read)
+        #expect(layout.bootStart == 1 << 20)
+        #expect(layout.dataStart == 6144 * 512)
+        #expect(layout.dataBytes == 4096 * 512)
+        let boot = try BootInfo.read(layout: layout, read)
+        #expect(boot.features == ["card-inbox", "other"])
+        #expect(boot.supportsInbox)
+        #expect(boot.model == "R36S V30")
+        #expect(try FATRootReader.file("missing", partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, read: read) == nil)
+    }
+
+    @Test func readsThroughADescriptorInWholeSectors() throws {
+        let directory = try temporaryDirectory()
+        let url = try write(Self.card(features: "\n"), to: directory, name: "card.img")
+        let fd = open(url.path, O_RDONLY)
+        defer { close(fd) }
+        #expect(try readBytes(fd, at: 441, count: 3) == Data([0x50, 0x33, 0x36]))
+        let layout = try CardLayout.read { try readBytes(fd, at: $0, count: $1) }
+        let boot = try BootInfo.read(layout: layout) { try readBytes(fd, at: $0, count: $1) }
+        #expect(!boot.supportsInbox)
+        #expect(try readBytes(fd, at: UInt64(3 << 20) - 2, count: 10).count == 2)
+    }
+
+    @Test func refusesOtherCards() {
+        var disk = Self.card()
+        disk[440] = 0
+        #expect(throws: FlashError.self) { try CardLayout.parse(mbr: disk.prefix(512)) }
+        #expect(throws: FlashError.self) { try CardLayout.parse(mbr: Data(count: 512)) }
+    }
+
+    @Test func readsTheModelAndFeatures() {
+        #expect(BootInfo.model(fromLog: Data("[    0.000000] Machine model: R36MAX2 (1024x768)\n".utf8)) == "R36MAX2 (1024x768)")
+        #expect(BootInfo.model(fromLog: Data("Machine model: no timestamp\n".utf8)) == nil)
+        #expect(BootInfo.features(Data("card-inbox\r\n# comment\n\n  x  \n".utf8)) == ["card-inbox", "x"])
+    }
+}
+
+@Suite struct HostFileTests {
+    @Test func picksAFreeNameForAnExport() throws {
+        let directory = try temporaryDirectory()
+        #expect(availableName("a.txt", in: directory).lastPathComponent == "a.txt")
+        try Data().write(to: directory.appendingPathComponent("a.txt"))
+        try Data().write(to: directory.appendingPathComponent("a (2).txt"))
+        #expect(availableName("a.txt", in: directory).lastPathComponent == "a (3).txt")
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("music"), withIntermediateDirectories: false)
+        #expect(availableName("music", in: directory).lastPathComponent == "music (2)")
+        try Data().write(to: directory.appendingPathComponent(".profile"))
+        #expect(availableName(".profile", in: directory).lastPathComponent == ".profile (2)")
+    }
+
+    @Test func countsFilesInBlocksAndSkipsLinks() throws {
+        let directory = try temporaryDirectory()
+        let folder = directory.appendingPathComponent("songs")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data(count: 5000).write(to: folder.appendingPathComponent("a.mp3"))
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("link"), withDestinationURL: URL(fileURLWithPath: "/System"))
+        let file = directory.appendingPathComponent("b.txt")
+        try Data(count: 1).write(to: file)
+        #expect(hostBytes([folder, file]) == 4096 + 8192 + 4096)
+    }
+}
+
+@Suite struct OSSystemBundleTests {
+    let manifest = Data("""
+        {"schema_version": 1, "tag": "v0.5.1", "boards": {},
+         "ota": {"protocol": 2, "arch": "aarch64", "runtime_abi": 1,
+                 "runtime": {"path": "runtime/gizlet-runtime-1.sqfs", "sha256": "\(String(repeating: "1", count: 64))", "bytes": 63995904},
+                 "launcher": {"path": "launcher/gizlet-launcher-0.5.1.gizlet", "sha256": "\(String(repeating: "2", count: 64))", "bytes": 8151359}}}
+        """.utf8)
+
+    @Test func readsTheSignedRuntimeAndLauncher() throws {
+        let (key, signature) = try sshSign(manifest, namespace: TrustedKeys.osReleaseNamespace)
+        let bundle = try OSReleaseFeed(key: key).system(manifest: manifest, signature: signature, base: URL(string: "https://gizlet.io/assets/releases/v0.5.1/")!)
+        #expect(bundle.tag == "v0.5.1")
+        #expect(bundle.runtime.path == "runtime/gizlet-runtime-1.sqfs")
+        #expect(bundle.launcher.bytes == 8151359)
+        #expect(bundle.bytes > 63995904 + 8151359)
+        let (otherKey, _) = try sshSign(Data("x".utf8), namespace: TrustedKeys.osReleaseNamespace)
+        #expect(throws: FlashError.self) { try OSReleaseFeed(key: otherKey).system(manifest: manifest, signature: signature, base: URL(string: "https://gizlet.io/assets/releases/v0.5.1/")!) }
+        #expect(throws: FlashError.self) { try OSReleaseFeed(key: key).system(manifest: manifest, signature: signature, base: URL(string: "https://gizlet.io/assets/releases/v0.5.0/")!) }
+    }
+
+    @Test func refusesPathsOutsideTheRelease() throws {
+        let bad = Data(String(decoding: manifest, as: UTF8.self).replacingOccurrences(of: "runtime/gizlet-runtime-1.sqfs", with: "../x").utf8)
+        let (key, signature) = try sshSign(bad, namespace: TrustedKeys.osReleaseNamespace)
+        #expect(throws: FlashError.self) { try OSReleaseFeed(key: key).system(manifest: bad, signature: signature, base: URL(string: "https://gizlet.io/assets/releases/v0.5.1/")!) }
+    }
+
+    @Test func downloadsTheBundleBesideTheImages() async throws {
+        let (key, signature) = try sshSign(manifest, namespace: TrustedKeys.osReleaseNamespace)
+        let runtime = Data(repeating: 1, count: 3000), launcher = Data(repeating: 2, count: 2000)
+        var text = String(decoding: manifest, as: UTF8.self)
+        text = text.replacingOccurrences(of: String(repeating: "1", count: 64), with: sha256(of: runtime)).replacingOccurrences(of: "63995904", with: "3000")
+        text = text.replacingOccurrences(of: String(repeating: "2", count: 64), with: sha256(of: launcher)).replacingOccurrences(of: "8151359", with: "2000")
+        let signed = Data(text.utf8)
+        let (key2, signature2) = try sshSign(signed, namespace: TrustedKeys.osReleaseNamespace)
+        _ = (key, signature)
+        let base = URL(string: "https://bundle.test/assets/releases/v0.5.1/")!
+        let bundle = try OSReleaseFeed(key: key2).system(manifest: signed, signature: signature2, base: base)
+        let session = StubProtocol.session([
+            base.appendingPathComponent("runtime/gizlet-runtime-1.sqfs").absoluteString: .init(status: 200, body: runtime),
+            base.appendingPathComponent("launcher/gizlet-launcher-0.5.1.gizlet").absoluteString: .init(status: 200, body: launcher),
+        ])
+        let root = try temporaryDirectory()
+        let cache = OSBundleCache(root: root)
+        let folder = try await cache.install(bundle, session: session)
+        #expect(cache.installed("v0.5.1")?.folder == folder)
+        let files = try FileManager.default.subpathsOfDirectory(atPath: folder.path).sorted()
+        #expect(files == ["launcher", "launcher/gizlet-launcher-0.5.1.gizlet", "manifest.json", "manifest.json.sig", "runtime", "runtime/gizlet-runtime-1.sqfs"])
+        #expect(try Data(contentsOf: folder.appendingPathComponent("manifest.json")) == signed)
+    }
+}
+
+/// A scripted `gizlet-card serve`: it answers each request with the lines `answer` gives.
+final class FakeCardTool: CardToolTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var requests: [[String: Any]] = []
+    private var pending: [Data] = []
+    private let available = DispatchSemaphore(value: 0)
+    var answer: (_ request: [String: Any], _ id: Int) -> [String]
+    private(set) var finished = false
+    private(set) var terminated = false
+
+    init(answer: @escaping (_ request: [String: Any], _ id: Int) -> [String]) {
+        self.answer = answer
+    }
+
+    func send(_ line: Data) throws {
+        guard !line.contains(0x0A) else { throw CardToolError(code: "protocol", message: "a request spans lines") }
+        let request = try JSONSerialization.jsonObject(with: line) as! [String: Any]
+        lock.withLock {
+            requests.append(request)
+            let lines = answer(request, request["id"] as! Int)
+            for text in lines {
+                pending.append(Data(text.utf8))
+                available.signal()
+            }
+            // No answer: the helper's output ends.
+            if lines.isEmpty { available.signal() }
+        }
+    }
+
+    func receiveLine() throws -> Data? {
+        available.wait()
+        return lock.withLock { pending.isEmpty ? nil : pending.removeFirst() }
+    }
+
+    func finish() { finished = true }
+    func terminate() { terminated = true }
+}
+
+@Suite struct CardToolClientTests {
+    @Test func sendsOneRequestPerLineAndReadsItsResult() async throws {
+        let tool = FakeCardTool { request, id in
+            switch request["op"] as? String {
+            case "open": [#"{"id":\#(id),"ok":true,"result":{"state":"recovered","writable":true,"free_bytes":123,"block_size":4096,"uuid":"cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"}}"#]
+            case "ls": [#"{"id":\#(id),"ok":true,"result":{"entries":[{"name":"晴天.mp3","type":"file","bytes":5200000,"mtime":1796000000},{"name":"周杰伦","type":"dir","bytes":0,"mtime":1}]}}"#]
+            default: [#"{"id":\#(id),"ok":false,"error":{"code":"invalid","message":"no"}}"#]
+            }
+        }
+        let client = CardToolClient(transport: tool)
+        let state = try await client.open()
+        #expect(state == CardOpenState(state: "recovered", writable: true, freeBytes: 123, blockSize: 4096, uuid: "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"))
+        let entries = try await client.list("profiles/0123456789abcdef/home")
+        #expect(entries.map(\.name) == ["晴天.mp3", "周杰伦"])
+        #expect(entries[1].isDirectory)
+        #expect(tool.requests.map { $0["op"] as? String } == ["open", "ls"])
+        #expect(tool.requests.map { $0["id"] as? Int } == [1, 2])
+        #expect(tool.requests[1]["path"] as? String == "profiles/0123456789abcdef/home")
+    }
+
+    @Test func passesOnProgressAndSkipsOtherRequestsEvents() async throws {
+        let tool = FakeCardTool { _, id in [
+            #"{"id":\#(id + 100),"ok":true,"result":{}}"#,
+            #"{"id":\#(id),"progress":{"done":10,"total":40,"name":"x.gzl"}}"#,
+            #"{"id":\#(id),"progress":{"done":40,"total":40,"name":"x.gzl"}}"#,
+            #"{"id":\#(id),"ok":true,"result":{"written":1,"verified":true}}"#,
+        ] }
+        let client = CardToolClient(transport: tool)
+        let seen = Seen()
+        let plan = InboxPlan(id: "p", from: "f", created: "c", changes: [.uninstall("io.gizlet.hello", kind: .app)])
+        let result = try await client.stage(plan: plan, files: [CardStageFile(name: "a.gzl", src: "/tmp/a.gzl", size: 3, sha256: sha)], dirs: []) { seen.add($0) }
+        #expect(result == CardStageResult(written: 1, verified: true))
+        #expect(seen.values.map(\.done) == [10, 40])
+        #expect(seen.values.first?.fraction == 0.25)
+        let request = try #require(tool.requests.first)
+        #expect((request["plan"] as? [String: Any])?["id"] as? String == "p")
+        #expect(((request["files"] as? [[String: Any]])?.first)?["src"] as? String == "/tmp/a.gzl")
+        #expect((request["dirs"] as? [Any])?.isEmpty == true)
+        // A null plan removes plan.json.
+        _ = try await client.stage(plan: nil, files: [], dirs: [])
+        #expect(tool.requests.last?["plan"] is NSNull)
+    }
+
+    @Test func throwsTheHelpersErrors() async throws {
+        let tool = FakeCardTool { request, id in
+            request["op"] as? String == "put"
+                ? [#"{"id":\#(id),"ok":false,"error":{"code":"no_space","message":"no space","needed":2000,"free":1000}}"#]
+                : []
+        }
+        let client = CardToolClient(transport: tool)
+        await #expect(throws: CardToolError(code: "no_space", message: "no space", needed: 2000, free: 1000)) {
+            try await client.put(URL(fileURLWithPath: "/tmp/x"), into: "profiles/0123456789abcdef/home")
+        }
+        // The helper ended without answering.
+        await #expect(throws: CardToolError.self) { try await client.check() }
+        await #expect(throws: CardToolError.self) { try await client.check() }
+    }
+
+    @Test func closingEndsTheHelper() async throws {
+        let tool = FakeCardTool { _, id in [#"{"id":\#(id),"ok":true,"result":{"check":{"ok":true,"problems":[]}}}"#] }
+        let client = CardToolClient(transport: tool)
+        let result = try await client.close()
+        #expect(result.check == CardCheck(ok: true))
+        #expect(tool.finished)
+        await #expect(throws: CardToolError.self) { try await client.info() }
+    }
+
+    @Test func refusesAnswersItCannotRead() async throws {
+        let tool = FakeCardTool { _, id in ["not json", #"{"id":\#(id),"result":{}}"#] }
+        let client = CardToolClient(transport: tool)
+        await #expect(throws: CardToolError.self) { try await client.check() }
+    }
+}
+
+final class Seen: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [CardProgress] = []
+    func add(_ progress: CardProgress) { lock.withLock { stored.append(progress) } }
+    var values: [CardProgress] { lock.withLock { stored } }
+}
