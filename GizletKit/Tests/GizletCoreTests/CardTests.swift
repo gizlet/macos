@@ -182,6 +182,34 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(CardSpace.estimate(free: 250 << 20, changes: CardPlan.pending(on: contents) + [.install(more)], inbox: inbox).fits)
     }
 
+    /// A waiting package this Mac has not checked takes its unpacked size from
+    /// what gizlet-card says of its inbox file, not its compressed size; one
+    /// this Mac checked keeps the exact size.
+    @Test func waitingPackagesTakeTheirUnpackedSizeFromTheCard() {
+        let cached = staged("io.gizlet.cached", size: 10 << 20)
+        var other = staged("io.gizlet.other", size: 20 << 20)
+        other.sha256 = String(repeating: "b", count: 64)
+        var older = staged("io.gizlet.older", size: 6000)
+        older.sha256 = String(repeating: "c", count: 64)
+        let plan = InboxPlan(id: "p", from: "f", created: "c", changes: [cached.change, other.change, older.change])
+        let inbox = [CardInboxEntry(name: cached.file, bytes: cached.size, unpackedBytes: 1 << 20, unpackedEntries: 1),
+                     CardInboxEntry(name: other.file, bytes: other.size, unpackedBytes: 90 << 20, unpackedEntries: 9),
+                     CardInboxEntry(name: older.file, bytes: older.size)]
+        let contents = CardContents(freeBytes: 1 << 30, plan: plan, inbox: inbox)
+        let pending = CardPlan.pending(on: contents, unpackedSizes: [cached.sha256: 200 << 20])
+        let sizes = pending.compactMap { change -> UInt64? in if case .install(let package) = change { package.unpackedBytes } else { nil } }
+        let fromCard: UInt64 = (90 << 20) + 10 * 4096
+        #expect(sizes == [200 << 20, fromCard, roundUpToBlock(6000)])
+        // The 20 MiB file unpacks to 90 MiB beside it: 60 MiB free looked like enough
+        // while its compressed size stood in, and is not.
+        let kept = Array(pending.dropFirst())
+        #expect(!CardSpace.estimate(free: 60 << 20, changes: kept, inbox: inbox).fits)
+        #expect(CardSpace.estimate(free: 91 << 20, changes: kept, inbox: inbox).fits)
+        let sizeless = inbox.map { CardInboxEntry(name: $0.name, bytes: $0.bytes) }
+        let guessed = Array(CardPlan.pending(on: CardContents(freeBytes: 1 << 30, plan: plan, inbox: sizeless)).dropFirst())
+        #expect(CardSpace.estimate(free: 60 << 20, changes: guessed, inbox: sizeless).fits)
+    }
+
     @Test func resultsOfAnotherPlanDoNotSettleChanges() {
         let plan = InboxPlan(id: "p2", from: "f", created: "c", changes: [.uninstall("io.gizlet.hello", kind: .app)])
         let results = InboxResults(plan: "p1", finished: "2026-12-07T09:42:31Z", results: [.init(op: "uninstall", id: "io.gizlet.hello", status: "done")])
@@ -359,6 +387,31 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(!FileManager.default.fileExists(atPath: folder.path))
     }
 
+    /// A cached package damaged without its size changing is not trusted: the
+    /// next refresh finds it no longer matches its record and downloads it again.
+    @Test func downloadsADamagedCachedPackageAgain() async throws {
+        let directory = try temporaryDirectory()
+        let cache = HandheldCache(directory: directory)
+        let good = handheldPackage(version: "0.9.5", target: gnu)
+        let session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable": offer(good, version: "0.9.5", target: gnu)])
+        let cached = try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session)
+        let file = try #require(cached.url)
+        var damaged = good
+        damaged[damaged.count / 2] ^= 0xFF
+        try damaged.write(to: file)
+        // Its record still matches it by size.
+        #expect(cache.package("io.gizlet.live") == cached)
+        let download = "https://dl.test/live-0.9.5-\(gnu).gzl"
+        let downloads = StubProtocol.requests.filter { $0.url?.absoluteString == download }.count
+        let refreshed = try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session)
+        #expect(StubProtocol.requests.filter { $0.url?.absoluteString == download }.count == downloads + 1)
+        #expect(refreshed == cached)
+        #expect(try Data(contentsOf: file) == good)
+        // Whole again, it is not downloaded a third time.
+        _ = try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session)
+        #expect(StubProtocol.requests.filter { $0.url?.absoluteString == download }.count == downloads + 1)
+    }
+
     /// Cleanup leaves a folder a download is writing in alone: the `.part` file
     /// and the package about to be recorded stay, and so does the folder.
     @Test func cleanupLeavesADownloadingFolderAlone() throws {
@@ -467,6 +520,39 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(favorites.all().isEmpty)
         #expect(favorites.savedIcon("io.gizlet.garden") == nil)
     }
+
+    /// Profile B uninstalls a Store gizlet only profile A stars: its repository
+    /// and channel stay, so A's star still gets its handheld package.
+    @Test func anotherProfilesStarKeepsTheStoreRecordOfAnUninstalledGizlet() throws {
+        let directory = try temporaryDirectory()
+        let root = DataRoot(url: directory)
+        let profiles = Profiles(root: root)
+        let a = try profiles.create(name: "A"), b = try profiles.create(name: "B")
+        try ProfileStore(directory: profiles.directory(a.id)).save(ProfileSettings(favorites: ["dev.example.hello"]))
+        try profiles.switchTo(b.id)
+        #expect(!ProfileStore(directory: profiles.directory(b.id)).loadSettings().favorites.contains("dev.example.hello"))
+        #expect(profiles.allFavorites() == ["dev.example.hello"])
+
+        let app = try AppLibrary(root: root).install(write(makePackage(), to: directory))
+        let origin = StoreOrigin(repo: "github.com/dev/hello", repositoryID: 7, version: "1.0.0", tag: "v1.0.0", sha256: sha, channel: .dev)
+        let favorites = FavoriteGizlets(root: root)
+        #expect(try favorites.keepStoreRecord(of: app, origin: origin, starred: profiles.allFavorites()))
+        let record = try #require(favorites.all()["dev.example.hello"])
+        #expect(record.repo == "github.com/dev/hello")
+        #expect(record.channel == .dev)
+        #expect(record.name == "Hello")
+        // Starred nowhere, nothing is kept.
+        #expect(try !favorites.keepStoreRecord(of: app, origin: origin, starred: ["io.gizlet.other"]))
+
+        // A record kept from the Store keeps its fields and takes the install's channel.
+        let other = FavoriteGizlets(root: DataRoot(url: try temporaryDirectory("\(#function)-store")))
+        try other.save(FavoriteGizlet(repo: "github.com/dev/hello", name: "Hello from the Store", category: "game", channel: .stable, handheld: true),
+                       for: "dev.example.hello")
+        #expect(try other.keepStoreRecord(of: app, origin: origin, starred: ["dev.example.hello"]))
+        let kept = try #require(other.all()["dev.example.hello"])
+        #expect(kept.name == "Hello from the Store" && kept.category == "game" && kept.handheld == true)
+        #expect(kept.channel == .dev)
+    }
 }
 
 @Suite struct CardContentsTests {
@@ -503,6 +589,45 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(results.date == ISO8601DateFormatter().date(from: "2026-12-07T09:42:31Z"))
         #expect(contents.profiles == [CardProfile(id: "0123456789abcdef", name: "小明")])
         #expect(contents.profiles[0].home == "profiles/0123456789abcdef/home")
+    }
+
+    /// gizlet-card 0.1.1 says what each inbox package takes unpacked; an older
+    /// one, or a value this version cannot read, leaves the entry as it was.
+    @Test func readsTheUnpackedSizesOfInboxPackages() throws {
+        let json = """
+            {"free_bytes": 1,
+             "inbox": [{"name": "a.gzl", "bytes": 6000, "unpacked_bytes": 20000, "unpacked_entries": 3},
+                       {"name": "b.gzl", "bytes": 6000},
+                       {"name": "c.gzl", "bytes": 6000, "unpacked_bytes": "lots", "unpacked_entries": -1},
+                       {"name": "system-v0.5.1", "bytes": 4096}]}
+            """
+        let contents = try JSONDecoder().decode(CardContents.self, from: Data(json.utf8))
+        #expect(contents.inbox == [CardInboxEntry(name: "a.gzl", bytes: 6000, unpackedBytes: 20000, unpackedEntries: 3),
+                                   CardInboxEntry(name: "b.gzl", bytes: 6000), CardInboxEntry(name: "c.gzl", bytes: 6000),
+                                   CardInboxEntry(name: "system-v0.5.1", bytes: 4096)])
+        // The sum in whole blocks, a block for each entry and one for the package's folder.
+        #expect(contents.inbox[0].unpackedEstimate == 20480 + 4 * 4096)
+        #expect(contents.inbox[1].unpackedEstimate == nil)
+        #expect(CardInboxEntry(name: "a.gzl", bytes: 1, unpackedBytes: 5).unpackedEstimate == nil)
+        // Nonsense from a damaged card saturates instead of overflowing.
+        let huge = try #require(CardInboxEntry(name: "x.gzl", bytes: 1, unpackedBytes: .max, unpackedEntries: .max).unpackedEstimate)
+        #expect(huge >= 1 << 52)
+    }
+
+    /// From the sum of its entries' sizes and their count, the estimate is
+    /// never below what `HandheldPackage.inspect` counts for the same package.
+    @Test func theCardsEstimateCoversWhatThisMacCounts() throws {
+        let directory = try temporaryDirectory()
+        let files = [ZipFile(name: "bin/live", data: Data(repeating: 7, count: 10_000), mode: 0o100755),
+                     ZipFile(name: "share/a.txt", data: Data("a".utf8)), ZipFile(name: "share/b/c.txt", data: Data(repeating: 1, count: 4097))]
+        let url = try write(makePackage(manifest: handheldManifest(), files: files), to: directory, name: "live.gzl")
+        let package = try HandheldPackage.inspect(url, for: .r36)
+        let zip = try ZipArchive(url: url)
+        let entry = CardInboxEntry(name: package.inboxName, bytes: package.size, unpackedBytes: zip.entries.reduce(UInt64(0)) { $0 + $1.size },
+                                   unpackedEntries: UInt64(zip.entries.count))
+        let estimate = try #require(entry.unpackedEstimate)
+        #expect(estimate >= package.unpackedBytes)
+        #expect(estimate <= package.unpackedBytes + 4096 * UInt64(zip.entries.count + 1))
     }
 
     @Test func aPlanOfANewerSchemaIsKeptAsUnreadable() throws {

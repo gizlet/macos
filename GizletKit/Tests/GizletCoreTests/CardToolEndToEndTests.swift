@@ -136,6 +136,19 @@ struct CardToolEndToEndTests {
         contents = try await client.info()
         #expect(contents.plan == stage.plan)
         #expect(contents.inbox.contains { $0.name == package.inboxName && $0.bytes == package.size })
+        // info says what it takes unpacked, from its zip directory: as this Mac counts it or more,
+        // which is what a waiting install this Mac has not checked counts in the space check.
+        let entry = try #require(contents.inbox.first { $0.name == package.inboxName })
+        let zip = try ZipArchive(url: package.url)
+        let unpackedBytes = zip.entries.reduce(UInt64(0)) { $0 + $1.size }
+        #expect(entry.unpackedBytes == unpackedBytes)
+        #expect(entry.unpackedEntries == UInt64(zip.entries.count))
+        let estimate = try #require(entry.unpackedEstimate)
+        #expect(estimate >= package.unpackedBytes)
+        let waiting = CardPlan.pending(on: contents).compactMap { change -> StagedPackage? in if case .install(let p) = change { p } else { nil } }
+        #expect(waiting.map(\.unpackedBytes) == [estimate])
+        // The plan.json beside it is no package, and has no unpacked size.
+        #expect(contents.inbox.first { $0.name == "plan.json" }.map { $0.unpackedBytes == nil && $0.unpackedEntries == nil } == true)
         // A system update beside it, as Update System stages one.
         let bundle = directory.appendingPathComponent("bundle")
         try FileManager.default.createDirectory(at: bundle.appendingPathComponent("runtime"), withIntermediateDirectories: true)

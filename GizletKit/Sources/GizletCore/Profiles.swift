@@ -91,6 +91,11 @@ public final class Profiles: @unchecked Sendable {
         return names.filter(Self.isValidID).compactMap(load).sorted { ($0.created, $0.id) < ($1.created, $1.id) }
     }
 
+    /// Every gizlet some profile on this Mac stars, as its saved settings say.
+    public func allFavorites() -> Set<String> {
+        Set(list().flatMap { ProfileStore(directory: directory($0.id)).loadSettings().favorites })
+    }
+
     private func load(_ id: String) -> Profile? {
         guard let data = try? Data(contentsOf: directory(id).appendingPathComponent("profile.ini")) else { return nil }
         return Profile.parse(id: id, text: String(decoding: data, as: UTF8.self))

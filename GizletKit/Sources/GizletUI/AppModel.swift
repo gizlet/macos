@@ -317,10 +317,12 @@ public final class AppModel {
 
     public func uninstall(_ id: String) {
         do {
-            // A Store gizlet keeps its star, which also puts it on cards, so its
-            // name and icon are kept before they go; one from a file loses its star.
+            // A Store gizlet keeps its star in every profile, which also puts it on
+            // cards, so while any profile stars it, its repository, channel, name
+            // and icon are kept before the install that holds them goes, whichever
+            // profile uninstalls it; one from a file loses its star.
             let keepsStar = storeOrigins[id] != nil
-            if keepsStar, let installed = apps.first(where: { $0.id == id }), let origin = storeOrigins[id], isFavorite(id) {
+            if let installed = apps.first(where: { $0.id == id }), let origin = storeOrigins[id] {
                 handheldModel.remember(installed, origin: origin)
             }
             try replacing(id) { try store.uninstall(id, isRunning: liveRunning) }

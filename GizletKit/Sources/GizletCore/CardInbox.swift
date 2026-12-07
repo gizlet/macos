@@ -111,10 +111,43 @@ public struct CardDeviceInfo: Decodable, Equatable, Sendable {
 public struct CardInboxEntry: Decodable, Equatable, Sendable {
     public var name: String
     public var bytes: UInt64
+    /// For a `.gzl` whose zip directory gizlet-card could read (0.1.1, the
+    /// bundled one, and later): the sum of its entries' uncompressed sizes,
+    /// and how many entries it has, files and directories.
+    public var unpackedBytes: UInt64?
+    public var unpackedEntries: UInt64?
 
-    public init(name: String, bytes: UInt64) {
+    enum CodingKeys: String, CodingKey {
+        case name, bytes
+        case unpackedBytes = "unpacked_bytes"
+        case unpackedEntries = "unpacked_entries"
+    }
+
+    public init(name: String, bytes: UInt64, unpackedBytes: UInt64? = nil, unpackedEntries: UInt64? = nil) {
         self.name = name
         self.bytes = bytes
+        self.unpackedBytes = unpackedBytes
+        self.unpackedEntries = unpackedEntries
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        bytes = try container.decode(UInt64.self, forKey: .bytes)
+        // Sizes this version cannot read leave the entry as an older gizlet-card lists it.
+        unpackedBytes = try? container.decodeIfPresent(UInt64.self, forKey: .unpackedBytes)
+        unpackedEntries = try? container.decodeIfPresent(UInt64.self, forKey: .unpackedEntries)
+    }
+
+    /// What the package takes once unpacked, counted as `HandheldPackage.inspect`
+    /// counts it: whole 4 KiB blocks for its files, a block for each directory
+    /// and one for its folder. From the sum alone, every entry may round up by
+    /// a block, so this is never less than that count. Nil when gizlet-card did
+    /// not say; sizes past any real package saturate rather than overflow.
+    public var unpackedEstimate: UInt64? {
+        guard let unpackedBytes, let unpackedEntries else { return nil }
+        let bytes = min(unpackedBytes, 1 << 52), entries = min(unpackedEntries, 1 << 32)
+        return roundUpToBlock(bytes) + 4096 * (entries + 1)
     }
 }
 
@@ -556,14 +589,16 @@ public enum CardPlan {
     /// when the plan is written again. Changes it finished or turned down are
     /// gone, with their files.
     ///
-    /// A package's unpacked size, which the space check needs, is known only
-    /// when the same package (by SHA-256) is checked on this Mac:
-    /// `unpackedSizes`. `info` lists inbox files with their size alone, so for
-    /// any other package its compressed size stands in, and the estimate of
-    /// what installing it takes is low.
+    /// A package's unpacked size, which the space check needs, is exact when
+    /// the same package (by SHA-256) is checked on this Mac: `unpackedSizes`.
+    /// Otherwise it comes from what `info` says of the inbox file
+    /// (`CardInboxEntry.unpackedEstimate`); only when it says nothing, for a
+    /// file whose zip directory it cannot read, does the compressed size stand
+    /// in, and the estimate of what installing it takes is low.
     public static func pending(on contents: CardContents, unpackedSizes: [String: UInt64] = [:]) -> [CardChange] {
         guard let plan = contents.plan else { return [] }
-        let present = Dictionary(contents.inbox.map { ($0.name, $0.bytes) }, uniquingKeysWith: { first, _ in first })
+        let entries = Dictionary(contents.inbox.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        let present = entries.mapValues(\.bytes)
         return plan.changes.compactMap { change -> CardChange? in
             if contents.results?.settled(change, in: plan) == true { return nil }
             switch change.op {
@@ -578,7 +613,8 @@ public enum CardPlan {
                     store = StoreReference(repo: repo, repositoryID: repositoryID, channel: StoreChannel(rawValue: change.channel ?? "") ?? .stable)
                 }
                 return .install(StagedPackage(id: id, version: version, kind: change.kind == "service" ? .service : .app, file: file,
-                                              size: size, sha256: sha256, unpackedBytes: unpackedSizes[sha256] ?? roundUpToBlock(size), source: nil,
+                                              size: size, sha256: sha256,
+                                              unpackedBytes: unpackedSizes[sha256] ?? entries[file]?.unpackedEstimate ?? roundUpToBlock(size), source: nil,
                                               store: store, favorite: change.favorite ?? false))
             case "system":
                 guard let tag = change.tag, let bytes = present[SystemStage.directoryName(tag)] else { return nil }

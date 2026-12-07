@@ -43,8 +43,7 @@ public final class HandheldModel {
 
     /// Every ID starred in some profile on this Mac.
     func allFavorites() -> Set<String> {
-        Set(app.profiles.list().flatMap { ProfileStore(directory: app.profiles.directory($0.id)).loadSettings().favorites })
-            .union(app.settings.favorites)
+        app.profiles.allFavorites().union(app.settings.favorites)
     }
 
     /// The name to show for a gizlet that may not be installed.
@@ -100,14 +99,15 @@ public final class HandheldModel {
         records = favorites.all()
     }
 
-    /// Keeps the Store record of an installed app that keeps its star after being
-    /// uninstalled from this Mac, so it still shows and goes on cards.
-    func remember(_ app: InstalledApp, origin: StoreOrigin) {
-        guard records[app.id] == nil else { return }
-        let record = FavoriteGizlet(repo: origin.repo, name: app.manifest.name, names: app.manifest.names, color: app.manifest.color,
-                                    channel: origin.channel)
-        try? favorites.save(record, for: app.id)
-        if let icon = app.icon, let data = try? Data(contentsOf: icon) { try? favorites.saveIcon(data, for: app.id) }
+    /// Keeps the Store record of an installed app about to be uninstalled from
+    /// this Mac while any profile stars it, not only the current one, so it
+    /// still shows, goes on cards and gets its handheld package updated.
+    func remember(_ installed: InstalledApp, origin: StoreOrigin) {
+        do {
+            try favorites.keepStoreRecord(of: installed, origin: origin, starred: allFavorites())
+        } catch {
+            app.log.record("Could not keep \(installed.id)'s Store record", error: error)
+        }
         records = favorites.all()
     }
 

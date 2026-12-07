@@ -139,7 +139,8 @@ public struct HandheldCache: Sendable {
 
     /// Asks the Store for `repo`'s newest handheld package on `channel`, for
     /// `aarch64-unknown-linux-gnu` and then `-musl`, `lite`, and downloads it
-    /// unless it is cached already. It must match the Store's size and SHA-256
+    /// unless it is cached already, its file still matching the SHA-256 of its
+    /// record. It must match the Store's size and SHA-256
     /// and pass the handheld's checks. Older versions stay until
     /// `removeOlderVersions`, which spares the files pending card changes copy.
     public func update(repo: String, channel: StoreChannel, site: GizletSite, session: URLSession = .shared,
@@ -168,7 +169,10 @@ public struct HandheldCache: Sendable {
         guard isSHA256Hex(sha256), size > 0, size <= Self.packageLimit, site.allows(url) else { throw StoreInstallError.badPackage }
         let name = HandheldPackage.fileName(id: offer.appID, version: offer.version, target: package.target, tier: package.tier)
         guard CardPlan.isInboxName(name) else { throw HandheldCacheError.badOffer("version \(offer.version)") }
-        if let cached = self.package(offer.appID), cached.sha256 == sha256, cached.channel == channel, cached.repo == offer.repo {
+        // The cached file is trusted only while it still hashes to its record: one damaged
+        // without its size changing is downloaded again, under the same name.
+        if let cached = self.package(offer.appID), cached.sha256 == sha256, cached.channel == channel, cached.repo == offer.repo,
+           let cachedURL = cached.url, (try? GizletCore.sha256(of: cachedURL)) == sha256 {
             return cached
         }
         let folder = folder(offer.appID)
@@ -296,6 +300,24 @@ public struct FavoriteGizlets: Sendable {
         var all = all()
         all[id] = gizlet
         try writeAtomically(JSONEncoder.sorted.encode(all), to: file)
+    }
+
+    /// Before a Store gizlet is uninstalled from this Mac, whichever profile
+    /// uninstalls it: while any profile stars it (`starred`), keeps the
+    /// repository and channel of its install, which then go with it, so its
+    /// handheld package can still be downloaded and updated for cards. A
+    /// record kept from the Store keeps its other fields; a new one takes the
+    /// install's names, color and icon. Returns whether a record is kept.
+    @discardableResult
+    public func keepStoreRecord(of app: InstalledApp, origin: StoreOrigin, starred: Set<String>) throws -> Bool {
+        guard isValidAppID(app.id), starred.contains(app.id) else { return false }
+        var record = all()[app.id]
+            ?? FavoriteGizlet(repo: origin.repo, name: app.manifest.name, names: app.manifest.names, color: app.manifest.color)
+        record.repo = origin.repo
+        record.channel = origin.channel
+        try save(record, for: app.id)
+        if savedIcon(app.id) == nil, let icon = app.icon, let data = try? Data(contentsOf: icon) { try? saveIcon(data, for: app.id) }
+        return true
     }
 
     public func remove(_ id: String) {
