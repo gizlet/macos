@@ -386,17 +386,30 @@ import Testing
 
 @Suite struct CardChangeTagTests {
     let supertux = staged("io.gizlet.supertux", source: false)
+    let tailscale = staged("io.gizlet.tailscale", source: false, kind: .service)
     let system = CardChange.system(SystemStage(tag: "v0.5.1", source: nil, bytes: 4096))
 
-    /// The user's card, reopened after Write Changes: every change is in its plan, and says so.
-    @Test func changesInTheCardsPlanAreOnTheCard() {
+    /// The user's card, reopened after a write by v0.2.4: its plan holds the system update,
+    /// an update, an install and an uninstall. Only the system waits for the handheld; the
+    /// app changes wait for this Mac to do them.
+    @Test func appChangesInTheCardsPlanWaitForThisMac() {
         var update = staged("io.gizlet.browser", source: false)
         update.version = "0.3.8-dev.21"
-        let written: [CardChange] = [system, .install(update), .install(supertux), .uninstall(id: "io.gizlet.old", kind: .app)]
-        #expect(CardChangeTag.of(.install(supertux), written: written, installed: false) == CardChangeTag(action: .install, onCard: true))
-        #expect(CardChangeTag.of(.install(update), written: written, installed: true) == CardChangeTag(action: .update(to: "0.3.8-dev.21"), onCard: true))
-        #expect(CardChangeTag.of(system, written: written, installed: false) == CardChangeTag(action: .system("v0.5.1"), onCard: true))
-        #expect(CardChangeTag.of(.uninstall(id: "io.gizlet.old", kind: .app), written: written, installed: true) == CardChangeTag(action: .uninstall, onCard: true))
+        let written: [CardChange] = [system, .install(update), .install(supertux), .uninstall(id: "io.gizlet.old", kind: .app), .install(tailscale)]
+        #expect(CardChangeTag.of(system, written: written, installed: false) == CardChangeTag(action: .system("v0.5.1"), state: .onCard))
+        #expect(CardChangeTag.of(.install(tailscale), written: written, installed: false) == CardChangeTag(action: .install, state: .onCard))
+        #expect(CardChangeTag.of(.install(supertux), written: written, installed: false) == CardChangeTag(action: .install, state: .inInbox))
+        #expect(CardChangeTag.of(.install(update), written: written, installed: true) == CardChangeTag(action: .update(to: "0.3.8-dev.21"), state: .inInbox))
+        #expect(CardChangeTag.of(.uninstall(id: "io.gizlet.old", kind: .app), written: written, installed: true) == CardChangeTag(action: .uninstall, state: .inInbox))
+    }
+
+    /// On a card whose apps go through the inbox (no valid profile, no `card-install`),
+    /// app changes in its plan wait for the handheld, as services do.
+    @Test func appChangesWaitForTheHandheldOnACardWhoseAppsGoThroughTheInbox() {
+        let written: [CardChange] = [.install(supertux), .uninstall(id: "io.gizlet.old", kind: .app), system]
+        #expect(CardChangeTag.of(.install(supertux), written: written, installed: false, appsDirect: false) == CardChangeTag(action: .install, state: .onCard))
+        #expect(CardChangeTag.of(.uninstall(id: "io.gizlet.old", kind: .app), written: written, installed: true, appsDirect: false).state == .onCard)
+        #expect(CardChangeTag.of(.install(supertux), written: [], installed: false, appsDirect: false).state == .edit)
     }
 
     /// Edits on the page are not on the card until Write Changes, even over one that is.
@@ -404,26 +417,52 @@ import Testing
         var newer = supertux
         newer.version = "2.0.0"
         newer.source = URL(fileURLWithPath: "/tmp/supertux-2.0.0.gzl")
-        #expect(CardChangeTag.of(.install(newer), written: [.install(supertux)], installed: false) == CardChangeTag(action: .install, onCard: false))
-        #expect(CardChangeTag.of(.install(supertux), written: [], installed: false).onCard == false)
-        #expect(CardChangeTag.of(.uninstall(id: "io.gizlet.supertux", kind: .app), written: [.install(supertux)], installed: true).onCard == false)
+        #expect(CardChangeTag.of(.install(newer), written: [.install(supertux)], installed: false) == CardChangeTag(action: .install, state: .edit))
+        #expect(CardChangeTag.of(.install(supertux), written: [], installed: false).state == .edit)
+        #expect(CardChangeTag.of(.uninstall(id: "io.gizlet.supertux", kind: .app), written: [.install(supertux)], installed: true).state == .edit)
     }
 }
 
 @Suite struct CardWaitingTests {
-    let written: [CardChange] = [.install(staged("io.gizlet.supertux", source: false)), .system(SystemStage(tag: "v0.5.1", source: nil, bytes: 4096))]
+    let supertux = CardChange.install(staged("io.gizlet.supertux", source: false))
+    let system = CardChange.system(SystemStage(tag: "v0.5.1", source: nil, bytes: 4096))
+    let service = CardChange.install(staged("io.gizlet.tailscale", source: false, kind: .service))
 
-    @Test func saysHowManyWaitWhenThePageHasNoEdits() {
+    /// Only services and the system wait for the handheld; apps are this Mac's to do.
+    @Test func countsOnlyWhatWaitsForTheHandheld() {
+        let written = [supertux, system, service]
         #expect(CardWaiting.count(written: written, modified: false, planID: "20261207T091116Z-d1ed", resultsPlan: nil) == 2)
         // Results of an earlier plan say nothing about this one.
         #expect(CardWaiting.count(written: written, modified: false, planID: "20261207T091116Z-d1ed", resultsPlan: "20261207T082949Z-69dc") == 2)
+        // App changes alone: nothing waits for the handheld.
+        #expect(CardWaiting.count(written: [supertux], modified: false, planID: "p", resultsPlan: nil) == nil)
     }
 
     @Test func saysNothingOtherwise() {
+        let written = [supertux, system]
         #expect(CardWaiting.count(written: written, modified: true, planID: "p", resultsPlan: nil) == nil)
         #expect(CardWaiting.count(written: [], modified: false, planID: nil, resultsPlan: nil) == nil)
         // The handheld has run this plan: its results show instead.
         #expect(CardWaiting.count(written: written, modified: false, planID: "p", resultsPlan: "p") == nil)
+    }
+
+    /// The app changes left in the plan that the page still has: Install Now does them.
+    @Test func listsTheAppChangesLeftForTheHandheld() {
+        let uninstall = CardChange.uninstall(id: "io.gizlet.old", kind: .app)
+        let written = [uninstall, supertux, system, service]
+        #expect(CardWaiting.inboxApps(changes: written, written: written) == [uninstall, supertux])
+        // One undone is no longer listed; a new edit is not one of them.
+        let edit = CardChange.install(staged("io.gizlet.live"))
+        #expect(CardWaiting.inboxApps(changes: [supertux, system, edit], written: written) == [supertux])
+    }
+
+    /// On a card whose apps go through the inbox, its app changes wait for the handheld:
+    /// they are counted with the rest, and nothing is offered to install now.
+    @Test func countsAppsOnACardWhoseAppsGoThroughTheInbox() {
+        let written = [supertux, system, service]
+        #expect(CardWaiting.count(written: written, modified: false, planID: "p", resultsPlan: nil, appsDirect: false) == 3)
+        #expect(CardWaiting.count(written: [supertux], modified: false, planID: "p", resultsPlan: nil, appsDirect: false) == 1)
+        #expect(CardWaiting.inboxApps(changes: written, written: written, appsDirect: false).isEmpty)
     }
 }
 

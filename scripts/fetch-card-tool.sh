@@ -9,9 +9,9 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 output="$root/build/card-tool/gizlet-card"
-version=v0.1.1
+version=v0.2.0
 url=https://github.com/gizlet/card-tool/releases/download/${version}/gizlet-card-macos
-checksum=13af4a6dfb2e83d7d6b5b42147d46fc4578b2005e4ac59f4d137104499f1f34f
+checksum=8d9da865335b361f4f4ce7a9d87aa4f0fd95dfa31840f3fe021a3685bae2473b
 
 mkdir -p "$(dirname "$output")"
 if [[ -n "${GIZLET_CARD_TOOL:-}" ]]; then

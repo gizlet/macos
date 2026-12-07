@@ -107,6 +107,9 @@ public enum FATRootReader {
 /// features of its system, from `features`.
 public struct BootInfo: Equatable, Sendable {
     public static let cardInbox = "card-inbox"
+    /// Gizlet OS 0.5.2 and later also take stars a computer left for a card
+    /// with no profile yet (`device/inbox-stars`), as on a new card.
+    public static let cardInstall = "card-install"
 
     public var model: String?
     /// The kernel's `Machine model:` exactly, as an image's update models list it.

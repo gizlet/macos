@@ -17,10 +17,10 @@ scripts/fetch-sdl.sh
 bash scripts/fetch-game-host.sh
 GIZLET_CARD_TOOL= bash scripts/fetch-card-tool.sh
 
-# e2fsprogs makes and checks the card images of the gizlet-card end-to-end tests.
+# e2fsprogs makes, checks and reads the card images of the gizlet-card end-to-end tests.
 command -v brew >/dev/null || { echo 'error: Homebrew is needed to install e2fsprogs for the end-to-end tests' >&2; exit 1; }
 e2fsprogs=$(brew --prefix)/opt/e2fsprogs/sbin
-if [ ! -x "${e2fsprogs}/mke2fs" ] || [ ! -x "${e2fsprogs}/e2fsck" ]; then
+if [ ! -x "${e2fsprogs}/mke2fs" ] || [ ! -x "${e2fsprogs}/e2fsck" ] || [ ! -x "${e2fsprogs}/debugfs" ]; then
     HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install e2fsprogs
 fi
 
@@ -39,6 +39,7 @@ TEST_RUNNER_GIZLET_REQUIRE_CARD_E2E=1 \
 TEST_RUNNER_GIZLET_CARD_TOOL="${root}/build/card-tool/gizlet-card" \
 TEST_RUNNER_GIZLET_MKE2FS="${e2fsprogs}/mke2fs" \
 TEST_RUNNER_GIZLET_E2FSCK="${e2fsprogs}/e2fsck" \
+TEST_RUNNER_GIZLET_DEBUGFS="${e2fsprogs}/debugfs" \
 xcodebuild test \
     -project Gizlet.xcodeproj -scheme Gizlet \
     -destination "platform=macOS,arch=${arch}" \

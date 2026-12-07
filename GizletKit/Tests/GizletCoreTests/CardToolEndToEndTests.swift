@@ -29,7 +29,8 @@ enum CardToolEndToEnd {
 
     /// A disk image: the Gizlet OS MBR, and partition 3 an ext4 filesystem made
     /// from a folder with an installed app, an origins file and a profile with a home folder.
-    static func makeCard(in directory: URL, dataBytes: UInt64 = 64 << 20, diskBytes: UInt64? = nil) throws -> URL {
+    /// `withProfile` false is a new card, which the handheld has not started yet.
+    static func makeCard(in directory: URL, dataBytes: UInt64 = 64 << 20, diskBytes: UInt64? = nil, withProfile: Bool = true) throws -> URL {
         let root = directory.appendingPathComponent("root")
         let fm = FileManager.default
         try fm.createDirectory(at: root.appendingPathComponent("device/packages/apps/io.gizlet.hello"), withIntermediateDirectories: true)
@@ -37,11 +38,19 @@ enum CardToolEndToEnd {
             .write(to: root.appendingPathComponent("device/packages/apps/io.gizlet.hello/manifest.json"))
         try fm.createDirectory(at: root.appendingPathComponent("device/store"), withIntermediateDirectories: true)
         try Data("{}".utf8).write(to: root.appendingPathComponent("device/store/origins.json"))
-        let home = root.appendingPathComponent("profiles/\(profile)/home/music")
-        try fm.createDirectory(at: home, withIntermediateDirectories: true)
-        try Data("name = 小明\ncreated = 1796000000\n".utf8).write(to: root.appendingPathComponent("profiles/\(profile)/profile.ini"))
-        try Data("la la la\n".utf8).write(to: home.appendingPathComponent("晴天.txt"))
-        try Data("A\n".utf8).write(to: home.appendingPathComponent("A.txt"))
+        // A new card's image has an empty profiles/, where its first start makes the first profile.
+        try fm.createDirectory(at: root.appendingPathComponent("profiles"), withIntermediateDirectories: true)
+        if withProfile {
+            let home = root.appendingPathComponent("profiles/\(profile)/home/music")
+            try fm.createDirectory(at: home, withIntermediateDirectories: true)
+            try Data("name = 小明\ncreated = 1796000000\n".utf8).write(to: root.appendingPathComponent("profiles/\(profile)/profile.ini"))
+            try Data("la la la\n".utf8).write(to: home.appendingPathComponent("晴天.txt"))
+            try Data("A\n".utf8).write(to: home.appendingPathComponent("A.txt"))
+            // hello's saves, which uninstalling it keeps.
+            let saves = root.appendingPathComponent("profiles/\(profile)/apps/io.gizlet.hello")
+            try fm.createDirectory(at: saves, withIntermediateDirectories: true)
+            try Data("level 3\n".utf8).write(to: saves.appendingPathComponent("save.dat"))
+        }
 
         let data = directory.appendingPathComponent("data.img")
         let mke2fs = try #require(e2fsprogs("mke2fs"))
@@ -69,9 +78,8 @@ enum CardToolEndToEnd {
         return disk
     }
 
-    /// `e2fsck -fn` on the image's data partition, when e2fsck is there; true when it is clean.
-    static func fsckClean(_ disk: URL, in directory: URL) throws -> Bool {
-        guard let e2fsck = e2fsprogs("e2fsck") else { return true }
+    /// A copy of the image's data partition, as a filesystem image of its own.
+    static func dataPartition(of disk: URL, in directory: URL) throws -> URL {
         let handle = try FileHandle(forReadingFrom: disk)
         defer { try? handle.close() }
         let mbr = try handle.read(upToCount: 512) ?? Data()
@@ -79,6 +87,32 @@ enum CardToolEndToEnd {
         try handle.seek(toOffset: layout.dataStart)
         let copy = directory.appendingPathComponent("check.img")
         try (try handle.read(upToCount: Int(layout.dataBytes)) ?? Data()).write(to: copy)
+        return copy
+    }
+
+    /// A file of the data partition, as the handheld will read it, through
+    /// debugfs; nil when it is not there.
+    static func read(_ path: String, from disk: URL, in directory: URL) throws -> String? {
+        let debugfs = try #require(e2fsprogs("debugfs"), "debugfs is missing")
+        let copy = try dataPartition(of: disk, in: directory)
+        let process = Process()
+        process.executableURL = debugfs
+        process.arguments = ["-R", "cat /\(path)", copy.path]
+        let output = Pipe(), errors = Pipe()
+        process.standardOutput = output
+        process.standardError = errors
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        let complaint = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        if complaint.contains("not found") { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// `e2fsck -fn` on the image's data partition, when e2fsck is there; true when it is clean.
+    static func fsckClean(_ disk: URL, in directory: URL) throws -> Bool {
+        guard let e2fsck = e2fsprogs("e2fsck") else { return true }
+        let copy = try dataPartition(of: disk, in: directory)
         let process = Process()
         process.executableURL = e2fsck
         process.arguments = ["-fn", copy.path]
@@ -98,6 +132,7 @@ enum CardToolEndToEnd {
         #expect(CardToolEndToEnd.tool != nil, "gizlet-card is missing")
         #expect(CardToolEndToEnd.e2fsprogs("mke2fs") != nil, "mke2fs is missing")
         #expect(CardToolEndToEnd.e2fsprogs("e2fsck") != nil, "e2fsck is missing")
+        #expect(CardToolEndToEnd.e2fsprogs("debugfs") != nil, "debugfs is missing")
     }
 }
 
@@ -249,6 +284,201 @@ struct CardToolEndToEndTests {
         #expect(try await client.info().plan == nil)
         _ = try await client.close()
         #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
+    }
+
+    /// Contract §6: apps go onto the card as the handheld's own installer puts
+    /// them there, with their Store origin and their star; an update replaces
+    /// the version installed; refusals change nothing; uninstalling keeps saves.
+    @Test("End to end: installs, updates and uninstalls apps on the card")
+    func installsAppsDirectly() async throws {
+        let directory = try temporaryDirectory()
+        let disk = try CardToolEndToEnd.makeCard(in: directory)
+        let tool = try #require(CardToolEndToEnd.tool)
+        let client = CardToolClient(transport: try CardToolProcess(tool: tool, device: .path(disk.path), offset: CardToolEndToEnd.dataStart))
+        _ = try await client.open()
+        let store = StoreReference(repo: "github.com/gizlet/live", repositoryID: 901234567, channel: .stable)
+        func request(_ package: HandheldPackage, origin: StoreReference?, favorite: Bool) -> CardInstallRequest {
+            CardInstallRequest(source: .host(package.url), size: package.size, sha256: package.sha256, id: package.manifest.id, origin: origin, favorite: favorite)
+        }
+
+        let v1 = try HandheldPackage.inspect(try write(handheldPackage(version: "0.9.1"), to: directory, name: "live-0.9.1.gzl"), for: .r36)
+        let installed = try await client.install(request(v1, origin: store, favorite: true))
+        #expect(installed.id == "io.gizlet.live" && installed.version == "0.9.1")
+        #expect(installed.replaced == nil)
+        #expect(installed.starred)
+        var contents = try await client.info()
+        #expect(contents.bootProfile == CardToolEndToEnd.profile)
+        let live = try #require(contents.package("io.gizlet.live"))
+        #expect(live.kind == .app && live.version == "0.9.1")
+        // What this Mac counts for the space an install needs is never less than what it takes.
+        let bytes = try #require(live.bytes)
+        #expect(bytes > 0)
+        #expect(bytes <= v1.unpackedBytes)
+        let origin = try #require(contents.origins["io.gizlet.live"])
+        #expect(origin.repo == store.repo && origin.repositoryID == store.repositoryID && origin.version == "0.9.1" && origin.channel == .stable)
+
+        // An update replaces the version installed.
+        let v2 = try HandheldPackage.inspect(try write(handheldPackage(version: "0.9.2"), to: directory, name: "live-0.9.2.gzl"), for: .r36)
+        let updated = try await client.install(request(v2, origin: store, favorite: false))
+        #expect(updated.replaced == "0.9.1")
+        contents = try await client.info()
+        #expect(contents.package("io.gizlet.live")?.version == "0.9.2")
+        #expect(contents.origins["io.gizlet.live"]?.version == "0.9.2")
+
+        // Refused before anything is written: another repository for the ID, another target.
+        let elsewhere = StoreReference(repo: "github.com/someone/live", repositoryID: 5, channel: .stable)
+        do {
+            _ = try await client.install(request(v2, origin: elsewhere, favorite: false))
+            Issue.record("installed over an app from another repository")
+        } catch let error as CardToolError {
+            #expect(error.code == "origin")
+        }
+        let x86 = try write(handheldPackage(id: "io.gizlet.x86", target: "x86_64-unknown-linux-gnu"), to: directory, name: "x86.gzl")
+        do {
+            _ = try await client.install(CardInstallRequest(source: .host(x86), size: UInt64(try Data(contentsOf: x86).count), sha256: try GizletCore.sha256(of: x86),
+                                                            id: "io.gizlet.x86", origin: nil, favorite: false))
+            Issue.record("installed an app for another target")
+        } catch let error as CardToolError {
+            #expect(error.code == "target")
+        }
+        // A package that is not what its size and SHA-256 say.
+        do {
+            _ = try await client.install(CardInstallRequest(source: .host(v2.url), size: v2.size, sha256: String(repeating: "0", count: 64),
+                                                            id: "io.gizlet.live", origin: store, favorite: false))
+            Issue.record("installed a package with another checksum")
+        } catch let error as CardToolError {
+            #expect(error.code == "checksum")
+        }
+        contents = try await client.info()
+        #expect(contents.package("io.gizlet.live")?.version == "0.9.2")
+        #expect(contents.package("io.gizlet.x86") == nil)
+
+        // A write by an earlier version left an uninstall and an install in the inbox. This
+        // version does them as Write Changes does, from the inbox, keeping each in the plan
+        // until it is made: a write that stops part-way leaves the rest for the handheld.
+        let other = try HandheldPackage.inspect(try write(handheldPackage(id: "io.gizlet.other", version: "1.0.0"), to: directory, name: "other.gzl"), for: .r36)
+        let local = StagedPackage(id: "io.gizlet.other", version: "1.0.0", kind: .app, file: other.inboxName, size: other.size, sha256: other.sha256,
+                                  unpackedBytes: other.unpackedBytes, source: other.url, store: nil, favorite: false)
+        let earlier = try CardPlan.build([.uninstall(id: "io.gizlet.hello", kind: .app), .install(local)], id: InboxPlan.newID(), from: "Gizlet for macOS 0.2.4", created: Date())
+        _ = try await client.stage(plan: earlier.plan, files: earlier.files, dirs: earlier.dirs)
+        contents = try await client.info()
+        let onCard = CardPlan.pending(on: contents)
+        let write = CardWrite.make(onCard, onCard: onCard, cardPlan: contents.plan)
+        #expect(write.inbox.isEmpty)
+        #expect(write.carried.map(\.key) == ["io.gizlet.hello", "io.gizlet.other"])
+        #expect(write.uninstalls == ["io.gizlet.hello"])
+        #expect(write.installs.map(\.source) == [nil])
+        // The card's plan is already what the first stage would write: the inbox stays as it is.
+        #expect(try write.firstStage(id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date()) == nil)
+        for id in write.uninstalls { #expect(try await client.uninstall(id).removed) }
+        // Stopped here, the plan keeps only the install, and its package stays.
+        let stopped = try #require(try write.lastStage(made: ["io.gizlet.hello"], current: contents.plan?.changes,
+                                                       id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date()))
+        _ = try await client.stage(plan: stopped.plan, files: stopped.files, dirs: stopped.dirs)
+        contents = try await client.info()
+        #expect(contents.plan?.changes.map(\.op) == ["install"])
+        #expect(contents.inbox.contains { $0.name == other.inboxName })
+        let rest = CardWrite.make(CardPlan.pending(on: contents), onCard: CardPlan.pending(on: contents), cardPlan: contents.plan)
+        #expect(rest.carried.map(\.key) == ["io.gizlet.other"] && rest.uninstalls.isEmpty)
+        for package in rest.installs {
+            let done = try await client.install(CardInstallRequest(source: .inbox(package.file), size: package.size, sha256: package.sha256,
+                                                                   id: package.id, origin: package.store, favorite: package.favorite))
+            #expect(done.version == "1.0.0" && !done.starred)
+        }
+        let last = try #require(try rest.lastStage(made: ["io.gizlet.other"], current: contents.plan?.changes,
+                                                   id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date()))
+        #expect(last.plan == nil)
+        _ = try await client.stage(plan: last.plan, files: last.files, dirs: last.dirs)
+        contents = try await client.info()
+        #expect(contents.plan == nil)
+        #expect(!contents.inbox.contains { $0.name == other.inboxName })
+        #expect(contents.packages.map(\.id).sorted() == ["io.gizlet.live", "io.gizlet.other"])
+        // A local file has no origin.
+        #expect(contents.origins["io.gizlet.other"] == nil)
+        #expect(try await client.uninstall("io.gizlet.hello").removed == false)
+
+        let closed = try await client.close()
+        #expect(closed.check?.ok == true)
+        #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
+        // As the handheld finds the card: the star for its Home, the origins, no install cut short, the saves kept.
+        let stars = try #require(try CardToolEndToEnd.read("profiles/\(CardToolEndToEnd.profile)/launcher/inbox-stars", from: disk, in: directory))
+        #expect(stars.split(whereSeparator: \.isNewline).map(String.init) == ["io.gizlet.live"])
+        let origins = try #require(try CardToolEndToEnd.read("device/store/origins.json", from: disk, in: directory))
+        let recorded = try #require(try JSONSerialization.jsonObject(with: Data(origins.utf8)) as? [String: [String: Any]])
+        #expect(recorded["io.gizlet.live"]?["repository_id"] as? Int == 901234567)
+        #expect(recorded["io.gizlet.live"]?["tag"] as? String == "v0.9.2")
+        #expect(try CardToolEndToEnd.read("device/store/pending.json", from: disk, in: directory) == nil)
+        #expect(try CardToolEndToEnd.read("profiles/\(CardToolEndToEnd.profile)/apps/io.gizlet.hello/save.dat", from: disk, in: directory) == "level 3\n")
+        #expect(try CardToolEndToEnd.read("device/packages/apps/io.gizlet.hello/manifest.json", from: disk, in: directory) == nil)
+    }
+
+    /// Contract §6 amendment: the stage after the apps keeps what the first one copied,
+    /// with no `src`, so it succeeds with the source gone from this Mac.
+    @Test("End to end: the stage after the apps copies nothing again")
+    func laterStagesKeepWhatTheFirstCopied() async throws {
+        let directory = try temporaryDirectory()
+        let disk = try CardToolEndToEnd.makeCard(in: directory)
+        let tool = try #require(CardToolEndToEnd.tool)
+        let client = CardToolClient(transport: try CardToolProcess(tool: tool, device: .path(disk.path), offset: CardToolEndToEnd.dataStart))
+        _ = try await client.open()
+        func staged(_ package: HandheldPackage, kind: PackageKind) -> StagedPackage {
+            StagedPackage(id: package.manifest.id, version: package.manifest.version, kind: kind, file: package.inboxName, size: package.size,
+                          sha256: package.sha256, unpackedBytes: package.unpackedBytes, source: package.url, store: nil, favorite: false)
+        }
+        // An earlier version left an app install in the inbox; this write adds a service from this Mac.
+        let app = try HandheldPackage.inspect(try write(handheldPackage(id: "io.gizlet.app", version: "1.0.0"), to: directory, name: "app.gzl"), for: .r36)
+        let earlier = try CardPlan.build([.install(staged(app, kind: .app))], id: InboxPlan.newID(), from: "Gizlet for macOS 0.2.4", created: Date())
+        _ = try await client.stage(plan: earlier.plan, files: earlier.files, dirs: earlier.dirs)
+        var contents = try await client.info()
+        let onCard = CardPlan.pending(on: contents)
+        let serviceURL = try write(handheldPackage(id: "io.gizlet.svc", version: "2.0.0", kind: "service"), to: directory, name: "svc.gzl")
+        let service = try HandheldPackage.inspect(serviceURL, for: .r36)
+        let cardWrite = CardWrite.make(onCard + [.install(staged(service, kind: .service))], onCard: onCard, cardPlan: contents.plan)
+        let first = try #require(try cardWrite.firstStage(id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date()))
+        #expect(first.files.map { $0.src != nil } == [false, true])
+        _ = try await client.stage(plan: first.plan, files: first.files, dirs: first.dirs)
+
+        // The service's package leaves this Mac while the app goes in.
+        try FileManager.default.removeItem(at: serviceURL)
+        for package in cardWrite.installs {
+            _ = try await client.install(CardInstallRequest(source: .inbox(package.file), size: package.size, sha256: package.sha256,
+                                                            id: package.id, origin: nil, favorite: false))
+        }
+        let last = try #require(try cardWrite.lastStage(made: ["io.gizlet.app"], current: first.plan?.changes,
+                                                        id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date()))
+        #expect(last.files.map(\.name) == [service.inboxName] && last.files.allSatisfy { $0.src == nil })
+        // Copied again from this Mac, as the first stage named it, it would fail now.
+        do {
+            _ = try await client.stage(plan: last.plan, files: last.files.map { CardStageFile(name: $0.name, src: serviceURL.path, size: $0.size, sha256: $0.sha256) },
+                                       dirs: last.dirs)
+            Issue.record("staged a file whose source is gone")
+        } catch is CardToolError {}
+        _ = try await client.stage(plan: last.plan, files: last.files, dirs: last.dirs)
+        contents = try await client.info()
+        #expect(contents.plan?.changes.map(\.id) == ["io.gizlet.svc"])
+        #expect(contents.inbox.map(\.name).filter { $0.hasSuffix(".gzl") } == [service.inboxName])
+        #expect(contents.package("io.gizlet.app")?.version == "1.0.0")
+        let closed = try await client.close()
+        #expect(closed.check?.ok == true)
+        #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
+    }
+
+    /// A new card has no profile yet: an app's star waits in `device/inbox-stars` for the first one.
+    @Test("End to end: a new card keeps the stars for its first profile")
+    func starsAnAppOnANewCard() async throws {
+        let directory = try temporaryDirectory()
+        let disk = try CardToolEndToEnd.makeCard(in: directory, withProfile: false)
+        let tool = try #require(CardToolEndToEnd.tool)
+        let client = CardToolClient(transport: try CardToolProcess(tool: tool, device: .path(disk.path), offset: CardToolEndToEnd.dataStart))
+        #expect(try await client.info().bootProfile == nil)
+        let live = try HandheldPackage.inspect(try write(handheldPackage(), to: directory, name: "live.gzl"), for: .r36)
+        let installed = try await client.install(CardInstallRequest(source: .host(live.url), size: live.size, sha256: live.sha256, id: "io.gizlet.live",
+                                                                    origin: StoreReference(repo: "github.com/gizlet/live", repositoryID: 9, channel: .dev), favorite: true))
+        #expect(installed.starred)
+        _ = try await client.close()
+        #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
+        let stars = try #require(try CardToolEndToEnd.read("device/inbox-stars", from: disk, in: directory))
+        #expect(stars.split(whereSeparator: \.isNewline).map(String.init) == ["io.gizlet.live"])
     }
 
     /// As a new card is: the image's 128 MiB data filesystem (one block group) grown over a larger card.

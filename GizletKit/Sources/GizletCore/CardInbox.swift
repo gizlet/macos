@@ -22,11 +22,15 @@ public struct CardPackage: Decodable, Equatable, Sendable, Identifiable {
     public var kind: PackageKind
     public var id: String
     public var manifest: CardManifest?
+    /// What its folder takes on the card, as gizlet-card 0.2.0 and later say;
+    /// what uninstalling it, or replacing it with another version, frees.
+    public var bytes: UInt64?
 
-    public init(kind: PackageKind, id: String, manifest: CardManifest?) {
+    public init(kind: PackageKind, id: String, manifest: CardManifest?, bytes: UInt64? = nil) {
         self.kind = kind
         self.id = id
         self.manifest = manifest
+        self.bytes = bytes
     }
 
     public init(from decoder: Decoder) throws {
@@ -34,9 +38,10 @@ public struct CardPackage: Decodable, Equatable, Sendable, Identifiable {
         kind = (try? container.decode(String.self, forKey: .kind)) == "service" ? .service : .app
         id = try container.decode(String.self, forKey: .id)
         manifest = try? container.decodeIfPresent(CardManifest.self, forKey: .manifest)
+        bytes = try? container.decodeIfPresent(UInt64.self, forKey: .bytes)
     }
 
-    enum CodingKeys: String, CodingKey { case kind, id, manifest }
+    enum CodingKeys: String, CodingKey { case kind, id, manifest, bytes }
 
     public var version: String { manifest?.version ?? "" }
     public func name(for language: String) -> String { manifest?.name(for: language) ?? id }
@@ -177,14 +182,19 @@ public struct CardContents: Decodable, Equatable, Sendable {
     public var results: InboxResults?
     public var inbox: [CardInboxEntry]
     public var profiles: [CardProfile]
+    /// The profile the handheld starts with next, whose Home an app installed
+    /// with `favorite` is starred on (gizlet-card 0.2.0 and later); nil without one.
+    public var bootProfile: String?
 
     enum CodingKeys: String, CodingKey {
         case packages, origins, info, plan, results, inbox, profiles
         case freeBytes = "free_bytes"
+        case bootProfile = "boot_profile"
     }
 
     public init(freeBytes: UInt64, packages: [CardPackage] = [], origins: [String: CardOrigin] = [:], info: CardDeviceInfo? = nil,
-                plan: InboxPlan? = nil, results: InboxResults? = nil, inbox: [CardInboxEntry] = [], profiles: [CardProfile] = []) {
+                plan: InboxPlan? = nil, results: InboxResults? = nil, inbox: [CardInboxEntry] = [], profiles: [CardProfile] = [],
+                bootProfile: String? = nil) {
         self.freeBytes = freeBytes
         self.packages = packages
         self.origins = origins
@@ -193,6 +203,7 @@ public struct CardContents: Decodable, Equatable, Sendable {
         self.results = results
         self.inbox = inbox
         self.profiles = profiles
+        self.bootProfile = bootProfile
     }
 
     public init(from decoder: Decoder) throws {
@@ -210,6 +221,12 @@ public struct CardContents: Decodable, Equatable, Sendable {
         results = try? container.decodeIfPresent(InboxResults.self, forKey: .results)
         inbox = (try? container.decodeIfPresent([CardInboxEntry].self, forKey: .inbox)) ?? []
         profiles = ((try? container.decodeIfPresent([CardProfile].self, forKey: .profiles)) ?? []).filter { Profiles.isValidID($0.id) }
+        bootProfile = (try? container.decodeIfPresent(String.self, forKey: .bootProfile)).flatMap { $0 }
+    }
+
+    /// What each installed package takes, by ID, where the card says.
+    public var installedBytes: [String: UInt64] {
+        Dictionary(packages.compactMap { package in package.bytes.map { (package.id, $0) } }, uniquingKeysWith: { first, _ in first })
     }
 
     /// The installed package with this ID, app or service.
@@ -476,6 +493,22 @@ public enum CardChange: Equatable, Sendable {
     }
 
     public static let systemKey = "\u{0}system"
+
+    /// An app's install, update or uninstall.
+    public var isApp: Bool {
+        switch self {
+        case .uninstall(_, let kind): kind == .app
+        case .install(let package): package.kind == .app
+        case .system: false
+        }
+    }
+
+    /// Whether this Mac carries it out itself, as it writes the card: an app
+    /// change, on a card whose apps it installs (`CardWrite.appsDirect`).
+    /// Services and the system go through the inbox, for the handheld (they
+    /// need systemd, the service confirmation and the system update's trial
+    /// and rollback), and so do apps on any other card.
+    public func isDirect(appsDirect: Bool) -> Bool { appsDirect && isApp }
 }
 
 /// What `stage` needs: the plan, and every file and folder it names, each
@@ -626,14 +659,115 @@ public enum CardPlan {
     }
 }
 
+// MARK: Writing
+
+/// How Write Changes carries out the page's changes (contract §6 and its
+/// amendment). Services and the system go into `device/inbox/` as a plan, for
+/// the handheld at its next start; apps are uninstalled and then installed on
+/// the card at once, one at a time, so the card is ready when it goes back in.
+/// App changes an earlier version left in the plan (`carried`) are made the
+/// same way, a package of theirs installed from the inbox with no copy on this
+/// Mac. They stay in the plan until they are made: a write that stops part-way
+/// leaves the ones not made there, for the handheld or the next write, and a
+/// card ejected before the last stage is harmless, as the handheld installs
+/// the same version again.
+///
+/// On a card whose apps this Mac does not install (`appsDirect` false), every
+/// change goes into the plan, as before 0.2.5.
+public struct CardWrite: Equatable, Sendable {
+    /// The plan's own changes: services and the system, and apps on a card whose apps go through the inbox.
+    public var inbox: [CardChange]
+    /// App changes in the card's plan that this write makes, kept in the plan until made.
+    public var carried: [CardChange]
+    /// The apps to uninstall, by ID.
+    public var uninstalls: [String]
+    /// The apps to install or update, in order: from this Mac, or from the inbox (`source` nil).
+    public var installs: [StagedPackage]
+    /// The changes the card's plan holds now.
+    public var cardPlan: [PlanChange]?
+    /// The changes the plan may name, `inbox` and `carried`, in the page's order:
+    /// a plan left as it was is written as it was.
+    public var planned: [CardChange]
+
+    /// Whether this Mac installs a card's apps itself (contract §6 and its
+    /// amendment): when the card has a valid profile (`boot_profile`), or its
+    /// system takes the stars of a card with none (`card-install`, Gizlet OS
+    /// 0.5.2 and later). Otherwise its apps go through the inbox, as before,
+    /// so the handheld's first start installs them and stars the favorites on
+    /// the profile it makes.
+    public static func appsDirect(bootProfile: String?, features: Set<String>) -> Bool {
+        bootProfile != nil || features.contains(BootInfo.cardInstall)
+    }
+
+    /// `changes` are the page's, in the order they are made; `onCard` the
+    /// changes the card's plan holds, and `cardPlan` that plan.
+    public static func make(_ changes: [CardChange], onCard: [CardChange], cardPlan: InboxPlan?, appsDirect: Bool = true) -> CardWrite {
+        let direct = changes.filter { $0.isDirect(appsDirect: appsDirect) }
+        let carried = direct.filter { onCard.contains($0) }
+        return CardWrite(inbox: changes.filter { !$0.isDirect(appsDirect: appsDirect) },
+                         carried: carried,
+                         uninstalls: direct.compactMap { change -> String? in if case .uninstall(let id, _) = change { id } else { nil } },
+                         installs: direct.compactMap { change -> StagedPackage? in if case .install(let package) = change { package } else { nil } },
+                         cardPlan: cardPlan?.changes,
+                         planned: changes.filter { !$0.isDirect(appsDirect: appsDirect) || carried.contains($0) })
+    }
+
+    /// The plan with the services, the system and the carried changes not yet `made` (by key), with the files and folders it keeps or copies.
+    public func plan(made: Set<String>, id: String, from: String, created: Date) throws -> StagePlan {
+        try CardPlan.build(planned.filter { !carried.contains($0) || !made.contains($0.key) }, id: id, from: from, created: created)
+    }
+
+    /// What the stage before the apps writes: the services and the system,
+    /// with every carried change still in the plan. Nil when the card's plan is
+    /// that already, so the inbox stays as it is.
+    public func firstStage(id: String, from: String, created: Date) throws -> StagePlan? {
+        let built = try plan(made: [], id: id, from: from, created: created)
+        return built.plan?.changes == cardPlan ? nil : built
+    }
+
+    /// What the stage after the apps writes: the plan without the carried
+    /// changes `made`, whose packages it lets go. After a write that stopped,
+    /// `made` is what was done, and the plan keeps the rest. Nil when it would
+    /// not change `current`, the plan the card holds by then. Everything it
+    /// names is in the inbox by then, so it keeps each file and folder as the
+    /// inbox has it (no `src`): nothing is copied twice, and a source moved
+    /// on this Mac meanwhile cannot fail it.
+    public func lastStage(made: Set<String>, current: [PlanChange]?, id: String, from: String, created: Date) throws -> StagePlan? {
+        var built = try plan(made: made, id: id, from: from, created: created)
+        guard built.plan?.changes != current else { return nil }
+        built.files = built.files.map { CardStageFile(name: $0.name, src: nil, size: $0.size, sha256: $0.sha256) }
+        built.dirs = built.dirs.map { CardStageDirectory(name: $0.name, src: nil) }
+        return built
+    }
+
+    /// What the first stage deletes from the inbox: entries its plan no longer
+    /// names (files of changes undone, leftovers). Nothing when the write does
+    /// not stage first, for then nothing is deleted before the apps go in.
+    public func freedByFirstStage(_ entries: [CardInboxEntry]) -> UInt64 {
+        guard let stage = try? firstStage(id: "space", from: "", created: Date(timeIntervalSince1970: 0)) else { return 0 }
+        let named = Set(stage.files.map(\.name) + stage.dirs.map(\.name)).union(["plan.json", "results.json"])
+        return entries.filter { !named.contains($0.name) }.reduce(0) { $0 + roundUpToBlock($1.bytes) }
+    }
+}
+
 // MARK: Space
 
-/// Whether the changes fit on the card: their files in the inbox first, and
-/// then, as the handheld uninstalls and then installs one package after
-/// another, each unpacked package beside what is there. Space an uninstall or
-/// an update frees is not counted: the card does not say how large an installed package is.
-/// A write that copies nothing (it only removes or keeps inbox entries) needs
-/// no margin, so it works on a nearly full card.
+/// Whether the changes fit on the card, in the order they are carried out.
+/// First the inbox gets the files of the services and the system update that
+/// are not there yet. Then this Mac uninstalls apps, which frees what they
+/// take, and installs apps one at a time, each unpacked beside the version it
+/// replaces, which is freed after; the stage after them deletes the inbox
+/// packages of the ones installed from there. Last, at its next start, the
+/// handheld does the same for services, deleting each package's file once it
+/// is in, and then unpacks the system update. On a card whose apps go through
+/// the inbox (`appsDirect` false), the handheld does the apps too, as services.
+/// What an installed package takes is known from gizlet-card 0.2.0; without
+/// it, nothing is counted as freed.
+/// What the write's own stage deletes from the inbox (`freed`) counts only
+/// when the write stages; leftover inbox files are not freed otherwise.
+/// A write that copies nothing from this Mac (it only uninstalls, removes
+/// or keeps inbox entries, or installs from the inbox) needs no margin, so
+/// it works on a nearly full card.
 public struct CardSpace: Equatable, Sendable {
     /// Kept free for the directories and extent blocks the writes add.
     public static let reserve: UInt64 = 16 << 20
@@ -646,10 +780,14 @@ public struct CardSpace: Equatable, Sendable {
 
     public var fits: Bool { shortfall == 0 }
 
-    public static func estimate(free: UInt64, changes: [CardChange], inbox: [CardInboxEntry]) -> CardSpace {
+    /// `installed` is what each installed package takes, by ID (`CardContents.installedBytes`).
+    public static func estimate(free: UInt64, changes: [CardChange], inbox: [CardInboxEntry], installed: [String: UInt64] = [:],
+                                freed: UInt64 = 0, appsDirect: Bool = true) -> CardSpace {
         let present = Dictionary(inbox.map { ($0.name, $0.bytes) }, uniquingKeysWith: { first, _ in first })
+        let direct = changes.filter { $0.isDirect(appsDirect: appsDirect) }
+        let handheld = changes.filter { !$0.isDirect(appsDirect: appsDirect) }
         var stage: UInt64 = 0
-        for change in changes {
+        for change in handheld {
             switch change {
             case .install(let package) where package.source != nil && present[package.file] != package.size:
                 stage += roundUpToBlock(package.size)
@@ -659,20 +797,32 @@ public struct CardSpace: Equatable, Sendable {
                 break
             }
         }
-        // The margin covers what copying adds besides the files; nothing copied, none is needed.
-        let margin = stage > 0 ? reserve : 0
-        var shortfall: Int64 = Int64(stage + margin) - Int64(free)
-        // After the inbox is written: install one by one, each package's file deleted once it is in.
-        var available = Int64(free) - Int64(stage)
-        for change in changes {
+        // The margin covers what writing adds besides the files; nothing from this Mac, none is needed.
+        let copiesApps = changes.contains { if case .install(let package) = $0 { package.kind == .app && package.source != nil } else { false } }
+        let margin = stage > 0 || copiesApps ? reserve : 0
+        var shortfall = Int64(stage + (stage > 0 ? reserve : 0)) - Int64(free)
+        // The stage writes its files and the plan, then deletes what the plan no longer names.
+        var available = Int64(free) - Int64(stage) + Int64(freed)
+        // This Mac: apps uninstalled, then installed one at a time beside the version each replaces.
+        for case .uninstall(let id, _) in direct { available += Int64(installed[id] ?? 0) }
+        for case .install(let package) in direct {
+            shortfall = max(shortfall, Int64(package.unpackedBytes + margin) - available)
+            available += Int64(installed[package.id] ?? 0) - Int64(package.unpackedBytes)
+        }
+        // The stage after the apps deletes the packages of those installed from the inbox.
+        for case .install(let package) in direct where package.source == nil {
+            available += Int64(present[package.file].map { roundUpToBlock($0) } ?? 0)
+        }
+        // The handheld, at its next start: uninstalls, then installs, then the system.
+        for case .uninstall(let id, _) in handheld { available += Int64(installed[id] ?? 0) }
+        for change in handheld {
             switch change {
             case .install(let package):
                 shortfall = max(shortfall, Int64(package.unpackedBytes + margin) - available)
-                available -= Int64(package.unpackedBytes)
-                available += Int64(roundUpToBlock(package.size))
+                available += Int64(roundUpToBlock(package.size)) + Int64(installed[package.id] ?? 0) - Int64(package.unpackedBytes)
             case .system(let system):
                 shortfall = max(shortfall, Int64(system.bytes + margin) - available)
-            case .uninstall:
+            default:
                 break
             }
         }
