@@ -56,7 +56,7 @@ swift test -Xswiftc -F$F -Xlinker -F$F -Xlinker -rpath -Xlinker $F -Xlinker -rpa
 cd .. && scripts/dev-app.sh --open    # build/dev/Gizlet Dev.app
 ```
 
-The end-to-end tests of the card helper run a real `gizlet-card` (`GIZLET_CARD_TOOL`, or `build/card-tool/gizlet-card`) against a disk image laid out as a Gizlet OS card, whose data filesystem e2fsprogs' `mke2fs` makes (`brew install e2fsprogs`, or `GIZLET_MKE2FS`); when `e2fsck` is there too (`GIZLET_E2FSCK`), every write must leave the filesystem clean under `e2fsck -fn`. Locally, without the helper or `mke2fs`, they are skipped. `ci.sh` installs e2fsprogs with Homebrew when it is missing and runs them against the pinned release with `GIZLET_REQUIRE_CARD_E2E=1`, which makes a missing tool a failure.
+The end-to-end tests of the card helper run a real `gizlet-card` (`GIZLET_CARD_TOOL`, or `build/card-tool/gizlet-card`) against a disk image laid out as a Gizlet OS card, whose data filesystem e2fsprogs' `mke2fs` makes (`brew install e2fsprogs`, or `GIZLET_MKE2FS`); when `e2fsck` is there too (`GIZLET_E2FSCK`), every write must leave the filesystem clean under `e2fsck -fn`, and `debugfs` (`GIZLET_DEBUGFS`) reads back what direct installs leave for the handheld: stars, origins and saves. Locally, without the helper or `mke2fs`, they are skipped. `ci.sh` installs e2fsprogs with Homebrew when it is missing and runs them against the pinned release with `GIZLET_REQUIRE_CARD_E2E=1`, which makes a missing tool a failure.
 
 | Variable | Effect |
 | --- | --- |
