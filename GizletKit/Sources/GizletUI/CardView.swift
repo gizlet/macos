@@ -31,34 +31,43 @@ struct CardView: View {
             model.flashModel.start()
             model.handheldModel.refresh()
         }
-        .alert(confirmTitle, isPresented: Binding(get: { card.confirming != nil }, set: { if !$0 { card.confirming = nil } })) {
-            if card.confirming?.disk.isUnusuallyLarge == true {
-                TextField(card.confirming?.disk.bsdName ?? "", text: $card.typedName)
+        // Each alert has a view of its own, and none uses the older Alert API,
+        // so one can never keep another from presenting.
+        .background { CardConfirmationAlert() }
+        .background { CardServiceAlert() }
+        .background { CardNoticeAlert() }
+    }
+}
+
+/// Asks to confirm Erase and Write or Update System for the card `confirming` names.
+/// Its buttons act on the confirmation presented, never on `confirming`, which
+/// dismissing the alert clears before an action runs.
+struct CardConfirmationAlert: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        @Bindable var card = model.cardModel!
+        Color.clear
+            .alert(confirmTitle, isPresented: Binding(get: { card.confirming != nil }, set: { if !$0 { card.confirming = nil } }), presenting: card.confirming) { confirmation in
+                let disk = confirmation.disk
+                if disk.isUnusuallyLarge {
+                    TextField(disk.bsdName, text: $card.typedName)
+                }
+                if case .updateSystem = confirmation {
+                    Button(l("Update System", "更新系统", "システムを更新", "更新系統")) { Task { await card.confirm(confirmation) } }
+                        .disabled(disk.isUnusuallyLarge && card.typedName != disk.bsdName)
+                } else {
+                    Button(l("Erase and Write", "清空并写入", "消去して書き込む", "清空並寫入"), role: .destructive) { Task { await card.confirm(confirmation) } }
+                        .disabled(disk.isUnusuallyLarge && card.typedName != disk.bsdName)
+                }
+                Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) {
+                    model.log.record("Card: the confirmation for \(disk.bsdName) was cancelled.")
+                    card.confirming = nil
+                }
+            } message: { confirmation in
+                Text(confirmMessage(confirmation))
             }
-            if case .updateSystem = card.confirming {
-                Button(l("Update System", "更新系统", "システムを更新", "更新系統")) { Task { await card.confirm() } }
-                    .disabled(card.confirming?.disk.isUnusuallyLarge == true && card.typedName != card.confirming?.disk.bsdName)
-            } else {
-                Button(l("Erase and Write", "清空并写入", "消去して書き込む", "清空並寫入"), role: .destructive) { Task { await card.confirm() } }
-                    .disabled(card.confirming?.disk.isUnusuallyLarge == true && card.typedName != card.confirming?.disk.bsdName)
-            }
-            Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) { card.confirming = nil }
-        } message: {
-            Text(confirmMessage)
-        }
-        .alert(l("Install the service “\(card.serviceRequest?.name ?? "")”?", "安装服务「\(card.serviceRequest?.name ?? "")」？", "サービス「\(card.serviceRequest?.name ?? "")」をインストールしますか？", "安裝服務「\(card.serviceRequest?.name ?? "")」？"),
-               isPresented: Binding(get: { card.serviceRequest != nil }, set: { if !$0 { card.serviceRequest = nil } })) {
-            Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) { card.serviceRequest = nil }
-            Button(l("Add to Changes", "加入更改", "変更に追加", "加入更改")) { card.confirmService() }
-        } message: {
-            Text(l("A service runs in the background on the handheld as root and may start at boot. As when installing a service from the Store, it needs your confirmation.\n\nOnce confirmed, the handheld does not ask again when it installs it.",
-                   "服务会在掌机后台以 root 身份运行，可能开机自启。和在商店里安装服务一样，需要你确认。\n\n确认后，掌机安装它时不会再问。",
-                   "サービスは携帯機のバックグラウンドで root として動作し、起動時に自動で始まることがあります。ストアでサービスをインストールするときと同じく、確認が必要です。\n\n確認すると、携帯機はインストール時にもう一度は尋ねません。",
-                   "服務會在掌機背景以 root 身分運行，可能開機自啟。和在商店裡安裝服務一樣，需要你確認。\n\n確認後，掌機安裝它時不會再問。"))
-        }
-        .alert(item: $card.notice) { notice in
-            Alert(title: Text(notice.title), message: Text(notice.message), dismissButton: .default(Text(l("OK", "好", "OK", "好"))))
-        }
     }
 
     private var confirmTitle: String {
@@ -70,9 +79,8 @@ struct CardView: View {
         return l("Erase \(name)?", "清空\(name)？", "\(name)を消去しますか？", "清空\(name)？")
     }
 
-    private var confirmMessage: String {
+    private func confirmMessage(_ confirmation: CardModel.Confirmation) -> String {
         let card = model.cardModel!
-        guard let confirmation = card.confirming else { return "" }
         let disk = confirmation.disk
         let volumes = disk.volumeNames.isEmpty ? "" : l(" (\(disk.volumeNames.joined(separator: ", ")))", "（\(disk.volumeNames.joined(separator: "、"))）", "（\(disk.volumeNames.joined(separator: ", "))）", "（\(disk.volumeNames.joined(separator: "、"))）")
         var text: String
@@ -95,6 +103,43 @@ struct CardView: View {
                       "\n\n这个磁盘超过 256 GB，TF 卡很少这么大。请输入 \(disk.bsdName) 以确认。", "\n\nこのディスクは256 GBを超えています。TFカードとしては大きいため、確認のため「\(disk.bsdName)」と入力してください。", "\n\n這個磁碟超過 256 GB，TF 卡很少這麼大。請輸入 \(disk.bsdName) 以確認。")
         }
         return text
+    }
+}
+
+/// Asks to confirm a service, which runs as root on the handheld.
+struct CardServiceAlert: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        let card = model.cardModel!
+        Color.clear
+            .alert(l("Install the service “\(card.serviceRequest?.name ?? "")”?", "安装服务「\(card.serviceRequest?.name ?? "")」？", "サービス「\(card.serviceRequest?.name ?? "")」をインストールしますか？", "安裝服務「\(card.serviceRequest?.name ?? "")」？"),
+                   isPresented: Binding(get: { card.serviceRequest != nil }, set: { if !$0 { card.serviceRequest = nil } }), presenting: card.serviceRequest) { request in
+                Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) { card.serviceRequest = nil }
+                Button(l("Add to Changes", "加入更改", "変更に追加", "加入更改")) { card.confirmService(request) }
+            } message: { _ in
+                Text(l("A service runs in the background on the handheld as root and may start at boot. As when installing a service from the Store, it needs your confirmation.\n\nOnce confirmed, the handheld does not ask again when it installs it.",
+                       "服务会在掌机后台以 root 身份运行，可能开机自启。和在商店里安装服务一样，需要你确认。\n\n确认后，掌机安装它时不会再问。",
+                       "サービスは携帯機のバックグラウンドで root として動作し、起動時に自動で始まることがあります。ストアでサービスをインストールするときと同じく、確認が必要です。\n\n確認すると、携帯機はインストール時にもう一度は尋ねません。",
+                       "服務會在掌機背景以 root 身分運行，可能開機自啟。和在商店裡安裝服務一樣，需要你確認。\n\n確認後，掌機安裝它時不會再問。"))
+            }
+    }
+}
+
+/// The card page's notices: why something could not be done.
+struct CardNoticeAlert: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        let card = model.cardModel!
+        Color.clear
+            .alert(card.notice?.title ?? "", isPresented: Binding(get: { card.notice != nil }, set: { if !$0 { card.notice = nil } }), presenting: card.notice) { _ in
+                Button(l("OK", "好", "OK", "好"), role: .cancel) { card.notice = nil }
+            } message: { notice in
+                Text(notice.message)
+            }
     }
 }
 
@@ -159,9 +204,12 @@ struct CardList: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(flash.listedDisks) { disk in
+                    let select = { if flash.problem(disk) == nil && !model.cardModel.isBusy { flash.selection = disk.bsdName } }
                     DiskRow(disk: disk, selected: flash.selection == disk.bsdName)
                         .contentShape(Rectangle())
-                        .onTapGesture { if flash.problem(disk) == nil && !model.cardModel.isBusy { flash.selection = disk.bsdName } }
+                        .onTapGesture(perform: select)
+                        // The row is a button to VoiceOver and other assistive apps, so pressing it selects too.
+                        .accessibilityAction(.default, select)
                 }
             }
         } header: {
@@ -268,7 +316,6 @@ struct CardPickView: View {
                     Spacer()
                     if let disk, card.isGizletCard(disk) {
                         Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(disk) }
-                            .disabled(card.isBusy || card.systemSource == nil)
                             .help(card.systemSource == nil ? l("Download a Gizlet OS image in Updates first.", "先在「更新」里下载质子 OS 镜像。", "先に「更新」で Gizlet OS イメージをダウンロードしてください。", "先在「更新」裡下載質子 OS 映像檔。") : "")
                     }
                     Button(l("Erase and Write…", "清空并写入…", "消去して書き込む…", "清空並寫入…")) { card.mode = .erase }
@@ -489,7 +536,16 @@ struct CardSessionView: View {
 
 /// Why an opened card can only be viewed, in words.
 @MainActor func readOnlyMessage(_ card: CardModel, _ l: Localizer) -> String? {
-    switch card.readOnly {
+    if let reason = card.readOnly { return readOnlyText(reason, l) }
+    if card.session?.contents.planUnreadable == true {
+        return l("The card has changes waiting from a newer Gizlet; this version cannot change them.", "卡上有更新版本的 Gizlet 写入的待执行更改，这个版本不能修改它们。", "新しいバージョンの Gizlet が書き込んだ待機中の変更があり、このバージョンでは変更できません。", "卡上有更新版本的 Gizlet 寫入的待執行更改，這個版本不能修改它們。")
+    }
+    return nil
+}
+
+/// Why a card can only be viewed, in words.
+func readOnlyText(_ reason: CardReadOnlyReason, _ l: Localizer) -> String {
+    switch reason {
     case .interrupted:
         return l("A write from a computer to this card was cut short. Put the card in the handheld and start it once: it repairs the data partition. Then it can be changed here.",
                  "上次从电脑写入这张卡时被打断了。把卡插回掌机开机一次，掌机会先修复数据分区，之后就能在这里修改。",
@@ -507,11 +563,6 @@ struct CardSessionView: View {
                  "写入这张卡时出错，之后也没能读回卡上的内容，现在不清楚卡上是什么状态。请推出后重新打开这张卡，再做修改。",
                  "このカードへの書き込みに失敗し、その後カードを読み戻せなかったため、現在の内容がわかりません。変更する前に、取り出してから開き直してください。",
                  "寫入這張卡時出錯，之後也沒能讀回卡上的內容，現在不清楚卡上是什麼狀態。請推出後重新打開這張卡，再做修改。")
-    case nil:
-        if card.session?.contents.planUnreadable == true {
-            return l("The card has changes waiting from a newer Gizlet; this version cannot change them.", "卡上有更新版本的 Gizlet 写入的待执行更改，这个版本不能修改它们。", "新しいバージョンの Gizlet が書き込んだ待機中の変更があり、このバージョンでは変更できません。", "卡上有更新版本的 Gizlet 寫入的待執行更改，這個版本不能修改它們。")
-        }
-        return nil
     }
 }
 
@@ -615,7 +666,6 @@ struct CardAppsView: View {
                     if !card.supportsInbox {
                         Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(session.disk) }
                             .buttonStyle(.borderedProminent)
-                            .disabled(card.isBusy || card.readOnly != nil)
                     } else {
                         Button(pending != nil ? l("Undo", "撤销", "取り消す", "復原") : l("Update System", "更新系统", "システムを更新", "更新系統")) {
                             Task { await card.toggleSystem() }
@@ -916,6 +966,21 @@ struct CardFilesView: View {
     var body: some View {
         @Bindable var card = model.cardModel!
         VStack(spacing: 0) {
+            if let session = card.session, !card.supportsInbox {
+                // An older system first: why nothing can be copied in, and what to do about it.
+                HStack(alignment: .center, spacing: 12) {
+                    Label(l("This card's system is older: files can be copied from it, but not to it, until its system is updated. Apps, saves and settings are kept.",
+                            "这张卡的系统较旧：更新系统之前，只能从卡上拷出文件，不能拷进去。更新会保留应用、存档和设置。",
+                            "このカードのシステムは古いため、システムを更新するまではファイルを取り出すことしかできません。アプリ、セーブデータ、設定は保持されます。",
+                            "這張卡的系統較舊：更新系統之前，只能從卡上拷出檔案，不能拷進去。更新會保留應用、存檔和設定。"), systemImage: "info.circle")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(session.disk) }
+                        .buttonStyle(.borderedProminent)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+            }
             HStack(spacing: 0) {
                 List(selection: Binding(get: { card.profileID }, set: { id in if let id { Task { await card.selectProfile(id) } } })) {
                     SwiftUI.Section(l("Profiles", "用户", "プロフィール", "使用者")) {
@@ -946,7 +1011,7 @@ struct CardFilesView: View {
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator))
             .padding(16)
             .overlay { if let progress = card.fileProgress { progressOverlay(progress) } }
-            if let message = readOnlyMessage(card, l) ?? (card.supportsInbox ? nil : l("This card's system is older: files can be copied from it, but not to it, until its system is updated.", "这张卡的系统较旧：更新系统之前，只能从卡上拷出文件，不能拷进去。", "このカードのシステムは古いため、システムを更新するまではファイルをコピーして取り出すことしかできません。", "這張卡的系統較舊：更新系統之前，只能從卡上拷出檔案，不能拷進去。")) {
+            if let message = readOnlyMessage(card, l) {
                 Label(message, systemImage: "lock.fill").foregroundStyle(.orange).padding(.horizontal, 16)
             }
             HStack {
@@ -957,6 +1022,8 @@ struct CardFilesView: View {
             }
             .padding(.horizontal, 16).padding(.bottom, 12)
         }
+        // The first profile is shown when the tab appears, not only when the card opens.
+        .task(id: card.profiles.map(\.id)) { await card.showFiles() }
         .confirmationDialog(l("Delete \(card.selectedFiles.count) items from the card?", "从卡上删除 \(card.selectedFiles.count) 项？", "カードから \(card.selectedFiles.count) 項目を削除しますか？", "從卡上刪除 \(card.selectedFiles.count) 項？"), isPresented: $deleting) {
             Button(l("Delete", "删除", "削除", "刪除"), role: .destructive) { Task { await card.deleteSelected() } }
         } message: {
@@ -978,11 +1045,14 @@ struct CardFilesView: View {
             .lineLimit(1)
             Spacer()
             Button(l("Add Files…", "添加文件…", "ファイルを追加…", "添加檔案…")) { chooseFiles() }
-                .disabled(!card.filesWritable || card.isBusy || !card.filesReady)
+                .disabled(card.addFilesBlock != nil)
+                .help(fileActionHelp(card.addFilesBlock))
             Button(l("Export To…", "导出到…", "書き出す…", "匯出到…")) { chooseExportFolder() }
-                .disabled(card.selectedFiles.isEmpty || card.isBusy || !card.filesReady)
+                .disabled(card.exportFilesBlock != nil)
+                .help(fileActionHelp(card.exportFilesBlock))
             Button(l("Delete", "删除", "削除", "刪除")) { deleting = true }
-                .disabled(card.selectedFiles.isEmpty || !card.filesWritable || card.isBusy || !card.filesReady)
+                .disabled(card.deleteFilesBlock != nil)
+                .help(fileActionHelp(card.deleteFilesBlock))
         }
         .padding(10)
     }
@@ -1009,13 +1079,41 @@ struct CardFilesView: View {
             Task { await card.enter(entry) }
         }
         .overlay {
-            if let error = card.fileError {
-                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary).padding()
-            } else if card.profile != nil, !card.filesReady {
+            switch card.filesContent {
+            case .noProfiles:
+                Label(l("This card has no profiles yet. Start the handheld once, then open the card again.",
+                        "这张卡上还没有用户。把卡插回掌机开机一次，再重新打开这张卡。",
+                        "このカードにはまだプロフィールがありません。携帯機で一度起動してから、カードを開き直してください。",
+                        "這張卡上還沒有使用者。把卡插回掌機開機一次，再重新打開這張卡。"), systemImage: "person.crop.circle.badge.questionmark")
+                    .foregroundStyle(.secondary).multilineTextAlignment(.center).padding()
+            case .loading:
                 ProgressView().controlSize(.small)
-            } else if card.entries.isEmpty, card.profile != nil {
+            case .failed(let error):
+                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary).multilineTextAlignment(.center).padding()
+            case .empty:
                 Text(l("This folder is empty", "这个文件夹是空的", "このフォルダは空です", "這個資料夾是空的")).foregroundStyle(.secondary)
+            case .entries:
+                EmptyView()
             }
+        }
+    }
+
+    /// Why a file action is off, as its tooltip; empty when it is on.
+    private func fileActionHelp(_ block: CardFileActionBlock?) -> String {
+        switch block {
+        case nil: return ""
+        case .noProfile:
+            return l("Choose a profile first.", "先选一个用户。", "先にプロフィールを選んでください。", "先選一個使用者。")
+        case .readOnly(let reason):
+            return readOnlyText(reason, l)
+        case .olderSystem:
+            return l("This card's system is older: files are copied to it only after Update System.", "这张卡的系统较旧：更新系统之后才能往卡上拷文件。", "このカードのシステムは古いため、システムを更新するまでファイルをコピーできません。", "這張卡的系統較舊：更新系統之後才能往卡上拷檔案。")
+        case .busy:
+            return l("Wait for the card to finish what it is doing.", "等卡上正在进行的操作完成。", "カードの処理が終わるまでお待ちください。", "等卡上正在進行的操作完成。")
+        case .loading:
+            return l("The folder is still being read.", "还在读取这个文件夹。", "フォルダを読み込み中です。", "還在讀取這個資料夾。")
+        case .nothingSelected:
+            return l("Select files or folders first.", "先选中文件或文件夹。", "先にファイルまたはフォルダを選んでください。", "先選取檔案或資料夾。")
         }
     }
 

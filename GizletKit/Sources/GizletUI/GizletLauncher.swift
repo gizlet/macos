@@ -27,6 +27,9 @@ public enum GizletLauncher {
             return Unmanaged.passRetained(Data(String(getpid()).utf8) as CFData)
         }, nil, nil) {
             CFMessagePortSetDispatchQueue(port, .main)
+            // The one model, made before SwiftUI starts. Only this instance makes
+            // one: a second instance just hands its files to this one.
+            _ = AppModel.shared
             withExtendedLifetime(port) { LauncherApp.main() }
         } else if let primary = CFMessagePortCreateRemote(nil, name) {
             let forwarder = LaunchForwarder(primary: primary)

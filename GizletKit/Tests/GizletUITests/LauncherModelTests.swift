@@ -1,0 +1,162 @@
+import Foundation
+@testable import GizletCore
+@testable import GizletUI
+import Testing
+
+/// A fresh data folder for one test.
+func scratchRoot(_ name: String = #function) throws -> DataRoot {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("gizlet-ui-tests-\(name.filter { $0.isLetter || $0.isNumber })-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return DataRoot(url: url)
+}
+
+/// A model of a scratch folder, in English.
+@MainActor func englishModel(_ root: DataRoot) -> AppModel {
+    let model = AppModel(root: root)
+    model.update { $0.language = .english }
+    return model
+}
+
+func card(_ name: String = "disk9", gizlet: Bool = true, writable: Bool = true) -> DiskInfo {
+    DiskInfo(bsdName: name, mediaName: "SD Card", vendor: "SanDisk", model: nil, size: 32_000_000_000, blockSize: 512,
+             isRemovable: true, isEjectable: true, isInternal: false, isWritable: writable, protocolName: "Secure Digital",
+             isVirtual: false, isSynthesized: false, appearanceTime: 1,
+             volumes: gizlet ? [VolumeInfo(bsdName: "\(name)s1", name: "GIZLETBOOT", kind: "msdos", mountPoint: nil)] : [])
+}
+
+/// A downloaded R36S image of release `tag`, as Updates keeps one.
+func cacheImage(in root: DataRoot, tag: String = "v0.5.1") throws {
+    let folder = root.launcher.appendingPathComponent("os-images/gameconsole/r36s", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let file = UUID()
+    let image = Data(count: 4096)
+    try image.write(to: folder.appendingPathComponent("\(file.uuidString).img"))
+    let receipt = #"{"file": "\#(file.uuidString)", "tag": "\#(tag)", "size": 4096, "sha256": "\#(GizletCore.sha256(of: image))", "isGizletR36S": true}"#
+    try Data(receipt.utf8).write(to: folder.appendingPathComponent("current.json"))
+}
+
+func launcherLog(_ root: DataRoot) -> String {
+    (try? String(contentsOf: root.device.appendingPathComponent("launcher.log"), encoding: .utf8)) ?? ""
+}
+
+@Suite(.serialized) @MainActor struct AppModelLifetimeTests {
+    /// SwiftUI makes scenes again whenever what their parent read changes:
+    /// making one must never make a model, or each model made makes the next.
+    @Test func scenesMakeNoModel() {
+        let before = AppModel.made
+        for _ in 0..<5 { _ = GizletScene() }
+        #expect(AppModel.made == before)
+    }
+
+    /// The app's one model, made once.
+    @Test func sharedIsOneModel() throws {
+        let root = try scratchRoot()
+        setenv("GIZLET_PREFIX", root.url.path, 1)
+        defer { unsetenv("GIZLET_PREFIX") }
+        // Never the real data folder: the prefix must be in effect before the model is made.
+        try #require(DataRoot.standard() == root)
+        let before = AppModel.made
+        let first = AppModel.shared
+        let second = AppModel.shared
+        #expect(first === second)
+        #expect(AppModel.made - before <= 1)
+        _ = GizletScene()
+        #expect(AppModel.shared === first)
+        #expect(launcherLog(first.root).components(separatedBy: "Gizlet Launcher ").count - 1 <= 1)
+    }
+
+    /// A model starts nothing until `start()`, and nothing it made keeps it alive.
+    @Test func aModelThatIsDroppedGoes() throws {
+        let root = try scratchRoot()
+        weak var gone: AppModel?
+        do {
+            let model = AppModel(root: root)
+            gone = model
+        }
+        #expect(gone == nil)
+        #expect(launcherLog(root).components(separatedBy: "Gizlet Launcher ").count - 1 == 1)
+    }
+
+    @Test func aTimerGoesWithItsOwner() {
+        var watch: RepeatingMainTimer? = RepeatingMainTimer(interval: 60) {}
+        let timer = watch!.underlying
+        #expect(timer.isValid)
+        watch = nil
+        #expect(!timer.isValid)
+    }
+}
+
+@Suite(.serialized) @MainActor struct UpdateSystemRequestTests {
+    /// "Update System…" is never a silent no-op: a request that cannot start says why, and logs it.
+    @Test func aCardThatIsNotGizletOSSaysSo() throws {
+        let root = try scratchRoot()
+        try cacheImage(in: root)
+        let model = englishModel(root)
+        model.cardModel.requestSystemUpdate(card(gizlet: false))
+        #expect(model.cardModel.confirming == nil)
+        #expect(model.cardModel.notice?.message.contains("not a Gizlet OS card") == true)
+        #expect(launcherLog(root).contains("Card: Update System requested for disk9."))
+        #expect(launcherLog(root).contains("Card: Update System for disk9 refused: This is not a Gizlet OS card"))
+    }
+
+    @Test func aDiskThatCannotBeWrittenSaysSo() throws {
+        let root = try scratchRoot()
+        try cacheImage(in: root)
+        let model = englishModel(root)
+        model.cardModel.requestSystemUpdate(card(writable: false))
+        #expect(model.cardModel.confirming == nil)
+        #expect(model.cardModel.notice?.message == "This disk cannot be written: write-protected.")
+    }
+
+    @Test func noDownloadedImageSaysSo() async throws {
+        let root = try scratchRoot()
+        let model = englishModel(root)
+        model.cardModel.requestSystemUpdate(card())
+        #expect(model.cardModel.confirming == nil)
+        #expect(model.cardModel.notice?.message.contains("No Gizlet OS image is downloaded") == true)
+        // The change in the Apps tab says so too, rather than doing nothing.
+        model.cardModel.notice = nil
+        let added = await model.cardModel.toggleSystem()
+        #expect(!added)
+        #expect(model.cardModel.notice?.message.contains("No Gizlet OS image is downloaded") == true)
+    }
+
+    /// With an image and a Gizlet OS card, it asks to confirm, in the log too.
+    @Test func aGizletCardWithAnImageAsksToConfirm() throws {
+        let root = try scratchRoot()
+        try cacheImage(in: root, tag: "v0.5.1")
+        let model = englishModel(root)
+        let disk = card()
+        model.cardModel.requestSystemUpdate(disk)
+        #expect(model.cardModel.notice == nil)
+        #expect(model.cardModel.confirming == .updateSystem(disk))
+        #expect(launcherLog(root).contains("Card: asking to confirm the update of disk9 to Gizlet OS v0.5.1."))
+    }
+
+    /// The alert's button runs after dismissing it has cleared `confirming`;
+    /// it passes the confirmation it showed, which still runs. (Here the disk
+    /// is not attached, so it stops at the identity check, in the log.)
+    @Test func aConfirmationRunsAfterTheAlertIsDismissed() async throws {
+        let root = try scratchRoot()
+        try cacheImage(in: root)
+        let model = englishModel(root)
+        let disk = card()
+        model.cardModel.requestSystemUpdate(disk)
+        let shown = try #require(model.cardModel.confirming)
+        model.cardModel.confirming = nil
+        await model.cardModel.confirm(shown)
+        #expect(launcherLog(root).contains("Card: disk9 changed before the confirmation; nothing was written."))
+        #expect(model.cardModel.phase != .idle)
+    }
+
+    @Test func aServiceIsAddedAfterTheAlertIsDismissed() throws {
+        let root = try scratchRoot()
+        let model = englishModel(root)
+        let request = CardModel.ServiceRequest(name: "Sync", change: nil, favorite: "io.example.sync")
+        model.cardModel.serviceRequest = request
+        model.cardModel.serviceRequest = nil
+        model.cardModel.confirmService(request)
+        #expect(model.cardModel.checkedServices.contains("io.example.sync"))
+    }
+}

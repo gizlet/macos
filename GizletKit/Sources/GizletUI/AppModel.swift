@@ -77,7 +77,8 @@ public final class AppModel {
     /// The apps running now, from this run of the Launcher or an earlier one.
     public private(set) var runningIDs: Set<String> = []
     let runningApps: RunningApps
-    private var runningWatch: Timer?
+    /// Refreshes `runningIDs` every 2 seconds once started; it stops when the model goes.
+    private var runningWatch: RepeatingMainTimer?
     public private(set) var appUpdates: [String: StoreUpdateStatus] = [:]
     private var appUpdateCheck = 0
     public private(set) var busyApps: Set<String> = []
@@ -93,7 +94,19 @@ public final class AppModel {
 
     public var l: Localizer { Localizer.resolve(settings.language) }
 
+    /// The Launcher's one model, made once at startup by `GizletLauncher.run()`,
+    /// before SwiftUI starts and outside any view or scene body. A body must
+    /// never make one: a body runs again whenever what it read changes, and a
+    /// model made there reads its own state, so each one made would make the next.
+    public static let shared = AppModel()
+
+    /// How many models this process made, for the test that scenes make none.
+    static private(set) var made = 0
+
+    /// Makes a model of `root`. Nothing starts until `start()`: no timers,
+    /// no hashing, no network; the app has exactly one model, `shared`.
     public init(root: DataRoot = .standard(), platform: Platform = .current) {
+        Self.made += 1
         self.root = root
         self.platform = platform
         log = LauncherLog(directory: root.device)
@@ -123,13 +136,6 @@ public final class AppModel {
         cardModel = CardModel(app: self)
         updateModel = UpdateModel(app: self)
         log.record("Gizlet Launcher \(updateModel.currentVersion) on \(ProcessInfo.processInfo.operatingSystemVersionString) (\(platform.targets.joined(separator: ", "))).")
-        refreshRunning()
-        // Apps started by an earlier run have no process object to say when they end.
-        let watch = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshRunning() }
-        }
-        RunLoop.main.add(watch, forMode: .common)
-        runningWatch = watch
     }
 
     /// Reads which apps run now; a Launcher update waiting for them goes on once none does.
@@ -475,6 +481,10 @@ public final class AppModel {
     public func start() {
         guard !hasStarted else { return }
         hasStarted = true
+        refreshRunning()
+        // Apps started by an earlier run have no process object to say when they end.
+        runningWatch = RepeatingMainTimer(interval: 2) { [weak self] in self?.refreshRunning() }
+        handheldModel.start()
         flashModel.start()
         startNetworkMonitoring()
         if let existing = initialSiteTask {
@@ -679,5 +689,28 @@ public final class AppModel {
         } catch {
             report(error, l("Cannot switch profiles", "无法切换 Profile", "プロフィールを切り替えられません", "無法切換 Profile"))
         }
+    }
+}
+
+/// A repeating timer on the main run loop that is invalidated when this
+/// object goes, so it can never outlive what owns it.
+@MainActor
+final class RepeatingMainTimer {
+    private let timer: Timer
+
+    init(interval: TimeInterval, _ fire: @escaping @MainActor () -> Void) {
+        timer = Timer(timeInterval: interval, repeats: true) { _ in
+            MainActor.assumeIsolated { fire() }
+        }
+        timer.tolerance = interval / 4
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// The timer itself, for the test that it goes with its owner.
+    var underlying: Timer { timer }
+
+    deinit {
+        // Owned by main-actor models, so it goes on the main thread, where the timer runs.
+        timer.invalidate()
     }
 }

@@ -575,8 +575,8 @@ public final class CardModel {
         add(staged, name: handheld.name(of: id))
     }
 
-    public func confirmService() {
-        guard let request = serviceRequest else { return }
+    /// Adds the service the alert showed; dismissing it has already cleared `serviceRequest`.
+    public func confirmService(_ request: ServiceRequest) {
         serviceRequest = nil
         if let change = request.change { set(change) }
         if let id = request.favorite { checkedServices.insert(id) }
@@ -628,27 +628,40 @@ public final class CardModel {
 
     /// "Update System": a change that writes the image's boot and system areas
     /// and stages the same release's Runtime and Launcher in the inbox.
-    public func toggleSystem() async {
+    /// Returns whether the change is there afterwards; when it cannot be added, a notice says why.
+    @discardableResult
+    public func toggleSystem() async -> Bool {
         if change(for: CardChange.systemKey) != nil {
             undo(CardChange.systemKey)
-            return
+            app.log.record("Card: the system update change was undone.")
+            return false
         }
-        guard let source = systemSource, readOnly == nil, !preparingSystem else { return }
+        if let refusal = SystemUpdateRefusal.check(busy: false, preparing: preparingSystem, diskProblem: nil, isGizletCard: true,
+                                                   hasImage: systemSource != nil, readOnly: readOnly) {
+            refuse(refusal, disk: session?.disk.bsdName ?? "the card")
+            return false
+        }
+        guard let source = systemSource else { return false }
         preparingSystem = true
         defer {
             preparingSystem = false
             finishRun()
         }
+        app.log.record("Card: preparing the Gizlet OS \(source.tag) system update (Runtime and Launcher).")
         do {
             let bundle = try await flash.systemBundle(source.tag)
             systemImage = source.image
             set(.system(SystemStage(tag: source.tag, source: bundle.folder, bytes: bundle.bytes)))
+            app.log.record("Card: the Gizlet OS \(source.tag) system update is ready (\(bundle.bytes) bytes).")
+            return true
         } catch {
+            app.log.record("Card: the Gizlet OS \(source.tag) system update could not be prepared", error: error)
             notice = Notice(title: l("The system update cannot be prepared", "系统更新还不能用", "システム更新を準備できません", "系統更新還不能用"),
                             message: l("\(source.tag)'s Runtime and Launcher are not on this Mac and could not be downloaded: \(app.l.describe(error))",
                                        "这台 Mac 上没有 \(source.tag) 的 Runtime 和 Launcher 更新包，也无法下载：\(app.l.describe(error))",
                                        "このMacに \(source.tag) の Runtime と Launcher がなく、ダウンロードもできません：\(app.l.describe(error))",
                                        "這台 Mac 上沒有 \(source.tag) 的 Runtime 和 Launcher 更新包，也無法下載：\(app.l.describe(error))"))
+            return false
         }
     }
 
@@ -840,6 +853,9 @@ public final class CardModel {
 
     private func advance(to step: Int) {
         guard case .running(var run) = phase else { return }
+        if run.steps.indices.contains(step) {
+            app.log.record("Card: \(run.title), step \(step + 1) of \(run.steps.count): \(run.steps[step]).")
+        }
         run.current = step
         run.fraction = nil
         phase = .running(run)
@@ -964,24 +980,73 @@ public final class CardModel {
         confirming = .erase(disk)
     }
 
+    /// "Update System…": asks to confirm the update of `disk`, or says in a
+    /// notice, and in the log, why it cannot start now.
     public func requestSystemUpdate(_ disk: DiskInfo) {
-        guard problem(disk) == nil, !isBusy, isGizletCard(disk) || session?.disk.bsdName == disk.bsdName else { return }
+        app.log.record("Card: Update System requested for \(disk.bsdName).")
+        let opened = session?.disk.bsdName == disk.bsdName
+        if let refusal = SystemUpdateRefusal.check(busy: isBusy, preparing: preparingSystem, diskProblem: problem(disk),
+                                                   isGizletCard: opened || isGizletCard(disk), hasImage: systemSource != nil,
+                                                   readOnly: opened ? readOnly : nil) {
+            refuse(refusal, disk: disk.bsdName)
+            return
+        }
         confirming = .updateSystem(disk)
+        app.log.record("Card: asking to confirm the update of \(disk.bsdName) to Gizlet OS \(systemSource?.tag ?? "?")\(opened ? " (opened)" : "").")
+    }
+
+    /// Shows why an update cannot start, and logs it in English.
+    private func refuse(_ refusal: SystemUpdateRefusal, disk: String) {
+        app.log.record("Card: Update System for \(disk) refused: \(systemUpdateRefusalText(refusal, Localizer(language: .english)))")
+        notice = Notice(title: l("The system cannot be updated now", "现在还不能更新系统", "今はシステムを更新できません", "現在還不能更新系統"),
+                        message: systemUpdateRefusalText(refusal, app.l))
+    }
+
+    /// Says why an update cannot start, in `l`'s language.
+    func systemUpdateRefusalText(_ refusal: SystemUpdateRefusal, _ l: Localizer) -> String {
+        switch refusal {
+        case .busy:
+            return l("Something is being written to or read from the card. Wait for it to finish, then try again.",
+                     "卡正在写入或读取。等它完成后再试。",
+                     "カードの読み書き中です。終わってからもう一度お試しください。",
+                     "卡正在寫入或讀取。等它完成後再試。")
+        case .preparing:
+            return l("The system update is being prepared already.", "系统更新已经在准备了。", "システム更新はすでに準備中です。", "系統更新已經在準備了。")
+        case .diskProblem(let problem):
+            return l("This disk cannot be written: \(problem).", "不能写入这个磁盘：\(problem)。", "このディスクには書き込めません：\(problem)。", "不能寫入這個磁碟：\(problem)。")
+        case .notGizletCard:
+            return l("This is not a Gizlet OS card, so it has no system to update. Use Erase and Write… to put Gizlet OS on it.",
+                     "这不是质子 OS 卡，没有可更新的系统。可以用「清空并写入…」把质子 OS 写进去。",
+                     "Gizlet OS のカードではないため、更新するシステムがありません。「消去して書き込む…」で Gizlet OS を書き込めます。",
+                     "這不是質子 OS 卡，沒有可更新的系統。可以用「清空並寫入…」把質子 OS 寫進去。")
+        case .noImage:
+            return l("No Gizlet OS image is downloaded. Download one in Updates, then try again.",
+                     "还没有下载质子 OS 镜像。请先在「更新」里下载，再试一次。",
+                     "Gizlet OS イメージがダウンロードされていません。「更新」でダウンロードしてから、もう一度お試しください。",
+                     "還沒有下載質子 OS 映像檔。請先在「更新」裡下載，再試一次。")
+        case .readOnly(let reason):
+            return readOnlyText(reason, l)
+        }
     }
 
     func problem(_ disk: DiskInfo) -> String? { flash.problem(disk) }
 
-    /// After the confirmation dialog: the write it asked about.
-    public func confirm() async {
-        guard let confirmation = confirming else { return }
+    /// After the confirmation dialog: the write it asked about. The alert passes
+    /// the confirmation it showed, since dismissing it has already cleared `confirming`.
+    public func confirm(_ confirmation: Confirmation) async {
         confirming = nil
         guard let current = flash.monitor.describe(confirmation.disk.bsdName), current.identity == confirmation.disk.identity else {
+            app.log.record("Card: \(confirmation.disk.bsdName) changed before the confirmation; nothing was written.")
             phase = .failed(app.l.describe(FlashError.cardChanged))
             return
         }
         switch confirmation {
-        case .erase(let disk): await eraseAndWrite(disk)
-        case .updateSystem(let disk): await updateSystem(disk)
+        case .erase(let disk):
+            app.log.record("Card: Erase and Write confirmed for \(disk.bsdName).")
+            await eraseAndWrite(disk)
+        case .updateSystem(let disk):
+            app.log.record("Card: Update System confirmed for \(disk.bsdName).")
+            await updateSystem(disk)
         }
     }
 
@@ -1199,6 +1264,7 @@ public final class CardModel {
         defer { finishRun() }
         let fromList = session == nil
         if session == nil, let tool, systemSource != nil {
+            app.log.record("Card: opening \(chosen.bsdName) to update its system.")
             phase = .opening
             do {
                 try await startSession(chosen, tool: tool)
@@ -1214,11 +1280,21 @@ public final class CardModel {
         if session != nil, readOnly == nil, systemSource != nil, session?.contents.planUnreadable != true {
             if change(for: CardChange.systemKey) == nil { await toggleSystem() }
             guard change(for: CardChange.systemKey) != nil else {
-                // The bundle could not be prepared; the notice says why.
+                // The bundle could not be prepared: the notice says why; one is set here if nothing did.
+                app.log.record("Card: the system update of \(chosen.bsdName) was not prepared; nothing was written.")
+                if notice == nil {
+                    notice = Notice(title: l("The system cannot be updated now", "现在还不能更新系统", "今はシステムを更新できません", "現在還不能更新系統"),
+                                    message: l("The system update could not be prepared; nothing was written. The log has the details.",
+                                               "系统更新没能准备好，没有写入任何内容。详情记在日志里。",
+                                               "システム更新を準備できなかったため、何も書き込んでいません。詳しくはログを確認してください。",
+                                               "系統更新沒能準備好，沒有寫入任何內容。詳情記在日誌裡。"))
+                }
                 if fromList { try? await endSession(eject: false) }
                 return
             }
+            app.log.record("Card: writing the system update to \(chosen.bsdName).")
             let outcome = await writeChanges()
+            app.log.record("Card: the system update of \(chosen.bsdName) ended: \(outcome).")
             if outcome == .notStarted {
                 let reason = space.flatMap { $0.fits ? nil : app.l.describe(CardPageError.notEnoughSpace($0.shortfall)) }
                     ?? readOnlyMessage(self, l)
@@ -1244,6 +1320,7 @@ public final class CardModel {
             }
             return
         }
+        app.log.record("Card: updating only the boot and system areas of \(chosen.bsdName) (\(tool == nil ? "no gizlet-card" : systemSource == nil ? "no release image" : readOnly != nil ? "read-only data partition" : "a newer Launcher's plan is waiting")).")
         await updateImageOnly(chosen)
     }
 
@@ -1323,6 +1400,35 @@ public final class CardModel {
         await reloadFolder()
     }
 
+    /// The Files tab appeared: shows the first profile unless one is shown.
+    public func showFiles() async {
+        guard let session else { return }
+        if let id = CardFiles.profileToSelect(session.contents.profiles, selected: profileID) {
+            app.log.record("Card: Files shows the profile \(id).")
+            await selectProfile(id)
+        } else if session.contents.profiles.isEmpty {
+            app.log.record("Card: Files: the card lists no profiles.")
+        }
+    }
+
+    /// What the Files tab shows where its list of files goes.
+    public var filesContent: CardFilesContent {
+        CardFiles.content(profiles: profiles, selected: profileID, listingReady: filesReady, entryCount: entries.count, error: fileError)
+    }
+
+    public var addFilesBlock: CardFileActionBlock? {
+        CardFiles.addBlock(hasProfile: profile != nil, readOnly: readOnly, supportsInbox: supportsInbox, busy: isBusy, listingReady: filesReady)
+    }
+
+    public var deleteFilesBlock: CardFileActionBlock? {
+        CardFiles.deleteBlock(hasProfile: profile != nil, readOnly: readOnly, supportsInbox: supportsInbox, busy: isBusy,
+                              listingReady: filesReady, selected: selectedFiles.count)
+    }
+
+    public var exportFilesBlock: CardFileActionBlock? {
+        CardFiles.exportBlock(hasProfile: profile != nil, busy: isBusy, listingReady: filesReady, selected: selectedFiles.count)
+    }
+
     /// Opens a folder of the listing shown, not one of a folder left since.
     public func enter(_ entry: CardFileEntry) async {
         guard listing.subfolder(entry) != nil else { return }
@@ -1354,7 +1460,16 @@ public final class CardModel {
         } catch {
             guard listing.isCurrent(token) else { return }
             listing.fail(token: token)
-            fileError = app.l.describe(error)
+            if (error as? CardToolError)?.code == "not_found", folder.isEmpty {
+                // A profile the handheld made before it kept files has no home folder yet.
+                fileError = l("This profile has no home folder on the card yet. Start the handheld once, then open the card again.",
+                              "卡上还没有这个用户的文件夹。把卡插回掌机开机一次，再重新打开这张卡。",
+                              "このプロフィールのホームフォルダはまだカードにありません。携帯機で一度起動してから、カードを開き直してください。",
+                              "卡上還沒有這個使用者的資料夾。把卡插回掌機開機一次，再重新打開這張卡。")
+            } else {
+                fileError = app.l.describe(error)
+            }
+            app.log.record("Card: listing \(path) failed", error: error)
         }
     }
 

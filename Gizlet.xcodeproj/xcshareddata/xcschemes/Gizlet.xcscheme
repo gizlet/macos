@@ -51,6 +51,17 @@
                ReferencedContainer = "container:GizletKit">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "GizletUITests"
+               BuildableName = "GizletUITests"
+               BlueprintName = "GizletUITests"
+               ReferencedContainer = "container:GizletKit">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
       <CommandLineArguments>
       </CommandLineArguments>

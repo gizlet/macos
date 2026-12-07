@@ -23,6 +23,7 @@ let package = Package(
         .target(name: "GizletUI", dependencies: ["GizletCore"]),
         .executableTarget(name: "GizletDev", dependencies: ["GizletUI"]),
         .testTarget(name: "GizletCoreTests", dependencies: ["GizletCore"], resources: [.copy("Fixtures")]),
+        .testTarget(name: "GizletUITests", dependencies: ["GizletUI", "GizletCore"]),
     ],
     swiftLanguageModes: [.v5]
 )

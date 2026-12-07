@@ -9,8 +9,10 @@ public final class GizletAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 /// The launcher's window and menus, shared by the Xcode app and the SwiftPM development build.
+/// It shows `AppModel.shared` and never makes a model: SwiftUI makes scenes
+/// again whenever what their parent read changes.
 public struct GizletScene: Scene {
-    @State private var model = AppModel()
+    private var model: AppModel { AppModel.shared }
     @State private var statusItem: GizletStatusItem?
     @Environment(\.openWindow) private var openWindow
 

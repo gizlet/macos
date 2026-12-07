@@ -28,16 +28,20 @@ public final class HandheldModel {
     private var keptForCards: Set<String> = []
     private var lastRefresh: Date?
 
+    /// Packages being checked now, by SHA-256, so each is hashed once.
+    private var checking: Set<String> = []
+
+    /// Lists what is cached; checking the packages waits for `start()`.
     init(app: AppModel) {
         self.app = app
         cache = HandheldCache(root: app.root)
         favorites = FavoriteGizlets(root: app.root)
-        reload()
-    }
-
-    func reload() {
         packages = cache.all()
         records = favorites.all()
+    }
+
+    /// Checks every cached package in the background, as the app starts.
+    func start() {
         for package in packages.values { inspect(package) }
     }
 
@@ -215,6 +219,7 @@ public final class HandheldModel {
         let starred = allFavorites()
         cache.prune(keeping: starred.union(keptForCards), protecting: protectedFiles)
         packages = cache.all().filter { starred.union(keptForCards).contains($0.key) }
+        for package in packages.values { inspect(package) }
         for id in starred.sorted() where source(of: id) != nil && records[id]?.handheld != false {
             start(id)
         }
@@ -232,14 +237,19 @@ public final class HandheldModel {
         app.cardModel?.unpackedSizeKnown(sha256: sha256, bytes: checked.unpackedBytes)
     }
 
+    /// Checks a cached package in the background, once. The model is held
+    /// only weakly meanwhile: a model that went is never touched.
     private func inspect(_ package: CachedHandheldPackage) {
-        guard inspected[package.sha256] == nil, let url = package.url else { return }
+        let sha256 = package.sha256
+        guard inspected[sha256] == nil, !checking.contains(sha256), let url = package.url else { return }
+        checking.insert(sha256)
         let id = package.id
-        Task.detached(priority: .utility) {
-            let checked = try? HandheldPackage.inspect(url, for: .r36, expectedID: id)
-            await MainActor.run { [weak self] in
-                if let checked { self?.checkedPackage(checked, sha256: package.sha256) }
-            }
+        let hashing = Task.detached(priority: .utility) { try? HandheldPackage.inspect(url, for: .r36, expectedID: id) }
+        Task { [weak self] in
+            let checked = await hashing.value
+            guard let self else { return }
+            self.checking.remove(sha256)
+            if let checked { self.checkedPackage(checked, sha256: sha256) }
         }
     }
 }
