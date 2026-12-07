@@ -295,4 +295,25 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
         #expect(flash.sourceReady)
         #expect(flash.cachedImage?.releaseTag == "v0.5.1")
     }
+
+    /// A confirmed system update waits the same way, whichever way it would write.
+    @Test func aConfirmedUpdateWaitsForTheNewestRelease() async throws {
+        let root = try scratchRoot()
+        try cacheImage(in: root, board: "gameconsole/r36", tag: "v0.5.0")
+        try cacheBundle(in: root, tag: "v0.5.0")
+        let (model, release) = try CardImageTests().siteModel(root, release: "v0.5.1")
+        let flash = model.flashModel!
+        let latest = "\(try #require(release).origin)/api/v1/os/releases/latest"
+        FakeSiteProtocol.hold(latest)
+        let refresh = Task { await flash.refreshCardImage(reason: "disk9 selected") }
+        for _ in 0..<1000 where flash.cardImageWork == nil { await Task.yield() }
+        #expect(flash.cardImageWork == .checking)
+        await model.cardModel.confirm(.updateSystem(card()))
+        #expect(model.cardModel.notice?.title == "The system cannot be updated now")
+        #expect(model.cardModel.phase == .idle)
+        #expect(launcherLog(root).contains("Card: Update System for disk9 refused: Checking the Gizlet site for the newest Gizlet OS."))
+        FakeSiteProtocol.release(latest)
+        await refresh.value
+        #expect(model.cardModel.systemSource?.tag == "v0.5.1")
+    }
 }

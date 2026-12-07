@@ -702,7 +702,7 @@ struct CardAppsView: View {
                             "這張卡的系統還不支援從電腦修改應用。先更新系統（應用、存檔和設定都會保留），之後在這裡就能修改。"), systemImage: "info.circle")
                         .foregroundStyle(.secondary)
                 }
-                if let to = pendingTag(pending) ?? card.offeredSystem {
+                if let to = pendingTag(pending) ?? card.offeredSystem, pending != nil || card.offersSystemUpdate {
                     HStack(spacing: 10) {
                         Text("g_").font(.system(size: 13, weight: .heavy, design: .rounded)).foregroundStyle(.white)
                             .frame(width: 30, height: 30).background(.black, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -728,6 +728,8 @@ struct CardAppsView: View {
                             .disabled(card.isBusy || !card.appsEditable)
                         }
                     }
+                    // A newer release that did not download says why under the row, with Try Again.
+                    if pending == nil, case .failed = model.flashModel.cardImageStatus { CardImageStatusView() }
                 } else {
                     // No release to offer yet: it is being looked for, or why it cannot be had.
                     CardImageStatusView()

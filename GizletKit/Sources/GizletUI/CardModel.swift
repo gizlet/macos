@@ -631,12 +631,17 @@ public final class CardModel {
         return systemSource?.tag
     }
 
-    /// Whether an opened card shows its System row: an older card always does,
-    /// another when a newer system is downloaded, downloading, or a change.
+    /// Whether an opened card shows its System section: an older card always
+    /// does; another when a newer system is downloaded, downloading or a
+    /// change, or when the newest could not be downloaded, to try again.
     public var showsSystemRow: Bool {
         guard session != nil else { return false }
-        return !supportsInbox || change(for: CardChange.systemKey) != nil || isNewer(offeredSystem)
+        if case .failed = flash.cardImageStatus { return true }
+        return !supportsInbox || change(for: CardChange.systemKey) != nil || offersSystemUpdate
     }
+
+    /// Whether the System row offers a system: one newer than the card's, or any for an older card.
+    public var offersSystemUpdate: Bool { isNewer(offeredSystem) }
 
     private func isNewer(_ tag: String?) -> Bool {
         guard let tag, let new = ReleaseVersion(tag) else { return false }
@@ -1104,6 +1109,17 @@ public final class CardModel {
             app.log.record("Card: Erase and Write of \(disk.bsdName) waits for the image: \(eraseWaitText(Localizer(language: .english)))")
             notice = Notice(title: l("Erase and Write cannot start yet", "还不能清空并写入", "まだ消去して書き込めません", "還不能清空並寫入"), message: eraseWaitText(app.l))
             return
+        }
+        // The same for a system update, whichever way it writes the image.
+        if case .updateSystem(let disk) = confirmation {
+            if let work = flash.cardImageWork {
+                refuse(.imageComing(work), disk: disk.bsdName)
+                return
+            }
+            if systemSource == nil {
+                refuse(.noImage, disk: disk.bsdName)
+                return
+            }
         }
         guard let current = flash.monitor.describe(confirmation.disk.bsdName), current.identity == confirmation.disk.identity else {
             app.log.record("Card: \(confirmation.disk.bsdName) changed before the confirmation; nothing was written.")
