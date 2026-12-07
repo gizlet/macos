@@ -186,6 +186,23 @@ public enum BusyRetry {
     }
 }
 
+/// Ejecting one disk, tried again while busy, and never another one: every
+/// attempt first checks the disk is still the one asked for.
+public enum DiskEject {
+    /// Runs `attempt` while `current`, the identity of the disk with that BSD
+    /// name now, is `identity`. A disk gone, or another disk given its name
+    /// between attempts, means the disk asked for is no longer there: nothing
+    /// more is done to whatever has the name now.
+    public static func run(_ identity: DiskIdentity, current: () -> DiskIdentity?, delays: [TimeInterval],
+                           sleep: (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
+                           onRetry: (Error, Int) -> Void = { _, _ in }, attempt: () async throws -> Void) async throws {
+        try await BusyRetry.run(delays: delays, isBusy: { ($0 as? DiskRefusal)?.isBusy == true }, sleep: sleep, onRetry: onRetry) {
+            guard current() == identity else { return }
+            try await attempt()
+        }
+    }
+}
+
 /// The names of the processes with files open on the volumes mounted at `paths`.
 public func processesUsing(volumes paths: [URL]) -> [String] {
     var names = Set<String>()
@@ -269,12 +286,15 @@ public final class DiskMonitor: @unchecked Sendable {
     /// Unmounts the disk's volumes and ejects it. Busy is tried again after each
     /// of `retryDelays`, unmounting again first: closing a card makes macOS read
     /// its partitions again, and a volume mounted meanwhile refuses the eject.
-    /// A refusal that stays names the processes using the disk's volumes.
-    public func eject(_ bsdName: String, retryDelays: [TimeInterval] = BusyRetry.ejectDelays,
+    /// Each attempt is of `identity` only: a disk taken out, or another given
+    /// its name meanwhile, ends it. A refusal that stays names the processes
+    /// using the disk's volumes.
+    public func eject(_ identity: DiskIdentity, retryDelays: [TimeInterval] = BusyRetry.ejectDelays,
                       onRetry: (Error, Int) -> Void = { _, _ in }) async throws {
+        let bsdName = identity.bsdName
         do {
-            try await BusyRetry.run(delays: retryDelays, isBusy: { ($0 as? DiskRefusal)?.isBusy == true }, onRetry: onRetry) {
-                guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName) else { throw FlashError.cardChanged }
+            try await DiskEject.run(identity, current: { describe(bsdName)?.identity }, delays: retryDelays, onRetry: onRetry) {
+                guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName) else { return }
                 do {
                     try await callback { context, done in
                         DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionWhole), done, context)

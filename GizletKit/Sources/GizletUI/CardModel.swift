@@ -417,8 +417,9 @@ public final class CardModel {
         do {
             if let ejectDisk {
                 try await ejectDisk(target)
-            } else if flash.monitor.describe(target.bsdName)?.identity == target {
-                try await flash.monitor.eject(target.bsdName) { error, attempt in
+            } else {
+                // Only this card: one taken out, or another given its name meanwhile, is left alone.
+                try await flash.monitor.eject(target) { error, attempt in
                     app.log.record("Card: \(target.bsdName) is busy (\(english(error))); ejecting again, try \(attempt + 1).")
                 }
             }

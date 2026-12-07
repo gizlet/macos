@@ -474,6 +474,41 @@ import Testing
         #expect(!refused.isBusy)
     }
 
+    /// The card is taken out while it is busy and another disk gets its name:
+    /// the next attempt leaves that disk alone.
+    @Test func aDiskSwappedBetweenRetriesIsNotEjected() async throws {
+        let card = DiskIdentity(bsdName: "disk6", appearanceTime: 1, size: 53_687_091_200, mediaName: "SD Card")
+        let other = DiskIdentity(bsdName: "disk6", appearanceTime: 2, size: 1_000_204_886_016, mediaName: "Backup")
+        var now: DiskIdentity? = card
+        var ejected: [DiskIdentity?] = []
+        try await DiskEject.run(card, current: { now }, delays: BusyRetry.ejectDelays, sleep: { _ in now = other }) {
+            ejected.append(now)
+            throw DiskRefusal(status: DiskRefusal.unixBusy)
+        }
+        #expect(ejected == [card])
+    }
+
+    @Test func aDiskTakenOutBetweenRetriesEndsTheEject() async throws {
+        let card = DiskIdentity(bsdName: "disk6", appearanceTime: 1, size: 53_687_091_200, mediaName: "SD Card")
+        var now: DiskIdentity? = card
+        var attempts = 0
+        try await DiskEject.run(card, current: { now }, delays: BusyRetry.ejectDelays, sleep: { _ in now = nil }) {
+            attempts += 1
+            throw DiskRefusal(status: DiskRefusal.unixBusy)
+        }
+        #expect(attempts == 1)
+    }
+
+    @Test func theSameDiskIsTriedAgain() async throws {
+        let card = DiskIdentity(bsdName: "disk6", appearanceTime: 1, size: 53_687_091_200, mediaName: "SD Card")
+        var attempts = 0
+        try await DiskEject.run(card, current: { card }, delays: BusyRetry.ejectDelays, sleep: { _ in }) {
+            attempts += 1
+            if attempts < 3 { throw DiskRefusal(status: DiskRefusal.unixBusy) }
+        }
+        #expect(attempts == 3)
+    }
+
     /// The refusal names the dissenter: its own words, the processes using the card, or else its status.
     @Test func aRefusalSaysWho() {
         #expect(busy.isBusy)
