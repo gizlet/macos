@@ -258,3 +258,102 @@ public enum CardGrowth {
         return (free > unavailable ? free - unavailable : 0) * blockSize
     }
 }
+
+// MARK: Update System
+
+/// Why "Update System…" cannot start now. The page says it in a notice and
+/// logs it: a click is never ignored without a word.
+public enum SystemUpdateRefusal: Equatable, Sendable {
+    /// Another write, copy, opening or close is running.
+    case busy
+    /// A system update is being prepared already.
+    case preparing
+    /// The disk may not be written (`diskProblem` says why).
+    case diskProblem(String)
+    /// It is not a Gizlet OS card, so there is no system to update.
+    case notGizletCard
+    /// No Gizlet OS image is downloaded to write.
+    case noImage
+    /// The opened card can only be viewed.
+    case readOnly(CardReadOnlyReason)
+
+    /// The first reason an update of a card cannot start, in the order the
+    /// user can do something about it; nil when it can.
+    public static func check(busy: Bool, preparing: Bool = false, diskProblem: String?, isGizletCard: Bool,
+                             hasImage: Bool, readOnly: CardReadOnlyReason?) -> SystemUpdateRefusal? {
+        if preparing { return .preparing }
+        if busy { return .busy }
+        if let diskProblem { return .diskProblem(diskProblem) }
+        if !isGizletCard { return .notGizletCard }
+        if !hasImage { return .noImage }
+        if let readOnly { return .readOnly(readOnly) }
+        return nil
+    }
+}
+
+// MARK: Files tab
+
+/// What the Files tab shows where its list of files goes.
+public enum CardFilesContent: Equatable, Sendable {
+    /// The card lists no profiles: the handheld has not made one yet.
+    case noProfiles
+    /// A profile is being chosen or its folder listed.
+    case loading
+    /// The folder could not be listed.
+    case failed(String)
+    case empty
+    case entries
+}
+
+/// Why a file action is off, for its tooltip.
+public enum CardFileActionBlock: Equatable, Sendable {
+    case noProfile
+    case readOnly(CardReadOnlyReason)
+    /// The card's system is older than Gizlet OS 0.5.0: files are not written to it until it is updated.
+    case olderSystem
+    case busy
+    case loading
+    case nothingSelected
+}
+
+/// The Files tab's choices: which profile to show, what to show, and why an action is off.
+public enum CardFiles {
+    /// The profile to show when the tab appears: the first one, unless one of
+    /// the card's profiles is shown already; nil when nothing needs choosing.
+    public static func profileToSelect(_ profiles: [CardProfile], selected: String?) -> String? {
+        if let selected, profiles.contains(where: { $0.id == selected }) { return nil }
+        return profiles.first?.id
+    }
+
+    public static func content(profiles: [CardProfile], selected: String?, listingReady: Bool, entryCount: Int, error: String?) -> CardFilesContent {
+        guard !profiles.isEmpty else { return .noProfiles }
+        guard let selected, profiles.contains(where: { $0.id == selected }) else { return .loading }
+        if let error { return .failed(error) }
+        guard listingReady else { return .loading }
+        return entryCount == 0 ? .empty : .entries
+    }
+
+    /// Why Add Files… is off; nil when it is on.
+    public static func addBlock(hasProfile: Bool, readOnly: CardReadOnlyReason?, supportsInbox: Bool, busy: Bool, listingReady: Bool) -> CardFileActionBlock? {
+        if !hasProfile { return .noProfile }
+        if let readOnly { return .readOnly(readOnly) }
+        if !supportsInbox { return .olderSystem }
+        if busy { return .busy }
+        if !listingReady { return .loading }
+        return nil
+    }
+
+    /// Why Delete is off; nil when it is on.
+    public static func deleteBlock(hasProfile: Bool, readOnly: CardReadOnlyReason?, supportsInbox: Bool, busy: Bool, listingReady: Bool, selected: Int) -> CardFileActionBlock? {
+        if let block = addBlock(hasProfile: hasProfile, readOnly: readOnly, supportsInbox: supportsInbox, busy: busy, listingReady: listingReady) { return block }
+        return selected == 0 ? .nothingSelected : nil
+    }
+
+    /// Why Export To… is off; nil when it is on. Older and read-only cards can be copied from.
+    public static func exportBlock(hasProfile: Bool, busy: Bool, listingReady: Bool, selected: Int) -> CardFileActionBlock? {
+        if !hasProfile { return .noProfile }
+        if busy { return .busy }
+        if !listingReady { return .loading }
+        return selected == 0 ? .nothingSelected : nil
+    }
+}

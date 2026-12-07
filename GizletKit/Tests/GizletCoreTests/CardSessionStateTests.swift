@@ -284,3 +284,67 @@ import Testing
         #expect(health.readOnly == .errors)
     }
 }
+
+@Suite struct SystemUpdateRefusalTests {
+    func check(busy: Bool = false, preparing: Bool = false, problem: String? = nil, gizlet: Bool = true, image: Bool = true,
+               readOnly: CardReadOnlyReason? = nil) -> SystemUpdateRefusal? {
+        SystemUpdateRefusal.check(busy: busy, preparing: preparing, diskProblem: problem, isGizletCard: gizlet, hasImage: image, readOnly: readOnly)
+    }
+
+    @Test func everyRefusalHasAReason() {
+        #expect(check() == nil)
+        #expect(check(busy: true) == .busy)
+        #expect(check(preparing: true) == .preparing)
+        #expect(check(problem: "write-protected") == .diskProblem("write-protected"))
+        #expect(check(gizlet: false) == .notGizletCard)
+        #expect(check(image: false) == .noImage)
+        #expect(check(readOnly: .interrupted) == .readOnly(.interrupted))
+    }
+
+    /// The first thing the user can do something about comes first.
+    @Test func reasonsComeInOrder() {
+        #expect(check(busy: true, preparing: true, problem: "x", gizlet: false, image: false, readOnly: .errors) == .preparing)
+        #expect(check(busy: true, problem: "x", gizlet: false, image: false) == .busy)
+        #expect(check(problem: "x", gizlet: false, image: false) == .diskProblem("x"))
+        #expect(check(gizlet: false, image: false) == .notGizletCard)
+        #expect(check(image: false, readOnly: .errors) == .noImage)
+    }
+}
+
+@Suite struct CardFilesTests {
+    let profiles = [CardProfile(id: "0123456789abcdef", name: "小明"), CardProfile(id: "fedcba9876543210", name: "小红")]
+
+    @Test func showsTheFirstProfileUnlessOneIsShown() {
+        #expect(CardFiles.profileToSelect(profiles, selected: nil) == "0123456789abcdef")
+        #expect(CardFiles.profileToSelect(profiles, selected: "fedcba9876543210") == nil)
+        // A profile of another card, or one gone since, is replaced.
+        #expect(CardFiles.profileToSelect(profiles, selected: "aaaaaaaaaaaaaaaa") == "0123456789abcdef")
+        #expect(CardFiles.profileToSelect([], selected: nil) == nil)
+    }
+
+    /// Never a blank pane: no profiles, waiting, a failure, empty, or the files.
+    @Test func saysWhatThePaneShows() {
+        #expect(CardFiles.content(profiles: [], selected: nil, listingReady: false, entryCount: 0, error: nil) == .noProfiles)
+        #expect(CardFiles.content(profiles: profiles, selected: nil, listingReady: false, entryCount: 0, error: nil) == .loading)
+        #expect(CardFiles.content(profiles: profiles, selected: "0123456789abcdef", listingReady: false, entryCount: 0, error: nil) == .loading)
+        #expect(CardFiles.content(profiles: profiles, selected: "0123456789abcdef", listingReady: false, entryCount: 0, error: "gone") == .failed("gone"))
+        #expect(CardFiles.content(profiles: profiles, selected: "0123456789abcdef", listingReady: true, entryCount: 0, error: nil) == .empty)
+        #expect(CardFiles.content(profiles: profiles, selected: "0123456789abcdef", listingReady: true, entryCount: 3, error: nil) == .entries)
+        #expect(CardFiles.content(profiles: profiles, selected: "aaaaaaaaaaaaaaaa", listingReady: true, entryCount: 3, error: nil) == .loading)
+    }
+
+    /// An older card is copied from but not written to; each action says why it is off.
+    @Test func saysWhyAnActionIsOff() {
+        #expect(CardFiles.addBlock(hasProfile: true, readOnly: nil, supportsInbox: false, busy: false, listingReady: true) == .olderSystem)
+        #expect(CardFiles.deleteBlock(hasProfile: true, readOnly: nil, supportsInbox: false, busy: false, listingReady: true, selected: 2) == .olderSystem)
+        #expect(CardFiles.exportBlock(hasProfile: true, busy: false, listingReady: true, selected: 2) == nil)
+        #expect(CardFiles.addBlock(hasProfile: true, readOnly: .errors, supportsInbox: false, busy: false, listingReady: true) == .readOnly(.errors))
+        #expect(CardFiles.addBlock(hasProfile: false, readOnly: nil, supportsInbox: true, busy: false, listingReady: true) == .noProfile)
+        #expect(CardFiles.addBlock(hasProfile: true, readOnly: nil, supportsInbox: true, busy: true, listingReady: true) == .busy)
+        #expect(CardFiles.addBlock(hasProfile: true, readOnly: nil, supportsInbox: true, busy: false, listingReady: false) == .loading)
+        #expect(CardFiles.addBlock(hasProfile: true, readOnly: nil, supportsInbox: true, busy: false, listingReady: true) == nil)
+        #expect(CardFiles.deleteBlock(hasProfile: true, readOnly: nil, supportsInbox: true, busy: false, listingReady: true, selected: 0) == .nothingSelected)
+        #expect(CardFiles.deleteBlock(hasProfile: true, readOnly: nil, supportsInbox: true, busy: false, listingReady: true, selected: 1) == nil)
+        #expect(CardFiles.exportBlock(hasProfile: true, busy: false, listingReady: true, selected: 0) == .nothingSelected)
+    }
+}

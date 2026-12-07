@@ -46,8 +46,10 @@ struct RootView: View {
             }
         }
         .searchable(text: $store.query, placement: .sidebar, prompt: l("Search", "搜索", "検索", "搜尋"))
-        .alert(item: $model.notice) { notice in
-            Alert(title: Text(notice.title), message: Text(notice.message), dismissButton: .default(Text(l("OK", "好", "OK", "好"))))
+        .alert(model.notice?.title ?? "", isPresented: Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } }), presenting: model.notice) { _ in
+            Button(l("OK", "好", "OK", "好"), role: .cancel) { model.notice = nil }
+        } message: { notice in
+            Text(notice.message)
         }
         .sheet(item: $model.updateModel.prompt) { release in
             UpdatePrompt(release: release)

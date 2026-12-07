@@ -91,5 +91,6 @@ schemes:
       config: Debug
       targets:
         - package: GizletKit/GizletCoreTests
+        - package: GizletKit/GizletUITests
     archive:
       config: Release
