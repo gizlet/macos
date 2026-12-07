@@ -167,7 +167,9 @@ public enum BusyRetry {
     public static let ejectDelays: [TimeInterval] = [0.5, 1, 1.5, 2]
 
     /// Runs `attempt`; while it throws an error `isBusy` accepts, waits the next
-    /// of `delays` and runs it again. The last error is thrown.
+    /// of `delays` and runs it again. The last error is thrown. On the main
+    /// actor, as Disk Arbitration's callbacks are.
+    @MainActor
     public static func run<T>(delays: [TimeInterval], isBusy: (Error) -> Bool,
                               sleep: (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
                               onRetry: (Error, Int) -> Void = { _, _ in },
@@ -192,7 +194,9 @@ public enum DiskEject {
     /// Runs `attempt` while `current`, the identity of the disk with that BSD
     /// name now, is `identity`. A disk gone, or another disk given its name
     /// between attempts, means the disk asked for is no longer there: nothing
-    /// more is done to whatever has the name now.
+    /// more is done to whatever has the name now. On the main actor, where
+    /// `DiskMonitor` reads and Disk Arbitration's callbacks change what it knows.
+    @MainActor
     public static func run(_ identity: DiskIdentity, current: () -> DiskIdentity?, delays: [TimeInterval],
                            sleep: (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
                            onRetry: (Error, Int) -> Void = { _, _ in }, attempt: () async throws -> Void) async throws {
@@ -288,7 +292,9 @@ public final class DiskMonitor: @unchecked Sendable {
     /// its partitions again, and a volume mounted meanwhile refuses the eject.
     /// Each attempt is of `identity` only: a disk taken out, or another given
     /// its name meanwhile, ends it. A refusal that stays names the processes
-    /// using the disk's volumes.
+    /// using the disk's volumes. On the main actor: `describe` reads the disks
+    /// the callbacks change there.
+    @MainActor
     public func eject(_ identity: DiskIdentity, retryDelays: [TimeInterval] = BusyRetry.ejectDelays,
                       onRetry: (Error, Int) -> Void = { _, _ in }) async throws {
         let bsdName = identity.bsdName

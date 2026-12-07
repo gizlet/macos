@@ -427,7 +427,7 @@ import Testing
     }
 }
 
-@Suite struct EjectRetryTests {
+@Suite @MainActor struct EjectRetryTests {
     final class Script {
         var errors: [Error?]
         var attempts = 0
