@@ -53,6 +53,19 @@ extension Localizer {
             case .notInstallable(let detail): return self(detail, "无法安装更新：\(detail)", "更新をインストールできません：\(detail)", "無法安裝更新：\(detail)")
             case .verification(let detail): return self("The update failed verification and was not installed: \(detail)", "更新未通过校验，没有安装：\(detail)", "更新の検証に失敗したため、インストールされませんでした：\(detail)", "更新未通過驗證，沒有安裝：\(detail)")
             }
+        case let error as DiskRefusal:
+            if !error.users.isEmpty {
+                let users = error.users.joined(separator: ", ")
+                return self("The card is in use by \(users); quit it or close its windows, then try again",
+                            "这张卡正被 \(users) 使用；退出它或关掉它的窗口后再试",
+                            "カードは \(users) が使用中です。終了するかウインドウを閉じてから、もう一度お試しください",
+                            "這張卡正被 \(users) 使用；結束它或關掉它的視窗後再試")
+            }
+            let reason = error.reason ?? error.statusText
+            return self("The card is in use (\(reason)); close any window or app using it",
+                        "这张卡正在使用中（\(reason)）；请关掉正在使用它的窗口或应用",
+                        "カードは使用中です（\(reason)）。使用中のウインドウやアプリを閉じてください",
+                        "這張卡正在使用中（\(reason)）；請關掉正在使用它的視窗或應用")
         case let error as FlashError:
             switch error {
             case .updateIncompatible:

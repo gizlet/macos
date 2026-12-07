@@ -55,6 +55,10 @@ public final class CardModel {
     public struct Done: Equatable {
         public var title: String
         public var detail: String
+        /// Why the card, written or closed and checked, could not be ejected; Eject Again tries again.
+        public var ejectProblem: String? = nil
+        /// The card Eject Again ejects.
+        var ejectTarget: DiskIdentity? = nil
     }
 
     public enum Phase: Equatable {
@@ -185,8 +189,14 @@ public final class CardModel {
 
     public var isBusy: Bool {
         if phase == .opening { return true }
-        return isWriting || preparingSystem
+        return isWriting || preparingSystem || isEjectingAgain
     }
+
+    /// Set while Eject Again runs.
+    public private(set) var isEjectingAgain = false
+
+    /// Ejects a closed card if it is still the one closed; tests give their own.
+    @ObservationIgnored var ejectDisk: ((DiskIdentity) async throws -> Void)?
 
     // MARK: Card list
 
@@ -329,8 +339,9 @@ public final class CardModel {
         if let first = session?.contents.profiles.first { Task { await selectProfile(first.id) } }
     }
 
-    /// Stops the helper, closes the descriptor and lets macOS mount the card again.
-    private func teardown() {
+    /// Stops the helper, closes the descriptor and lets macOS mount the card
+    /// again, unless it is about to be ejected: then the eject lets it.
+    private func teardown(releasingMounts: Bool = true) {
         client?.terminate()
         client = nil
         process = nil
@@ -338,7 +349,7 @@ public final class CardModel {
             close(descriptor)
             descriptor = -1
         }
-        if let openedName { flash.release(openedName) }
+        if let openedName, releasingMounts { flash.release(openedName) }
         openedName = nil
         session = nil
         sessionGeneration += 1
@@ -359,14 +370,18 @@ public final class CardModel {
     /// data partition and exits; then the card is ejected when asked.
     /// Closes the opened card, or waits for the close already running: never two at once.
     /// Closing counts as busy until it ends, so nothing else uses the card meanwhile.
-    private func endSession(eject: Bool) async throws {
-        guard session != nil || closer.isRunning else { return }
+    /// Returns why the card, closed and checked, could not be ejected.
+    @discardableResult
+    private func endSession(eject: Bool) async throws -> Error? {
+        guard session != nil || closer.isRunning else { return nil }
         defer { if !closer.isRunning { finishRun() } }
-        try await closer.run { [unowned self] in try await self.closeSession(eject: eject) }
+        var ejectFailure: Error?
+        try await closer.run { [unowned self] in ejectFailure = try await self.closeSession(eject: eject) }
+        return ejectFailure
     }
 
-    private func closeSession(eject: Bool) async throws {
-        guard let session else { return }
+    private func closeSession(eject: Bool) async throws -> Error? {
+        guard let session else { return nil }
         var problems: [String]?
         var closeError: Error?
         if let client {
@@ -377,26 +392,94 @@ public final class CardModel {
                 closeError = error
             }
         }
-        let name = session.disk.bsdName
         let identity = session.identity
-        teardown()
+        // Closing the device makes macOS read the card's partitions again; its
+        // boot volume must not mount before the eject, or it refuses the eject.
+        teardown(releasingMounts: !eject)
+        if eject, problems != nil || closeError != nil { flash.release(identity.bsdName) }
         if let problems {
             app.log.record("Card: the data partition check after closing found problems: \(problems.joined(separator: "; "))")
             throw CardPageError.checkFailed(problems)
         }
         if let closeError { throw closeError }
-        if eject, flash.monitor.describe(name)?.identity == identity {
-            try await flash.monitor.eject(name)
+        guard eject else { return nil }
+        return await ejectClosed(identity)
+    }
+
+    /// Ejects a card closed a moment ago. Its volumes stay blocked from mounting
+    /// until the eject has ended: closing the device makes macOS read the card's
+    /// partitions again, and a boot volume mounted meanwhile made the eject fail
+    /// (EBUSY, 0xC010). Busy is tried again for about five seconds. Returns why
+    /// it could not be ejected; nil when it was, or it is no longer there.
+    private func ejectClosed(_ target: DiskIdentity) async -> Error? {
+        flash.monitor.setMountsBlocked(true, for: target.bsdName)
+        defer { flash.release(target.bsdName) }
+        do {
+            if let ejectDisk {
+                try await ejectDisk(target)
+            } else if flash.monitor.describe(target.bsdName)?.identity == target {
+                try await flash.monitor.eject(target.bsdName) { error, attempt in
+                    app.log.record("Card: \(target.bsdName) is busy (\(english(error))); ejecting again, try \(attempt + 1).")
+                }
+            }
+            return nil
+        } catch {
+            return error
         }
+    }
+
+    private func english(_ error: Error) -> String { Localizer(language: .english).describe(error) }
+
+    /// Shows how a write or close ended: done with the card ejected, or, when
+    /// only the eject failed, done all the same, saying why it was not ejected,
+    /// with Eject Again. What was written is on the card and checked either way.
+    private func showDone(_ done: Done, target: DiskIdentity, ejectFailure: Error?, written: Bool = true) {
+        var done = done
+        if let ejectFailure {
+            app.log.record("Card: \(written ? "written" : "closed and checked"); eject failed: \(english(ejectFailure))")
+            done.ejectProblem = app.l.describe(ejectFailure)
+            done.ejectTarget = target
+        }
+        phase = .done(done)
+    }
+
+    /// Ejects a card the page closed itself, then shows `done`, with why it was not ejected if it was not.
+    func ejectAndShow(_ done: Done, target: DiskIdentity, written: Bool = true) async {
+        showDone(done, target: target, ejectFailure: await ejectClosed(target), written: written)
+    }
+
+    /// "Eject Again", after a write or close whose eject failed.
+    public func ejectAgain() async {
+        guard case .done(var done) = phase, let target = done.ejectTarget, !isBusy else { return }
+        isEjectingAgain = true
+        defer { isEjectingAgain = false }
+        if let failure = await ejectClosed(target) {
+            app.log.record("Card: ejecting \(target.bsdName) failed again: \(english(failure))")
+            done.ejectProblem = app.l.describe(failure)
+        } else {
+            app.log.record("Card: ejected \(target.bsdName) on trying again.")
+            done.ejectProblem = nil
+            done.ejectTarget = nil
+        }
+        if case .done = phase { phase = .done(done) }
     }
 
     /// "Eject": closes the card, checking it once more, and ejects it.
     public func eject() async {
         guard let session, !isBusy else { return }
         let name = session.disk.displayName
+        let identity = session.identity
+        let waiting = CardWaiting.count(written: onCard, modified: false, planID: session.contents.plan?.id, resultsPlan: session.contents.results?.plan) ?? 0
         do {
-            try await endSession(eject: true)
-            app.log.record("Card: ejected \(name).")
+            if let failure = try await endSession(eject: true) {
+                let detail = waiting > 0
+                    ? l("The changes on it wait for the handheld's next start.", "卡上的更改会在掌机下次开机时执行。", "カードの変更は携帯機の次回起動時に実行されます。", "卡上的更改會在掌機下次開機時執行。")
+                    : l("Its data partition was checked and closed.", "数据分区已检查并关闭。", "データパーティションを確認して閉じました。", "資料分割區已檢查並關閉。")
+                showDone(Done(title: l("“\(name)” is closed and checked", "「\(name)」已关闭并检查过", "「\(name)」を閉じて確認しました", "「\(name)」已關閉並檢查過"), detail: detail),
+                         target: identity, ejectFailure: failure, written: false)
+            } else {
+                app.log.record("Card: ejected \(name).")
+            }
         } catch {
             app.log.record("Card: eject failed", error: error)
             phase = .failed(app.l.describe(error))
@@ -453,6 +536,20 @@ public final class CardModel {
 
     /// Whether the page's changes differ from what the card has waiting.
     public var isModified: Bool { changes != onCard }
+
+    /// What a change's row says: not written yet, or on the card waiting for the handheld.
+    public func tag(for change: CardChange) -> CardChangeTag {
+        var installed = false
+        if case .install(let package) = change { installed = session?.contents.package(package.id) != nil }
+        return CardChangeTag.of(change, written: onCard, installed: installed)
+    }
+
+    /// How many changes wait on the card for the handheld's next start, when the
+    /// page has none of its own and the handheld has not run them yet.
+    public var waitingOnCard: Int? {
+        guard let contents = session?.contents else { return nil }
+        return CardWaiting.count(written: onCard, modified: isModified, planID: contents.plan?.id, resultsPlan: contents.results?.plan)
+    }
 
     private func set(_ change: CardChange) {
         if let index = changes.firstIndex(where: { $0.key == change.key }) {
@@ -821,9 +918,10 @@ public final class CardModel {
             }
             step += 1
             advance(to: step)
-            try await endSession(eject: true)
-            phase = .done(Done(title: l("The changes are written to “\(name)” and checked", "更改已写入「\(name)」，并检查过", "変更を「\(name)」に書き込み、確認しました", "更改已寫入「\(name)」，並檢查過"),
-                               detail: doneDetail(counts)))
+            // Written and checked: an eject that fails now is a warning, not a failed write.
+            let ejectFailure = try await endSession(eject: true)
+            showDone(Done(title: l("The changes are written to “\(name)” and checked", "更改已写入「\(name)」，并检查过", "変更を「\(name)」に書き込み、確認しました", "更改已寫入「\(name)」，並檢查過"),
+                          detail: doneDetail(counts)), target: session.identity, ejectFailure: ejectFailure)
             finishRun()
             return .written
         } catch {
@@ -1302,16 +1400,14 @@ public final class CardModel {
             advance(to: next)
             close(fd)
             fd = -1
-            if flash.monitor.describe(chosen.bsdName)?.identity == chosen.identity {
-                try await flash.monitor.eject(chosen.bsdName)
-            }
-            phase = .done(Done(title: l("“\(name)” is written and verified", "「\(name)」已写入并校验", "「\(name)」への書き込みと検証が完了しました", "「\(name)」已寫入並驗證"),
+            await ejectAndShow(Done(title: l("“\(name)” is written and verified", "「\(name)」已写入并校验", "「\(name)」への書き込みと検証が完了しました", "「\(name)」已寫入並驗證"),
                                detail: apps.isEmpty
                                    ? l("You can remove the card and put it in your handheld.", "可以取出并插入掌机。", "カードを取り外して携帯機に挿入できます。", "可以取出並插入掌機。")
                                    : l("Put it in the handheld: at its first start it installs \(apps.count) apps and stars them on Home.",
                                        "插进掌机开机，掌机第一次开机时会装好 \(apps.count) 个应用，并在首页标 ★。",
                                        "携帯機に挿して起動すると、最初の起動時に \(apps.count) 個のアプリをインストールし、ホームで ★ を付けます。",
-                                       "插進掌機開機，掌機第一次開機時會裝好 \(apps.count) 個應用，並在首頁標 ★。")))
+                                       "插進掌機開機，掌機第一次開機時會裝好 \(apps.count) 個應用，並在首頁標 ★。")),
+                               target: chosen.identity)
             mode = .pick
         } catch {
             writer = nil
@@ -1393,13 +1489,15 @@ public final class CardModel {
             if fromList, outcome == .stayedOpen, session != nil {
                 // An older card stays open after its update; from the card list it is ejected.
                 let name = chosen.displayName
+                let identity = session?.identity ?? chosen.identity
                 do {
-                    try await endSession(eject: true)
-                    phase = .done(Done(title: l("“\(name)” is updated", "「\(name)」已更新", "「\(name)」を更新しました", "「\(name)」已更新"),
-                                       detail: l("Your apps, saves and settings were kept. At its next start the handheld installs the new Runtime and Launcher.",
-                                                 "应用、存档和设置都保留了。掌机下次开机时会装好新的 Runtime 和 Launcher。",
-                                                 "アプリ、セーブデータ、設定はそのままです。次回の起動時に新しい Runtime と Launcher がインストールされます。",
-                                                 "應用、存檔和設定都保留了。掌機下次開機時會裝好新的 Runtime 和 Launcher。")))
+                    let ejectFailure = try await endSession(eject: true)
+                    showDone(Done(title: l("“\(name)” is updated", "「\(name)」已更新", "「\(name)」を更新しました", "「\(name)」已更新"),
+                                  detail: l("Your apps, saves and settings were kept. At its next start the handheld installs the new Runtime and Launcher.",
+                                            "应用、存档和设置都保留了。掌机下次开机时会装好新的 Runtime 和 Launcher。",
+                                            "アプリ、セーブデータ、設定はそのままです。次回の起動時に新しい Runtime と Launcher がインストールされます。",
+                                            "應用、存檔和設定都保留了。掌機下次開機時會裝好新的 Runtime 和 Launcher。")),
+                             target: identity, ejectFailure: ejectFailure)
                 } catch {
                     failRun(error)
                 }
@@ -1453,15 +1551,18 @@ public final class CardModel {
             }.value
             self.writer = nil
             advance(to: 3)
+            let identity = session?.identity ?? chosen.identity
+            let ejectFailure: Error?
             if opened {
-                try await endSession(eject: true)
+                ejectFailure = try await endSession(eject: true)
             } else {
                 close(fd)
                 fd = -1
-                if flash.monitor.describe(chosen.bsdName)?.identity == chosen.identity { try await flash.monitor.eject(chosen.bsdName) }
+                ejectFailure = await ejectClosed(chosen.identity)
             }
-            phase = .done(Done(title: l("“\(name)” is updated", "「\(name)」已更新", "「\(name)」を更新しました", "「\(name)」已更新"),
-                               detail: l("Your data was kept, and the card is safe to remove.", "数据已保留，可以安全取出。", "データは保持されています。カードを取り出せます。", "資料已保留，可以安全取出。")))
+            showDone(Done(title: l("“\(name)” is updated", "「\(name)」已更新", "「\(name)」を更新しました", "「\(name)」已更新"),
+                          detail: l("Your data was kept, and the card is safe to remove.", "数据已保留，可以安全取出。", "データは保持されています。カードを取り出せます。", "資料已保留，可以安全取出。")),
+                     target: identity, ejectFailure: ejectFailure)
         } catch {
             writer = nil
             failRun(error)

@@ -128,6 +128,82 @@ func isSynthesized(_ disk: DADisk) -> Bool {
     return IOObjectConformsTo(parent, "AppleAPFSContainer") != 0
 }
 
+/// Disk Arbitration's refusal to unmount or eject a disk: its status, what the
+/// dissenting app said if it said anything, and the processes that have files
+/// open on the disk's volumes, by name, as Finder names them.
+public struct DiskRefusal: Error, Equatable, LocalizedError, Sendable {
+    public var status: Int32
+    public var reason: String?
+    public var users: [String]
+
+    public init(status: Int32, reason: String? = nil, users: [String] = []) {
+        self.status = status
+        self.reason = reason
+        self.users = users
+    }
+
+    /// The kernel's EBUSY as Disk Arbitration passes it on (0xC010): a volume
+    /// of the disk is mounted, or a file on it is open.
+    public static let unixBusy = Int32(0xC000) | EBUSY
+
+    /// Busy, which may pass in a moment: it is tried again.
+    public var isBusy: Bool {
+        status == Self.unixBusy || status == DAReturn(truncatingIfNeeded: kDAReturnBusy)
+            || status == DAReturn(truncatingIfNeeded: kDAReturnExclusiveAccess)
+    }
+
+    public var statusText: String { String(format: "0x%x", UInt32(bitPattern: status)) }
+
+    public var errorDescription: String? {
+        if !users.isEmpty { return "The card is in use by \(users.joined(separator: ", ")); quit it or close its windows, then try again" }
+        return "The card is in use (\(reason ?? statusText)); close any window or app using it"
+    }
+}
+
+/// Tries an operation again while it fails as busy. Ejecting a card a moment
+/// after it was closed races macOS reading its partitions again.
+public enum BusyRetry {
+    /// About five seconds in all.
+    public static let ejectDelays: [TimeInterval] = [0.5, 1, 1.5, 2]
+
+    /// Runs `attempt`; while it throws an error `isBusy` accepts, waits the next
+    /// of `delays` and runs it again. The last error is thrown.
+    public static func run<T>(delays: [TimeInterval], isBusy: (Error) -> Bool,
+                              sleep: (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
+                              onRetry: (Error, Int) -> Void = { _, _ in },
+                              _ attempt: () async throws -> T) async throws -> T {
+        var next = 0
+        while true {
+            do {
+                return try await attempt()
+            } catch {
+                guard next < delays.count, isBusy(error) else { throw error }
+                onRetry(error, next + 1)
+                try await sleep(delays[next])
+                next += 1
+            }
+        }
+    }
+}
+
+/// The names of the processes with files open on the volumes mounted at `paths`.
+public func processesUsing(volumes paths: [URL]) -> [String] {
+    var names = Set<String>()
+    for path in paths {
+        let size = proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, path.path, UInt32(PROC_LISTPIDSPATH_PATH_IS_VOLUME), nil, 0)
+        guard size > 0 else { continue }
+        var pids = [pid_t](repeating: 0, count: Int(size) / MemoryLayout<pid_t>.size + 16)
+        let bytes = pids.withUnsafeMutableBytes {
+            proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, path.path, UInt32(PROC_LISTPIDSPATH_PATH_IS_VOLUME), $0.baseAddress, Int32($0.count))
+        }
+        for pid in pids.prefix(max(0, Int(bytes)) / MemoryLayout<pid_t>.size) where pid > 0 {
+            var name = [CChar](repeating: 0, count: 256)
+            if proc_name(pid, &name, UInt32(name.count)) > 0 { names.insert(String(cString: name)) }
+        }
+    }
+    return names.sorted()
+}
+
 /// Watches disks as they appear, change and disappear, through Disk Arbitration
 /// on the main queue, and keeps the whole disks with their volumes.
 public final class DiskMonitor: @unchecked Sendable {
@@ -181,6 +257,8 @@ public final class DiskMonitor: @unchecked Sendable {
         if blocked { blockedMounts.insert(bsdName) } else { blockedMounts.remove(bsdName) }
     }
 
+    public func mountsBlocked(_ bsdName: String) -> Bool { blockedMounts.contains(bsdName) }
+
     public func unmount(_ bsdName: String) async throws {
         guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName) else { throw FlashError.cardChanged }
         try await callback { context, done in
@@ -188,11 +266,31 @@ public final class DiskMonitor: @unchecked Sendable {
         }
     }
 
-    public func eject(_ bsdName: String) async throws {
-        guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName) else { throw FlashError.cardChanged }
-        try? await unmount(bsdName)
-        try await callback { context, done in
-            DADiskEject(disk, DADiskEjectOptions(kDADiskEjectOptionDefault), done, context)
+    /// Unmounts the disk's volumes and ejects it. Busy is tried again after each
+    /// of `retryDelays`, unmounting again first: closing a card makes macOS read
+    /// its partitions again, and a volume mounted meanwhile refuses the eject.
+    /// A refusal that stays names the processes using the disk's volumes.
+    public func eject(_ bsdName: String, retryDelays: [TimeInterval] = BusyRetry.ejectDelays,
+                      onRetry: (Error, Int) -> Void = { _, _ in }) async throws {
+        do {
+            try await BusyRetry.run(delays: retryDelays, isBusy: { ($0 as? DiskRefusal)?.isBusy == true }, onRetry: onRetry) {
+                guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName) else { throw FlashError.cardChanged }
+                do {
+                    try await callback { context, done in
+                        DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionWhole), done, context)
+                    }
+                } catch let refusal as DiskRefusal where refusal.isBusy {
+                    throw refusal
+                } catch {
+                    // Another refusal to unmount: the eject says whether it matters.
+                }
+                try await callback { context, done in
+                    DADiskEject(disk, DADiskEjectOptions(kDADiskEjectOptionDefault), done, context)
+                }
+            }
+        } catch var refusal as DiskRefusal {
+            refusal.users = processesUsing(volumes: describe(bsdName)?.volumes.compactMap(\.mountPoint) ?? [])
+            throw refusal
         }
     }
 
@@ -208,8 +306,8 @@ public final class DiskMonitor: @unchecked Sendable {
             start(context) { _, dissenter, context in
                 let completion = Unmanaged<Completion>.fromOpaque(context!).takeRetainedValue()
                 if let dissenter {
-                    let reason = DADissenterGetStatusString(dissenter) as String? ?? String(format: "0x%x", DADissenterGetStatus(dissenter))
-                    completion.continuation?.resume(throwing: FlashError.disk("The card is in use (\(reason)); close any window or app using it"))
+                    completion.continuation?.resume(throwing: DiskRefusal(status: DADissenterGetStatus(dissenter),
+                                                                          reason: DADissenterGetStatusString(dissenter) as String?))
                 } else {
                     completion.continuation?.resume()
                 }
