@@ -272,6 +272,9 @@ public enum SystemUpdateRefusal: Equatable, Sendable {
     case diskProblem(String)
     /// It is not a Gizlet OS card, so there is no system to update.
     case notGizletCard
+    /// The newest image is being looked for or downloaded: the update waits
+    /// for it rather than write an older one.
+    case imageComing(CardImageWork)
     /// No Gizlet OS image is downloaded to write.
     case noImage
     /// The opened card can only be viewed.
@@ -280,14 +283,50 @@ public enum SystemUpdateRefusal: Equatable, Sendable {
     /// The first reason an update of a card cannot start, in the order the
     /// user can do something about it; nil when it can.
     public static func check(busy: Bool, preparing: Bool = false, diskProblem: String?, isGizletCard: Bool,
-                             hasImage: Bool, readOnly: CardReadOnlyReason?) -> SystemUpdateRefusal? {
+                             imageWork: CardImageWork? = nil, hasImage: Bool, readOnly: CardReadOnlyReason?) -> SystemUpdateRefusal? {
         if preparing { return .preparing }
         if busy { return .busy }
         if let diskProblem { return .diskProblem(diskProblem) }
         if !isGizletCard { return .notGizletCard }
+        if let imageWork { return .imageComing(imageWork) }
         if !hasImage { return .noImage }
         if let readOnly { return .readOnly(readOnly) }
         return nil
+    }
+}
+
+// MARK: The card page's image
+
+/// What the TF Card page is doing about its image now.
+public enum CardImageWork: Equatable, Sendable {
+    /// Asking the Gizlet site for the newest release.
+    case checking
+    /// Downloading the image of this release, or its system update.
+    case downloading(String)
+}
+
+/// What the TF Card page does about the Gizlet OS image it writes, once it has
+/// asked the Gizlet site for the newest release. It never needs a visit to
+/// Updates: a missing or older image, and its release's system update, are
+/// downloaded; offline, the image already on this Mac is used.
+public enum CardImagePlan: Equatable, Sendable {
+    /// The image on this Mac is the newest, and its system update is here too.
+    case current(String)
+    /// The image on this Mac is the newest; its system update is still to download.
+    case downloadSystem(String)
+    /// The newest release's image is missing or newer than the one on this Mac.
+    case downloadImage(String)
+    /// The newest release is not known (offline, or the site failed): the image
+    /// on this Mac, if any, is used.
+    case offline(cached: String?)
+
+    /// `cached` is the image on this Mac, `cachedHasSystem` whether its
+    /// release's system update is here too, and `newest` the newest release's
+    /// image for the board, nil when the site could not say.
+    public static func decide(cached: String?, cachedHasSystem: Bool, newest: String?) -> CardImagePlan {
+        guard let newest, let newer = ReleaseVersion(newest) else { return .offline(cached: cached) }
+        guard let cached, let local = ReleaseVersion(cached), local >= newer else { return .downloadImage(newest) }
+        return cachedHasSystem ? .current(cached) : .downloadSystem(cached)
     }
 }
 

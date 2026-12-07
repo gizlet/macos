@@ -303,6 +303,9 @@ struct CardPickView: View {
                 }
                 .task(id: disk.identity) { await card.loadPreview(disk) }
             }
+            if disk != nil, flash.cardImageStatus != nil {
+                SwiftUI.Section(l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")) { CardImageStatusView() }
+            }
             SwiftUI.Section {
                 CardFailure()
                 CardClosingLabel()
@@ -316,7 +319,8 @@ struct CardPickView: View {
                     Spacer()
                     if let disk, card.isGizletCard(disk) {
                         Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(disk) }
-                            .help(card.systemSource == nil ? l("Download a Gizlet OS image in Updates first.", "先在「更新」里下载质子 OS 镜像。", "先に「更新」で Gizlet OS イメージをダウンロードしてください。", "先在「更新」裡下載質子 OS 映像檔。") : "")
+                            .help(card.systemSource.map { l("Writes Gizlet OS \($0.tag) and keeps the apps, saves and settings.", "写入质子 OS \($0.tag)，保留应用、存档和设置。", "Gizlet OS \($0.tag) を書き込み、アプリ、セーブデータ、設定は保持します。", "寫入質子 OS \($0.tag)，保留應用、存檔和設定。") }
+                                  ?? l("No Gizlet OS image is on this Mac yet; this page downloads the newest one while this Mac is online.", "这台 Mac 上还没有质子 OS 镜像；联网时这个页面会下载最新的镜像。", "この Mac にはまだ Gizlet OS イメージがありません。オンラインのとき、このページが最新のイメージをダウンロードします。", "這台 Mac 上還沒有質子 OS 映像檔；連網時這個頁面會下載最新的映像檔。"))
                     }
                     Button(l("Erase and Write…", "清空并写入…", "消去して書き込む…", "清空並寫入…")) { card.mode = .erase }
                         .disabled(card.isBusy || disk == nil)
@@ -330,6 +334,10 @@ struct CardPickView: View {
             }
         }
         .formStyle(.grouped)
+        // A selected card gets the newest image, so its Update System… and Erase and Write use it.
+        .task(id: disk?.identity) {
+            if let disk { await flash.refreshCardImage(reason: "\(disk.bsdName) selected") }
+        }
     }
 }
 
@@ -372,6 +380,7 @@ struct CardEraseView: View {
             }
         }
         .task(id: flash.cachedImage?.sha256) { await card.loadEraseImageFeatures() }
+        .task { await flash.refreshCardImage(reason: "Erase and Write") }
     }
 }
 
@@ -406,10 +415,10 @@ struct CardImageSection: View {
                             Text("\(option.model.uppercased()) · \(flash.installed[option]?.releaseTag ?? "")").tag(option)
                         }
                     }.disabled(flash.isBusy)
-                } else {
-                    Text(l("Download a system image in Updates to use it here.", "在「更新」下载系统镜像后，即可在这里写入。", "「更新」でシステムイメージをダウンロードすると、ここで書き込めます。", "在「更新」下載系統映像檔後，即可在這裡寫入。")).foregroundStyle(.secondary)
-                    Button(l("Open Updates", "前往更新", "更新を開く", "前往更新")) { model.section = .updates }
+                } else if flash.cardImageStatus == nil {
+                    Text(l("No Gizlet OS image is on this Mac yet.", "这台 Mac 上还没有质子 OS 镜像。", "この Mac にはまだ Gizlet OS イメージがありません。", "這台 Mac 上還沒有質子 OS 映像檔。")).foregroundStyle(.secondary)
                 }
+                CardImageStatusView()
             case .file(let url):
                 LabeledContent(l("File", "文件", "ファイル", "檔案"), value: url.lastPathComponent)
                 if let prepared = flash.prepared, !prepared.isGizletR36S {
@@ -417,6 +426,59 @@ struct CardImageSection: View {
                         .foregroundStyle(.orange)
                 }
             }
+        }
+    }
+}
+
+/// The TF Card page's Gizlet OS image: the newest being looked for or
+/// downloaded, or which one is used and why. The page gets it by itself;
+/// offline it says so and offers to try again.
+struct CardImageStatusView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        let flash = model.flashModel!
+        switch flash.cardImageStatus {
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(l("Checking for the newest Gizlet OS…", "正在查询最新的质子 OS…", "最新の Gizlet OS を確認中…", "正在查詢最新的質子 OS…")).foregroundStyle(.secondary)
+            }
+        case .downloading(let tag, let system, let fraction):
+            VStack(alignment: .leading, spacing: 4) {
+                Text(system ? l("Downloading the Runtime and Launcher of Gizlet OS \(tag)…", "正在下载质子 OS \(tag) 的 Runtime 和 Launcher…", "Gizlet OS \(tag) の Runtime と Launcher をダウンロード中…", "正在下載質子 OS \(tag) 的 Runtime 和 Launcher…")
+                            : l("Downloading Gizlet OS \(tag), the newest…", "正在下载最新的质子 OS \(tag)…", "最新の Gizlet OS \(tag) をダウンロード中…", "正在下載最新的質子 OS \(tag)…"))
+                ProgressView(value: fraction).progressViewStyle(.linear)
+            }
+        case .current(let tag):
+            Label(l("Gizlet OS \(tag), the newest, is on this Mac.", "这台 Mac 上已有最新的质子 OS \(tag)。", "最新の Gizlet OS \(tag) がこの Mac にあります。", "這台 Mac 上已有最新的質子 OS \(tag)。"), systemImage: "checkmark.circle")
+                .foregroundStyle(.secondary)
+        case .offline(let cached, let reason):
+            problem(cached.map { l("Offline: Gizlet OS \($0), downloaded earlier, is used. A newer one is looked for once the Gizlet site can be reached.", "离线：使用之前下载的质子 OS \($0)。能连上 Gizlet 网站时会再查询更新的版本。", "オフライン：以前ダウンロードした Gizlet OS \($0) を使います。Gizlet サイトに接続できるようになると、新しいものを確認します。", "離線：使用之前下載的質子 OS \($0)。能連上 Gizlet 網站時會再查詢更新的版本。") }
+                    ?? l("No Gizlet OS image is on this Mac, and the Gizlet site cannot be reached to download one. Connect to the internet, then try again.", "这台 Mac 上没有质子 OS 镜像，也连不上 Gizlet 网站下载。请连上网络后再试。", "この Mac に Gizlet OS イメージがなく、Gizlet サイトに接続できないためダウンロードもできません。インターネットに接続してから、もう一度お試しください。", "這台 Mac 上沒有質子 OS 映像檔，也連不上 Gizlet 網站下載。請連上網路後再試。"),
+                    reason: reason)
+        case .failed(let tag, let cached, let reason):
+            let newest = tag ?? l("The newest Gizlet OS", "最新的质子 OS", "最新の Gizlet OS", "最新的質子 OS")
+            problem(cached.map { l("\(newest) could not be downloaded, so Gizlet OS \($0), downloaded earlier, is used.", "\(newest) 没能下载，所以使用之前下载的质子 OS \($0)。", "\(newest) をダウンロードできなかったため、以前ダウンロードした Gizlet OS \($0) を使います。", "\(newest) 沒能下載，所以使用之前下載的質子 OS \($0)。") }
+                    ?? l("\(newest) could not be downloaded.", "\(newest) 没能下载。", "\(newest) をダウンロードできませんでした。", "\(newest) 沒能下載。"),
+                    reason: reason)
+        case nil:
+            EmptyView()
+        }
+    }
+
+    private func problem(_ message: String, reason: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Label(message, systemImage: "wifi.exclamationmark")
+                Text(reason).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            Spacer()
+            Button(l("Try Again", "重试", "再試行", "重試")) {
+                Task { await model.flashModel.refreshCardImage(reason: "Try Again") }
+            }
+            .disabled(model.cardModel.isBusy)
         }
     }
 }
@@ -631,17 +693,7 @@ struct CardAppsView: View {
     @ViewBuilder private var system: some View {
         let card = model.cardModel!
         let pending = card.change(for: CardChange.systemKey)
-        if card.session != nil, !card.supportsInbox, card.systemSource == nil {
-            SwiftUI.Section(l("System", "系统", "システム", "系統")) {
-                Label(l("This card's system cannot take app changes from a computer yet. Download a Gizlet OS image in Updates to update it (apps, saves and settings are kept); then they can be changed here.",
-                        "这张卡的系统还不支持从电脑修改应用。在「更新」里下载质子 OS 镜像后就能更新系统（应用、存档和设置都会保留），之后在这里就能修改。",
-                        "このカードのシステムは、まだコンピュータからのアプリ変更に対応していません。「更新」で Gizlet OS イメージをダウンロードすると、システムを更新できます（アプリ、セーブデータ、設定は保持されます）。その後ここで変更できます。",
-                        "這張卡的系統還不支援從電腦修改應用。在「更新」裡下載質子 OS 映像檔後就能更新系統（應用、存檔和設定都會保留），之後在這裡就能修改。"), systemImage: "info.circle")
-                    .foregroundStyle(.secondary)
-                Button(l("Open Updates", "前往更新", "更新を開く", "前往更新")) { model.section = .updates }
-            }
-        }
-        if let session = card.session, card.systemUpdateAvailable || pending != nil {
+        if let session = card.session, card.showsSystemRow {
             SwiftUI.Section(l("System", "系统", "システム", "系統")) {
                 if !card.supportsInbox {
                     Label(l("This card's system cannot take app changes from a computer yet. Update the system first (apps, saves and settings are kept); then they can be changed here.",
@@ -650,31 +702,60 @@ struct CardAppsView: View {
                             "這張卡的系統還不支援從電腦修改應用。先更新系統（應用、存檔和設定都會保留），之後在這裡就能修改。"), systemImage: "info.circle")
                         .foregroundStyle(.secondary)
                 }
-                HStack(spacing: 10) {
-                    Text("g_").font(.system(size: 13, weight: .heavy, design: .rounded)).foregroundStyle(.white)
-                        .frame(width: 30, height: 30).background(.black, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    VStack(alignment: .leading, spacing: 1) {
-                        let to = pendingTag(pending) ?? card.systemSource?.tag ?? ""
-                        Text(l("Gizlet OS \(card.cardSystem ?? "") → \(to)", "质子 OS \(card.cardSystem ?? "") → \(to)", "Gizlet OS \(card.cardSystem ?? "") → \(to)", "質子 OS \(card.cardSystem ?? "") → \(to)"))
-                        Text(l("Downloaded · keeps apps, saves and settings", "已下载 · 保留应用、存档和设置", "ダウンロード済み · アプリ、セーブデータ、設定を保持", "已下載 · 保留應用、存檔和設定")).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if pending != nil {
-                        CardTag(text: l("Will update the system", "将更新系统", "システムを更新予定", "將更新系統"), color: .orange)
-                    }
-                    if card.preparingSystem { ProgressView().controlSize(.small) }
-                    if !card.supportsInbox {
-                        Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(session.disk) }
-                            .buttonStyle(.borderedProminent)
-                    } else {
-                        Button(pending != nil ? l("Undo", "撤销", "取り消す", "復原") : l("Update System", "更新系统", "システムを更新", "更新系統")) {
-                            Task { await card.toggleSystem() }
+                if let to = pendingTag(pending) ?? card.offeredSystem {
+                    HStack(spacing: 10) {
+                        Text("g_").font(.system(size: 13, weight: .heavy, design: .rounded)).foregroundStyle(.white)
+                            .frame(width: 30, height: 30).background(.black, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(l("Gizlet OS \(card.cardSystem ?? "") → \(to)", "质子 OS \(card.cardSystem ?? "") → \(to)", "Gizlet OS \(card.cardSystem ?? "") → \(to)", "質子 OS \(card.cardSystem ?? "") → \(to)"))
+                            Text(systemCaption(pending: pending != nil)).font(.caption).foregroundStyle(.secondary)
+                            if pending == nil, case .downloading(_, _, let fraction) = model.flashModel.cardImageStatus {
+                                ProgressView(value: fraction).progressViewStyle(.linear).frame(maxWidth: 240)
+                            }
                         }
-                        .disabled(card.isBusy || !card.appsEditable)
+                        Spacer()
+                        if pending != nil {
+                            CardTag(text: l("Will update the system", "将更新系统", "システムを更新予定", "將更新系統"), color: .orange)
+                        }
+                        if card.preparingSystem { ProgressView().controlSize(.small) }
+                        if !card.supportsInbox {
+                            Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(session.disk) }
+                                .buttonStyle(.borderedProminent)
+                        } else {
+                            Button(pending != nil ? l("Undo", "撤销", "取り消す", "復原") : l("Update System", "更新系统", "システムを更新", "更新系統")) {
+                                Task { await card.toggleSystem() }
+                            }
+                            .disabled(card.isBusy || !card.appsEditable)
+                        }
                     }
+                } else {
+                    // No release to offer yet: it is being looked for, or why it cannot be had.
+                    CardImageStatusView()
                 }
             }
         }
+    }
+
+    /// Under the System row: where the new system comes from, and that it keeps what is on the card.
+    private func systemCaption(pending: Bool) -> String {
+        let keeps = l("keeps apps, saves and settings", "保留应用、存档和设置", "アプリ、セーブデータ、設定を保持", "保留應用、存檔和設定")
+        let source: String
+        switch pending ? nil : model.flashModel.cardImageStatus {
+        case .downloading(_, false, let fraction):
+            source = fraction.map { l("Downloading \(Int($0 * 100))%", "正在下载 \(Int($0 * 100))%", "ダウンロード中 \(Int($0 * 100))%", "正在下載 \(Int($0 * 100))%") }
+                ?? l("Downloading", "正在下载", "ダウンロード中", "正在下載")
+        case .downloading(_, true, _):
+            source = l("Downloading its Runtime and Launcher", "正在下载 Runtime 和 Launcher", "Runtime と Launcher をダウンロード中", "正在下載 Runtime 和 Launcher")
+        case .checking:
+            source = l("Checking for a newer release", "正在查询更新的版本", "新しいリリースを確認中", "正在查詢更新的版本")
+        case .offline:
+            source = l("Offline: downloaded earlier", "离线：使用之前下载的", "オフライン：以前ダウンロードしたもの", "離線：使用之前下載的")
+        case .failed(let tag, _, _):
+            source = l("\(tag ?? "The newest") did not download; downloaded earlier", "\(tag ?? "最新版本")没能下载；使用之前下载的", "\(tag ?? "最新版")をダウンロードできませんでした。以前ダウンロードしたもの", "\(tag ?? "最新版本")沒能下載；使用之前下載的")
+        default:
+            source = l("Downloaded", "已下载", "ダウンロード済み", "已下載")
+        }
+        return "\(source) · \(keeps)"
     }
 
     private func pendingTag(_ change: CardChange?) -> String? {
