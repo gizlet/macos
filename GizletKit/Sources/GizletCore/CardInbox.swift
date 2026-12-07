@@ -111,9 +111,9 @@ public struct CardDeviceInfo: Decodable, Equatable, Sendable {
 public struct CardInboxEntry: Decodable, Equatable, Sendable {
     public var name: String
     public var bytes: UInt64
-    /// For a `.gzl` whose zip directory gizlet-card could read (0.1.1 and
-    /// later): the sum of its entries' uncompressed sizes, and how many entries
-    /// it has, files and directories.
+    /// For a `.gzl` whose zip directory gizlet-card could read (0.1.1, the
+    /// bundled one, and later): the sum of its entries' uncompressed sizes,
+    /// and how many entries it has, files and directories.
     public var unpackedBytes: UInt64?
     public var unpackedEntries: UInt64?
 
@@ -592,9 +592,9 @@ public enum CardPlan {
     /// A package's unpacked size, which the space check needs, is exact when
     /// the same package (by SHA-256) is checked on this Mac: `unpackedSizes`.
     /// Otherwise it comes from what `info` says of the inbox file
-    /// (`CardInboxEntry.unpackedEstimate`, gizlet-card 0.1.1 and later); only
-    /// when it says nothing does the compressed size stand in, and the
-    /// estimate of what installing it takes is low.
+    /// (`CardInboxEntry.unpackedEstimate`); only when it says nothing, for a
+    /// file whose zip directory it cannot read, does the compressed size stand
+    /// in, and the estimate of what installing it takes is low.
     public static func pending(on contents: CardContents, unpackedSizes: [String: UInt64] = [:]) -> [CardChange] {
         guard let plan = contents.plan else { return [] }
         let entries = Dictionary(contents.inbox.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
