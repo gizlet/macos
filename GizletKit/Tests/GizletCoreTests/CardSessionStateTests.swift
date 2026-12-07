@@ -1,3 +1,4 @@
+import DiskArbitration
 import Foundation
 @testable import GizletCore
 import Testing
@@ -380,5 +381,140 @@ import Testing
         #expect(CardImagePlan.decide(cached: "v0.5.0", cachedHasSystem: true, newest: nil) == .offline(cached: "v0.5.0"))
         #expect(CardImagePlan.decide(cached: nil, cachedHasSystem: false, newest: nil) == .offline(cached: nil))
         #expect(CardImagePlan.decide(cached: "v0.5.0", cachedHasSystem: true, newest: "latest") == .offline(cached: "v0.5.0"))
+    }
+}
+
+@Suite struct CardChangeTagTests {
+    let supertux = staged("io.gizlet.supertux", source: false)
+    let system = CardChange.system(SystemStage(tag: "v0.5.1", source: nil, bytes: 4096))
+
+    /// The user's card, reopened after Write Changes: every change is in its plan, and says so.
+    @Test func changesInTheCardsPlanAreOnTheCard() {
+        var update = staged("io.gizlet.browser", source: false)
+        update.version = "0.3.8-dev.21"
+        let written: [CardChange] = [system, .install(update), .install(supertux), .uninstall(id: "io.gizlet.old", kind: .app)]
+        #expect(CardChangeTag.of(.install(supertux), written: written, installed: false) == CardChangeTag(action: .install, onCard: true))
+        #expect(CardChangeTag.of(.install(update), written: written, installed: true) == CardChangeTag(action: .update(to: "0.3.8-dev.21"), onCard: true))
+        #expect(CardChangeTag.of(system, written: written, installed: false) == CardChangeTag(action: .system("v0.5.1"), onCard: true))
+        #expect(CardChangeTag.of(.uninstall(id: "io.gizlet.old", kind: .app), written: written, installed: true) == CardChangeTag(action: .uninstall, onCard: true))
+    }
+
+    /// Edits on the page are not on the card until Write Changes, even over one that is.
+    @Test func editsAreNotOnTheCard() {
+        var newer = supertux
+        newer.version = "2.0.0"
+        newer.source = URL(fileURLWithPath: "/tmp/supertux-2.0.0.gzl")
+        #expect(CardChangeTag.of(.install(newer), written: [.install(supertux)], installed: false) == CardChangeTag(action: .install, onCard: false))
+        #expect(CardChangeTag.of(.install(supertux), written: [], installed: false).onCard == false)
+        #expect(CardChangeTag.of(.uninstall(id: "io.gizlet.supertux", kind: .app), written: [.install(supertux)], installed: true).onCard == false)
+    }
+}
+
+@Suite struct CardWaitingTests {
+    let written: [CardChange] = [.install(staged("io.gizlet.supertux", source: false)), .system(SystemStage(tag: "v0.5.1", source: nil, bytes: 4096))]
+
+    @Test func saysHowManyWaitWhenThePageHasNoEdits() {
+        #expect(CardWaiting.count(written: written, modified: false, planID: "20261207T091116Z-d1ed", resultsPlan: nil) == 2)
+        // Results of an earlier plan say nothing about this one.
+        #expect(CardWaiting.count(written: written, modified: false, planID: "20261207T091116Z-d1ed", resultsPlan: "20261207T082949Z-69dc") == 2)
+    }
+
+    @Test func saysNothingOtherwise() {
+        #expect(CardWaiting.count(written: written, modified: true, planID: "p", resultsPlan: nil) == nil)
+        #expect(CardWaiting.count(written: [], modified: false, planID: nil, resultsPlan: nil) == nil)
+        // The handheld has run this plan: its results show instead.
+        #expect(CardWaiting.count(written: written, modified: false, planID: "p", resultsPlan: "p") == nil)
+    }
+}
+
+@Suite @MainActor struct EjectRetryTests {
+    final class Script {
+        var errors: [Error?]
+        var attempts = 0
+        var slept: [TimeInterval] = []
+        init(_ errors: [Error?]) { self.errors = errors }
+        func attempt() throws {
+            attempts += 1
+            if let error = errors.removeFirst() { throw error }
+        }
+    }
+
+    let busy = DiskRefusal(status: DiskRefusal.unixBusy)
+
+    /// The user's card: busy a moment after it was closed, then free.
+    @Test func busyIsTriedAgain() async throws {
+        let script = Script([busy, DiskRefusal(status: DAReturn(truncatingIfNeeded: kDAReturnBusy)), nil])
+        var retries: [Int] = []
+        try await BusyRetry.run(delays: BusyRetry.ejectDelays, isBusy: { ($0 as? DiskRefusal)?.isBusy == true },
+                                sleep: { script.slept.append($0) }, onRetry: { retries.append($1) }) { try script.attempt() }
+        #expect(script.attempts == 3)
+        #expect(script.slept == [0.5, 1])
+        #expect(retries == [1, 2])
+    }
+
+    @Test func busyForFiveSecondsGivesUp() async throws {
+        let script = Script(Array(repeating: busy, count: 10))
+        await #expect(throws: DiskRefusal.self) {
+            try await BusyRetry.run(delays: BusyRetry.ejectDelays, isBusy: { ($0 as? DiskRefusal)?.isBusy == true },
+                                    sleep: { script.slept.append($0) }) { try script.attempt() }
+        }
+        #expect(script.attempts == BusyRetry.ejectDelays.count + 1)
+        #expect(script.slept.reduce(0, +) == 5)
+    }
+
+    @Test func otherRefusalsAreNotTriedAgain() async throws {
+        let refused = DiskRefusal(status: DAReturn(truncatingIfNeeded: kDAReturnNotPermitted))
+        let script = Script([refused, nil])
+        await #expect(throws: DiskRefusal.self) {
+            try await BusyRetry.run(delays: BusyRetry.ejectDelays, isBusy: { ($0 as? DiskRefusal)?.isBusy == true },
+                                    sleep: { script.slept.append($0) }) { try script.attempt() }
+        }
+        #expect(script.attempts == 1)
+        #expect(script.slept.isEmpty)
+        #expect(!refused.isBusy)
+    }
+
+    /// The card is taken out while it is busy and another disk gets its name:
+    /// the next attempt leaves that disk alone.
+    @Test func aDiskSwappedBetweenRetriesIsNotEjected() async throws {
+        let card = DiskIdentity(bsdName: "disk6", appearanceTime: 1, size: 53_687_091_200, mediaName: "SD Card")
+        let other = DiskIdentity(bsdName: "disk6", appearanceTime: 2, size: 1_000_204_886_016, mediaName: "Backup")
+        var now: DiskIdentity? = card
+        var ejected: [DiskIdentity?] = []
+        try await DiskEject.run(card, current: { now }, delays: BusyRetry.ejectDelays, sleep: { _ in now = other }) {
+            ejected.append(now)
+            throw DiskRefusal(status: DiskRefusal.unixBusy)
+        }
+        #expect(ejected == [card])
+    }
+
+    @Test func aDiskTakenOutBetweenRetriesEndsTheEject() async throws {
+        let card = DiskIdentity(bsdName: "disk6", appearanceTime: 1, size: 53_687_091_200, mediaName: "SD Card")
+        var now: DiskIdentity? = card
+        var attempts = 0
+        try await DiskEject.run(card, current: { now }, delays: BusyRetry.ejectDelays, sleep: { _ in now = nil }) {
+            attempts += 1
+            throw DiskRefusal(status: DiskRefusal.unixBusy)
+        }
+        #expect(attempts == 1)
+    }
+
+    @Test func theSameDiskIsTriedAgain() async throws {
+        let card = DiskIdentity(bsdName: "disk6", appearanceTime: 1, size: 53_687_091_200, mediaName: "SD Card")
+        var attempts = 0
+        try await DiskEject.run(card, current: { card }, delays: BusyRetry.ejectDelays, sleep: { _ in }) {
+            attempts += 1
+            if attempts < 3 { throw DiskRefusal(status: DiskRefusal.unixBusy) }
+        }
+        #expect(attempts == 3)
+    }
+
+    /// The refusal names the dissenter: its own words, the processes using the card, or else its status.
+    @Test func aRefusalSaysWho() {
+        #expect(busy.isBusy)
+        #expect(busy.statusText == "0xc010")
+        #expect(busy.errorDescription == "The card is in use (0xc010); close any window or app using it")
+        #expect(DiskRefusal(status: DiskRefusal.unixBusy, reason: "Photos is importing").errorDescription == "The card is in use (Photos is importing); close any window or app using it")
+        #expect(DiskRefusal(status: DiskRefusal.unixBusy, users: ["Finder", "mds"]).errorDescription == "The card is in use by Finder, mds; quit it or close its windows, then try again")
     }
 }

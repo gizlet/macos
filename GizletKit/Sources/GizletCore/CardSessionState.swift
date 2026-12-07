@@ -396,3 +396,51 @@ public enum CardFiles {
         return selected == 0 ? .nothingSelected : nil
     }
 }
+
+// MARK: Changes on the card
+
+/// What the row of a change says. A change made on the page is not on the card
+/// until Write Changes; one the card's plan already holds waits there for the
+/// handheld's next start, and says that instead.
+public struct CardChangeTag: Equatable, Sendable {
+    public enum Action: Equatable, Sendable {
+        case install
+        case update(to: String)
+        case uninstall
+        case system(String)
+    }
+
+    public var action: Action
+    /// The card's plan holds this very change: Write Changes is not needed for it.
+    public var onCard: Bool
+
+    public init(action: Action, onCard: Bool) {
+        self.action = action
+        self.onCard = onCard
+    }
+
+    /// The tag of `change`. `written` is what the card's plan holds; a change
+    /// made over one of them (another version, say) is not written yet.
+    /// `installed` says its package is on the card, which makes an install an update.
+    public static func of(_ change: CardChange, written: [CardChange], installed: Bool) -> CardChangeTag {
+        let action: Action
+        switch change {
+        case .uninstall: action = .uninstall
+        case .install(let package): action = installed ? .update(to: package.version) : .install
+        case .system(let stage): action = .system(stage.tag)
+        }
+        return CardChangeTag(action: action, onCard: written.contains(change))
+    }
+}
+
+/// The changes waiting on a card for the handheld, when the page should say so.
+public enum CardWaiting {
+    /// How many changes the card's plan holds: nil when the page has changes
+    /// of its own, when there are none, or when the handheld's results are of
+    /// this plan, which it has run already.
+    public static func count(written: [CardChange], modified: Bool, planID: String?, resultsPlan: String?) -> Int? {
+        guard !modified, !written.isEmpty else { return nil }
+        if let planID, resultsPlan == planID { return nil }
+        return written.count
+    }
+}
