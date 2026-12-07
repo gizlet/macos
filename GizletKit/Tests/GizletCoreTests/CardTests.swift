@@ -305,28 +305,30 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
                                      .install(live), .install(service), system]
         let write = CardWrite.make(changes, onCard: [system], cardPlan: InboxPlan(id: "p", from: "f", created: "c", changes: [.system(tag: "v0.5.1")]))
         #expect(write.inbox == [.uninstall(id: "io.gizlet.svc", kind: .service), .install(service), system])
+        #expect(write.carried.isEmpty)
         #expect(write.uninstalls == ["io.gizlet.hello"])
         #expect(write.installs == [live])
-        #expect(write.restages)
-        let stage = try write.stage(id: "p2", from: "f", created: Date())
-        #expect(stage.plan?.changes.map(\.op) == ["uninstall", "install", "system"])
-        #expect(stage.files.map(\.name) == [service.file])
-        #expect(try write.cleanup(after: stage, id: "p3", from: "f", created: Date()) == nil)
+        let first = try #require(try write.firstStage(id: "p2", from: "f", created: Date()))
+        #expect(first.plan?.changes.map(\.op) == ["uninstall", "install", "system"])
+        #expect(first.files.map(\.name) == [service.file])
+        // Nothing carried: the stage after the apps changes nothing.
+        #expect(try write.lastStage(made: ["io.gizlet.hello", "io.gizlet.live"], current: first.plan?.changes, id: "p3", from: "f", created: Date()) == nil)
     }
 
     /// Apps only, on a card whose plan holds just the system: the inbox stays as it is.
-    @Test func leavesTheInboxAloneWhenOnlyAppsChange() {
+    @Test func leavesTheInboxAloneWhenOnlyAppsChange() throws {
         let plan = InboxPlan(id: "p", from: "f", created: "c", changes: [.system(tag: "v0.5.1")])
         let write = CardWrite.make([system, .install(staged("io.gizlet.live"))], onCard: [system], cardPlan: plan)
-        #expect(!write.restages)
+        #expect(try write.firstStage(id: "p2", from: "f", created: Date()) == nil)
+        #expect(try write.lastStage(made: ["io.gizlet.live"], current: plan.changes, id: "p3", from: "f", created: Date()) == nil)
         #expect(write.installs.map(\.id) == ["io.gizlet.live"])
-        #expect(CardWrite.make([.install(staged("io.gizlet.live"))], onCard: [], cardPlan: nil).restages == false)
+        #expect(try CardWrite.make([.install(staged("io.gizlet.live"))], onCard: [], cardPlan: nil).firstStage(id: "p", from: "f", created: Date()) == nil)
     }
 
     /// The user's card: three app changes an earlier version left in the plan, with the system.
-    /// They leave the plan; the install's package is kept by the first stage, installed from
-    /// the inbox, and let go by the last.
-    @Test func doesTheAppChangesAnEarlierWriteLeftAndDropsThemFromThePlan() throws {
+    /// They stay in the plan until made, so the card needs no first stage; the stage after
+    /// the apps drops them, and with them their packages.
+    @Test func keepsTheAppChangesAnEarlierWriteLeftUntilTheyAreMade() throws {
         let supertux = staged("io.gizlet.supertux", source: false)
         var browser = staged("io.gizlet.browser", source: false)
         browser.version = "0.3.8-dev.21"
@@ -335,29 +337,72 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         let plan = InboxPlan(id: "p", from: "Gizlet for macOS 0.2.4", created: "c",
                              changes: [.uninstall("io.gizlet.old", kind: .app), browser.change, supertux.change, .system(tag: "v0.5.1")])
         let write = CardWrite.make(onCard, onCard: onCard, cardPlan: plan)
-        #expect(write.restages)
         #expect(write.inbox == [system])
+        #expect(write.carried.map(\.key) == ["io.gizlet.old", "io.gizlet.browser", "io.gizlet.supertux"])
         #expect(write.uninstalls == ["io.gizlet.old"])
         #expect(write.installs.map(\.id) == ["io.gizlet.browser", "io.gizlet.supertux"])
-        let first = try write.stage(id: "p2", from: "f", created: Date())
-        #expect(first.plan?.changes.map(\.op) == ["system"])
-        #expect(first.dirs == [CardStageDirectory(name: "system-v0.5.1", src: nil)])
-        #expect(first.files == [CardStageFile(name: browser.file, src: nil, size: browser.size, sha256: browser.sha256),
-                                CardStageFile(name: supertux.file, src: nil, size: supertux.size, sha256: supertux.sha256)])
-        let last = try #require(try write.cleanup(after: first, id: "p3", from: "f", created: Date()))
-        #expect(last.plan == first.plan)
+        #expect(try write.firstStage(id: "p2", from: "f", created: Date()) == nil)
+        let last = try #require(try write.lastStage(made: ["io.gizlet.old", "io.gizlet.browser", "io.gizlet.supertux"], current: plan.changes,
+                                                    id: "p3", from: "f", created: Date()))
+        #expect(last.plan?.changes.map(\.op) == ["system"])
         #expect(last.files.isEmpty)
-        #expect(last.dirs == first.dirs)
+        #expect(last.dirs == [CardStageDirectory(name: "system-v0.5.1", src: nil)])
     }
 
-    /// A plan with an app change the page does not show (its package is gone) is written again without it.
-    @Test func anAppChangeOnlyThePlanHasLeavesItToo() {
-        let plan = InboxPlan(id: "p", from: "f", created: "c", changes: [staged("io.gizlet.gone").change, .system(tag: "v0.5.1")])
-        #expect(CardWrite.make([system], onCard: [system], cardPlan: plan).restages)
+    /// A write that stops after the first of two carried installs keeps only the second in the plan, with its package.
+    @Test func aStoppedWriteKeepsTheChangesNotMade() throws {
+        let supertux = staged("io.gizlet.supertux", source: false)
+        let browser = staged("io.gizlet.browser", source: false)
+        let plan = InboxPlan(id: "p", from: "f", created: "c", changes: [browser.change, supertux.change, .system(tag: "v0.5.1")])
+        let onCard: [CardChange] = [.install(browser), .install(supertux), system]
+        let write = CardWrite.make(onCard, onCard: onCard, cardPlan: plan)
+        let kept = try #require(try write.lastStage(made: ["io.gizlet.browser"], current: plan.changes, id: "p2", from: "f", created: Date()))
+        #expect(kept.plan?.changes.map { $0.id ?? $0.tag } == ["io.gizlet.supertux", "v0.5.1"])
+        #expect(kept.files == [CardStageFile(name: supertux.file, src: nil, size: supertux.size, sha256: supertux.sha256)])
+        // Nothing made yet: the plan stays as it is.
+        #expect(try write.lastStage(made: [], current: plan.changes, id: "p3", from: "f", created: Date()) == nil)
+    }
+
+    /// Changes the page undid or replaced leave the plan in the first stage; the carried ones stay.
+    @Test func theFirstStageDropsWhatThePageNoLongerHas() throws {
+        let gone = staged("io.gizlet.gone", source: false)
+        let browser = staged("io.gizlet.browser", source: false)
+        var newer = browser
+        newer.version = "2.0.0"
+        newer.source = URL(fileURLWithPath: "/tmp/browser-2.0.0.gzl")
+        let supertux = staged("io.gizlet.supertux", source: false)
+        let plan = InboxPlan(id: "p", from: "f", created: "c", changes: [gone.change, browser.change, supertux.change, .system(tag: "v0.5.1")])
+        // gone's package is missing, so the page does not show it; browser has a newer version on the page.
+        let onCard: [CardChange] = [.install(browser), .install(supertux), system]
+        let write = CardWrite.make([.install(newer), .install(supertux), system], onCard: onCard, cardPlan: plan)
+        #expect(write.carried.map(\.key) == ["io.gizlet.supertux"])
+        let first = try #require(try write.firstStage(id: "p2", from: "f", created: Date()))
+        #expect(first.plan?.changes.map { $0.id ?? $0.tag } == ["io.gizlet.supertux", "v0.5.1"])
+        #expect(first.files.map(\.name) == [supertux.file])
         // A service change in the plan stays there.
         let services = InboxPlan(id: "p", from: "f", created: "c", changes: [service.change])
         let kept = CardChange.install(staged("io.gizlet.tailscale", source: false, kind: .service))
-        #expect(!CardWrite.make([kept], onCard: [kept], cardPlan: services).restages)
+        #expect(try CardWrite.make([kept], onCard: [kept], cardPlan: services).firstStage(id: "p", from: "f", created: Date()) == nil)
+    }
+
+    /// What the first stage deletes counts as freed only when the write stages.
+    @Test func countsWhatTheFirstStageDeletes() {
+        let supertux = staged("io.gizlet.supertux", source: false)
+        let undone = staged("io.gizlet.undone", source: false)
+        let plan = InboxPlan(id: "p", from: "f", created: "c", changes: [supertux.change, undone.change])
+        let entries = [CardInboxEntry(name: supertux.file, bytes: 10 << 20), CardInboxEntry(name: undone.file, bytes: 30 << 20),
+                       CardInboxEntry(name: "plan.json", bytes: 900), CardInboxEntry(name: "results.json", bytes: 300)]
+        // undone was undone on the page: the first stage deletes its file.
+        let staging = CardWrite.make([.install(supertux)], onCard: [.install(supertux), .install(undone)], cardPlan: plan)
+        #expect(staging.freedByFirstStage(entries) == 30 << 20)
+        // Both kept: no first stage, nothing deleted, nothing freed, though the plan is to drop them later.
+        let both: [CardChange] = [.install(supertux), .install(undone)]
+        #expect(CardWrite.make(both, onCard: both, cardPlan: plan).freedByFirstStage(entries) == 0)
+        // A leftover file no plan names is not freed when the write does not stage.
+        let leftover = entries + [CardInboxEntry(name: "io.gizlet.left-1.0.0-\(gnu)-lite.gzl", bytes: 50 << 20)]
+        #expect(CardWrite.make(both, onCard: both, cardPlan: plan).freedByFirstStage(leftover) == 0)
+        #expect(CardSpace.estimate(free: 20 << 20, changes: [.install(staged("io.gizlet.new", unpacked: 30 << 20))], inbox: [], freed: 30 << 20).fits)
+        #expect(!CardSpace.estimate(free: 20 << 20, changes: [.install(staged("io.gizlet.new", unpacked: 30 << 20))], inbox: []).fits)
     }
 }
 

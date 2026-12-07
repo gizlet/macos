@@ -354,7 +354,8 @@ struct CardToolEndToEndTests {
         #expect(contents.package("io.gizlet.x86") == nil)
 
         // A write by an earlier version left an uninstall and an install in the inbox. This
-        // version does them as Write Changes does, from the inbox, and drops them from the plan.
+        // version does them as Write Changes does, from the inbox, keeping each in the plan
+        // until it is made: a write that stops part-way leaves the rest for the handheld.
         let other = try HandheldPackage.inspect(try write(handheldPackage(id: "io.gizlet.other", version: "1.0.0"), to: directory, name: "other.gzl"), for: .r36)
         let local = StagedPackage(id: "io.gizlet.other", version: "1.0.0", kind: .app, file: other.inboxName, size: other.size, sha256: other.sha256,
                                   unpackedBytes: other.unpackedBytes, source: other.url, store: nil, favorite: false)
@@ -363,19 +364,30 @@ struct CardToolEndToEndTests {
         contents = try await client.info()
         let onCard = CardPlan.pending(on: contents)
         let write = CardWrite.make(onCard, onCard: onCard, cardPlan: contents.plan)
-        #expect(write.restages && write.inbox.isEmpty)
+        #expect(write.inbox.isEmpty)
+        #expect(write.carried.map(\.key) == ["io.gizlet.hello", "io.gizlet.other"])
         #expect(write.uninstalls == ["io.gizlet.hello"])
         #expect(write.installs.map(\.source) == [nil])
-        let first = try write.stage(id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date())
-        _ = try await client.stage(plan: first.plan, files: first.files, dirs: first.dirs)
-        #expect(try await client.info().inbox.contains { $0.name == other.inboxName })
+        // The card's plan is already what the first stage would write: the inbox stays as it is.
+        #expect(try write.firstStage(id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date()) == nil)
         for id in write.uninstalls { #expect(try await client.uninstall(id).removed) }
-        for package in write.installs {
+        // Stopped here, the plan keeps only the install, and its package stays.
+        let stopped = try #require(try write.lastStage(made: ["io.gizlet.hello"], current: contents.plan?.changes,
+                                                       id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date()))
+        _ = try await client.stage(plan: stopped.plan, files: stopped.files, dirs: stopped.dirs)
+        contents = try await client.info()
+        #expect(contents.plan?.changes.map(\.op) == ["install"])
+        #expect(contents.inbox.contains { $0.name == other.inboxName })
+        let rest = CardWrite.make(CardPlan.pending(on: contents), onCard: CardPlan.pending(on: contents), cardPlan: contents.plan)
+        #expect(rest.carried.map(\.key) == ["io.gizlet.other"] && rest.uninstalls.isEmpty)
+        for package in rest.installs {
             let done = try await client.install(CardInstallRequest(source: .inbox(package.file), size: package.size, sha256: package.sha256,
                                                                    id: package.id, origin: package.store, favorite: package.favorite))
             #expect(done.version == "1.0.0" && !done.starred)
         }
-        let last = try #require(try write.cleanup(after: first, id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date()))
+        let last = try #require(try rest.lastStage(made: ["io.gizlet.other"], current: contents.plan?.changes,
+                                                   id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date()))
+        #expect(last.plan == nil)
         _ = try await client.stage(plan: last.plan, files: last.files, dirs: last.dirs)
         contents = try await client.info()
         #expect(contents.plan == nil)

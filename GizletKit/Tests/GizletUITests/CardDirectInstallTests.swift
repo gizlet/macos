@@ -32,12 +32,15 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
     /// Installs that are refused, by ID, with the error code.
     var failing: [String: String] = [:]
     private(set) var requests: [[String: Any]] = []
+    /// Runs on the helper's side as a request arrives, before it is answered.
+    var beforeAnswer: ((_ op: String, _ request: [String: Any]) -> Void)?
 
     var ops: [String] { lock.withLock { requests.map { $0["op"] as? String ?? "" } } }
     func requests(_ op: String) -> [[String: Any]] { lock.withLock { requests.filter { $0["op"] as? String == op } } }
 
     func send(_ line: Data) throws {
         let request = try JSONSerialization.jsonObject(with: line) as! [String: Any]
+        beforeAnswer?(request["op"] as? String ?? "", request)
         lock.withLock {
             requests.append(request)
             let id = request["id"] as! Int
@@ -202,21 +205,16 @@ func handheldGZL(id: String, name: String, version: String, in directory: URL) t
         #expect(card.canWrite)
 
         #expect(await card.writeChanges() == .written)
-        #expect(fake.ops == ["open", "info", "check", "stage", "uninstall", "install", "install", "stage", "check", "info", "close"])
-        // The first stage keeps the system for the handheld and the packages to install from the inbox;
-        // the plan no longer names the apps.
-        let first = fake.requests("stage")[0]
-        let firstPlan = try #require(first["plan"] as? [String: Any])
-        #expect((firstPlan["changes"] as? [[String: Any]])?.map { $0["op"] as? String } == ["system"])
-        #expect((first["files"] as? [[String: Any]])?.map { $0["name"] as? String } == [browserFile, supertuxFile])
-        #expect((first["files"] as? [[String: Any]])?.allSatisfy { $0["src"] == nil } == true)
+        // The card's plan already holds the three app changes: they stay in it until made,
+        // so nothing is staged before the apps; one stage after them drops them.
+        #expect(fake.ops == ["open", "info", "check", "uninstall", "install", "install", "stage", "check", "info", "close"])
         let installs = fake.requests("install")
         #expect(installs.map { $0["inbox"] as? String } == [browserFile, supertuxFile])
         #expect(installs.map { $0["favorite"] as? Bool } == [false, true])
         #expect((installs[0]["origin"] as? [String: Any])?["channel"] as? String == "dev")
-        // The last stage lets the installed packages go, with the same plan.
-        let last = fake.requests("stage")[1]
-        #expect((last["plan"] as? [String: Any])?["id"] as? String == firstPlan["id"] as? String)
+        // The stage after the apps keeps only the system, and lets the installed packages go.
+        let last = fake.requests("stage")[0]
+        #expect(((last["plan"] as? [String: Any])?["changes"] as? [[String: Any]])?.map { $0["op"] as? String } == ["system"])
         #expect((last["files"] as? [Any])?.isEmpty == true)
         #expect(fake.inbox.keys.sorted() == ["system-v0.5.1"])
         #expect(fake.packages.mapValues(\.version) == ["io.gizlet.browser": "0.3.8-dev.21", "io.gizlet.supertux": "0.6.3"])
@@ -234,7 +232,71 @@ func handheldGZL(id: String, name: String, version: String, in directory: URL) t
         let log = launcherLog(root)
         #expect(log.contains("Card: uninstalled io.gizlet.old."))
         #expect(log.contains("Card: installed io.gizlet.supertux 0.6.3 from the inbox: 3 files, 40960 bytes, starred."))
-        #expect(log.contains("Card: 2 packages installed from the inbox were removed from it."))
+        #expect(log.contains("Card: 3 app changes from the card's plan are made and left it"))
+    }
+
+    /// Contract §6 amendment: a write stopped after the first of two app installs an
+    /// earlier version left in the inbox writes the plan again with only the second,
+    /// whose package stays, so the handheld or the next write still makes it.
+    @Test func aStopAfterTheFirstOfTwoInboxInstallsKeepsTheSecondInThePlan() async throws {
+        let root = try scratchRoot()
+        let fake = FakeCard()
+        let gnu = "aarch64-unknown-linux-gnu"
+        let browserFile = "io.gizlet.browser-0.3.8-\(gnu)-lite.gzl", supertuxFile = "io.gizlet.supertux-0.6.3-\(gnu)-lite.gzl"
+        let browserSHA = String(repeating: "b", count: 64), supertuxSHA = String(repeating: "c", count: 64)
+        fake.inbox = [browserFile: 30_000_000, supertuxFile: 60_000_000, "system-v0.5.1": 118_910_976]
+        fake.versions = [browserSHA: "0.3.8", supertuxSHA: "0.6.3"]
+        fake.plan = ["schema": 1, "id": "20261207T091116Z-d1ed", "from": "Gizlet for macOS 0.2.4", "created": "2026-12-07T09:11:16Z", "changes": [
+            ["op": "install", "file": browserFile, "id": "io.gizlet.browser", "version": "0.3.8", "kind": "app", "size": 30_000_000, "sha256": browserSHA],
+            ["op": "install", "file": supertuxFile, "id": "io.gizlet.supertux", "version": "0.6.3", "kind": "app", "size": 60_000_000, "sha256": supertuxSHA],
+            ["op": "system", "tag": "v0.5.1", "dir": "system-v0.5.1"],
+        ]]
+        let model = try await open(fake, root: root)
+        let card = model.cardModel!
+        #expect(card.offersInstallNow)
+        // Stop is pressed while the first app goes in: the write ends before the second.
+        fake.beforeAnswer = { op, request in
+            guard op == "install", request["app"] as? String == "io.gizlet.browser" else { return }
+            let stopped = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { card.stop() }
+                stopped.signal()
+            }
+            stopped.wait()
+        }
+
+        #expect(await card.writeChanges() == .failed)
+        #expect(fake.ops == ["open", "info", "check", "install", "stage", "info"])
+        // The plan keeps the second install and the system; the first's package goes, the second's stays.
+        let changes = try #require(fake.plan?["changes"] as? [[String: Any]])
+        #expect(changes.map { ($0["id"] ?? $0["tag"]) as? String } == ["io.gizlet.supertux", "v0.5.1"])
+        #expect(fake.inbox.keys.sorted() == [supertuxFile, "system-v0.5.1"].sorted())
+        #expect(fake.packages["io.gizlet.browser"]?.version == "0.3.8")
+        #expect(fake.packages["io.gizlet.supertux"] == nil)
+        guard case .failed(let message) = card.phase else {
+            Issue.record("expected failed, got \(card.phase)")
+            return
+        }
+        #expect(message.hasPrefix("Stopped."))
+        #expect(message.contains("Done on the card: io.gizlet.browser."))
+        #expect(message.contains("Not done, and still on the page to write again: io.gizlet.supertux."))
+        // The page shows the second still waiting on the card, for Install Now.
+        #expect(card.inboxApps.map(\.key) == ["io.gizlet.supertux"])
+        #expect(card.session?.contents.package("io.gizlet.browser")?.version == "0.3.8")
+        #expect(launcherLog(root).contains("Card: the write stopped part-way; the plan keeps the app changes not made: io.gizlet.supertux."))
+    }
+
+    /// A Store update check made before a write updated an app offers nothing for it afterwards.
+    @Test func anUpdateCheckedBeforeTheAppWasUpdatedIsNotOfferedAgain() throws {
+        func status(installed: String, version: String) throws -> StoreUpdateStatus {
+            try JSONDecoder().decode(StoreUpdateStatus.self, from: Data(#"{"repo": "github.com/gizlet/browser", "id": "io.gizlet.browser", "installed": "\#(installed)", "status": "update", "version": "\#(version)"}"#.utf8))
+        }
+        let checked = try status(installed: "0.3.7", version: "0.3.8")
+        #expect(CardModel.storeUpdate(checked, installed: "0.3.7") == "0.3.8")
+        // The write installed 0.3.8: the same answer offers nothing now, nor for a newer version installed.
+        #expect(CardModel.storeUpdate(checked, installed: "0.3.8") == nil)
+        #expect(CardModel.storeUpdate(checked, installed: "0.4.0") == nil)
+        #expect(CardModel.storeUpdate(nil, installed: "0.3.7") == nil)
     }
 
     /// Edits only of apps on a card with nothing waiting: no stage, the apps one at a

@@ -652,10 +652,18 @@ public final class CardModel {
                   GizletVersion.compare(cached.version, package.version) > 0, fits(cached) == nil else { return nil }
             return cached
         }
-        if let status = cardUpdates[package.id], let version = status.version, !status.isDowngrade {
+        if let version = Self.storeUpdate(cardUpdates[package.id], installed: package.version) {
             return UpdateOffer(version: version, package: cached?.version == version ? cached : nil)
         }
         return cached.map { UpdateOffer(version: $0.version, package: $0) }
+    }
+
+    /// The version a Store update check offers for an app with `installed`
+    /// on the card: only a newer one. A check made before a write installed
+    /// that version, or a newer one, offers nothing any more.
+    static func storeUpdate(_ status: StoreUpdateStatus?, installed: String) -> String? {
+        guard let status, let version = status.version, !status.isDowngrade, GizletVersion.compare(version, installed) > 0 else { return nil }
+        return version
     }
 
     /// Updates a card app from its downloaded package, or downloads it first.
@@ -841,8 +849,11 @@ public final class CardModel {
 
     public var space: CardSpace? {
         guard let session else { return nil }
-        return CardSpace.estimate(free: session.contents.freeBytes, changes: orderedChanges, inbox: session.contents.inbox,
-                                  installed: session.contents.installedBytes)
+        let ordered = orderedChanges
+        // Inbox files the write's first stage deletes count as freed, and only when it stages.
+        let freed = CardWrite.make(ordered, onCard: onCard, cardPlan: session.contents.plan).freedByFirstStage(session.contents.inbox)
+        return CardSpace.estimate(free: session.contents.freeBytes, changes: ordered, inbox: session.contents.inbox,
+                                  installed: session.contents.installedBytes, freed: freed)
     }
 
     public var canWrite: Bool {
@@ -900,6 +911,9 @@ public final class CardModel {
         guard canWrite, let session, let client else { return .notStarted }
         let ordered = orderedChanges
         let write = CardWrite.make(ordered, onCard: onCard, cardPlan: session.contents.plan)
+        // Before the apps: the services, the system and the carried app changes, unless the plan is that already.
+        let firstStage = Result { try write.firstStage(id: InboxPlan.newID(), from: fromLine, created: Date()) }
+        let stagesFirst: Bool = if case .success(nil) = firstStage { false } else { true }
         let newSystem = ordered.contains { if case .system(let stage) = $0 { stage.source != nil } else { false } }
         let stayOpen = !supportsInbox
         var steps: [String] = []
@@ -907,7 +921,7 @@ public final class CardModel {
         let checkStep = steps.count
         steps.append(l("Check the data partition", "检查数据分区", "データパーティションを確認", "檢查資料分割區"))
         let stageStep = steps.count
-        if write.restages { steps.append(stageTitle(write.inbox)) }
+        if stagesFirst { steps.append(stageTitle(write.inbox)) }
         let uninstallStep = steps.count
         if !write.uninstalls.isEmpty {
             let count = write.uninstalls.count
@@ -921,12 +935,16 @@ public final class CardModel {
         let name = session.disk.displayName
         let stop = beginRun()
         phase = .running(Run(title: l("Writing to “\(name)”", "正在写入「\(name)」", "「\(name)」に書き込み中", "正在寫入「\(name)」"), steps: steps, current: 0, fraction: nil, stoppable: true))
-        app.log.record("Card: writing \(ordered.count) changes to \(session.disk.bsdName): \(write.inbox.count) for the handheld\(write.restages ? "" : " (the inbox stays as it is)"), \(write.uninstalls.count) apps to uninstall, \(write.installs.count) to install.")
+        app.log.record("Card: writing \(ordered.count) changes to \(session.disk.bsdName): \(write.inbox.count) for the handheld\(stagesFirst ? "" : " (the inbox stays as it is)"), \(write.carried.count) app changes from the card's plan, \(write.uninstalls.count) apps to uninstall, \(write.installs.count) to install.")
         var apps = appResults(write)
         // Set once staging may have changed the inbox: a failure after it re-reads the card.
         var stageStarted = false
         // Set once an app is being changed: a failure after it keeps the ones not done.
         var appsStarted = false
+        // The plan on the card, and the carried app changes made: what the last stage, or a re-stage after a stop, starts from.
+        var currentPlan = session.contents.plan?.changes
+        var made = Set<String>()
+        var lastStageTried = false
         do {
             try await Task.detached(priority: .userInitiated) { try CardPlan.checkSources(ordered) }.value
             // The system update goes on the card whole and as signed, or not at all.
@@ -954,10 +972,8 @@ public final class CardModel {
             }
             advance(to: checkStep)
             try await requireCheck()
-            var first: StagePlan?
-            if write.restages {
+            if let stage = try firstStage.get() {
                 advance(to: stageStep)
-                let stage = try write.stage(id: InboxPlan.newID(), from: fromLine, created: Date())
                 try stop.checkpoint()
                 helperWriting = true
                 stageStarted = true
@@ -971,7 +987,7 @@ public final class CardModel {
                     throw error
                 }
                 helperWriting = false
-                first = stage
+                currentPlan = stage.plan?.changes
                 app.log.record("Card: staged plan \(stage.plan?.id ?? "none"): \(stage.files.filter { $0.src == nil }.count + stage.dirs.filter { $0.src == nil }.count) entries kept, \(result.written) bytes copied, verified \(result.verified).")
             }
             if !write.uninstalls.isEmpty { advance(to: uninstallStep) }
@@ -981,6 +997,7 @@ public final class CardModel {
                 do {
                     let removed = try await client.uninstall(id).removed
                     apps[index].status = .done
+                    made.insert(id)
                     app.log.record("Card: uninstalled \(id)\(removed ? "" : " (it was not installed)").")
                 } catch {
                     apps[index].status = .failed(app.l.describe(error))
@@ -999,6 +1016,7 @@ public final class CardModel {
                         Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
                     }
                     apps[index].status = .done
+                    made.insert(package.id)
                     apps[index].version = result.version
                     if case .update(let from) = apps[index].action { apps[index].action = .update(from: result.replaced ?? from) }
                     // A card with no profile yet keeps the star for Gizlet OS 0.5.2 and later.
@@ -1010,10 +1028,12 @@ public final class CardModel {
                     throw error
                 }
             }
-            // The packages installed from the inbox leave it.
-            if let cleanup = try write.cleanup(after: first, id: InboxPlan.newID(), from: fromLine, created: Date()) {
-                _ = try await client.stage(plan: cleanup.plan, files: cleanup.files, dirs: cleanup.dirs)
-                app.log.record("Card: \(write.keptForInstall.count) packages installed from the inbox were removed from it.")
+            // Every carried app change is made: they leave the plan, with their packages.
+            lastStageTried = true
+            if let last = try write.lastStage(made: made, current: currentPlan, id: InboxPlan.newID(), from: fromLine, created: Date()) {
+                _ = try await client.stage(plan: last.plan, files: last.files, dirs: last.dirs)
+                currentPlan = last.plan?.changes
+                app.log.record("Card: \(write.carried.count) app changes from the card's plan are made and left it (plan \(last.plan?.id ?? "none")).")
             }
             advance(to: checkAgainStep)
             let check = try await client.check()
@@ -1036,6 +1056,10 @@ public final class CardModel {
             return .written
         } catch {
             // The page is still busy here: nothing else starts before the card is read back.
+            if appsStarted, !helperStopped, !lastStageTried, self.session != nil {
+                // Stopped part-way: the carried app changes made leave the plan, the rest stay for the handheld.
+                await restageAfterStop(write, made: made, current: currentPlan)
+            }
             if appsStarted, !helperStopped, self.session != nil {
                 await keepWhatWasNotDone(write, apps: apps)
             } else if stageStarted, !helperStopped, self.session != nil {
@@ -1089,6 +1113,22 @@ public final class CardModel {
         }
         let count = inbox.count
         return l(count == 1 ? "Write 1 change for the handheld's next start" : "Write \(count) changes for the handheld's next start", "写入 \(count) 项更改，等掌机下次开机执行", "携帯機の次回起動で実行する変更 \(count) 件を書き込む", "寫入 \(count) 項更改，等掌機下次開機執行")
+    }
+
+    /// After a write stopped among its apps: writes the plan again without the
+    /// carried app changes it made, so the ones not made stay in it, for the
+    /// handheld or the next write, with their packages.
+    private func restageAfterStop(_ write: CardWrite, made: Set<String>, current: [PlanChange]?) async {
+        guard let client else { return }
+        do {
+            guard let plan = try write.lastStage(made: made, current: current, id: InboxPlan.newID(), from: fromLine, created: Date()) else { return }
+            _ = try await client.stage(plan: plan.plan, files: plan.files, dirs: plan.dirs)
+            let kept = write.carried.filter { !made.contains($0.key) }.map(\.key)
+            app.log.record("Card: the write stopped part-way; the plan keeps the app changes not made: \(kept.isEmpty ? "none" : kept.joined(separator: ", ")).")
+        } catch {
+            // The plan still names every carried change: the handheld makes again any already made, at the same version.
+            app.log.record("Card: the plan could not be written again after the write stopped; it keeps every app change it had", error: error)
+        }
     }
 
     /// After a write stopped among its apps: the page shows what the card holds
