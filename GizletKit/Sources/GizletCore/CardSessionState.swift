@@ -432,14 +432,16 @@ public struct CardChangeTag: Equatable, Sendable {
     /// The tag of `change`. `written` is what the card's plan holds; a change
     /// made over one of them (another version, say) is not written yet.
     /// `installed` says its package is on the card, which makes an install an update.
-    public static func of(_ change: CardChange, written: [CardChange], installed: Bool) -> CardChangeTag {
+    /// `appsDirect` says this Mac installs the card's apps (`CardWrite.appsDirect`);
+    /// otherwise an app change in the plan waits for the handheld, as a service does.
+    public static func of(_ change: CardChange, written: [CardChange], installed: Bool, appsDirect: Bool = true) -> CardChangeTag {
         let action: Action
         switch change {
         case .uninstall: action = .uninstall
         case .install(let package): action = installed ? .update(to: package.version) : .install
         case .system(let stage): action = .system(stage.tag)
         }
-        let state: State = !written.contains(change) ? .edit : change.isDirect ? .inInbox : .onCard
+        let state: State = !written.contains(change) ? .edit : change.isDirect(appsDirect: appsDirect) ? .inInbox : .onCard
         return CardChangeTag(action: action, state: state)
     }
 }
@@ -449,17 +451,19 @@ public enum CardWaiting {
     /// How many services and system updates the card's plan holds for the
     /// handheld: nil when the page has changes of its own, when there are
     /// none, or when the handheld's results are of this plan, which it has
-    /// run already. App changes are not counted: this Mac does them.
-    public static func count(written: [CardChange], modified: Bool, planID: String?, resultsPlan: String?) -> Int? {
-        let forHandheld = written.filter { !$0.isDirect }
+    /// run already. App changes are not counted on a card whose apps this Mac
+    /// installs (`appsDirect`): it does them.
+    public static func count(written: [CardChange], modified: Bool, planID: String?, resultsPlan: String?, appsDirect: Bool = true) -> Int? {
+        let forHandheld = written.filter { !$0.isDirect(appsDirect: appsDirect) }
         guard !modified, !forHandheld.isEmpty else { return nil }
         if let planID, resultsPlan == planID { return nil }
         return forHandheld.count
     }
 
     /// The app changes an earlier version left in the card's plan that the
-    /// page still has, which a write with no other edits can do now.
-    public static func inboxApps(changes: [CardChange], written: [CardChange]) -> [CardChange] {
-        changes.filter { $0.isDirect && written.contains($0) }
+    /// page still has, which a write with no other edits can do now. None on a
+    /// card whose apps go through the inbox: they wait for the handheld.
+    public static func inboxApps(changes: [CardChange], written: [CardChange], appsDirect: Bool = true) -> [CardChange] {
+        changes.filter { $0.isDirect(appsDirect: appsDirect) && written.contains($0) }
     }
 }

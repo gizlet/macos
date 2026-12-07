@@ -412,6 +412,57 @@ struct CardToolEndToEndTests {
         #expect(try CardToolEndToEnd.read("device/packages/apps/io.gizlet.hello/manifest.json", from: disk, in: directory) == nil)
     }
 
+    /// Contract §6 amendment: the stage after the apps keeps what the first one copied,
+    /// with no `src`, so it succeeds with the source gone from this Mac.
+    @Test("End to end: the stage after the apps copies nothing again")
+    func laterStagesKeepWhatTheFirstCopied() async throws {
+        let directory = try temporaryDirectory()
+        let disk = try CardToolEndToEnd.makeCard(in: directory)
+        let tool = try #require(CardToolEndToEnd.tool)
+        let client = CardToolClient(transport: try CardToolProcess(tool: tool, device: .path(disk.path), offset: CardToolEndToEnd.dataStart))
+        _ = try await client.open()
+        func staged(_ package: HandheldPackage, kind: PackageKind) -> StagedPackage {
+            StagedPackage(id: package.manifest.id, version: package.manifest.version, kind: kind, file: package.inboxName, size: package.size,
+                          sha256: package.sha256, unpackedBytes: package.unpackedBytes, source: package.url, store: nil, favorite: false)
+        }
+        // An earlier version left an app install in the inbox; this write adds a service from this Mac.
+        let app = try HandheldPackage.inspect(try write(handheldPackage(id: "io.gizlet.app", version: "1.0.0"), to: directory, name: "app.gzl"), for: .r36)
+        let earlier = try CardPlan.build([.install(staged(app, kind: .app))], id: InboxPlan.newID(), from: "Gizlet for macOS 0.2.4", created: Date())
+        _ = try await client.stage(plan: earlier.plan, files: earlier.files, dirs: earlier.dirs)
+        var contents = try await client.info()
+        let onCard = CardPlan.pending(on: contents)
+        let serviceURL = try write(handheldPackage(id: "io.gizlet.svc", version: "2.0.0", kind: "service"), to: directory, name: "svc.gzl")
+        let service = try HandheldPackage.inspect(serviceURL, for: .r36)
+        let cardWrite = CardWrite.make(onCard + [.install(staged(service, kind: .service))], onCard: onCard, cardPlan: contents.plan)
+        let first = try #require(try cardWrite.firstStage(id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date()))
+        #expect(first.files.map { $0.src != nil } == [false, true])
+        _ = try await client.stage(plan: first.plan, files: first.files, dirs: first.dirs)
+
+        // The service's package leaves this Mac while the app goes in.
+        try FileManager.default.removeItem(at: serviceURL)
+        for package in cardWrite.installs {
+            _ = try await client.install(CardInstallRequest(source: .inbox(package.file), size: package.size, sha256: package.sha256,
+                                                            id: package.id, origin: nil, favorite: false))
+        }
+        let last = try #require(try cardWrite.lastStage(made: ["io.gizlet.app"], current: first.plan?.changes,
+                                                        id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date()))
+        #expect(last.files.map(\.name) == [service.inboxName] && last.files.allSatisfy { $0.src == nil })
+        // Copied again from this Mac, as the first stage named it, it would fail now.
+        do {
+            _ = try await client.stage(plan: last.plan, files: last.files.map { CardStageFile(name: $0.name, src: serviceURL.path, size: $0.size, sha256: $0.sha256) },
+                                       dirs: last.dirs)
+            Issue.record("staged a file whose source is gone")
+        } catch is CardToolError {}
+        _ = try await client.stage(plan: last.plan, files: last.files, dirs: last.dirs)
+        contents = try await client.info()
+        #expect(contents.plan?.changes.map(\.id) == ["io.gizlet.svc"])
+        #expect(contents.inbox.map(\.name).filter { $0.hasSuffix(".gzl") } == [service.inboxName])
+        #expect(contents.package("io.gizlet.app")?.version == "1.0.0")
+        let closed = try await client.close()
+        #expect(closed.check?.ok == true)
+        #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
+    }
+
     /// A new card has no profile yet: an app's star waits in `device/inbox-stars` for the first one.
     @Test("End to end: a new card keeps the stars for its first profile")
     func starsAnAppOnANewCard() async throws {

@@ -31,6 +31,8 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
     var versions: [String: String] = [:]
     /// Installs that are refused, by ID, with the error code.
     var failing: [String: String] = [:]
+    /// What `check` finds; false gives a problem.
+    var checkOK = true
     private(set) var requests: [[String: Any]] = []
     /// Runs on the helper's side as a request arrives, before it is answered.
     var beforeAnswer: ((_ op: String, _ request: [String: Any]) -> Void)?
@@ -85,14 +87,16 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
                 "profiles": profiles,
             ] as [String: Any]
         case "check":
-            return ["ok": true, "problems": [String]()]
+            return ["ok": checkOK, "problems": checkOK ? [String]() : ["Inode 12 has a bad extent"]]
         case "stage":
             var named = Set<String>()
             var written: UInt64 = 0
             for file in request["files"] as? [[String: Any]] ?? [] {
                 let name = file["name"] as! String
                 named.insert(name)
-                if file["src"] != nil {
+                if let src = file["src"] as? String {
+                    // Copied from the host, which must still have it.
+                    guard FileManager.default.fileExists(atPath: src) else { throw CardToolError(code: "not_found", message: "\(src) is gone") }
                     inbox[name] = (file["size"] as! NSNumber).uint64Value
                     written += inbox[name]!
                 } else if inbox[name] != (file["size"] as! NSNumber).uint64Value {
@@ -130,8 +134,9 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
 }
 
 /// A `.gzl` as the Store builds one, stored: `manifest.json`, an executable, `CHECKSUMS`.
-func handheldGZL(id: String, name: String, version: String, in directory: URL) throws -> URL {
-    let manifest = #"{"schema": 1, "id": "\#(id)", "name": "\#(name)", "version": "\#(version)", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/app"}"#
+func handheldGZL(id: String, name: String, version: String, kind: String? = nil, in directory: URL) throws -> URL {
+    let declared = kind.map { #", "kind": "\#($0)""# } ?? ""
+    let manifest = #"{"schema": \#(kind == nil ? 1 : 2), "id": "\#(id)", "name": "\#(name)", "version": "\#(version)", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/app"\#(declared)}"#
     let entry = Data(repeating: 7, count: 5000)
     let sums = [("manifest.json", Data(manifest.utf8)), ("bin/app", entry)]
         .map { "\(SHA256.hash(data: $0.1).map { String(format: "%02x", $0) }.joined())  \($0.0)\n" }.joined()
@@ -163,9 +168,9 @@ func handheldGZL(id: String, name: String, version: String, in directory: URL) t
 @Suite(.serialized) @MainActor struct CardDirectInstallTests {
     let layout = CardLayout(bootStart: 1 << 20, bootBytes: 64 << 20, dataStart: 352_321_536, dataBytes: 32 << 30)
 
-    func open(_ fake: FakeCard, root: DataRoot) async throws -> AppModel {
+    func open(_ fake: FakeCard, root: DataRoot, features: Set<String> = [BootInfo.cardInbox]) async throws -> AppModel {
         let model = englishModel(root)
-        try await model.cardModel.attach(disk: card("disk6"), layout: layout, boot: BootInfo(features: [BootInfo.cardInbox]), client: CardToolClient(transport: fake))
+        try await model.cardModel.attach(disk: card("disk6"), layout: layout, boot: BootInfo(features: features), client: CardToolClient(transport: fake))
         model.cardModel.ejectDisk = { _ in }
         return model
     }
@@ -196,6 +201,8 @@ func handheldGZL(id: String, name: String, version: String, in directory: URL) t
         let card = model.cardModel!
 
         #expect(card.changes.count == 4)
+        // It has a valid profile: this Mac installs its apps, though its system is older than card-install.
+        #expect(card.appsDirect)
         #expect(card.inboxApps.map(\.key) == ["io.gizlet.old", "io.gizlet.browser", "io.gizlet.supertux"])
         #expect(card.offersInstallNow)
         // Only the system waits for the handheld.
@@ -395,5 +402,216 @@ func handheldGZL(id: String, name: String, version: String, in directory: URL) t
         #expect(!CardSpace.estimate(free: contents.freeBytes, changes: changes, inbox: [], installed: contents.installedBytes).fits)
         #expect(CardSpace.estimate(free: contents.freeBytes, changes: [.uninstall(id: "io.gizlet.big", kind: .app)] + changes, inbox: [],
                                    installed: contents.installedBytes).fits)
+    }
+
+    // MARK: Cards whose apps go through the inbox (contract §6 amendment)
+
+    /// A card written with an image older than card-install, not started yet: no profile,
+    /// favorites waiting in its inbox. Opened, the apps wait for the handheld as services
+    /// do, nothing is offered to install now, and an app added goes into the plan too.
+    func newCardFromAnOlderImage(_ fake: FakeCard) -> (app: String, service: String) {
+        let gnu = "aarch64-unknown-linux-gnu"
+        let app = "io.gizlet.supertux-0.6.3-\(gnu)-lite.gzl", service = "io.gizlet.tailscale-0.2.0-\(gnu)-lite.gzl"
+        fake.bootProfile = nil
+        fake.profiles = []
+        fake.inbox = [app: 60_000_000, service: 9_000_000]
+        fake.plan = ["schema": 1, "id": "20261207T101500Z-0a1b", "from": "Gizlet for macOS 0.2.5", "created": "2026-12-07T10:15:00Z", "changes": [
+            ["op": "install", "file": app, "id": "io.gizlet.supertux", "version": "0.6.3", "kind": "app", "size": 60_000_000, "sha256": String(repeating: "c", count: 64),
+             "repo": "github.com/gizlet/supertux", "repository_id": 9, "channel": "stable", "favorite": true],
+            ["op": "install", "file": service, "id": "io.gizlet.tailscale", "version": "0.2.0", "kind": "service", "size": 9_000_000, "sha256": String(repeating: "d", count: 64)],
+        ]]
+        return (app, service)
+    }
+
+    @Test func aCardWithNoProfileAndAnOlderSystemGetsItsAppsThroughTheInbox() async throws {
+        let root = try scratchRoot()
+        let fake = FakeCard()
+        let files = newCardFromAnOlderImage(fake)
+        let model = try await open(fake, root: root)
+        let card = model.cardModel!
+        #expect(!card.appsDirect)
+        let supertux = try #require(card.change(for: "io.gizlet.supertux"))
+        #expect(card.tag(for: supertux) == CardChangeTag(action: .install, state: .onCard))
+        #expect(card.inboxApps.isEmpty)
+        #expect(!card.offersInstallNow)
+        #expect(card.waitingOnCard == 2)
+        #expect(!card.canWrite)
+
+        let directory = root.url.appendingPathComponent("packages", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        await card.addPackage(try handheldGZL(id: "io.example.one", name: "One", version: "1.2.0", in: directory))
+        #expect(card.canWrite)
+        #expect(await card.writeChanges() == .written)
+        // Everything goes into the plan, the new app copied from this Mac; nothing is installed.
+        #expect(fake.ops == ["open", "info", "check", "stage", "check", "info", "close"])
+        let stage = fake.requests("stage")[0]
+        let changes = try #require((stage["plan"] as? [String: Any])?["changes"] as? [[String: Any]])
+        #expect(changes.map { $0["id"] as? String } == ["io.gizlet.supertux", "io.gizlet.tailscale", "io.example.one"])
+        #expect(changes[0]["favorite"] as? Bool == true)
+        let staged = try #require(stage["files"] as? [[String: Any]])
+        #expect(staged.map { $0["name"] as? String }.prefix(2) == [files.app, files.service])
+        #expect(staged.map { $0["src"] != nil } == [false, false, true])
+        #expect(fake.packages.isEmpty)
+        guard case .done(let done) = card.phase else {
+            Issue.record("expected done, got \(card.phase)")
+            return
+        }
+        #expect(done.apps.isEmpty)
+        #expect(done.detail == "Put it back in the handheld and start it: it installs and updates 3. No connection needed.")
+    }
+
+    /// Read again after a write that failed once the plan was written, the same card
+    /// still waits for the handheld: the app just written is on the card, not offered now.
+    @Test func readAgainACardWithNoProfileStillWaitsForTheHandheld() async throws {
+        let root = try scratchRoot()
+        let fake = FakeCard()
+        _ = newCardFromAnOlderImage(fake)
+        let model = try await open(fake, root: root)
+        let card = model.cardModel!
+        let directory = root.url.appendingPathComponent("packages", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        await card.addPackage(try handheldGZL(id: "io.example.one", name: "One", version: "1.2.0", in: directory))
+        fake.beforeAnswer = { op, _ in if op == "stage" { fake.checkOK = false } }
+
+        #expect(await card.writeChanges() == .failed)
+        #expect(fake.ops == ["open", "info", "check", "stage", "check", "info"])
+        #expect(!card.appsDirect)
+        let one = try #require(card.change(for: "io.example.one"))
+        #expect(card.isOnCard("io.example.one"))
+        #expect(card.tag(for: one) == CardChangeTag(action: .install, state: .onCard))
+        #expect(card.inboxApps.isEmpty)
+        #expect(card.waitingOnCard == 3)
+    }
+
+    /// A card with no profile whose system takes the stars of a card with none
+    /// (card-install, Gizlet OS 0.5.2) gets its apps from this Mac, starred.
+    @Test func aCardWithNoProfileWhoseSystemTakesStarsGetsItsAppsFromThisMac() async throws {
+        let root = try scratchRoot()
+        let fake = FakeCard()
+        let files = newCardFromAnOlderImage(fake)
+        fake.versions = [String(repeating: "c", count: 64): "0.6.3"]
+        let model = try await open(fake, root: root, features: [BootInfo.cardInbox, BootInfo.cardInstall])
+        let card = model.cardModel!
+        #expect(card.appsDirect)
+        #expect(card.inboxApps.map(\.key) == ["io.gizlet.supertux"])
+        #expect(card.offersInstallNow)
+        #expect(card.waitingOnCard == 1)
+
+        #expect(await card.writeChanges() == .written)
+        #expect(fake.ops == ["open", "info", "check", "install", "stage", "check", "info", "close"])
+        let install = try #require(fake.requests("install").first)
+        #expect(install["inbox"] as? String == files.app)
+        #expect(install["favorite"] as? Bool == true)
+        #expect(fake.packages["io.gizlet.supertux"]?.version == "0.6.3")
+        guard case .done(let done) = card.phase else {
+            Issue.record("expected done, got \(card.phase)")
+            return
+        }
+        #expect(done.apps.map(\.starred) == [true])
+    }
+
+    /// Contract §6 amendment: the stage after the apps keeps what the first one copied,
+    /// with no `src`, so a source gone from this Mac meanwhile does not fail it.
+    @Test func theStageAfterTheAppsCopiesNothingAgain() async throws {
+        let root = try scratchRoot()
+        let fake = FakeCard()
+        let gnu = "aarch64-unknown-linux-gnu"
+        let supertuxFile = "io.gizlet.supertux-0.6.3-\(gnu)-lite.gzl", supertuxSHA = String(repeating: "c", count: 64)
+        fake.inbox = [supertuxFile: 60_000_000]
+        fake.versions = [supertuxSHA: "0.6.3"]
+        fake.plan = ["schema": 1, "id": "p1", "from": "Gizlet for macOS 0.2.4", "created": "c", "changes": [
+            ["op": "install", "file": supertuxFile, "id": "io.gizlet.supertux", "version": "0.6.3", "kind": "app", "size": 60_000_000, "sha256": supertuxSHA],
+        ]]
+        let model = try await open(fake, root: root)
+        let card = model.cardModel!
+        let directory = root.url.appendingPathComponent("packages", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let source = try handheldGZL(id: "io.gizlet.relay", name: "Relay", version: "1.0.0", kind: "service", in: directory)
+        await card.addPackage(source)
+        card.confirmService(try #require(card.serviceRequest))
+        #expect(card.changes.map(\.key) == ["io.gizlet.supertux", "io.gizlet.relay"])
+        // The service's package leaves this Mac while the app goes in.
+        fake.beforeAnswer = { op, _ in if op == "install" { try? FileManager.default.removeItem(at: source) } }
+
+        #expect(await card.writeChanges() == .written)
+        #expect(fake.ops == ["open", "info", "check", "stage", "install", "stage", "check", "info", "close"])
+        let stages = fake.requests("stage")
+        #expect((stages[0]["files"] as? [[String: Any]])?.map { $0["src"] != nil } == [false, true])
+        let last = try #require(stages[1]["files"] as? [[String: Any]])
+        #expect(last.map { $0["name"] as? String } == ["io.gizlet.relay-1.0.0-\(gnu)-lite.gzl"])
+        #expect(last.allSatisfy { $0["src"] == nil })
+        #expect(((fake.plan?["changes"] as? [[String: Any]])?.map { $0["id"] as? String }) == ["io.gizlet.relay"])
+        #expect(!FileManager.default.fileExists(atPath: source.path))
+    }
+
+    // MARK: Erase and Write
+
+    func newCardPackages(in root: DataRoot) throws -> [StagedPackage] {
+        let directory = root.url.appendingPathComponent("packages", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let gnu = "aarch64-unknown-linux-gnu"
+        return try [("io.example.one", PackageKind.app, nil), ("io.example.relay", .service, "service")].map { id, kind, declared in
+            let url = try handheldGZL(id: id, name: id, version: "1.2.0", kind: declared, in: directory)
+            let size = UInt64(try Data(contentsOf: url).count)
+            return StagedPackage(id: id, version: "1.2.0", kind: kind, file: "\(id)-1.2.0-\(gnu)-lite.gzl", size: size, sha256: try GizletCore.sha256(of: url),
+                                 unpackedBytes: 1 << 20, source: url, store: nil, favorite: true)
+        }
+    }
+
+    /// An image whose system takes the stars of a card with no profile (card-install):
+    /// the new card gets its apps installed and starred, its services in the inbox.
+    @Test func aNewCardFromAnImageWithCardInstallGetsItsAppsInstalled() async throws {
+        let root = try scratchRoot()
+        let fake = FakeCard()
+        fake.bootProfile = nil
+        fake.profiles = []
+        let model = englishModel(root)
+        let card = model.cardModel!
+        let direct = CardModel.newCardAppsDirect(features: [BootInfo.cardInbox, BootInfo.cardInstall])
+        #expect(direct)
+        var results: [CardModel.AppResult] = []
+        var started = false
+        let next = try await card.fillNewCard(CardToolClient(transport: fake), packages: try newCardPackages(in: root), direct: direct, stop: CardStop(),
+                                              step: 4, results: &results, appsStarted: &started)
+        #expect(fake.ops == ["open", "check", "stage", "install", "close"])
+        #expect(next == 8)
+        let plan = try #require(fake.requests("stage")[0]["plan"] as? [String: Any])
+        #expect((plan["changes"] as? [[String: Any]])?.map { $0["id"] as? String } == ["io.example.relay"])
+        #expect(fake.requests("install").map { $0["favorite"] as? Bool } == [true])
+        #expect(results.map(\.id) == ["io.example.one"])
+        #expect(results.allSatisfy { $0.status == .done && $0.starred })
+        #expect(started)
+        #expect(card.newCardDetail(apps: 1, services: 1, direct: true).hasPrefix("Its apps are installed."))
+    }
+
+    /// An older image (a v0.5.1 kept on an offline Mac): the new card gets every favorite
+    /// in its inbox with `favorite`, as v0.2.4 did, for its first start to install and star.
+    @Test func aNewCardFromAnOlderImageGetsItsAppsInItsInbox() async throws {
+        let root = try scratchRoot()
+        let fake = FakeCard()
+        fake.bootProfile = nil
+        fake.profiles = []
+        let model = englishModel(root)
+        let card = model.cardModel!
+        let direct = CardModel.newCardAppsDirect(features: [BootInfo.cardInbox])
+        #expect(!direct)
+        var results: [CardModel.AppResult] = []
+        var started = false
+        let next = try await card.fillNewCard(CardToolClient(transport: fake), packages: try newCardPackages(in: root), direct: direct, stop: CardStop(),
+                                              step: 4, results: &results, appsStarted: &started)
+        #expect(fake.ops == ["open", "check", "stage", "close"])
+        #expect(next == 7)
+        let stage = fake.requests("stage")[0]
+        let changes = try #require((stage["plan"] as? [String: Any])?["changes"] as? [[String: Any]])
+        #expect(changes.map { $0["id"] as? String } == ["io.example.one", "io.example.relay"])
+        #expect(changes.map { $0["kind"] as? String } == ["app", "service"])
+        #expect(changes[0]["favorite"] as? Bool == true)
+        #expect((stage["files"] as? [[String: Any]])?.allSatisfy { $0["src"] != nil } == true)
+        #expect(fake.packages.isEmpty)
+        #expect(results.isEmpty && !started)
+        #expect(card.newCardDetail(apps: 1, services: 1, direct: false)
+                == "Put it in the handheld: at its first start it installs 1 app, starred on Home, and 1 service.")
+        #expect(card.newCardDetail(apps: 2, services: 0, direct: false)
+                == "Put it in the handheld: at its first start it installs 2 apps and stars them on Home.")
     }
 }

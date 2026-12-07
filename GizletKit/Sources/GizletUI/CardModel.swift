@@ -11,8 +11,9 @@ import Observation
 /// Write Changes installs, updates and uninstalls apps on the card at once,
 /// as the handheld's own installer would, so the card is ready when it goes
 /// back in. Services and system updates go into `device/inbox/` with
-/// `plan.json`, and the handheld carries them out at its next start. The
-/// file browser writes each profile's home folder at once.
+/// `plan.json`, and the handheld carries them out at its next start; so do
+/// apps on a card with no valid profile whose system lacks `card-install`
+/// (`appsDirect`). The file browser writes each profile's home folder at once.
 @MainActor @Observable
 public final class CardModel {
     public enum Mode: Equatable { case pick, erase }
@@ -500,7 +501,8 @@ public final class CardModel {
         guard let session, !isBusy else { return }
         let name = session.disk.displayName
         let identity = session.identity
-        let waiting = CardWaiting.count(written: onCard, modified: false, planID: session.contents.plan?.id, resultsPlan: session.contents.results?.plan) ?? 0
+        let waiting = CardWaiting.count(written: onCard, modified: false, planID: session.contents.plan?.id, resultsPlan: session.contents.results?.plan,
+                                        appsDirect: appsDirect) ?? 0
         do {
             if let failure = try await endSession(eject: true) {
                 let detail = waiting > 0
@@ -534,6 +536,17 @@ public final class CardModel {
 
     /// File writes need the same system as app changes.
     public var filesWritable: Bool { readOnly == nil && supportsInbox }
+
+    /// Whether this Mac installs the card's apps itself: the card has a valid
+    /// profile, or its system takes the stars of a card with none
+    /// (`card-install`). On any other card, such as one written with an older
+    /// image and not started yet, apps go through the inbox as services do.
+    /// Read from the card as it is now, so it holds however the card was
+    /// opened or read again.
+    public var appsDirect: Bool {
+        guard let session else { return true }
+        return CardWrite.appsDirect(bootProfile: session.contents.bootProfile, features: session.boot.features)
+    }
 
     /// Opens a card whose `gizlet-card serve` is already running, as `open`
     /// does after `authopen`: for tests, which have no administrator password.
@@ -584,12 +597,12 @@ public final class CardModel {
     public func tag(for change: CardChange) -> CardChangeTag {
         var installed = false
         if case .install(let package) = change { installed = session?.contents.package(package.id) != nil }
-        return CardChangeTag.of(change, written: onCard, installed: installed)
+        return CardChangeTag.of(change, written: onCard, installed: installed, appsDirect: appsDirect)
     }
 
     /// App changes an earlier version left in the card's plan, for the handheld
-    /// to do. This version does them itself: the page offers to now.
-    public var inboxApps: [CardChange] { CardWaiting.inboxApps(changes: changes, written: onCard) }
+    /// to do. This version does them itself, on a card whose apps it installs: the page offers to now.
+    public var inboxApps: [CardChange] { CardWaiting.inboxApps(changes: changes, written: onCard, appsDirect: appsDirect) }
 
     /// Whether the bar offers Install Now: the card holds app changes from an
     /// earlier write, and the page has no edits of its own.
@@ -599,7 +612,7 @@ public final class CardModel {
     /// next start, when the page has no edits and the handheld has not run them yet.
     public var waitingOnCard: Int? {
         guard let contents = session?.contents else { return nil }
-        return CardWaiting.count(written: onCard, modified: isModified, planID: contents.plan?.id, resultsPlan: contents.results?.plan)
+        return CardWaiting.count(written: onCard, modified: isModified, planID: contents.plan?.id, resultsPlan: contents.results?.plan, appsDirect: appsDirect)
     }
 
     private func set(_ change: CardChange) {
@@ -851,9 +864,10 @@ public final class CardModel {
         guard let session else { return nil }
         let ordered = orderedChanges
         // Inbox files the write's first stage deletes count as freed, and only when it stages.
-        let freed = CardWrite.make(ordered, onCard: onCard, cardPlan: session.contents.plan).freedByFirstStage(session.contents.inbox)
+        let direct = appsDirect
+        let freed = CardWrite.make(ordered, onCard: onCard, cardPlan: session.contents.plan, appsDirect: direct).freedByFirstStage(session.contents.inbox)
         return CardSpace.estimate(free: session.contents.freeBytes, changes: ordered, inbox: session.contents.inbox,
-                                  installed: session.contents.installedBytes, freed: freed)
+                                  installed: session.contents.installedBytes, freed: freed, appsDirect: direct)
     }
 
     public var canWrite: Bool {
@@ -910,7 +924,7 @@ public final class CardModel {
     public func writeChanges() async -> WriteOutcome {
         guard canWrite, let session, let client else { return .notStarted }
         let ordered = orderedChanges
-        let write = CardWrite.make(ordered, onCard: onCard, cardPlan: session.contents.plan)
+        let write = CardWrite.make(ordered, onCard: onCard, cardPlan: session.contents.plan, appsDirect: appsDirect)
         // Before the apps: the services, the system and the carried app changes, unless the plan is that already.
         let firstStage = Result { try write.firstStage(id: InboxPlan.newID(), from: fromLine, created: Date()) }
         let stagesFirst: Bool = if case .success(nil) = firstStage { false } else { true }
@@ -1005,7 +1019,6 @@ public final class CardModel {
                     throw error
                 }
             }
-            let bootProfile = session.contents.bootProfile
             for (offset, package) in write.installs.enumerated() {
                 let index = write.uninstalls.count + offset
                 advance(to: installStep + offset)
@@ -1019,8 +1032,8 @@ public final class CardModel {
                     made.insert(package.id)
                     apps[index].version = result.version
                     if case .update(let from) = apps[index].action { apps[index].action = .update(from: result.replaced ?? from) }
-                    // A card with no profile yet keeps the star for Gizlet OS 0.5.2 and later.
-                    apps[index].starred = result.starred && (bootProfile != nil || self.session?.boot.features.contains(BootInfo.cardInstall) == true)
+                    // A card with no profile yet gets its apps here only when its system takes their stars (`appsDirect`).
+                    apps[index].starred = result.starred
                     app.log.record("Card: installed \(result.id) \(result.version)\(result.replaced.map { " over \($0)" } ?? "") from \(package.source == nil ? "the inbox" : "this Mac"): \(result.files) files, \(result.bytes) bytes\(result.starred ? ", starred" : "").")
                 } catch {
                     apps[index].status = .failed(app.l.describe(error))
@@ -1177,6 +1190,8 @@ public final class CardModel {
 
     /// After a write, what the handheld still does at its next start, from the
     /// changes in the inbox: "it installs 1 service and last updates the system".
+    /// With apps among them, on a card whose apps go through the inbox, the
+    /// counts name no kind: "it uninstalls 1, then installs and updates 2".
     private func doneDetail(_ inbox: [CardChange]) -> String {
         var uninstalls = 0, installs = 0, system = false
         for change in inbox {
@@ -1186,12 +1201,22 @@ public final class CardModel {
             case .system: system = true
             }
         }
+        let services = !inbox.contains(where: \.isApp)
         var bits: [String] = []
-        if uninstalls > 0 { bits.append(l(uninstalls == 1 ? "uninstalls 1 service" : "uninstalls \(uninstalls) services", "先卸载 \(uninstalls) 个服务", "サービス \(uninstalls) 個をアンインストールし", "先解除安裝 \(uninstalls) 個服務")) }
+        if uninstalls > 0 {
+            bits.append(services
+                ? l(uninstalls == 1 ? "uninstalls 1 service" : "uninstalls \(uninstalls) services", "先卸载 \(uninstalls) 个服务", "サービス \(uninstalls) 個をアンインストールし", "先解除安裝 \(uninstalls) 個服務")
+                : l("uninstalls \(uninstalls)", "先卸载 \(uninstalls) 个", "\(uninstalls) 個をアンインストールし", "先解除安裝 \(uninstalls) 個"))
+        }
         if installs > 0 {
-            let services = installs == 1 ? "1 service" : "\(installs) services"
-            bits.append(bits.isEmpty ? l("installs and updates \(services)", "安装和更新 \(installs) 个服务", "サービス \(installs) 個をインストール・更新し", "安裝和更新 \(installs) 個服務")
-                                     : l("then installs and updates \(services)", "再安装和更新 \(installs) 个服务", "次にサービス \(installs) 個をインストール・更新し", "再安裝和更新 \(installs) 個服務"))
+            if services {
+                let named = installs == 1 ? "1 service" : "\(installs) services"
+                bits.append(bits.isEmpty ? l("installs and updates \(named)", "安装和更新 \(installs) 个服务", "サービス \(installs) 個をインストール・更新し", "安裝和更新 \(installs) 個服務")
+                                         : l("then installs and updates \(named)", "再安装和更新 \(installs) 个服务", "次にサービス \(installs) 個をインストール・更新し", "再安裝和更新 \(installs) 個服務"))
+            } else {
+                bits.append(bits.isEmpty ? l("installs and updates \(installs)", "安装和更新 \(installs) 个", "\(installs) 個をインストール・更新し", "安裝和更新 \(installs) 個")
+                                         : l("then installs and updates \(installs)", "再安装和更新 \(installs) 个", "次に \(installs) 個をインストール・更新し", "再安裝和更新 \(installs) 個"))
+            }
         }
         if system {
             bits.append(bits.isEmpty ? l("updates the system", "更新系统", "システムを更新します", "更新系統")
@@ -1548,36 +1573,25 @@ public final class CardModel {
     }
 
     /// "Erase and Write": checks the image, writes and reads back the card,
-    /// grows the data partition over the whole card, and installs the chosen
-    /// favorite apps on it at once, starred; chosen services go in its inbox,
-    /// for the handheld to install at its first start.
+    /// grows the data partition over the whole card, and puts the chosen
+    /// favorites on it (`fillNewCard`): installed at once and starred when the
+    /// image's system takes the stars of a card with no profile, else in its
+    /// inbox for the first start, as services always go.
     func eraseAndWrite(_ chosen: DiskInfo) async {
         let packages = includeFavorites && eraseCanIncludeApps ? erasePackages : []
-        let apps = packages.filter { $0.kind == .app }
-        let services = packages.filter { $0.kind == .service }
         previews[chosen.identity] = nil
         let name = chosen.displayName
-        var steps = [l("Check the image", "校验镜像", "イメージを検証", "驗證映像檔"), l("Write the card", "写入卡片", "カードに書き込む", "寫入卡片"),
-                     l("Read back and compare", "读回比对", "読み戻して照合", "讀取比對")]
-        let growIndex = steps.count
-        steps.append(l("Extend the data partition over the card", "把数据分区扩到整张卡", "データパーティションをカード全体に広げる", "把資料分割區擴到整張卡"))
-        if !packages.isEmpty {
-            steps.append(l("Check the data partition", "检查数据分区", "データパーティションを確認", "檢查資料分割區"))
-            if !services.isEmpty { steps.append(stageTitle(services.map { .install($0) })) }
-            steps += apps.map(installTitle)
-            steps.append(l("Check again", "再检查一遍", "もう一度確認", "再檢查一遍"))
-        }
-        steps.append(l("Eject", "推出", "取り出す", "推出"))
+        // The image's features decide how the apps go on; until it is read again, as the page read them.
+        var direct = Self.newCardAppsDirect(features: eraseImageFeatures ?? [BootInfo.cardInstall])
         let stop = beginRun()
-        phase = .running(Run(title: l("Writing to “\(name)”", "正在写入「\(name)」", "「\(name)」に書き込み中", "正在寫入「\(name)」"), steps: steps, current: 0, fraction: nil, stoppable: true))
+        phase = .running(Run(title: l("Writing to “\(name)”", "正在写入「\(name)」", "「\(name)」に書き込み中", "正在寫入「\(name)」"),
+                             steps: eraseSteps(packages, direct: direct, grows: true), current: 0, fraction: nil, stoppable: true))
         var fd: Int32 = -1
         var helper: CardToolClient?
         // The packages stay in the handheld cache until they are on the card.
         writingFiles = CardPlan.sources(of: packages.map { .install($0) })
-        var results = apps.map { AppResult(id: $0.id, name: appName($0), action: .install, version: $0.version, status: .notDone) }
+        var results: [AppResult] = []
         var appsStarted = false
-        // Stars on a new card, which has no profile yet, need Gizlet OS 0.5.2 or later.
-        var starsTaken = false
         defer {
             helper?.terminate()
             if fd >= 0 { close(fd) }
@@ -1595,9 +1609,9 @@ public final class CardModel {
             if !packages.isEmpty {
                 let features = await flash.features(of: image)
                 guard image.isGizletR36S, features.contains(BootInfo.cardInbox) else { throw CardPageError.imageWithoutInbox }
-                starsTaken = features.contains(BootInfo.cardInstall)
+                direct = Self.newCardAppsDirect(features: features)
             }
-            if !grows { removeStep(growIndex) }
+            setSteps(eraseSteps(packages, direct: direct, grows: grows))
             // Every package must still be there as it was checked before the card is erased.
             let changes = packages.map { CardChange.install($0) }
             try await Task.detached(priority: .userInitiated) { try CardPlan.checkSources(changes) }.value
@@ -1607,11 +1621,14 @@ public final class CardModel {
                 guard let free = try await Task.detached(priority: .userInitiated, operation: { try CardGrowth.freeBytes(image: url, diskBytes: size) }).value else {
                     throw CardPageError.imageWithoutInbox
                 }
-                let space = CardSpace.estimate(free: free, changes: changes, inbox: [])
+                let space = CardSpace.estimate(free: free, changes: changes, inbox: [], appsDirect: direct)
                 app.log.record("Card: the apps and services need \(space.stageBytes) bytes copied and then room to unpack; about \(free) bytes are free once grown; \(space.shortfall) short.")
                 guard space.fits else { throw CardPageError.notEnoughSpace(space.shortfall) }
             }
-            app.log.record("Card: erasing \(chosen.bsdName) with \(image.releaseTag ?? "a local image") (\(image.size) bytes), \(apps.count) apps to install, \(services.count) services for the inbox.")
+            let apps = packages.filter { $0.kind == .app }.count
+            let route = direct ? "\(apps) apps to install, \(packages.count - apps) services for the inbox"
+                               : "\(packages.count) packages for the inbox, as the image's system does not take stars on a card with no profile"
+            app.log.record("Card: erasing \(chosen.bsdName) with \(image.releaseTag ?? "a local image") (\(image.size) bytes), \(route).")
             let opened = try await flash.authorize(chosen.identity)
             fd = opened.descriptor
             try stop.checkpoint()
@@ -1649,53 +1666,14 @@ public final class CardModel {
                 let layout = try await Task.detached { try CardLayout.read { try readBytes(descriptor, at: $0, count: $1) } }.value
                 let client = CardToolClient(transport: try CardToolProcess(tool: tool, device: .descriptor(descriptor), offset: layout.dataStart))
                 helper = client
-                let state = try await client.open()
-                guard state.writable else { throw CardPageError.dataErrors }
-                let check = try await client.check()
-                guard check.ok else { throw CardPageError.checkFailed(check.problems) }
-                // The estimate before erasing was low; the grown card must hold them too.
-                let space = CardSpace.estimate(free: state.freeBytes, changes: changes, inbox: [])
-                guard space.fits else { throw CardPageError.notEnoughSpace(space.shortfall) }
-                next += 1
-                if !services.isEmpty {
-                    advance(to: next)
-                    try stop.checkpoint()
-                    let stage = try CardPlan.build(services.map { .install($0) }, id: InboxPlan.newID(), from: fromLine, created: Date())
-                    _ = try await client.stage(plan: stage.plan, files: stage.files, dirs: stage.dirs) { progress in
-                        Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
-                    }
-                    next += 1
-                }
-                for (index, package) in apps.enumerated() {
-                    advance(to: next)
-                    try stop.checkpoint()
-                    appsStarted = true
-                    do {
-                        let result = try await client.install(installRequest(package)) { progress in
-                            Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
-                        }
-                        results[index].status = .done
-                        results[index].version = result.version
-                        results[index].starred = result.starred && starsTaken
-                        app.log.record("Card: installed \(result.id) \(result.version) on the new card: \(result.files) files, \(result.bytes) bytes\(result.starred ? ", starred" : "").")
-                    } catch {
-                        results[index].status = .failed(app.l.describe(error))
-                        app.log.record("Card: installing \(package.id) \(package.version) on the new card failed", error: error)
-                        throw error
-                    }
-                    next += 1
-                }
-                advance(to: next)
-                let close = try await client.close()
+                next = try await fillNewCard(client, packages: packages, direct: direct, stop: stop, step: next, results: &results, appsStarted: &appsStarted)
                 helper = nil
-                if let check = close.check, !check.ok { throw CardPageError.checkFailed(check.problems) }
-                next += 1
             }
             advance(to: next)
             close(fd)
             fd = -1
             await ejectAndShow(Done(title: l("“\(name)” is written and verified", "「\(name)」已写入并校验", "「\(name)」への書き込みと検証が完了しました", "「\(name)」已寫入並驗證"),
-                                    detail: newCardDetail(apps: apps.count, services: services.count), apps: results),
+                                    detail: newCardDetail(apps: apps, services: packages.count - apps, direct: direct), apps: results),
                                target: chosen.identity)
             mode = .pick
         } catch {
@@ -1705,8 +1683,103 @@ public final class CardModel {
         finishRun()
     }
 
-    /// What the done view says of a new card: its apps installed, its services at its first start.
-    private func newCardDetail(apps: Int, services: Int) -> String {
+    /// Whether a new card's apps are installed by this Mac: it has no profile
+    /// yet, so only when the image's system takes their stars (`card-install`,
+    /// Gizlet OS 0.5.2 and later). An older image, such as one kept on an
+    /// offline Mac, gets them in its inbox, for its first start to install and star.
+    static func newCardAppsDirect(features: Set<String>) -> Bool {
+        CardWrite.appsDirect(bootProfile: nil, features: features)
+    }
+
+    /// The steps of Erase and Write, `grows` when the data partition is grown over the card.
+    private func eraseSteps(_ packages: [StagedPackage], direct: Bool, grows: Bool) -> [String] {
+        var steps = [l("Check the image", "校验镜像", "イメージを検証", "驗證映像檔"), l("Write the card", "写入卡片", "カードに書き込む", "寫入卡片"),
+                     l("Read back and compare", "读回比对", "読み戻して照合", "讀取比對")]
+        if grows { steps.append(l("Extend the data partition over the card", "把数据分区扩到整张卡", "データパーティションをカード全体に広げる", "把資料分割區擴到整張卡")) }
+        if !packages.isEmpty {
+            let write = CardWrite.make(packages.map { .install($0) }, onCard: [], cardPlan: nil, appsDirect: direct)
+            steps.append(l("Check the data partition", "检查数据分区", "データパーティションを確認", "檢查資料分割區"))
+            if !write.inbox.isEmpty { steps.append(stageTitle(write.inbox)) }
+            steps += write.installs.map(installTitle)
+            steps.append(l("Check again", "再检查一遍", "もう一度確認", "再檢查一遍"))
+        }
+        steps.append(l("Eject", "推出", "取り出す", "推出"))
+        return steps
+    }
+
+    /// Puts the chosen favorites on a new card, through `client` on its data
+    /// partition just grown, from step `step`; returns the step after. With
+    /// `direct` (`newCardAppsDirect`) the apps are installed at once, starred,
+    /// and the services staged for the first start; otherwise all of them go in
+    /// the inbox, with `favorite`, as before 0.2.5, so the first start installs
+    /// them and stars the apps. `results` lists the apps installed, and
+    /// `appsStarted` is set once one is being installed.
+    func fillNewCard(_ client: CardToolClient, packages: [StagedPackage], direct: Bool, stop: CardStop, step: Int,
+                     results: inout [AppResult], appsStarted: inout Bool) async throws -> Int {
+        var next = step
+        let state = try await client.open()
+        guard state.writable else { throw CardPageError.dataErrors }
+        let check = try await client.check()
+        guard check.ok else { throw CardPageError.checkFailed(check.problems) }
+        let changes = packages.map { CardChange.install($0) }
+        // The estimate before erasing was low; the grown card must hold them too.
+        let space = CardSpace.estimate(free: state.freeBytes, changes: changes, inbox: [], appsDirect: direct)
+        guard space.fits else { throw CardPageError.notEnoughSpace(space.shortfall) }
+        next += 1
+        let write = CardWrite.make(changes, onCard: [], cardPlan: nil, appsDirect: direct)
+        results = write.installs.map { AppResult(id: $0.id, name: appName($0), action: .install, version: $0.version, status: .notDone) }
+        if !write.inbox.isEmpty {
+            advance(to: next)
+            try stop.checkpoint()
+            let stage = try write.plan(made: [], id: InboxPlan.newID(), from: fromLine, created: Date())
+            let result = try await client.stage(plan: stage.plan, files: stage.files, dirs: stage.dirs) { progress in
+                Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
+            }
+            app.log.record("Card: staged plan \(stage.plan?.id ?? "none") on the new card: \(write.inbox.count) packages for its first start, \(result.written) bytes copied, verified \(result.verified).")
+            next += 1
+        }
+        for (index, package) in write.installs.enumerated() {
+            advance(to: next)
+            try stop.checkpoint()
+            appsStarted = true
+            do {
+                let result = try await client.install(installRequest(package)) { progress in
+                    Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
+                }
+                results[index].status = .done
+                results[index].version = result.version
+                results[index].starred = result.starred
+                app.log.record("Card: installed \(result.id) \(result.version) on the new card: \(result.files) files, \(result.bytes) bytes\(result.starred ? ", starred" : "").")
+            } catch {
+                results[index].status = .failed(app.l.describe(error))
+                app.log.record("Card: installing \(package.id) \(package.version) on the new card failed", error: error)
+                throw error
+            }
+            next += 1
+        }
+        advance(to: next)
+        let close = try await client.close()
+        if let check = close.check, !check.ok { throw CardPageError.checkFailed(check.problems) }
+        return next + 1
+    }
+
+    /// What the done view says of a new card: its apps installed, or, with an
+    /// image whose system does not take their stars, waiting for its first
+    /// start; its services at its first start.
+    func newCardDetail(apps: Int, services: Int, direct: Bool) -> String {
+        if !direct, apps > 0 {
+            let named = apps == 1 ? "1 app" : "\(apps) apps"
+            if services == 0 {
+                return l("Put it in the handheld: at its first start it installs \(named) and stars \(apps == 1 ? "it" : "them") on Home.",
+                         "插进掌机开机，掌机第一次开机时会装好 \(apps) 个应用，并在首页标 ★。",
+                         "携帯機に挿して起動すると、最初の起動時に \(apps) 個のアプリをインストールし、ホームで ★ を付けます。",
+                         "插進掌機開機，掌機第一次開機時會裝好 \(apps) 個應用，並在首頁標 ★。")
+            }
+            return l("Put it in the handheld: at its first start it installs \(named), starred on Home, and \(services) service\(services == 1 ? "" : "s").",
+                     "插进掌机开机，掌机第一次开机时会装好 \(apps) 个应用（在首页标 ★）和 \(services) 个服务。",
+                     "携帯機に挿して起動すると、最初の起動時に \(apps) 個のアプリ（ホームで ★ 付き）とサービス \(services) 個をインストールします。",
+                     "插進掌機開機，掌機第一次開機時會裝好 \(apps) 個應用（在首頁標 ★）和 \(services) 個服務。")
+        }
         switch (apps > 0, services > 0) {
         case (false, false):
             return l("You can remove the card and put it in your handheld.", "可以取出并插入掌机。", "カードを取り外して携帯機に挿入できます。", "可以取出並插入掌機。")
@@ -1738,9 +1811,10 @@ public final class CardModel {
         }.value
     }
 
-    private func removeStep(_ index: Int) {
-        guard case .running(var run) = phase, run.steps.indices.contains(index) else { return }
-        run.steps.remove(at: index)
+    /// Replaces the running steps, once what the run does is known.
+    private func setSteps(_ steps: [String]) {
+        guard case .running(var run) = phase else { return }
+        run.steps = steps
         phase = .running(run)
     }
 

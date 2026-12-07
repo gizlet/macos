@@ -403,6 +403,15 @@ import Testing
         #expect(CardChangeTag.of(.uninstall(id: "io.gizlet.old", kind: .app), written: written, installed: true) == CardChangeTag(action: .uninstall, state: .inInbox))
     }
 
+    /// On a card whose apps go through the inbox (no valid profile, no `card-install`),
+    /// app changes in its plan wait for the handheld, as services do.
+    @Test func appChangesWaitForTheHandheldOnACardWhoseAppsGoThroughTheInbox() {
+        let written: [CardChange] = [.install(supertux), .uninstall(id: "io.gizlet.old", kind: .app), system]
+        #expect(CardChangeTag.of(.install(supertux), written: written, installed: false, appsDirect: false) == CardChangeTag(action: .install, state: .onCard))
+        #expect(CardChangeTag.of(.uninstall(id: "io.gizlet.old", kind: .app), written: written, installed: true, appsDirect: false).state == .onCard)
+        #expect(CardChangeTag.of(.install(supertux), written: [], installed: false, appsDirect: false).state == .edit)
+    }
+
     /// Edits on the page are not on the card until Write Changes, even over one that is.
     @Test func editsAreNotOnTheCard() {
         var newer = supertux
@@ -445,6 +454,15 @@ import Testing
         // One undone is no longer listed; a new edit is not one of them.
         let edit = CardChange.install(staged("io.gizlet.live"))
         #expect(CardWaiting.inboxApps(changes: [supertux, system, edit], written: written) == [supertux])
+    }
+
+    /// On a card whose apps go through the inbox, its app changes wait for the handheld:
+    /// they are counted with the rest, and nothing is offered to install now.
+    @Test func countsAppsOnACardWhoseAppsGoThroughTheInbox() {
+        let written = [supertux, system, service]
+        #expect(CardWaiting.count(written: written, modified: false, planID: "p", resultsPlan: nil, appsDirect: false) == 3)
+        #expect(CardWaiting.count(written: [supertux], modified: false, planID: "p", resultsPlan: nil, appsDirect: false) == 1)
+        #expect(CardWaiting.inboxApps(changes: written, written: written, appsDirect: false).isEmpty)
     }
 }
 

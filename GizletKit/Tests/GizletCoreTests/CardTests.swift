@@ -218,6 +218,23 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
 }
 
 @Suite struct CardSpaceTests {
+    /// Codex P2 on 7111592: the stage after the apps deletes the inbox packages of the apps
+    /// installed from there, before the handheld unpacks the services. 150 MiB free, an app
+    /// waiting in the inbox that unpacks to 100 MiB, and a waiting service that needs 100 MiB:
+    /// the app's 100 MiB package, gone, makes room for the service.
+    @Test func whatTheStageAfterTheAppsDeletesMakesRoomForTheServices() {
+        let app = staged("io.gizlet.app", size: 100 << 20, unpacked: 100 << 20, source: false)
+        let service = staged("io.gizlet.svc", size: 1 << 20, unpacked: 100 << 20, source: false, kind: .service)
+        let inbox = [CardInboxEntry(name: app.file, bytes: 100 << 20), CardInboxEntry(name: service.file, bytes: 1 << 20)]
+        let changes: [CardChange] = [.install(app), .install(service)]
+        #expect(CardSpace.estimate(free: 150 << 20, changes: changes, inbox: inbox).fits)
+        // Without the app's package in the inbox there is nothing to free, and the service is short.
+        #expect(CardSpace.estimate(free: 150 << 20, changes: changes, inbox: [inbox[1]]).shortfall == 50 << 20)
+        // On a card whose apps go through the inbox the handheld installs both, deleting each package once it is in.
+        #expect(CardSpace.estimate(free: 150 << 20, changes: changes, inbox: inbox, appsDirect: false).fits)
+        #expect(!CardSpace.estimate(free: 99 << 20, changes: changes, inbox: inbox, appsDirect: false).fits)
+    }
+
     let mib: UInt64 = 1 << 20
 
     /// Only the files of services and the system go into the inbox; apps are installed from where they are.
@@ -403,6 +420,54 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(CardWrite.make(both, onCard: both, cardPlan: plan).freedByFirstStage(leftover) == 0)
         #expect(CardSpace.estimate(free: 20 << 20, changes: [.install(staged("io.gizlet.new", unpacked: 30 << 20))], inbox: [], freed: 30 << 20).fits)
         #expect(!CardSpace.estimate(free: 20 << 20, changes: [.install(staged("io.gizlet.new", unpacked: 30 << 20))], inbox: []).fits)
+    }
+
+    /// Contract §6 amendment: apps go onto the card from this Mac only on a card with a
+    /// valid profile, or whose system takes the stars of a card with none.
+    @Test func decidesWhichCardsGetTheirAppsFromThisMac() {
+        #expect(CardWrite.appsDirect(bootProfile: "0123456789abcdef", features: [BootInfo.cardInbox]))
+        #expect(CardWrite.appsDirect(bootProfile: nil, features: [BootInfo.cardInbox, BootInfo.cardInstall]))
+        #expect(!CardWrite.appsDirect(bootProfile: nil, features: [BootInfo.cardInbox]))
+    }
+
+    /// On any other card every change goes into the plan, as before 0.2.5: apps copied
+    /// into the inbox for the handheld, nothing installed or carried.
+    @Test func putsEveryChangeInThePlanOnACardWhoseAppsGoThroughTheInbox() throws {
+        let waiting = staged("io.gizlet.waiting", source: false)
+        let plan = InboxPlan(id: "p", from: "f", created: "c", changes: [waiting.change])
+        let new = staged("io.gizlet.new"), service = staged("io.gizlet.svc", kind: .service)
+        let changes: [CardChange] = [.uninstall(id: "io.gizlet.old", kind: .app), .install(waiting), .install(new), .install(service)]
+        let write = CardWrite.make(changes, onCard: [.install(waiting)], cardPlan: plan, appsDirect: false)
+        #expect(write.inbox == changes)
+        #expect(write.carried.isEmpty && write.uninstalls.isEmpty && write.installs.isEmpty)
+        let first = try #require(try write.firstStage(id: "q", from: "f", created: Date()))
+        #expect(first.plan?.changes.map(\.op) == ["uninstall", "install", "install", "install"])
+        #expect(first.files.map { $0.src != nil } == [false, true, true])
+        // No app is this Mac's to do, so nothing is left for a stage after them.
+        #expect(try write.lastStage(made: [], current: first.plan?.changes, id: "r", from: "f", created: Date()) == nil)
+    }
+
+    /// Contract §6 amendment: every stage after the first names the files and folders it
+    /// keeps without `src`, as they are in the inbox by then.
+    @Test func laterStagesKeepWhatTheFirstCopied() throws {
+        let waiting = staged("io.gizlet.waiting", source: false)
+        let plan = InboxPlan(id: "p", from: "f", created: "c", changes: [waiting.change])
+        let service = staged("io.gizlet.svc", kind: .service)
+        let system = SystemStage(tag: "v0.5.2", source: URL(fileURLWithPath: "/tmp/system-v0.5.2"), bytes: 100 << 20)
+        let write = CardWrite.make([.install(waiting), .install(service), .system(system)], onCard: [.install(waiting)], cardPlan: plan)
+        #expect(write.carried == [.install(waiting)])
+        let first = try #require(try write.firstStage(id: "q", from: "f", created: Date()))
+        #expect(first.files.map(\.name) == [waiting.file, service.file])
+        #expect(first.files.map { $0.src != nil } == [false, true])
+        #expect(first.dirs.map { $0.src != nil } == [true])
+        // Stopped before the app, or after it: either way nothing is copied again.
+        for made: Set<String> in [[], [waiting.id]] {
+            let later = try #require(try write.lastStage(made: made, current: made.isEmpty ? nil : first.plan?.changes, id: "r", from: "f", created: Date()))
+            #expect(later.files.allSatisfy { $0.src == nil })
+            #expect(later.dirs.allSatisfy { $0.src == nil })
+            #expect(later.files.map(\.name) == (made.isEmpty ? [waiting.file, service.file] : [service.file]))
+            #expect(later.files.last?.sha256 == service.sha256 && later.files.last?.size == service.size)
+        }
     }
 }
 
