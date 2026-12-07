@@ -122,6 +122,17 @@ extension Localizer {
                 return self("A file changed or was damaged while it was copied; nothing was changed. Try again. (\(error.message))", "文件在拷贝时变了或损坏了，没有做任何更改，请重试。（\(error.message)）", "コピー中にファイルが変わったか破損したため、何も変更していません。もう一度お試しください。（\(error.message)）", "檔案在拷貝時變了或損壞了，沒有做任何更改，請重試。（\(error.message)）")
             case "unsupported":
                 return self("This card's data partition uses features gizlet-card does not support: \(error.message)", "这张卡的数据分区用了 gizlet-card 不支持的功能：\(error.message)", "このカードのデータパーティションは gizlet-card が対応していない機能を使っています：\(error.message)", "這張卡的資料分割區用了 gizlet-card 不支援的功能：\(error.message)")
+            case "target":
+                return self("The package is built for another kind of device: \(error.message)", "这个包是为另一种设备构建的：\(error.message)", "このパッケージは別の種類の機器向けです：\(error.message)", "這個套件是為另一種裝置建置的：\(error.message)")
+            case "tier":
+                return self("The package needs a full-tier device; this handheld is lite.", "这个包需要 full 档的设备，这台掌机是 lite 档。", "このパッケージには full ティアの機器が必要です。この携帯機は lite です。", "這個套件需要 full 檔的裝置，這台掌機是 lite 檔。")
+            case "origin":
+                return self("An app with this ID is on the card from somewhere else (another Store repository, or a file). Uninstall it first, then install this one.",
+                            "卡上已有同一 ID 的应用，来自别的地方（另一个商店仓库，或文件安装）。请先卸载它，再安装这个。",
+                            "同じ ID のアプリが別の入手元（ストアの別のリポジトリ、またはファイル）からカードに入っています。先にそれをアンインストールしてから、こちらをインストールしてください。",
+                            "卡上已有同一 ID 的應用，來自別的地方（另一個商店儲存庫，或檔案安裝）。請先解除安裝它，再安裝這個。")
+            case "invalid":
+                return self("The handheld would not install this package: \(error.message)", "掌机不会安装这个包：\(error.message)", "携帯機はこのパッケージをインストールしません：\(error.message)", "掌機不會安裝這個套件：\(error.message)")
             case "missing":
                 return self("This build has no gizlet-card, so it cannot open cards.", "这个版本没有带 gizlet-card，不能打开卡。", "このビルドには gizlet-card がないため、カードを開けません。", "這個版本沒有帶 gizlet-card，不能打開卡。")
             case "exited":

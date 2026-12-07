@@ -400,8 +400,10 @@ public enum CardFiles {
 // MARK: Changes on the card
 
 /// What the row of a change says. A change made on the page is not on the card
-/// until Write Changes; one the card's plan already holds waits there for the
-/// handheld's next start, and says that instead.
+/// until Write Changes. A service or system update the card's plan already
+/// holds waits there for the handheld's next start, and says that instead. An
+/// app change an earlier version left in the plan is not done yet: this Mac
+/// does it at the next write (contract §6), and the page offers to do it now.
 public struct CardChangeTag: Equatable, Sendable {
     public enum Action: Equatable, Sendable {
         case install
@@ -410,13 +412,21 @@ public struct CardChangeTag: Equatable, Sendable {
         case system(String)
     }
 
-    public var action: Action
-    /// The card's plan holds this very change: Write Changes is not needed for it.
-    public var onCard: Bool
+    public enum State: Equatable, Sendable {
+        /// Made on the page, not written yet.
+        case edit
+        /// A service or system update in the card's plan, for the handheld's next start.
+        case onCard
+        /// An app change an earlier version left in the card's plan, which the next write does.
+        case inInbox
+    }
 
-    public init(action: Action, onCard: Bool) {
+    public var action: Action
+    public var state: State
+
+    public init(action: Action, state: State) {
         self.action = action
-        self.onCard = onCard
+        self.state = state
     }
 
     /// The tag of `change`. `written` is what the card's plan holds; a change
@@ -429,18 +439,27 @@ public struct CardChangeTag: Equatable, Sendable {
         case .install(let package): action = installed ? .update(to: package.version) : .install
         case .system(let stage): action = .system(stage.tag)
         }
-        return CardChangeTag(action: action, onCard: written.contains(change))
+        let state: State = !written.contains(change) ? .edit : change.isDirect ? .inInbox : .onCard
+        return CardChangeTag(action: action, state: state)
     }
 }
 
-/// The changes waiting on a card for the handheld, when the page should say so.
+/// The changes waiting on a card, when the page should say so.
 public enum CardWaiting {
-    /// How many changes the card's plan holds: nil when the page has changes
-    /// of its own, when there are none, or when the handheld's results are of
-    /// this plan, which it has run already.
+    /// How many services and system updates the card's plan holds for the
+    /// handheld: nil when the page has changes of its own, when there are
+    /// none, or when the handheld's results are of this plan, which it has
+    /// run already. App changes are not counted: this Mac does them.
     public static func count(written: [CardChange], modified: Bool, planID: String?, resultsPlan: String?) -> Int? {
-        guard !modified, !written.isEmpty else { return nil }
+        let forHandheld = written.filter { !$0.isDirect }
+        guard !modified, !forHandheld.isEmpty else { return nil }
         if let planID, resultsPlan == planID { return nil }
-        return written.count
+        return forHandheld.count
+    }
+
+    /// The app changes an earlier version left in the card's plan that the
+    /// page still has, which a write with no other edits can do now.
+    public static func inboxApps(changes: [CardChange], written: [CardChange]) -> [CardChange] {
+        changes.filter { $0.isDirect && written.contains($0) }
     }
 }

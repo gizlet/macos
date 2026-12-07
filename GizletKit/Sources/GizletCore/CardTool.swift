@@ -145,6 +145,87 @@ public struct CardGrowResult: Decodable, Equatable, Sendable {
     public var blocks: UInt64?
 }
 
+/// `install`: an app the helper put in `device/packages/apps/<id>/` as the
+/// handheld's own installer does (contract §6), from a file on this Mac or one
+/// already in `device/inbox/`, recording its Store origin and starring it.
+public struct CardInstallRequest: Equatable, Sendable {
+    public enum Source: Equatable, Sendable {
+        /// A `.gzl` on this Mac.
+        case host(URL)
+        /// A package an earlier write left in `device/inbox/`, by its name there.
+        case inbox(String)
+    }
+
+    public var source: Source
+    public var size: UInt64
+    public var sha256: String
+    public var id: String
+    /// The Store repository it comes from; nil for a local `.gzl`.
+    public var origin: StoreReference?
+    /// Whether to star it on the Home of the profile that boots next.
+    public var favorite: Bool
+
+    public init(source: Source, size: UInt64, sha256: String, id: String, origin: StoreReference?, favorite: Bool) {
+        self.source = source
+        self.size = size
+        self.sha256 = sha256
+        self.id = id
+        self.origin = origin
+        self.favorite = favorite
+    }
+
+    /// The argument naming the app in `install` and `uninstall`. Not `id`: in
+    /// `serve`, a request's `id` is its number, which its answers carry.
+    public static let appKey = "app"
+
+    /// The request's arguments, as `install` takes them.
+    var arguments: [String: Any] {
+        var object: [String: Any] = ["size": size, "sha256": sha256, Self.appKey: id, "favorite": favorite]
+        switch source {
+        case .host(let url): object["src"] = url.path
+        case .inbox(let name): object["inbox"] = name
+        }
+        object["origin"] = origin.map { ["repo": $0.repo, "repository_id": $0.repositoryID, "channel": $0.channel.rawValue] as [String: Any] } ?? NSNull()
+        return object
+    }
+}
+
+/// `install`: the version installed, what it took, the version it replaced, and whether it was starred.
+public struct CardInstallResult: Decodable, Equatable, Sendable {
+    public var id: String
+    public var version: String
+    public var files: Int
+    public var bytes: UInt64
+    public var replaced: String?
+    public var starred: Bool
+
+    public init(id: String, version: String, files: Int, bytes: UInt64, replaced: String?, starred: Bool) {
+        self.id = id
+        self.version = version
+        self.files = files
+        self.bytes = bytes
+        self.replaced = replaced
+        self.starred = starred
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        version = try container.decode(String.self, forKey: .version)
+        files = try container.decodeIfPresent(Int.self, forKey: .files) ?? 0
+        bytes = try container.decodeIfPresent(UInt64.self, forKey: .bytes) ?? 0
+        replaced = try container.decodeIfPresent(String.self, forKey: .replaced)
+        starred = try container.decodeIfPresent(Bool.self, forKey: .starred) ?? false
+    }
+
+    enum CodingKeys: String, CodingKey { case id, version, files, bytes, replaced, starred }
+}
+
+/// `uninstall`: whether the app was there to remove.
+public struct CardUninstallResult: Decodable, Equatable, Sendable {
+    public var removed: Bool
+}
+
 /// A host file `stage` copies into `device/inbox/` under `name`; without
 /// `src`, the file the inbox already has under that name, kept if it has this
 /// size and SHA-256.
@@ -210,6 +291,17 @@ public final class CardToolClient: @unchecked Sendable {
         let fileObjects = try JSONSerialization.jsonObject(with: JSONEncoder.sorted.encode(files))
         let dirObjects = try JSONSerialization.jsonObject(with: JSONEncoder.sorted.encode(dirs))
         return try await call("stage", ["plan": planObject, "files": fileObjects, "dirs": dirObjects], as: CardStageResult.self, progress: progress)
+    }
+
+    /// Installs an app on the card at once, as the handheld's installer would
+    /// (gizlet-card 0.2.0 and later). Services go through the inbox instead.
+    public func install(_ request: CardInstallRequest, progress: (@Sendable (CardProgress) -> Void)? = nil) async throws -> CardInstallResult {
+        try await call("install", request.arguments, as: CardInstallResult.self, progress: progress)
+    }
+
+    /// Uninstalls an app on the card at once, keeping every profile's saves of it.
+    public func uninstall(_ id: String) async throws -> CardUninstallResult {
+        try await call("uninstall", [CardInstallRequest.appKey: id], as: CardUninstallResult.self)
     }
 
     public func list(_ path: String) async throws -> [CardFileEntry] {

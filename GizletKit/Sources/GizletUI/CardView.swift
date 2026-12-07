@@ -192,7 +192,9 @@ struct CardTag: View {
 }
 
 /// A change's tag and its Undo. A change not written yet keeps its own colour;
-/// one already on the card, waiting for the handheld's next start, is blue.
+/// a service or system update already on the card, waiting for the handheld's
+/// next start, is blue; an app change an earlier version left on the card,
+/// which this Mac does at the next write, is purple.
 struct CardChangeControls: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
@@ -202,48 +204,63 @@ struct CardChangeControls: View {
     var body: some View {
         let card = model.cardModel!
         let tag = card.tag(for: change)
-        CardTag(text: text(tag), color: tag.onCard ? .blue : color(tag.action))
+        CardTag(text: cardChangeText(tag, l), color: cardChangeColor(tag))
         Button(l("Undo", "撤销", "取り消す", "復原")) { card.undo(change.key) }
             .disabled(disabled)
-            .help(tag.onCard ? onCardUndoHelp(l) : "")
+            .help(undoHelp(tag.state, l))
     }
+}
 
-    private func text(_ tag: CardChangeTag) -> String {
-        if tag.onCard {
-            switch tag.action {
-            case .install:
-                return l("On the card · installs at next start", "已写入卡 · 下次开机安装", "カードに書き込み済み · 次回起動時にインストール", "已寫入卡 · 下次開機安裝")
-            case .update(let version):
-                return l("On the card · updates to \(version) at next start", "已写入卡 · 下次开机更新到 \(version)", "カードに書き込み済み · 次回起動時に \(version) に更新", "已寫入卡 · 下次開機更新到 \(version)")
-            case .uninstall:
-                return l("On the card · uninstalls at next start", "已写入卡 · 下次开机卸载", "カードに書き込み済み · 次回起動時にアンインストール", "已寫入卡 · 下次開機解除安裝")
-            case .system:
-                return l("On the card · updates the system at next start", "已写入卡 · 下次开机更新系统", "カードに書き込み済み · 次回起動時にシステムを更新", "已寫入卡 · 下次開機更新系統")
-            }
-        }
-        switch tag.action {
-        case .install: return l("Will install", "将安装", "インストール予定", "將安裝")
-        case .update(let version): return l("Will update to \(version)", "将更新到 \(version)", "\(version) に更新予定", "將更新到 \(version)")
-        case .uninstall: return l("Will uninstall", "将卸载", "アンインストール予定", "將解除安裝")
-        case .system: return l("Will update the system", "将更新系统", "システムを更新予定", "將更新系統")
-        }
+/// What a change's tag says.
+func cardChangeText(_ tag: CardChangeTag, _ l: Localizer) -> String {
+    switch (tag.state, tag.action) {
+    case (.onCard, .install):
+        return l("On the card · installs at next start", "已写入卡 · 下次开机安装", "カードに書き込み済み · 次回起動時にインストール", "已寫入卡 · 下次開機安裝")
+    case (.onCard, .update(let version)):
+        return l("On the card · updates to \(version) at next start", "已写入卡 · 下次开机更新到 \(version)", "カードに書き込み済み · 次回起動時に \(version) に更新", "已寫入卡 · 下次開機更新到 \(version)")
+    case (.onCard, .uninstall):
+        return l("On the card · uninstalls at next start", "已写入卡 · 下次开机卸载", "カードに書き込み済み · 次回起動時にアンインストール", "已寫入卡 · 下次開機解除安裝")
+    case (.onCard, .system):
+        return l("On the card · updates the system at next start", "已写入卡 · 下次开机更新系统", "カードに書き込み済み · 次回起動時にシステムを更新", "已寫入卡 · 下次開機更新系統")
+    case (.inInbox, .install):
+        return l("Not installed yet · waiting on the card", "尚未安装 · 在卡上等待", "未インストール · カードで待機中", "尚未安裝 · 在卡上等待")
+    case (.inInbox, .update(let version)):
+        return l("Not updated to \(version) yet · waiting on the card", "尚未更新到 \(version) · 在卡上等待", "\(version) への更新はまだ · カードで待機中", "尚未更新到 \(version) · 在卡上等待")
+    case (.inInbox, .uninstall):
+        return l("Not uninstalled yet · waiting on the card", "尚未卸载 · 在卡上等待", "未アンインストール · カードで待機中", "尚未解除安裝 · 在卡上等待")
+    case (_, .install): return l("Will install", "将安装", "インストール予定", "將安裝")
+    case (_, .update(let version)): return l("Will update to \(version)", "将更新到 \(version)", "\(version) に更新予定", "將更新到 \(version)")
+    case (_, .uninstall): return l("Will uninstall", "将卸载", "アンインストール予定", "將解除安裝")
+    case (_, .system): return l("Will update the system", "将更新系统", "システムを更新予定", "將更新系統")
     }
+}
 
-    private func color(_ action: CardChangeTag.Action) -> Color {
-        switch action {
-        case .install: .green
-        case .update, .system: .orange
-        case .uninstall: .red
-        }
+func cardChangeColor(_ tag: CardChangeTag) -> Color {
+    switch (tag.state, tag.action) {
+    case (.onCard, _): .blue
+    case (.inInbox, _): .purple
+    case (.edit, .install): .green
+    case (.edit, .update), (.edit, .system): .orange
+    case (.edit, .uninstall): .red
     }
 }
 
 /// The help of Undo on a change already on the card.
-func onCardUndoHelp(_ l: Localizer) -> String {
-    l("This change is on the card already. Undo takes it off the card when you Write Changes.",
-      "这项更改已经写入卡里。撤销后，点「写入更改」时会把它从卡上撤下。",
-      "この変更はすでにカードに書き込まれています。取り消すと、「変更を書き込む」でカードから取り下げます。",
-      "這項更改已經寫入卡裡。復原後，點「寫入更改」時會把它從卡上撤下。")
+func undoHelp(_ state: CardChangeTag.State, _ l: Localizer) -> String {
+    switch state {
+    case .edit:
+        return ""
+    case .onCard:
+        return l("This change is on the card already. Undo takes it off the card when you Write Changes.",
+                 "这项更改已经写入卡里。撤销后，点「写入更改」时会把它从卡上撤下。",
+                 "この変更はすでにカードに書き込まれています。取り消すと、「変更を書き込む」でカードから取り下げます。",
+                 "這項更改已經寫入卡裡。復原後，點「寫入更改」時會把它從卡上撤下。")
+    case .inInbox:
+        return l("An earlier version left this change on the card for the handheld. Install Now or Write Changes does it on the card at once; Undo drops it instead.",
+                 "这项更改是旧版本留在卡上、交给掌机执行的。「立即安装」或「写入更改」会直接在卡上完成它；撤销则会丢弃它。",
+                 "この変更は以前のバージョンが携帯機のためにカードに残したものです。「今すぐインストール」か「変更を書き込む」でカード上ですぐに実行します。取り消すと破棄します。",
+                 "這項更改是舊版本留在卡上、交給掌機執行的。「立即安裝」或「寫入更改」會直接在卡上完成它；復原則會捨棄它。")
+    }
 }
 
 /// The cards in the reader, each marked as a Gizlet OS card or another card.
@@ -730,6 +747,12 @@ struct CardAppsView: View {
                     fact(l("Free space", "剩余空间", "空き容量", "剩餘空間"), l.bytes(session.contents.freeBytes))
                 }
                 .accessibilityElement(children: .combine)
+                if card.offersInstallNow {
+                    Label(l("App changes an earlier version left for the handheld are waiting on the card. Install Now does them at once.",
+                            "卡上有旧版本留给掌机执行的应用更改。「立即安装」会马上把它们装好。",
+                            "以前のバージョンが携帯機のために残したアプリの変更がカードで待機しています。「今すぐインストール」ですぐに実行します。",
+                            "卡上有舊版本留給掌機執行的應用更改。「立即安裝」會馬上把它們裝好。"), systemImage: "shippingbox").foregroundStyle(.purple)
+                }
                 if let waiting = card.waitingOnCard {
                     Label(waitingLine(waiting), systemImage: "tray.and.arrow.down").foregroundStyle(.blue)
                 } else if let results = session.contents.results {
@@ -774,18 +797,16 @@ struct CardAppsView: View {
                             .frame(width: 30, height: 30).background(.black, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         VStack(alignment: .leading, spacing: 2) {
                             Text(l("Gizlet OS \(card.cardSystem ?? "") → \(to)", "质子 OS \(card.cardSystem ?? "") → \(to)", "Gizlet OS \(card.cardSystem ?? "") → \(to)", "質子 OS \(card.cardSystem ?? "") → \(to)"))
-                            Text(systemCaption(pending: pending != nil, onCard: pending.map { card.tag(for: $0).onCard } ?? false)).font(.caption).foregroundStyle(.secondary)
+                            Text(systemCaption(pending: pending != nil, onCard: pending.map { card.tag(for: $0).state == .onCard } ?? false)).font(.caption).foregroundStyle(.secondary)
                             if pending == nil, case .downloading(_, _, let fraction) = model.flashModel.cardImageStatus {
                                 ProgressView(value: fraction).progressViewStyle(.linear).frame(maxWidth: 240)
                             }
                         }
                         Spacer()
-                        let systemOnCard = pending.map { card.tag(for: $0).onCard } ?? false
+                        let systemState = pending.map { card.tag(for: $0).state } ?? .edit
                         if let pending {
                             let tag = card.tag(for: pending)
-                            CardTag(text: tag.onCard ? l("On the card · updates the system at next start", "已写入卡 · 下次开机更新系统", "カードに書き込み済み · 次回起動時にシステムを更新", "已寫入卡 · 下次開機更新系統")
-                                                     : l("Will update the system", "将更新系统", "システムを更新予定", "將更新系統"),
-                                    color: tag.onCard ? .blue : .orange)
+                            CardTag(text: cardChangeText(tag, l), color: cardChangeColor(tag))
                         }
                         if card.preparingSystem { ProgressView().controlSize(.small) }
                         if !card.supportsInbox {
@@ -796,7 +817,7 @@ struct CardAppsView: View {
                                 Task { await card.toggleSystem() }
                             }
                             .disabled(card.isBusy || !card.appsEditable)
-                            .help(systemOnCard ? onCardUndoHelp(l) : "")
+                            .help(undoHelp(systemState, l))
                         }
                     }
                     // A newer release that did not download says why under the row, with Try Again.
@@ -876,9 +897,18 @@ struct CardAppsView: View {
         let card = model.cardModel!
         let space = card.space
         let waiting = card.waitingOnCard
+        let installNow = card.offersInstallNow
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                if let waiting {
+                if installNow {
+                    // App changes an earlier version left for the handheld: this Mac does them now.
+                    let count = card.inboxApps.count
+                    Text(count == 1 ? l("1 app change is waiting on the card", "卡上有 1 项应用更改在等待", "カードで 1 件のアプリの変更が待機中", "卡上有 1 項應用更改在等待")
+                                    : l("\(count) app changes are waiting on the card", "卡上有 \(count) 项应用更改在等待", "カードで \(count) 件のアプリの変更が待機中", "卡上有 \(count) 項應用更改在等待")).font(.headline)
+                    Text(l("An earlier version left them for the handheld. Install them now, so the card is ready.", "这是旧版本留给掌机执行的。现在就装好，卡插回去就能用。",
+                           "以前のバージョンが携帯機のために残したものです。今インストールすれば、カードを戻してすぐに使えます。", "這是舊版本留給掌機執行的。現在就裝好，卡插回去就能用。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if let waiting {
                     // Nothing to write: the card holds its changes already, for the handheld.
                     Text(waiting == 1 ? l("1 change is on the card", "1 项更改已写入卡", "1 件の変更をカードに書き込み済み", "1 項更改已寫入卡")
                                       : l("\(waiting) changes are on the card", "\(waiting) 项更改已写入卡", "\(waiting) 件の変更をカードに書き込み済み", "\(waiting) 項更改已寫入卡")).font(.headline)
@@ -887,7 +917,7 @@ struct CardAppsView: View {
                 } else {
                     Text(card.changeSummary).font(.headline)
                 }
-                if waiting == nil, let space {
+                if waiting == nil || installNow, let space {
                     if !space.fits {
                         Text(l("\(l.bytes(space.shortfall)) short · \(l.bytes(space.free)) free", "空间不够，还差 \(l.bytes(space.shortfall)) · 剩余 \(l.bytes(space.free))", "\(l.bytes(space.shortfall)) 足りません · 空き \(l.bytes(space.free))", "空間不夠，還差 \(l.bytes(space.shortfall)) · 剩餘 \(l.bytes(space.free))"))
                             .font(.caption).foregroundStyle(.red)
@@ -901,7 +931,14 @@ struct CardAppsView: View {
             }
             Spacer()
             CardClosingLabel()
-            if waiting != nil {
+            if installNow {
+                Button(l("Install Now", "立即安装", "今すぐインストール", "立即安裝")) { Task { await card.writeChanges() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!card.canWrite)
+                Button(l("Eject", "推出", "取り出す", "推出")) { Task { await card.eject() } }
+                    .disabled(card.isBusy)
+                    .help(ejectHelp)
+            } else if waiting != nil {
                 Button(l("Eject", "推出", "取り出す", "推出")) { Task { await card.eject() } }
                     .buttonStyle(.borderedProminent)
                     .disabled(card.isBusy)
@@ -1370,10 +1407,10 @@ struct CardRunView: View {
                 HStack {
                     Button(l("Stop", "停止", "停止", "停止"), role: .destructive) { model.cardModel.stop() }
                         .disabled(!run.stoppable)
-                    Text(l("Nothing is written if a check fails. If writing is stopped or the card is removed, the handheld does not carry out these changes.",
-                           "检查不通过时不写；写到一半停止或拔卡，掌机不会执行这次的更改。",
-                           "確認に失敗した場合は書き込みません。途中で停止したりカードを抜いたりした場合、携帯機はこの変更を実行しません。",
-                           "檢查不通過時不寫；寫到一半停止或拔卡，掌機不會執行這次的更改。"))
+                    Text(l("Nothing is written if a check fails. Stop ends the write before its next step; apps already installed stay installed. If the card is removed mid-install, the handheld finishes or undoes that app at its next start.",
+                           "检查不通过时不写。停止会在下一步之前结束写入，已经装好的应用会保留。装到一半拔卡的话，掌机下次开机时会把那个应用装完或还原。",
+                           "確認に失敗した場合は書き込みません。停止すると次の手順の前で書き込みを終え、インストール済みのアプリはそのまま残ります。インストール中にカードを抜いた場合、そのアプリは携帯機の次回起動時に完了するか元に戻ります。",
+                           "檢查不通過時不寫。停止會在下一步之前結束寫入，已經裝好的應用會保留。裝到一半拔卡的話，掌機下次開機時會把那個應用裝完或還原。"))
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
@@ -1387,6 +1424,63 @@ struct CardRunView: View {
     }
 }
 
+/// One app a write changed, and how it went: "SuperTux · Installed 0.6.3 · ★ on Home".
+struct CardAppResultRow: View {
+    @Environment(\.l) private var l
+    let result: CardModel.AppResult
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol).foregroundStyle(color).frame(width: 16)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(result.name).fontWeight(.medium)
+                Text(detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var symbol: String {
+        switch result.status {
+        case .done: "checkmark.circle.fill"
+        case .failed: "xmark.octagon.fill"
+        case .notDone: "circle.dashed"
+        }
+    }
+
+    private var color: Color {
+        switch result.status {
+        case .done: .green
+        case .failed: .red
+        case .notDone: .secondary
+        }
+    }
+
+    private var detail: String {
+        let version = result.version ?? ""
+        switch result.status {
+        case .failed(let reason):
+            return reason
+        case .notDone:
+            return l("Not done", "没完成", "未完了", "沒完成")
+        case .done:
+            var text: String
+            switch result.action {
+            case .install:
+                text = l("Installed \(version)", "已安装 \(version)", "\(version) をインストール", "已安裝 \(version)")
+            case .update(let from):
+                text = from.map { l("Updated \($0) → \(version)", "已从 \($0) 更新到 \(version)", "\($0) → \(version) に更新", "已從 \($0) 更新到 \(version)") }
+                    ?? l("Updated to \(version)", "已更新到 \(version)", "\(version) に更新", "已更新到 \(version)")
+            case .uninstall:
+                text = l("Uninstalled; saves are kept", "已卸载，存档都保留", "アンインストール（セーブデータは保持）", "已解除安裝，存檔都保留")
+            }
+            if result.starred { text += l(" · ★ on Home", " · 已在首页标 ★", " · ホームに ★", " · 已在首頁標 ★") }
+            return text
+        }
+    }
+}
+
 struct CardDoneView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
@@ -1397,6 +1491,14 @@ struct CardDoneView: View {
         VStack(spacing: 14) {
             Image(systemName: "checkmark.circle.fill").font(.system(size: 54)).foregroundStyle(.green)
             Text(done.title).font(.title3.bold()).multilineTextAlignment(.center)
+            if !done.apps.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(done.apps) { result in CardAppResultRow(result: result) }
+                }
+                .padding(12)
+                .frame(maxWidth: 460, alignment: .leading)
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
             Text(done.detail).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 460)
             if let problem = done.ejectProblem {
                 // Written and checked; only the eject failed.

@@ -220,34 +220,51 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
 @Suite struct CardSpaceTests {
     let mib: UInt64 = 1 << 20
 
-    @Test func countsOnlyFilesNotOnTheCard() {
-        let present = staged("io.gizlet.old")
-        let changes: [CardChange] = [.install(staged("io.gizlet.live", size: 10 * mib)), .install(present), .uninstall(id: "io.gizlet.hello", kind: .app)]
+    /// Only the files of services and the system go into the inbox; apps are installed from where they are.
+    @Test func stagesOnlyServicesAndTheSystem() {
+        let present = staged("io.gizlet.old", kind: .service)
+        let changes: [CardChange] = [.install(staged("io.gizlet.svc", size: 10 * mib, kind: .service)), .install(present),
+                                     .install(staged("io.gizlet.live", size: 30 * mib)), .uninstall(id: "io.gizlet.hello", kind: .app)]
         let space = CardSpace.estimate(free: 1024 * mib, changes: changes, inbox: [CardInboxEntry(name: present.file, bytes: present.size)])
         #expect(space.stageBytes == 10 * mib)
         #expect(space.fits)
     }
 
     @Test func needsRoomForTheFilesFirst() {
-        let space = CardSpace.estimate(free: 50 * mib, changes: [.install(staged("io.gizlet.big", size: 60 * mib, unpacked: 60 * mib))], inbox: [])
+        let space = CardSpace.estimate(free: 50 * mib, changes: [.install(staged("io.gizlet.big", size: 60 * mib, unpacked: 60 * mib, kind: .service))], inbox: [])
         #expect(!space.fits)
         // The file and the reserve, less what is free; then it would still need its unpacked copy beside it.
         #expect(space.shortfall >= 26 * mib)
     }
 
-    @Test func needsRoomToUnpackEachPackageInTurn() {
-        // 100 MiB free: the files (2 × 20 MiB) fit, but the first unpacks to 70 MiB beside them.
+    /// Apps are unpacked one at a time, each counting its unpacked size, with the margin.
+    @Test func needsRoomToUnpackEachAppInTurn() {
         let changes: [CardChange] = [.install(staged("io.gizlet.a", size: 20 * mib, unpacked: 70 * mib)), .install(staged("io.gizlet.b", size: 20 * mib, unpacked: 10 * mib))]
-        let space = CardSpace.estimate(free: 100 * mib, changes: changes, inbox: [])
-        #expect(space.stageBytes == 40 * mib)
+        let space = CardSpace.estimate(free: 75 * mib, changes: changes, inbox: [])
+        #expect(space.stageBytes == 0)
         #expect(!space.fits)
-        #expect(space.shortfall == 70 * mib + CardSpace.reserve - 60 * mib)
-        // With enough room each one fits as the previous one's file is deleted.
-        #expect(CardSpace.estimate(free: 200 * mib, changes: changes, inbox: []).fits)
+        // The first fits beside the reserve with 75 - 70 = 5 MiB left; the second needs 10 + 16 of it.
+        #expect(space.shortfall == 10 * mib + CardSpace.reserve - 5 * mib)
+        #expect(CardSpace.estimate(free: 100 * mib, changes: changes, inbox: []).fits)
     }
 
-    /// Nothing copied, no margin: on a nearly full card a write that only
-    /// removes the waiting plan, keeps entries or adds uninstalls still fits.
+    /// Uninstalls free what the apps take, and an update frees the version it replaces once it is in.
+    @Test func countsWhatUninstallsAndReplacedVersionsFree() {
+        let update = CardChange.install(staged("io.gizlet.live", size: 20 * mib, unpacked: 60 * mib))
+        let new = CardChange.install(staged("io.gizlet.new", size: 10 * mib, unpacked: 40 * mib))
+        let installed: [String: UInt64] = ["io.gizlet.live": 50 * mib, "io.gizlet.old": 30 * mib]
+        // 80 MiB free: the update fits beside its old version (60 + 16), then frees 50; the new one needs 40 + 16 of the 70 left.
+        #expect(CardSpace.estimate(free: 80 * mib, changes: [update, new], inbox: [], installed: installed).fits)
+        // Without the card saying what the old version takes, nothing is freed: short.
+        #expect(!CardSpace.estimate(free: 80 * mib, changes: [update, new], inbox: [], installed: [:]).fits)
+        // With 50 MiB free the update is 26 MiB short; an uninstall first frees 30 MiB, enough.
+        let tight = CardSpace.estimate(free: 50 * mib, changes: [update], inbox: [], installed: installed)
+        #expect(tight.shortfall == 60 * mib + CardSpace.reserve - 50 * mib)
+        #expect(CardSpace.estimate(free: 50 * mib, changes: [.uninstall(id: "io.gizlet.old", kind: .app), update], inbox: [], installed: installed).fits)
+    }
+
+    /// Nothing copied from this Mac, no margin: on a nearly full card a write that only
+    /// uninstalls, removes the waiting plan or installs from the inbox still fits.
     @Test func aWriteThatCopiesNothingNeedsNoMargin() {
         let free: UInt64 = 3 * mib
         #expect(CardSpace.estimate(free: free, changes: [], inbox: []).fits)
@@ -256,15 +273,14 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         let keptOnly = CardSpace.estimate(free: free, changes: [.install(kept)], inbox: [CardInboxEntry(name: kept.file, bytes: kept.size)])
         #expect(keptOnly.stageBytes == 0)
         #expect(keptOnly.fits)
-        // A kept package that cannot unpack is still short, by what it needs and no more.
+        // A package from the inbox that cannot unpack is still short, by what it needs and no more.
         let big = staged("io.gizlet.big", size: 1 * mib, unpacked: 5 * mib, source: false)
         #expect(CardSpace.estimate(free: free, changes: [.install(big)], inbox: []).shortfall == 2 * mib)
-        // Copying a file brings the margin back.
+        // An app from this Mac brings the margin back: 1 + 16 MiB against the 3 MiB free.
         let copy = staged("io.gizlet.new", size: 1 * mib, unpacked: 1 * mib)
         let copied = CardSpace.estimate(free: free, changes: [.install(copy)], inbox: [])
         #expect(!copied.fits)
-        // It also unpacks beside its own file, with the margin: 1 + 16 MiB against the 2 MiB left.
-        #expect(copied.shortfall == 1 * mib + CardSpace.reserve - (free - 1 * mib))
+        #expect(copied.shortfall == 1 * mib + CardSpace.reserve - free)
     }
 
     @Test func aSystemUpdateNeedsRoomForItsFilesAndTheirInstall() {
@@ -275,6 +291,73 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         // Already staged, it needs no copy.
         let staged = CardChange.system(SystemStage(tag: "v0.5.1", source: nil, bytes: 0))
         #expect(CardSpace.estimate(free: 20 * mib, changes: [staged], inbox: [CardInboxEntry(name: "system-v0.5.1", bytes: 4096)]).stageBytes == 0)
+    }
+}
+
+@Suite struct CardWriteTests {
+    let service = staged("io.gizlet.tailscale", kind: .service)
+    let system = CardChange.system(SystemStage(tag: "v0.5.1", source: nil, bytes: 4096))
+
+    /// Services and the system go to the inbox; apps are this Mac's, uninstalls first.
+    @Test func splitsTheChangesBetweenTheInboxAndThisMac() throws {
+        let live = staged("io.gizlet.live")
+        let changes: [CardChange] = [.uninstall(id: "io.gizlet.hello", kind: .app), .uninstall(id: "io.gizlet.svc", kind: .service),
+                                     .install(live), .install(service), system]
+        let write = CardWrite.make(changes, onCard: [system], cardPlan: InboxPlan(id: "p", from: "f", created: "c", changes: [.system(tag: "v0.5.1")]))
+        #expect(write.inbox == [.uninstall(id: "io.gizlet.svc", kind: .service), .install(service), system])
+        #expect(write.uninstalls == ["io.gizlet.hello"])
+        #expect(write.installs == [live])
+        #expect(write.restages)
+        let stage = try write.stage(id: "p2", from: "f", created: Date())
+        #expect(stage.plan?.changes.map(\.op) == ["uninstall", "install", "system"])
+        #expect(stage.files.map(\.name) == [service.file])
+        #expect(try write.cleanup(after: stage, id: "p3", from: "f", created: Date()) == nil)
+    }
+
+    /// Apps only, on a card whose plan holds just the system: the inbox stays as it is.
+    @Test func leavesTheInboxAloneWhenOnlyAppsChange() {
+        let plan = InboxPlan(id: "p", from: "f", created: "c", changes: [.system(tag: "v0.5.1")])
+        let write = CardWrite.make([system, .install(staged("io.gizlet.live"))], onCard: [system], cardPlan: plan)
+        #expect(!write.restages)
+        #expect(write.installs.map(\.id) == ["io.gizlet.live"])
+        #expect(CardWrite.make([.install(staged("io.gizlet.live"))], onCard: [], cardPlan: nil).restages == false)
+    }
+
+    /// The user's card: three app changes an earlier version left in the plan, with the system.
+    /// They leave the plan; the install's package is kept by the first stage, installed from
+    /// the inbox, and let go by the last.
+    @Test func doesTheAppChangesAnEarlierWriteLeftAndDropsThemFromThePlan() throws {
+        let supertux = staged("io.gizlet.supertux", source: false)
+        var browser = staged("io.gizlet.browser", source: false)
+        browser.version = "0.3.8-dev.21"
+        browser.file = "io.gizlet.browser-0.3.8-dev.21-\(gnu)-lite.gzl"
+        let onCard: [CardChange] = [.uninstall(id: "io.gizlet.old", kind: .app), .install(browser), .install(supertux), system]
+        let plan = InboxPlan(id: "p", from: "Gizlet for macOS 0.2.4", created: "c",
+                             changes: [.uninstall("io.gizlet.old", kind: .app), browser.change, supertux.change, .system(tag: "v0.5.1")])
+        let write = CardWrite.make(onCard, onCard: onCard, cardPlan: plan)
+        #expect(write.restages)
+        #expect(write.inbox == [system])
+        #expect(write.uninstalls == ["io.gizlet.old"])
+        #expect(write.installs.map(\.id) == ["io.gizlet.browser", "io.gizlet.supertux"])
+        let first = try write.stage(id: "p2", from: "f", created: Date())
+        #expect(first.plan?.changes.map(\.op) == ["system"])
+        #expect(first.dirs == [CardStageDirectory(name: "system-v0.5.1", src: nil)])
+        #expect(first.files == [CardStageFile(name: browser.file, src: nil, size: browser.size, sha256: browser.sha256),
+                                CardStageFile(name: supertux.file, src: nil, size: supertux.size, sha256: supertux.sha256)])
+        let last = try #require(try write.cleanup(after: first, id: "p3", from: "f", created: Date()))
+        #expect(last.plan == first.plan)
+        #expect(last.files.isEmpty)
+        #expect(last.dirs == first.dirs)
+    }
+
+    /// A plan with an app change the page does not show (its package is gone) is written again without it.
+    @Test func anAppChangeOnlyThePlanHasLeavesItToo() {
+        let plan = InboxPlan(id: "p", from: "f", created: "c", changes: [staged("io.gizlet.gone").change, .system(tag: "v0.5.1")])
+        #expect(CardWrite.make([system], onCard: [system], cardPlan: plan).restages)
+        // A service change in the plan stays there.
+        let services = InboxPlan(id: "p", from: "f", created: "c", changes: [service.change])
+        let kept = CardChange.install(staged("io.gizlet.tailscale", source: false, kind: .service))
+        #expect(!CardWrite.make([kept], onCard: [kept], cardPlan: services).restages)
     }
 }
 
@@ -589,6 +672,25 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(results.date == ISO8601DateFormatter().date(from: "2026-12-07T09:42:31Z"))
         #expect(contents.profiles == [CardProfile(id: "0123456789abcdef", name: "小明")])
         #expect(contents.profiles[0].home == "profiles/0123456789abcdef/home")
+        // An older gizlet-card says neither what packages take nor which profile starts next.
+        #expect(contents.installedBytes.isEmpty)
+        #expect(contents.bootProfile == nil)
+    }
+
+    /// gizlet-card 0.2.0 says what each installed package takes and which profile boots next.
+    @Test func readsWhatPackagesTakeAndTheBootProfile() throws {
+        let json = """
+            {"free_bytes": 100, "boot_profile": "0123456789abcdef",
+             "packages": [{"kind": "app", "id": "io.gizlet.hello", "manifest": {"version": "0.1.0"}, "bytes": 45056},
+                          {"kind": "app", "id": "io.gizlet.odd", "manifest": {"version": "1"}, "bytes": "many"}],
+             "origins": {}, "info": null, "plan": null, "results": null, "inbox": [], "profiles": []}
+            """
+        let contents = try JSONDecoder().decode(CardContents.self, from: Data(json.utf8))
+        #expect(contents.bootProfile == "0123456789abcdef")
+        #expect(contents.packages.map(\.bytes) == [45056, nil])
+        #expect(contents.installedBytes == ["io.gizlet.hello": 45056])
+        let none = try JSONDecoder().decode(CardContents.self, from: Data(#"{"free_bytes": 1, "boot_profile": null}"#.utf8))
+        #expect(none.bootProfile == nil)
     }
 
     /// gizlet-card 0.1.1 says what each inbox package takes unpacked; an older
@@ -947,6 +1049,42 @@ final class FakeCardTool: CardToolTransport, @unchecked Sendable {
         #expect(result.check == CardCheck(ok: true))
         #expect(tool.finished)
         await #expect(throws: CardToolError.self) { try await client.info() }
+    }
+
+    /// `install` and `uninstall` as contract §6 has them.
+    @Test func installsAndUninstallsAnApp() async throws {
+        let tool = FakeCardTool { request, id in
+            switch request["op"] as? String {
+            case "install": [#"{"id":\#(id),"progress":{"done":5,"total":10,"name":"bin/live"}}"#,
+                             #"{"id":\#(id),"ok":true,"result":{"id":"io.gizlet.live","version":"0.9.1","files":3,"bytes":45056,"replaced":"0.9.0","starred":true}}"#]
+            case "uninstall": [#"{"id":\#(id),"ok":true,"result":{"removed":false}}"#]
+            default: [#"{"id":\#(id),"ok":false,"error":{"code":"invalid","message":"no"}}"#]
+            }
+        }
+        let client = CardToolClient(transport: tool)
+        let seen = Seen()
+        let store = StoreReference(repo: "github.com/gizlet/live", repositoryID: 901234567, channel: .dev)
+        let result = try await client.install(CardInstallRequest(source: .host(URL(fileURLWithPath: "/tmp/live.gzl")), size: 1234, sha256: sha,
+                                                                 id: "io.gizlet.live", origin: store, favorite: true)) { seen.add($0) }
+        #expect(result == CardInstallResult(id: "io.gizlet.live", version: "0.9.1", files: 3, bytes: 45056, replaced: "0.9.0", starred: true))
+        #expect(seen.values.map(\.done) == [5])
+        let request = try #require(tool.requests.first)
+        #expect(request["src"] as? String == "/tmp/live.gzl")
+        #expect(request["inbox"] == nil)
+        #expect(request["size"] as? Int == 1234 && request["sha256"] as? String == sha && request["app"] as? String == "io.gizlet.live")
+        // The request's own id is its number, which its answer carries.
+        #expect(request["id"] as? Int == 1)
+        #expect(request["favorite"] as? Bool == true)
+        #expect(request["origin"] as? NSDictionary == ["repo": "github.com/gizlet/live", "repository_id": 901234567, "channel": "dev"] as NSDictionary)
+        // From the inbox, a local file: no src, and a null origin.
+        _ = try await client.install(CardInstallRequest(source: .inbox("io.gizlet.live-0.9.1-\(gnu)-lite.gzl"), size: 1234, sha256: sha,
+                                                        id: "io.gizlet.live", origin: nil, favorite: false))
+        let fromInbox = try #require(tool.requests.last)
+        #expect(fromInbox["inbox"] as? String == "io.gizlet.live-0.9.1-\(gnu)-lite.gzl")
+        #expect(fromInbox["src"] == nil)
+        #expect(fromInbox["origin"] is NSNull)
+        #expect(try await client.uninstall("io.gizlet.hello") == CardUninstallResult(removed: false))
+        #expect(tool.requests.last?["app"] as? String == "io.gizlet.hello" && tool.requests.last?["op"] as? String == "uninstall")
     }
 
     @Test func refusesAnswersItCannotRead() async throws {
