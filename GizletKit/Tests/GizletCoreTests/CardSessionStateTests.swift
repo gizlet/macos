@@ -286,9 +286,10 @@ import Testing
 }
 
 @Suite struct SystemUpdateRefusalTests {
-    func check(busy: Bool = false, preparing: Bool = false, problem: String? = nil, gizlet: Bool = true, image: Bool = true,
-               readOnly: CardReadOnlyReason? = nil) -> SystemUpdateRefusal? {
-        SystemUpdateRefusal.check(busy: busy, preparing: preparing, diskProblem: problem, isGizletCard: gizlet, hasImage: image, readOnly: readOnly)
+    func check(busy: Bool = false, preparing: Bool = false, problem: String? = nil, gizlet: Bool = true, work: CardImageWork? = nil,
+               image: Bool = true, readOnly: CardReadOnlyReason? = nil) -> SystemUpdateRefusal? {
+        SystemUpdateRefusal.check(busy: busy, preparing: preparing, diskProblem: problem, isGizletCard: gizlet, imageWork: work,
+                                  hasImage: image, readOnly: readOnly)
     }
 
     @Test func everyRefusalHasAReason() {
@@ -299,6 +300,15 @@ import Testing
         #expect(check(gizlet: false) == .notGizletCard)
         #expect(check(image: false) == .noImage)
         #expect(check(readOnly: .interrupted) == .readOnly(.interrupted))
+        #expect(check(work: .checking) == .imageComing(.checking))
+        #expect(check(work: .downloading("v0.5.1")) == .imageComing(.downloading("v0.5.1")))
+    }
+
+    /// While the newest image is on its way, the update waits for it, even with an older one here.
+    @Test func theNewestImageIsWaitedFor() {
+        #expect(check(work: .downloading("v0.5.1"), image: false) == .imageComing(.downloading("v0.5.1")))
+        #expect(check(gizlet: false, work: .checking) == .notGizletCard)
+        #expect(check(busy: true, work: .checking) == .busy)
     }
 
     /// The first thing the user can do something about comes first.
@@ -346,5 +356,29 @@ import Testing
         #expect(CardFiles.deleteBlock(hasProfile: true, readOnly: nil, supportsInbox: true, busy: false, listingReady: true, selected: 0) == .nothingSelected)
         #expect(CardFiles.deleteBlock(hasProfile: true, readOnly: nil, supportsInbox: true, busy: false, listingReady: true, selected: 1) == nil)
         #expect(CardFiles.exportBlock(hasProfile: true, busy: false, listingReady: true, selected: 0) == .nothingSelected)
+    }
+}
+
+@Suite struct CardImagePlanTests {
+    /// The card page needs no visit to Updates: a missing or older image is downloaded.
+    @Test func aMissingOrOlderImageIsDownloaded() {
+        #expect(CardImagePlan.decide(cached: nil, cachedHasSystem: false, newest: "v0.5.1") == .downloadImage("v0.5.1"))
+        #expect(CardImagePlan.decide(cached: "v0.5.0", cachedHasSystem: true, newest: "v0.5.1") == .downloadImage("v0.5.1"))
+        #expect(CardImagePlan.decide(cached: "v0.4.62", cachedHasSystem: false, newest: "v0.5.1") == .downloadImage("v0.5.1"))
+        #expect(CardImagePlan.decide(cached: "v0.9.0", cachedHasSystem: true, newest: "v0.10.0") == .downloadImage("v0.10.0"))
+    }
+
+    @Test func theNewestImageNeedsItsSystemUpdateToo() {
+        #expect(CardImagePlan.decide(cached: "v0.5.1", cachedHasSystem: true, newest: "v0.5.1") == .current("v0.5.1"))
+        #expect(CardImagePlan.decide(cached: "v0.5.1", cachedHasSystem: false, newest: "v0.5.1") == .downloadSystem("v0.5.1"))
+        // A mirror a release behind never takes the image back.
+        #expect(CardImagePlan.decide(cached: "v0.5.2", cachedHasSystem: true, newest: "v0.5.1") == .current("v0.5.2"))
+    }
+
+    /// Offline, or when the site gives no usable release, what is on this Mac is used.
+    @Test func offlineTheImageHereIsUsed() {
+        #expect(CardImagePlan.decide(cached: "v0.5.0", cachedHasSystem: true, newest: nil) == .offline(cached: "v0.5.0"))
+        #expect(CardImagePlan.decide(cached: nil, cachedHasSystem: false, newest: nil) == .offline(cached: nil))
+        #expect(CardImagePlan.decide(cached: "v0.5.0", cachedHasSystem: true, newest: "latest") == .offline(cached: "v0.5.0"))
     }
 }

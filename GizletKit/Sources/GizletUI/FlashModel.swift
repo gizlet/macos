@@ -22,8 +22,15 @@ public final class FlashModel {
     let monitor = DiskMonitor()
     public private(set) var disks: [DiskInfo] = []
     public private(set) var protected: Set<String> = []
-    private let library: OSImageCache
+    private let imagesRoot: URL
+    private var library: OSImageCache
     let bundles: OSBundleCache
+    /// The session images and system updates download with; tests give their own.
+    var session: URLSession = .shared {
+        didSet { library = OSImageCache(root: imagesRoot, session: session) }
+    }
+    /// Makes the release feed of a site; tests give one with their own key and session.
+    var makeFeed: (GizletSite) throws -> OSReleaseFeed = { try OSReleaseFeed(site: $0) }
     private(set) var releases: [OSBoard: OSImageRelease] = [:]
     /// The newest release's offline system update, when its manifest has one.
     private(set) var latestSystem: OSSystemBundle?
@@ -31,6 +38,10 @@ public final class FlashModel {
     struct Transfer {
         var phase: PreparePhase = .downloading
         var fraction: Double?
+        /// The release downloading.
+        var tag: String?
+        /// Whether it is the release's Runtime and Launcher, which come after its image.
+        var system = false
     }
     private(set) var transfers: [OSBoard: Transfer] = [:]
     private(set) var downloadErrors: [OSBoard: String] = [:]
@@ -46,12 +57,19 @@ public final class FlashModel {
     public var selection: String?
     private var started = false
     private var releaseCheck: Task<Void, Never>?
+    /// The TF Card page's check for its newest image, while it runs.
+    private var cardImageRefresh: Task<Void, Never>?
+    /// The page's last check found the site unreachable: the next release
+    /// check that succeeds, such as the one every two minutes, checks again.
+    private var cardImageWaitsForSite = false
     private var siteGeneration = 0
     let allowDiskImages = ProcessInfo.processInfo.environment["GIZLET_ALLOW_DISK_IMAGES"] == "1"
 
     init(app: AppModel) {
         self.app = app
-        library = OSImageCache(root: app.root.launcher.appendingPathComponent("os-images"))
+        imagesRoot = app.root.launcher.appendingPathComponent("os-images")
+        let library = OSImageCache(root: imagesRoot)
+        self.library = library
         bundles = OSBundleCache(root: app.root.launcher.appendingPathComponent("os-bundles"))
         installed = library.installed()
         if let first = installed.keys.sorted(by: { $0.id < $1.id }).first { source = .cached(first) }
@@ -104,12 +122,16 @@ public final class FlashModel {
                 }
             }
             do {
-                let loaded = try await OSReleaseFeed(site: site).latestRelease()
+                let loaded = try await makeFeed(site).latestRelease()
                 guard !Task.isCancelled, siteGeneration == generation else { return }
                 releases = loaded.images
                 latestSystem = loaded.system
                 lastReleaseCheck = Date()
                 releaseError = nil
+                if cardImageWaitsForSite, cardImageRefresh == nil {
+                    cardImageWaitsForSite = false
+                    Task { await refreshCardImage(reason: "the Gizlet site answered again") }
+                }
             } catch is CancellationError {
             } catch {
                 guard !Task.isCancelled, siteGeneration == generation else { return }
@@ -132,36 +154,33 @@ public final class FlashModel {
     }
 
     func canDownload(_ board: OSBoard) -> Bool {
+        // A pending system update writes the downloaded image: it is never replaced under it.
         transfers[board] == nil && (source != .cached(board) || !isBusy)
+            && (installed[board] == nil || installed[board] != app.cardModel?.pendingSystemImage)
     }
 
     /// Downloads the board's newest image and its release's offline system update.
     func download(_ board: OSBoard) async {
         guard canDownload(board), let release = availableImage(for: board) else { return }
-        transfers[board] = Transfer()
+        transfers[board] = Transfer(tag: release.tag)
         downloadErrors[board] = nil
         defer { transfers[board] = nil }
         do {
             let image = try await library.install(release, for: board, previousDownloads: cache) { phase, done, total in
                 let fraction = total.flatMap { $0 > 0 ? Double(done) / Double($0) : nil }
                 Task { @MainActor [weak self] in
-                    guard self?.transfers[board] != nil else { return }
-                    self?.transfers[board] = Transfer(phase: phase, fraction: fraction)
+                    guard self?.transfers[board]?.system == false else { return }
+                    self?.transfers[board]?.phase = phase
+                    self?.transfers[board]?.fraction = fraction
                 }
             }
             let wasEmpty = installed.isEmpty
             installed[board] = image
-            if wasEmpty, case .cached = source { source = .cached(board) }
+            // The new image is the one to write when there was none, or the chosen one's board left the release.
+            if case .cached(let chosen) = source, wasEmpty || (chosen != board && releases[chosen] == nil) { source = .cached(board) }
             if source == .cached(board) { prepared = nil }
             if let system = latestSystem, system.tag == release.tag {
-                transfers[board] = Transfer(phase: .downloading, fraction: nil)
-                _ = try await bundles.install(system, keeping: keptBundleTags) { done, total in
-                    let fraction = total.flatMap { $0 > 0 ? Double(done) / Double($0) : nil }
-                    Task { @MainActor [weak self] in
-                        guard self?.transfers[board] != nil else { return }
-                        self?.transfers[board] = Transfer(phase: .downloading, fraction: fraction)
-                    }
-                }
+                try await installSystem(system, for: board)
             }
         } catch {
             downloadErrors[board] = app.l.describe(error)
@@ -174,23 +193,175 @@ public final class FlashModel {
         Set(installed.values.compactMap(\.releaseTag)).union(app.cardModel?.protectedSystemTags ?? [])
     }
 
+    /// Downloads a release's system update for the board's image, its progress in `transfers`.
+    private func installSystem(_ bundle: OSSystemBundle, for board: OSBoard) async throws {
+        transfers[board] = Transfer(tag: bundle.tag, system: true)
+        _ = try await bundles.install(bundle, keeping: keptBundleTags, session: session) { done, total in
+            let fraction = total.flatMap { $0 > 0 ? Double(done) / Double($0) : nil }
+            Task { @MainActor [weak self] in
+                guard self?.transfers[board]?.system == true else { return }
+                self?.transfers[board]?.fraction = fraction
+            }
+        }
+    }
+
     /// The offline system update of release `tag` on this Mac, downloading it first if it is not.
     func systemBundle(_ tag: String) async throws -> (folder: URL, bytes: UInt64) {
         if let installed = bundles.installed(tag) { return installed }
         await app.ensureSiteReady()
-        let bundle = try await OSReleaseFeed(site: app.site).release(tag: tag)
-        _ = try await bundles.install(bundle, keeping: keptBundleTags)
+        let bundle = try await makeFeed(app.site).release(tag: tag)
+        _ = try await bundles.install(bundle, keeping: keptBundleTags, session: session)
         guard let installed = bundles.installed(tag) else { throw FlashError.release("the system update of \(tag) did not download") }
         return installed
     }
 
     /// Checks the system update of `tag` on this Mac against its signed manifest; a damaged one is removed.
     func verifyBundle(_ tag: String) async throws {
-        try await bundles.verify(tag, feed: OSReleaseFeed(site: app.site))
+        try await bundles.verify(tag, feed: makeFeed(app.site))
     }
 
+    // MARK: The TF Card page's image
+
+    /// What the TF Card page says about its image.
+    public enum CardImageStatus: Equatable {
+        case checking
+        /// `system` while it is the release's Runtime and Launcher, which come after its image.
+        case downloading(tag: String, system: Bool, fraction: Double?)
+        /// The newest release's image is on this Mac.
+        case current(String)
+        /// The Gizlet site could not be asked; the image on this Mac, if any, is used.
+        case offline(cached: String?, reason: String)
+        /// The newest could not be downloaded; the image on this Mac, if any, is used.
+        case failed(tag: String?, cached: String?, reason: String)
+    }
+
+    /// The release check the card page reuses: selecting card after card asks the site once a minute at most.
+    static let releaseFreshness: TimeInterval = 60
+
+    /// The board whose image the TF Card page writes: the downloaded image chosen
+    /// when the newest release has it, else the newest release's board, else
+    /// what is on this Mac. One Gizlet OS image runs on the R36S and R36MAX2.
+    public var cardBoard: OSBoard? {
+        let chosen: OSBoard? = if case .cached(let board) = source { board } else { nil }
+        if let chosen, releases[chosen] != nil { return chosen }
+        if let newest = releases.keys.min(by: { $0.id < $1.id }) { return newest }
+        if let chosen, installed[chosen] != nil { return chosen }
+        return installed.keys.min { $0.id < $1.id }
+    }
+
+    public var cardImageStatus: CardImageStatus? {
+        let board = cardBoard
+        if let board, let transfer = transfers[board] {
+            return .downloading(tag: transfer.tag ?? "", system: transfer.system, fraction: transfer.fraction)
+        }
+        // The background release check every two minutes is not shown: only the page's own.
+        if cardImageRefresh != nil { return .checking }
+        let cached = board.flatMap { installed[$0]?.releaseTag }
+        if let board, let error = downloadErrors[board] { return .failed(tag: releases[board]?.tag, cached: cached, reason: error) }
+        if let error = releaseError { return .offline(cached: cached, reason: error) }
+        guard let board, let cached, let newest = releases[board]?.tag,
+              let local = ReleaseVersion(cached), let remote = ReleaseVersion(newest), local >= remote else { return nil }
+        return .current(cached)
+    }
+
+    /// What "Update System…" waits for: the newest image being looked for or downloaded.
+    /// Its Runtime and Launcher need no wait: preparing the update waits for them itself.
+    public var cardImageWork: CardImageWork? {
+        switch cardImageStatus {
+        case .checking: .checking
+        case .downloading(let tag, false, _): .downloading(tag)
+        default: nil
+        }
+    }
+
+    /// Brings the TF Card page's image, and its release's system update, to the
+    /// newest release on the Gizlet site, downloading what is missing or older
+    /// with the same checked download as Updates. Called when a card is selected
+    /// or opened and when Erase and Write shows; one runs at a time, and a
+    /// second call waits for it. Offline, the image on this Mac stays in use and
+    /// `cardImageStatus` says so.
+    public func refreshCardImage(reason: String) async {
+        if let cardImageRefresh {
+            await cardImageRefresh.value
+            return
+        }
+        let refresh = Task { await runCardImageRefresh(reason: reason) }
+        cardImageRefresh = refresh
+        await refresh.value
+        cardImageRefresh = nil
+    }
+
+    private func runCardImageRefresh(reason: String) async {
+        cardImageWaitsForSite = false
+        if releaseError != nil || lastReleaseCheck.map({ Date().timeIntervalSince($0) > Self.releaseFreshness }) ?? true {
+            await loadRelease()
+        }
+        guard let board = cardBoard else {
+            app.log.record("Card: no Gizlet OS image is on this Mac and the newest cannot be found (\(reason)): \(releaseError ?? "the release lists no image").")
+            cardImageWaitsForSite = releaseError != nil
+            return
+        }
+        let cached = installed[board]?.releaseTag
+        let plan = CardImagePlan.decide(cached: cached, cachedHasSystem: cached.map { bundles.installed($0) != nil } ?? false,
+                                        newest: releaseError == nil ? releases[board]?.tag : nil)
+        switch plan {
+        case .current:
+            return
+        case .offline(let cached):
+            cardImageWaitsForSite = releaseError != nil
+            app.log.record("Card: the newest Gizlet OS cannot be found (\(reason)): \(releaseError ?? "the release has no image for \(board.id)"); \(cached.map { "using \($0) from this Mac" } ?? "no image is on this Mac").")
+        case .downloadImage(let tag):
+            guard canDownload(board) else {
+                app.log.record("Card: Gizlet OS \(tag) is downloaded once the card is not in use (\(reason)).")
+                return
+            }
+            app.log.record("Card: downloading Gizlet OS \(tag) for \(board.id) (\(reason)); this Mac has \(cached ?? "no image").")
+            await download(board)
+            guard installed[board]?.releaseTag == tag else {
+                app.log.record("Card: Gizlet OS \(tag) did not download; \(installed[board]?.releaseTag.map { "using \($0) from this Mac" } ?? "no image is on this Mac").")
+                return
+            }
+            app.log.record("Card: Gizlet OS \(tag) is downloaded.")
+            // `download` brings the newest release's Runtime and Launcher too; a failure there is in `downloadErrors`.
+            if downloadErrors[board] == nil { await downloadSystem(board) }
+        case .downloadSystem(let tag):
+            app.log.record("Card: downloading the Runtime and Launcher of Gizlet OS \(tag) (\(reason)).")
+            await downloadSystem(board)
+        }
+    }
+
+    /// Downloads the system update of the board's image's release when it is
+    /// not on this Mac, as `download` does after an image.
+    private func downloadSystem(_ board: OSBoard) async {
+        guard let tag = installed[board]?.releaseTag, bundles.installed(tag) == nil, transfers[board] == nil else { return }
+        // The newest release without a system update (before Gizlet OS 0.5.0) has none to download.
+        if releases[board]?.tag == tag, latestSystem == nil { return }
+        downloadErrors[board] = nil
+        defer { transfers[board] = nil }
+        do {
+            let bundle: OSSystemBundle
+            if let latest = latestSystem, latest.tag == tag {
+                bundle = latest
+            } else {
+                transfers[board] = Transfer(tag: tag, system: true)
+                await app.ensureSiteReady()
+                bundle = try await makeFeed(app.site).release(tag: tag)
+            }
+            try await installSystem(bundle, for: board)
+            app.log.record("Card: the Runtime and Launcher of Gizlet OS \(tag) are downloaded.")
+        } catch {
+            downloadErrors[board] = app.l.describe(error)
+            app.log.record("Could not download the system update of \(tag)", error: error)
+        }
+    }
+
+    /// Whether the image to write is here. A downloaded one is not while the
+    /// page looks for or downloads a newer one, so an older one is never
+    /// written meanwhile; it is while only its release's system update downloads.
     var sourceReady: Bool {
-        if case .cached(let board) = source { return installed[board] != nil && transfers[board] == nil }
+        if case .cached(let board) = source {
+            return installed[board] != nil && (transfers[board].map(\.system) ?? true) && cardImageWork == nil
+        }
         return true
     }
 
@@ -239,7 +410,12 @@ public final class FlashModel {
         if let prepared { return prepared }
         switch source {
         case .cached(let board):
-            guard let image = installed[board] else { throw FlashError.image("Download a system image in Updates first") }
+            guard let image = installed[board] else {
+                throw FlashError.image(app.l("No Gizlet OS image is on this Mac yet. This page downloads the newest one by itself while this Mac is online.",
+                                             "这台 Mac 上还没有质子 OS 镜像。联网时，这个页面会自动下载最新的镜像。",
+                                             "この Mac にはまだ Gizlet OS イメージがありません。オンラインのとき、このページが最新のイメージを自動でダウンロードします。",
+                                             "這台 Mac 上還沒有質子 OS 映像檔。連網時，這個頁面會自動下載最新的映像檔。"))
+            }
             prepared = image
             return image
         case .file(let url):
@@ -266,7 +442,11 @@ public final class FlashModel {
             try? library.discard(board, ifMatching: image)
             installed[board] = nil
             if let next = installed.keys.sorted(by: { $0.id < $1.id }).first { source = .cached(next) }
-            throw FlashError.image(app.l("The cached image changed. Download it again in Updates.", "本地镜像已变更。请前往「更新」重新下载。", "保存済みイメージが変更されています。「更新」で再ダウンロードしてください。", "本機映像檔已變更。請前往「更新」重新下載。"))
+            Task { await refreshCardImage(reason: "the downloaded image changed") }
+            throw FlashError.image(app.l("The downloaded image changed since it was checked, so it was removed and is being downloaded again. Nothing was written.",
+                                         "下载的镜像在校验后发生了变化，已删除并正在重新下载。没有写入任何内容。",
+                                         "ダウンロード済みのイメージが検証後に変更されたため、削除して再ダウンロードしています。何も書き込んでいません。",
+                                         "下載的映像檔在驗證後發生了變化，已刪除並正在重新下載。沒有寫入任何內容。"))
         }
         throw FlashError.image(app.l("The image file changed since it was checked; nothing was written. Write again to check it anew.",
                                      "镜像文件在校验之后发生了变化，没有写入任何内容。请重新写入，以便再次校验。", "検証後にイメージファイルが変更されたため、書き込みは行われませんでした。書き込みをやり直して再検証してください。", "映像檔檔案在驗證之後發生了變化，沒有寫入任何內容。請重新寫入，以便再次驗證。"))

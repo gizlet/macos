@@ -25,9 +25,9 @@ func card(_ name: String = "disk9", gizlet: Bool = true, writable: Bool = true) 
              volumes: gizlet ? [VolumeInfo(bsdName: "\(name)s1", name: "GIZLETBOOT", kind: "msdos", mountPoint: nil)] : [])
 }
 
-/// A downloaded R36S image of release `tag`, as Updates keeps one.
-func cacheImage(in root: DataRoot, tag: String = "v0.5.1") throws {
-    let folder = root.launcher.appendingPathComponent("os-images/gameconsole/r36s", isDirectory: true)
+/// A downloaded image of release `tag` for `board`, as the Launcher keeps one.
+func cacheImage(in root: DataRoot, board: String = "gameconsole/r36s", tag: String = "v0.5.1") throws {
+    let folder = root.launcher.appendingPathComponent("os-images/\(board)", isDirectory: true)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let file = UUID()
     let image = Data(count: 4096)
@@ -114,12 +114,12 @@ func launcherLog(_ root: DataRoot) -> String {
         let model = englishModel(root)
         model.cardModel.requestSystemUpdate(card())
         #expect(model.cardModel.confirming == nil)
-        #expect(model.cardModel.notice?.message.contains("No Gizlet OS image is downloaded") == true)
+        #expect(model.cardModel.notice?.message.contains("No Gizlet OS image is on this Mac") == true)
         // The change in the Apps tab says so too, rather than doing nothing.
         model.cardModel.notice = nil
         let added = await model.cardModel.toggleSystem()
         #expect(!added)
-        #expect(model.cardModel.notice?.message.contains("No Gizlet OS image is downloaded") == true)
+        #expect(model.cardModel.notice?.message.contains("No Gizlet OS image is on this Mac") == true)
     }
 
     /// With an image and a Gizlet OS card, it asks to confirm, in the log too.

@@ -266,6 +266,9 @@ public final class CardModel {
     /// now, copy to a card: the handheld cache keeps them until then.
     public var protectedFiles: Set<URL> { CardPlan.sources(of: changes).union(writingFiles) }
 
+    /// The downloaded image a pending system update writes, which a download never replaces.
+    var pendingSystemImage: PreparedImage? { systemImage }
+
     /// The releases whose system update a pending change copies from this Mac.
     public var protectedSystemTags: Set<String> {
         Set(changes.compactMap { if case .system(let stage) = $0, stage.source != nil { stage.tag } else { nil } })
@@ -321,6 +324,7 @@ public final class CardModel {
 
     private func afterOpen() {
         handheld.refresh()
+        if let name = session?.disk.bsdName { Task { await flash.refreshCardImage(reason: "\(name) opened") } }
         Task { await checkCardUpdates() }
         if let first = session?.contents.profiles.first { Task { await selectProfile(first.id) } }
     }
@@ -619,8 +623,28 @@ public final class CardModel {
     public var cardSystem: String? { session?.contents.info?.base }
 
     /// Whether the downloaded image is newer than the card's system.
-    public var systemUpdateAvailable: Bool {
-        guard let tag = systemSource?.tag, let new = ReleaseVersion(tag) else { return false }
+    public var systemUpdateAvailable: Bool { isNewer(systemSource?.tag) }
+
+    /// The release the System row offers: the newest one while it downloads, else the downloaded image's.
+    public var offeredSystem: String? {
+        if case .downloading(let tag, _, _) = flash.cardImageStatus, !tag.isEmpty { return tag }
+        return systemSource?.tag
+    }
+
+    /// Whether an opened card shows its System section: an older card always
+    /// does; another when a newer system is downloaded, downloading or a
+    /// change, or when the newest could not be downloaded, to try again.
+    public var showsSystemRow: Bool {
+        guard session != nil else { return false }
+        if case .failed = flash.cardImageStatus { return true }
+        return !supportsInbox || change(for: CardChange.systemKey) != nil || offersSystemUpdate
+    }
+
+    /// Whether the System row offers a system: one newer than the card's, or any for an older card.
+    public var offersSystemUpdate: Bool { isNewer(offeredSystem) }
+
+    private func isNewer(_ tag: String?) -> Bool {
+        guard let tag, let new = ReleaseVersion(tag) else { return false }
         // An older system says no version; it is older than any image that takes changes.
         guard let base = cardSystem.flatMap(ReleaseVersion.init) else { return !supportsInbox }
         return new > base
@@ -637,7 +661,7 @@ public final class CardModel {
             return false
         }
         if let refusal = SystemUpdateRefusal.check(busy: false, preparing: preparingSystem, diskProblem: nil, isGizletCard: true,
-                                                   hasImage: systemSource != nil, readOnly: readOnly) {
+                                                   imageWork: flash.cardImageWork, hasImage: systemSource != nil, readOnly: readOnly) {
             refuse(refusal, disk: session?.disk.bsdName ?? "the card")
             return false
         }
@@ -986,13 +1010,34 @@ public final class CardModel {
         app.log.record("Card: Update System requested for \(disk.bsdName).")
         let opened = session?.disk.bsdName == disk.bsdName
         if let refusal = SystemUpdateRefusal.check(busy: isBusy, preparing: preparingSystem, diskProblem: problem(disk),
-                                                   isGizletCard: opened || isGizletCard(disk), hasImage: systemSource != nil,
-                                                   readOnly: opened ? readOnly : nil) {
+                                                   isGizletCard: opened || isGizletCard(disk), imageWork: flash.cardImageWork,
+                                                   hasImage: systemSource != nil, readOnly: opened ? readOnly : nil) {
             refuse(refusal, disk: disk.bsdName)
             return
         }
         confirming = .updateSystem(disk)
         app.log.record("Card: asking to confirm the update of \(disk.bsdName) to Gizlet OS \(systemSource?.tag ?? "?")\(opened ? " (opened)" : "").")
+    }
+
+    /// Why Erase and Write waits for its image; nothing was written.
+    func eraseWaitText(_ l: Localizer) -> String {
+        switch flash.cardImageWork {
+        case .checking:
+            return l("The Gizlet site is being asked for the newest Gizlet OS. Erase and Write can start once that is done; nothing was written.",
+                     "正在向 Gizlet 网站查询最新的质子 OS，完成后才能清空并写入。没有写入任何内容。",
+                     "Gizlet サイトで最新の Gizlet OS を確認しています。終わると消去して書き込めます。何も書き込んでいません。",
+                     "正在向 Gizlet 網站查詢最新的質子 OS，完成後才能清空並寫入。沒有寫入任何內容。")
+        case .downloading(let tag):
+            return l("Gizlet OS \(tag), the newest, is downloading. Erase and Write can start once it is downloaded; nothing was written.",
+                     "最新的质子 OS \(tag) 正在下载，下载完成后才能清空并写入。没有写入任何内容。",
+                     "最新の Gizlet OS \(tag) をダウンロード中です。ダウンロードが終わると消去して書き込めます。何も書き込んでいません。",
+                     "最新的質子 OS \(tag) 正在下載，下載完成後才能清空並寫入。沒有寫入任何內容。")
+        case nil:
+            return l("No Gizlet OS image is on this Mac yet. This page downloads the newest one by itself while this Mac is online; nothing was written.",
+                     "这台 Mac 上还没有质子 OS 镜像。联网时，这个页面会自动下载最新的镜像。没有写入任何内容。",
+                     "この Mac にはまだ Gizlet OS イメージがありません。オンラインのとき、このページが最新のイメージを自動でダウンロードします。何も書き込んでいません。",
+                     "這台 Mac 上還沒有質子 OS 映像檔。連網時，這個頁面會自動下載最新的映像檔。沒有寫入任何內容。")
+        }
     }
 
     /// Shows why an update cannot start, and logs it in English.
@@ -1019,11 +1064,27 @@ public final class CardModel {
                      "这不是质子 OS 卡，没有可更新的系统。可以用「清空并写入…」把质子 OS 写进去。",
                      "Gizlet OS のカードではないため、更新するシステムがありません。「消去して書き込む…」で Gizlet OS を書き込めます。",
                      "這不是質子 OS 卡，沒有可更新的系統。可以用「清空並寫入…」把質子 OS 寫進去。")
+        case .imageComing(.checking):
+            return l("Checking the Gizlet site for the newest Gizlet OS. Try again in a moment.",
+                     "正在向 Gizlet 网站查询最新的质子 OS，请稍后再试。",
+                     "Gizlet サイトで最新の Gizlet OS を確認しています。少ししてからもう一度お試しください。",
+                     "正在向 Gizlet 網站查詢最新的質子 OS，請稍後再試。")
+        case .imageComing(.downloading(let tag)):
+            return l("Gizlet OS \(tag), the newest, is downloading; its progress is shown on this page. Update System… can start once it is downloaded.",
+                     "最新的质子 OS \(tag) 正在下载，进度显示在这个页面上。下载完成后就能「更新系统…」。",
+                     "最新の Gizlet OS \(tag) をダウンロード中です。進み具合はこのページに表示されます。ダウンロードが終わると「システムを更新…」できます。",
+                     "最新的質子 OS \(tag) 正在下載，進度顯示在這個頁面上。下載完成後就能「更新系統…」。")
         case .noImage:
-            return l("No Gizlet OS image is downloaded. Download one in Updates, then try again.",
-                     "还没有下载质子 OS 镜像。请先在「更新」里下载，再试一次。",
-                     "Gizlet OS イメージがダウンロードされていません。「更新」でダウンロードしてから、もう一度お試しください。",
-                     "還沒有下載質子 OS 映像檔。請先在「更新」裡下載，再試一次。")
+            if let reason = imageProblem {
+                return l("No Gizlet OS image is on this Mac, and the newest could not be downloaded: \(reason). Connect to the internet, then try again.",
+                         "这台 Mac 上没有质子 OS 镜像，也没能下载最新的：\(reason)。请连上网络后再试。",
+                         "この Mac に Gizlet OS イメージがなく、最新のものもダウンロードできませんでした：\(reason)。インターネットに接続してから、もう一度お試しください。",
+                         "這台 Mac 上沒有質子 OS 映像檔，也沒能下載最新的：\(reason)。請連上網路後再試。")
+            }
+            return l("No Gizlet OS image is on this Mac yet. This page downloads the newest one by itself while this Mac is online; try again then.",
+                     "这台 Mac 上还没有质子 OS 镜像。联网时，这个页面会自动下载最新的镜像，之后再试。",
+                     "この Mac にはまだ Gizlet OS イメージがありません。オンラインのとき、このページが最新のイメージを自動でダウンロードします。その後もう一度お試しください。",
+                     "這台 Mac 上還沒有質子 OS 映像檔。連網時，這個頁面會自動下載最新的映像檔，之後再試。")
         case .readOnly(let reason):
             return readOnlyText(reason, l)
         }
@@ -1031,10 +1092,35 @@ public final class CardModel {
 
     func problem(_ disk: DiskInfo) -> String? { flash.problem(disk) }
 
+    /// Why the newest image could not be had, when the page's image is offline or failed.
+    private var imageProblem: String? {
+        switch flash.cardImageStatus {
+        case .offline(_, let reason), .failed(_, _, let reason): reason
+        default: nil
+        }
+    }
+
     /// After the confirmation dialog: the write it asked about. The alert passes
     /// the confirmation it showed, since dismissing it has already cleared `confirming`.
     public func confirm(_ confirmation: Confirmation) async {
         confirming = nil
+        // A newer image may have started downloading while the alert was up: the older one is not written.
+        if case .erase(let disk) = confirmation, !flash.sourceReady {
+            app.log.record("Card: Erase and Write of \(disk.bsdName) waits for the image: \(eraseWaitText(Localizer(language: .english)))")
+            notice = Notice(title: l("Erase and Write cannot start yet", "还不能清空并写入", "まだ消去して書き込めません", "還不能清空並寫入"), message: eraseWaitText(app.l))
+            return
+        }
+        // The same for a system update, whichever way it writes the image.
+        if case .updateSystem(let disk) = confirmation {
+            if let work = flash.cardImageWork {
+                refuse(.imageComing(work), disk: disk.bsdName)
+                return
+            }
+            if systemSource == nil {
+                refuse(.noImage, disk: disk.bsdName)
+                return
+            }
+        }
         guard let current = flash.monitor.describe(confirmation.disk.bsdName), current.identity == confirmation.disk.identity else {
             app.log.record("Card: \(confirmation.disk.bsdName) changed before the confirmation; nothing was written.")
             phase = .failed(app.l.describe(FlashError.cardChanged))
