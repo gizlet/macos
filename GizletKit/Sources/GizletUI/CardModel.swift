@@ -1014,6 +1014,27 @@ public final class CardModel {
         app.log.record("Card: asking to confirm the update of \(disk.bsdName) to Gizlet OS \(systemSource?.tag ?? "?")\(opened ? " (opened)" : "").")
     }
 
+    /// Why Erase and Write waits for its image; nothing was written.
+    func eraseWaitText(_ l: Localizer) -> String {
+        switch flash.cardImageWork {
+        case .checking:
+            return l("The Gizlet site is being asked for the newest Gizlet OS. Erase and Write can start once that is done; nothing was written.",
+                     "正在向 Gizlet 网站查询最新的质子 OS，完成后才能清空并写入。没有写入任何内容。",
+                     "Gizlet サイトで最新の Gizlet OS を確認しています。終わると消去して書き込めます。何も書き込んでいません。",
+                     "正在向 Gizlet 網站查詢最新的質子 OS，完成後才能清空並寫入。沒有寫入任何內容。")
+        case .downloading(let tag):
+            return l("Gizlet OS \(tag), the newest, is downloading. Erase and Write can start once it is downloaded; nothing was written.",
+                     "最新的质子 OS \(tag) 正在下载，下载完成后才能清空并写入。没有写入任何内容。",
+                     "最新の Gizlet OS \(tag) をダウンロード中です。ダウンロードが終わると消去して書き込めます。何も書き込んでいません。",
+                     "最新的質子 OS \(tag) 正在下載，下載完成後才能清空並寫入。沒有寫入任何內容。")
+        case nil:
+            return l("No Gizlet OS image is on this Mac yet. This page downloads the newest one by itself while this Mac is online; nothing was written.",
+                     "这台 Mac 上还没有质子 OS 镜像。联网时，这个页面会自动下载最新的镜像。没有写入任何内容。",
+                     "この Mac にはまだ Gizlet OS イメージがありません。オンラインのとき、このページが最新のイメージを自動でダウンロードします。何も書き込んでいません。",
+                     "這台 Mac 上還沒有質子 OS 映像檔。連網時，這個頁面會自動下載最新的映像檔。沒有寫入任何內容。")
+        }
+    }
+
     /// Shows why an update cannot start, and logs it in English.
     private func refuse(_ refusal: SystemUpdateRefusal, disk: String) {
         app.log.record("Card: Update System for \(disk) refused: \(systemUpdateRefusalText(refusal, Localizer(language: .english)))")
@@ -1078,6 +1099,12 @@ public final class CardModel {
     /// the confirmation it showed, since dismissing it has already cleared `confirming`.
     public func confirm(_ confirmation: Confirmation) async {
         confirming = nil
+        // A newer image may have started downloading while the alert was up: the older one is not written.
+        if case .erase(let disk) = confirmation, !flash.sourceReady {
+            app.log.record("Card: Erase and Write of \(disk.bsdName) waits for the image: \(eraseWaitText(Localizer(language: .english)))")
+            notice = Notice(title: l("Erase and Write cannot start yet", "还不能清空并写入", "まだ消去して書き込めません", "還不能清空並寫入"), message: eraseWaitText(app.l))
+            return
+        }
         guard let current = flash.monitor.describe(confirmation.disk.bsdName), current.identity == confirmation.disk.identity else {
             app.log.record("Card: \(confirmation.disk.bsdName) changed before the confirmation; nothing was written.")
             phase = .failed(app.l.describe(FlashError.cardChanged))

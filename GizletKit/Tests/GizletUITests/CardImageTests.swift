@@ -8,11 +8,16 @@ import Testing
 final class FakeSiteProtocol: URLProtocol {
     nonisolated(unsafe) private static var stored: [String: Data] = [:]
     nonisolated(unsafe) private static var storedRequests: [String] = []
+    nonisolated(unsafe) private static var held: Set<String> = []
     private static let lock = NSLock()
 
     static func serve(_ responses: [String: Data]) {
         lock.withLock { stored.merge(responses) { $1 } }
     }
+
+    /// Keeps the answer to `url` back until `release`, as a slow site does.
+    static func hold(_ url: String) { lock.withLock { _ = held.insert(url) } }
+    static func release(_ url: String) { lock.withLock { _ = held.remove(url) } }
 
     static func requests(to origin: String) -> [String] {
         lock.withLock { storedRequests.filter { $0.hasPrefix(origin) } }
@@ -29,10 +34,9 @@ final class FakeSiteProtocol: URLProtocol {
 
     override func startLoading() {
         let key = request.url!.absoluteString
-        let body = Self.lock.withLock { () -> Data? in
-            Self.storedRequests.append(key)
-            return Self.stored[key]
-        }
+        Self.lock.withLock { Self.storedRequests.append(key) }
+        while Self.lock.withLock({ Self.held.contains(key) }) { usleep(5_000) }
+        let body = Self.lock.withLock { Self.stored[key] }
         guard let body else {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
             return
@@ -126,7 +130,7 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
 @Suite(.serialized) @MainActor struct CardImageTests {
     /// A model whose Gizlet site is a fake one at its own origin: `release`
     /// when it has one, else a site that cannot be reached.
-    func siteModel(_ root: DataRoot, release tag: String?) throws -> (AppModel, String) {
+    func siteModel(_ root: DataRoot, release tag: String?, online: Bool = true) throws -> (AppModel, FakeRelease?) {
         let origin = "https://r\(UUID().uuidString.lowercased().filter(\.isHexDigit)).test"
         // The model's site is fixed when it is made: no site detection, no real network.
         setenv("GIZLET_MIRROR", origin, 1)
@@ -134,12 +138,12 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
         let model = englishModel(root)
         try #require(model.site.origin.absoluteString.hasPrefix(origin))
         let release = try tag.map { try FakeRelease(origin: origin, tag: $0) }
-        if let release { FakeSiteProtocol.serve(release.responses) }
+        if let release, online { FakeSiteProtocol.serve(release.responses) }
         let session = FakeSiteProtocol.session()
         let key = release?.key ?? TrustedKeys.osRelease
         model.flashModel.session = session
         model.flashModel.makeFeed = { site in try OSReleaseFeed(site: site, key: key, session: session) }
-        return (model, origin)
+        return (model, release)
     }
 
     /// The user's case: v0.5.0 and its system update on this Mac, v0.5.1 on the
@@ -195,7 +199,8 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
     /// The newest image here, its system update missing: only that downloads.
     @Test func aMissingSystemUpdateDownloadsAlone() async throws {
         let root = try scratchRoot()
-        let (model, origin) = try siteModel(root, release: "v0.5.1")
+        let (model, release) = try siteModel(root, release: "v0.5.1")
+        let origin = try #require(release).origin
         await model.flashModel.refreshCardImage(reason: "first")
         let bundles = model.flashModel.bundles
         try FileManager.default.removeItem(at: bundles.root.appendingPathComponent("v0.5.1.json"))
@@ -240,5 +245,54 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
         #expect(model.cardModel.confirming == nil)
         #expect(model.cardModel.notice?.message.contains("No Gizlet OS image is on this Mac, and the newest could not be downloaded") == true)
         #expect(model.cardModel.notice?.message.contains("Updates") == false)
+    }
+}
+
+@Suite(.serialized) @MainActor struct CardImageWaitTests {
+    /// Offline with no image, then the site answers again (here, as the
+    /// check every two minutes does): the image downloads without another click.
+    @Test func theImageDownloadsOnceTheSiteAnswersAgain() async throws {
+        let root = try scratchRoot()
+        let (model, release) = try CardImageTests().siteModel(root, release: "v0.5.1", online: false)
+        let flash = model.flashModel!
+        await flash.refreshCardImage(reason: "disk9 selected")
+        guard case .offline(nil, _) = flash.cardImageStatus else {
+            Issue.record("expected offline, got \(String(describing: flash.cardImageStatus))")
+            return
+        }
+        FakeSiteProtocol.serve(try #require(release).responses)
+        await flash.loadRelease()
+        // The download runs on its own: wait for it, image and Runtime and Launcher, to finish.
+        for _ in 0..<400 where flash.cardImageStatus != .current("v0.5.1") {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(flash.cardImageStatus == .current("v0.5.1"))
+        #expect(flash.installed[r36]?.releaseTag == "v0.5.1")
+        #expect(launcherLog(root).contains("Card: downloading Gizlet OS v0.5.1 for gameconsole/r36 (the Gizlet site answered again); this Mac has no image."))
+    }
+
+    /// While the newest release is looked for, Erase and Write waits rather
+    /// than write the older image here, and a confirmation says why.
+    @Test func eraseWaitsForTheNewestRelease() async throws {
+        let root = try scratchRoot()
+        try cacheImage(in: root, board: "gameconsole/r36", tag: "v0.5.0")
+        try cacheBundle(in: root, tag: "v0.5.0")
+        let (model, release) = try CardImageTests().siteModel(root, release: "v0.5.1")
+        let flash = model.flashModel!
+        #expect(flash.sourceReady)
+        let latest = "\(try #require(release).origin)/api/v1/os/releases/latest"
+        FakeSiteProtocol.hold(latest)
+        let refresh = Task { await flash.refreshCardImage(reason: "Erase and Write") }
+        for _ in 0..<1000 where flash.cardImageWork == nil { await Task.yield() }
+        #expect(flash.cardImageWork == .checking)
+        #expect(!flash.sourceReady)
+        await model.cardModel.confirm(.erase(card()))
+        #expect(model.cardModel.notice?.title == "Erase and Write cannot start yet")
+        #expect(model.cardModel.phase == .idle)
+        #expect(launcherLog(root).contains("Card: Erase and Write of disk9 waits for the image: The Gizlet site is being asked for the newest Gizlet OS."))
+        FakeSiteProtocol.release(latest)
+        await refresh.value
+        #expect(flash.sourceReady)
+        #expect(flash.cachedImage?.releaseTag == "v0.5.1")
     }
 }

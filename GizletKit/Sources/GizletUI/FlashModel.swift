@@ -59,6 +59,9 @@ public final class FlashModel {
     private var releaseCheck: Task<Void, Never>?
     /// The TF Card page's check for its newest image, while it runs.
     private var cardImageRefresh: Task<Void, Never>?
+    /// The page's last check found the site unreachable: the next release
+    /// check that succeeds, such as the one every two minutes, checks again.
+    private var cardImageWaitsForSite = false
     private var siteGeneration = 0
     let allowDiskImages = ProcessInfo.processInfo.environment["GIZLET_ALLOW_DISK_IMAGES"] == "1"
 
@@ -125,6 +128,10 @@ public final class FlashModel {
                 latestSystem = loaded.system
                 lastReleaseCheck = Date()
                 releaseError = nil
+                if cardImageWaitsForSite, cardImageRefresh == nil {
+                    cardImageWaitsForSite = false
+                    Task { await refreshCardImage(reason: "the Gizlet site answered again") }
+                }
             } catch is CancellationError {
             } catch {
                 guard !Task.isCancelled, siteGeneration == generation else { return }
@@ -285,11 +292,13 @@ public final class FlashModel {
     }
 
     private func runCardImageRefresh(reason: String) async {
+        cardImageWaitsForSite = false
         if releaseError != nil || lastReleaseCheck.map({ Date().timeIntervalSince($0) > Self.releaseFreshness }) ?? true {
             await loadRelease()
         }
         guard let board = cardBoard else {
             app.log.record("Card: no Gizlet OS image is on this Mac and the newest cannot be found (\(reason)): \(releaseError ?? "the release lists no image").")
+            cardImageWaitsForSite = releaseError != nil
             return
         }
         let cached = installed[board]?.releaseTag
@@ -299,6 +308,7 @@ public final class FlashModel {
         case .current:
             return
         case .offline(let cached):
+            cardImageWaitsForSite = releaseError != nil
             app.log.record("Card: the newest Gizlet OS cannot be found (\(reason)): \(releaseError ?? "the release has no image for \(board.id)"); \(cached.map { "using \($0) from this Mac" } ?? "no image is on this Mac").")
         case .downloadImage(let tag):
             guard canDownload(board) else {
@@ -345,10 +355,13 @@ public final class FlashModel {
         }
     }
 
-    /// Whether the image to write is here: a downloaded one is not while it is
-    /// being replaced, but is while only its release's system update downloads.
+    /// Whether the image to write is here. A downloaded one is not while the
+    /// page looks for or downloads a newer one, so an older one is never
+    /// written meanwhile; it is while only its release's system update downloads.
     var sourceReady: Bool {
-        if case .cached(let board) = source { return installed[board] != nil && (transfers[board].map(\.system) ?? true) }
+        if case .cached(let board) = source {
+            return installed[board] != nil && (transfers[board].map(\.system) ?? true) && cardImageWork == nil
+        }
         return true
     }
 
