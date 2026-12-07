@@ -38,6 +38,8 @@ enum CardToolEndToEnd {
             .write(to: root.appendingPathComponent("device/packages/apps/io.gizlet.hello/manifest.json"))
         try fm.createDirectory(at: root.appendingPathComponent("device/store"), withIntermediateDirectories: true)
         try Data("{}".utf8).write(to: root.appendingPathComponent("device/store/origins.json"))
+        // A new card's image has an empty profiles/, where its first start makes the first profile.
+        try fm.createDirectory(at: root.appendingPathComponent("profiles"), withIntermediateDirectories: true)
         if withProfile {
             let home = root.appendingPathComponent("profiles/\(profile)/home/music")
             try fm.createDirectory(at: home, withIntermediateDirectories: true)
