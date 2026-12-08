@@ -178,6 +178,84 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(publish.signInProblem == "The sign-in has expired; sign in again.")
     }
 
+    /// Signing out while the account is being read leaves it signed out, whatever the answer.
+    @Test func signingOutDuringARefreshStaysSignedOut() async throws {
+        let root = try scratchRoot()
+        let server = FakePublishServer()
+        let (model, host) = try publishModel(root) { request in
+            if request.path == "/api/v1/me" {
+                let deadline = Date().addingTimeInterval(5)
+                while server["release"] == nil && Date() < deadline { usleep(5_000) }
+                return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+            }
+            return (200, snailList)
+        }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(5, "the account request") { PublishSiteProtocol.requests(to: host).contains { $0.path == "/api/v1/me" } }
+        publish.signOut()
+        server["release"] = "1"
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(publish.account == .signedOut)
+        #expect(publish.gizlets.isEmpty)
+        #expect(!PublishSiteProtocol.requests(to: host).contains { $0.path == "/api/v1/hosted" })
+    }
+
+    /// A build dropped before it was submitted does not make the same files read as uploaded; one submitted does.
+    @Test func anAbandonedBuildDoesNotHideTheUpload() async throws {
+        let root = try scratchRoot()
+        let (folder, _) = try project(root)
+        let inspect = try JSONDecoder().decode(HostedInspect.self, from: Data(snailInspect.utf8))
+        let expected = try ProjectScanner().scan(folder: folder, gizletToml: try GizletToml.read(in: folder), inspect: inspect)
+        try PublishSettings(projects: [snailKey: .init(folder: folder.path, lastBuild: 7, lastFingerprint: expected.fingerprint)]).save(to: root)
+        let server = FakePublishServer()
+        server["status"] = "uploading"
+        let (model, _) = try publishModel(root) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+            case ("GET", "/api/v1/hosted"): return (200, snailList)
+            case ("POST", "/api/v1/hosted/inspect"): return (200, snailInspect)
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds"):
+                let status = server["status"]!
+                return (200, state(next: 8, builds: devBuild(7, status: status, role: status == "failed" ? "failed" : "pending")))
+            default: return (404, #"{"error": {"code": "not_found", "message": "no"}}"#)
+            }
+        }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(10, "the scan") { if case .ready = publish.scans[snailKey] { true } else { false } }
+        guard case .ready(let scan) = publish.scans[snailKey] else { return }
+        #expect(scan.fingerprint == expected.fingerprint)
+        #expect(publish.unchangedBuild(snailKey, scan) == nil)
+        server["status"] = "failed"
+        await publish.loadState(snailKey)
+        #expect(publish.unchangedBuild(snailKey, scan) == 7)
+    }
+
+    /// An upload whose build expired while the Launcher was closed is dropped, and the same files may be uploaded again.
+    @Test func anExpiredUploadIsDroppedAtStart() async throws {
+        let root = try scratchRoot()
+        let pending = PendingUpload(repo: snailKey, build: 7, tag: "v0.1.0-dev.7", version: "0.1.0-dev.7", partSize: 4, expiresAt: "2020-01-01T00:00:00Z",
+                                    fingerprint: "f", totals: [:], blobs: [])
+        try PublishSettings(projects: [snailKey: .init(folder: "/nowhere", lastBuild: 7, lastFingerprint: "f", lastFiles: ["a"])], pending: pending).save(to: root)
+        let (model, _) = try publishModel(root) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+            case ("GET", "/api/v1/hosted"): return (200, snailList)
+            default: return (200, state(next: 8))
+            }
+        }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(5, "the expiry") { publish.banner != nil }
+        #expect(publish.banner?.text == "Build #7 was not finished within 24 hours and was dropped. Upload again; build number #7 is not used again.")
+        #expect(publish.upload == nil)
+        let settings = PublishSettings.load(from: root)
+        #expect(settings.pending == nil)
+        #expect(settings.projects[snailKey]?.lastFingerprint == nil)
+        #expect(settings.projects[snailKey]?.lastBuild == 7)
+    }
+
     @Test func uploadsABuildAndSaysWhenItIsReady() async throws {
         let root = try scratchRoot()
         let (folder, package) = try project(root)

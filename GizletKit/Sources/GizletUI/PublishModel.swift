@@ -112,6 +112,8 @@ public final class PublishModel {
 
     public private(set) var account: Account = .unknown
     private var token: String?
+    /// Goes up on every sign-in and sign-out, so an answer to a request made before is dropped.
+    private var accountGeneration = 0
     private var signInTask: Task<Void, Never>?
     public private(set) var signInProblem: String?
 
@@ -173,14 +175,20 @@ public final class PublishModel {
     }
 
     private func refreshAccount() async {
+        let generation = accountGeneration
         await app.ensureSiteReady()
         do {
-            account = .signedIn(try await client.me())
+            let info = try await client.me()
+            guard generation == accountGeneration else { return }
+            account = .signedIn(info)
             await loadGizlets()
+            guard generation == accountGeneration else { return }
             resumePending()
         } catch let error as PublishAPIError where error.status == 401 {
+            guard generation == accountGeneration else { return }
             signedOutByServer()
         } catch {
+            guard generation == accountGeneration else { return }
             // Offline: keep the token, show what can be shown, and try again on the page.
             if case .unknown = account { account = .signedIn(GizletAccount(name: nil, handle: nil)) }
             listProblem = l.publishError(error)
@@ -194,6 +202,8 @@ public final class PublishModel {
     public func signIn() {
         signInTask?.cancel()
         signInProblem = nil
+        accountGeneration += 1
+        let generation = accountGeneration
         signInTask = Task {
             await app.ensureSiteReady()
             do {
@@ -201,9 +211,11 @@ public final class PublishModel {
                 account = .authorizing(code)
                 open(code.browserURL)
                 let token = try await DeviceFlow.waitForToken(code, client: client)
+                guard generation == accountGeneration else { return }
                 try tokens.write(token)
                 self.token = token
                 let info = try await client.me()
+                guard generation == accountGeneration else { return }
                 account = .signedIn(info)
                 app.log.record("Signed in to gizlet.io as \(info.handle ?? "?").")
                 banner = Banner(kind: .success, text: l("Signed in as \(info.displayName).", "已登录 \(info.displayName)。", "\(info.displayName) としてサインインしました。", "已登入 \(info.displayName)。"))
@@ -211,7 +223,7 @@ public final class PublishModel {
                 resumePending()
             } catch is CancellationError {
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, generation == accountGeneration else { return }
                 if case .signedIn = account {} else { account = .signedOut }
                 signInProblem = l.publishError(error)
             }
@@ -219,6 +231,7 @@ public final class PublishModel {
     }
 
     public func cancelSignIn() {
+        accountGeneration += 1
         signInTask?.cancel()
         signInTask = nil
         account = .signedOut
@@ -230,6 +243,7 @@ public final class PublishModel {
 
     /// Forgets the token. An upload in progress stops; what was sent is kept and goes on after signing in again.
     public func signOut() {
+        accountGeneration += 1
         signInTask?.cancel()
         uploadTask?.cancel()
         resumeTask?.cancel()
@@ -270,14 +284,18 @@ public final class PublishModel {
 
     public func loadGizlets(select key: String? = nil) async {
         guard token != nil else { return }
+        let generation = accountGeneration
         do {
-            gizlets = try await client.hostedGizlets()
+            let list = try await client.hostedGizlets()
+            guard generation == accountGeneration else { return }
+            gizlets = list
             gizletsLoaded = true
             listProblem = nil
             let wanted = key ?? selected ?? settings.selected
             let choice = gizlets.first { $0.repo == wanted }?.repo ?? gizlets.first?.repo
             if let choice { await select(choice) } else { selected = nil }
         } catch {
+            guard generation == accountGeneration else { return }
             if failed(error) { return }
             listProblem = l.publishError(error)
         }
@@ -308,9 +326,11 @@ public final class PublishModel {
 
     /// Reads a gizlet's state, and announces builds and stable releases that finished since.
     public func loadState(_ key: String) async {
-        guard let repo = StoreRepo(key) else { return }
+        guard let repo = StoreRepo(key), token != nil else { return }
+        let generation = accountGeneration
         do {
             let state = try await client.state(repo)
+            guard generation == accountGeneration else { return }
             let before = states[key]
             states[key] = state
             stateProblems[key] = nil
@@ -320,6 +340,7 @@ public final class PublishModel {
             }
             if needsWatching(key) { watch() }
         } catch {
+            guard generation == accountGeneration else { return }
             if failed(error) { return }
             stateProblems[key] = l.publishError(error)
         }
@@ -465,10 +486,14 @@ public final class PublishModel {
         }
     }
 
-    /// Whether the scan holds the same as the last build uploaded from this Mac: that build's number.
+    /// Whether the scan holds the same as the last build uploaded from this Mac, which
+    /// was submitted (being checked, ready or failed): that build's number. A build
+    /// that was dropped before it was submitted, or is no longer kept, does not count.
     public func unchangedBuild(_ key: String, _ scan: ProjectScan) -> Int? {
-        guard let project = settings.projects[key], project.lastFingerprint == scan.fingerprint else { return nil }
-        return project.lastBuild
+        guard let project = settings.projects[key], project.lastFingerprint == scan.fingerprint, let build = project.lastBuild,
+              states[key]?.builds.contains(where: { !$0.isStable && $0.build == build && ["checking", "ready", "failed"].contains($0.status) }) == true
+        else { return nil }
+        return build
     }
 
     /// Whether the store files are the same as in the last build uploaded from this Mac, so none is sent.
@@ -553,12 +578,13 @@ public final class PublishModel {
         upload?.inFlight[platform] = bytes
     }
 
-    /// Ends an upload that cannot go on: the build it opened is dropped.
+    /// Ends an upload that cannot go on: the build it opened is dropped, so the same files may be uploaded again.
     private func endUpload(_ error: Error, build: Int?) {
         if failed(error) { return }
         let key = upload?.repo
         upload = nil
         settings.pending = nil
+        if let key, let build { forget(build, of: key) }
         saveSettings()
         app.log.record("Publish: upload\(build.map { " of build #\($0)" } ?? "") failed", error: error)
         let name = key.flatMap { key in states[key]?.name ?? gizlets.first { $0.repo == key }?.name }
@@ -601,6 +627,7 @@ public final class PublishModel {
         guard upload == nil, let pending = settings.pending, token != nil else { return }
         if pending.isExpired() {
             settings.pending = nil
+            forget(pending.build, of: pending.repo)
             saveSettings()
             say(.failure, l.publishError(PublishAPIError(status: 410, code: "build_expired", message: "expired"), build: pending.build))
             return
@@ -706,12 +733,16 @@ public final class PublishModel {
     // MARK: GitHub
 
     public func loadRepos(_ key: String, matching words: String = "") async {
+        let generation = accountGeneration
         do {
-            repos[key] = try await client.githubRepos(matching: words)
+            let list = try await client.githubRepos(matching: words)
+            guard generation == accountGeneration else { return }
+            repos[key] = list
             repoProblems[key] = nil
             if repos[key]?.linked == true { connectingGitHub = false }
         } catch is CancellationError {
         } catch {
+            guard generation == accountGeneration else { return }
             if failed(error) { return }
             repoProblems[key] = l.publishError(error)
         }
@@ -877,6 +908,13 @@ public final class PublishModel {
     }
 
     // MARK: Settings
+
+    /// Forgets what `build` held, when it was the last one from this Mac and was dropped before it was submitted.
+    private func forget(_ build: Int, of key: String) {
+        guard settings.projects[key]?.lastBuild == build else { return }
+        settings.projects[key]?.lastFingerprint = nil
+        settings.projects[key]?.lastFiles = nil
+    }
 
     private func saveSettings() {
         do {
