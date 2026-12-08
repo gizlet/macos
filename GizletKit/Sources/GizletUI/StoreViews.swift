@@ -476,7 +476,7 @@ struct StoreDetailView: View {
                                 if info.isDevOnly { DevOnlyLabel(onDark: true) }
                             }
                             Text(summary.name(for: l.tag)).font(.system(size: 38, weight: .bold)).foregroundStyle(.white)
-                            if let owner = detail?.owner { Text(owner).font(.title3).foregroundStyle(.white.opacity(0.8)) }
+                            if let owner = ownerName(detail) { Text(owner).font(.title3).foregroundStyle(.white.opacity(0.8)) }
                         }
                         Spacer()
                         StoreActionButton(item: summary, large: true, channel: newChannel)
@@ -594,6 +594,12 @@ struct StoreDetailView: View {
                 }
             }
         }
+    }
+
+    /// Who made it: the owner in a hosted gizlet's key (`gizlet.io/<owner>/<slug>`), the GitHub owner the Store names for any other.
+    private func ownerName(_ detail: StoreDetail?) -> String? {
+        if let key = StoreRepo(summary.repo), key.isHosted { return key.owner }
+        return detail?.owner
     }
 
     /// Category, version, license and where it runs, as a row of facts.

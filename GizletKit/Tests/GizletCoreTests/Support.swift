@@ -216,3 +216,102 @@ final class StubProtocol: URLProtocol {
 
     override func stopLoading() {}
 }
+
+/// Answers requests to one made-up host with a handler, so suites can run side by side.
+final class RouteProtocol: URLProtocol {
+    struct Answer {
+        var status: Int
+        var body: Data = Data()
+
+        static func json(_ status: Int, _ text: String) -> Answer { Answer(status: status, body: Data(text.utf8)) }
+        static func error(_ status: Int, _ code: String, _ extra: String = "") -> Answer {
+            .json(status, #"{"error": {"code": "\#(code)", "message": "\#(code) happened"\#(extra)}}"#)
+        }
+    }
+
+    /// A request as the handler sees it, with its body read.
+    struct Seen: Sendable {
+        var method: String
+        var url: URL
+        var headers: [String: String]
+        var body: Data
+
+        var path: String { url.path }
+        var json: [String: Any] { ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any]) ?? [:] }
+    }
+
+    typealias Handler = @Sendable (Seen) throws -> Answer
+
+    nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
+    nonisolated(unsafe) private static var seen: [String: [Seen]] = [:]
+    private static let lock = NSLock()
+
+    /// A session whose requests to `host` go to `handler`; a thrown `URLError` fails the request with it.
+    static func session(host: String, _ handler: @escaping Handler) -> URLSession {
+        lock.withLock { handlers[host] = handler }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RouteProtocol.self]
+        return URLSession(configuration: configuration)
+    }
+
+    static func requests(to host: String) -> [Seen] { lock.withLock { seen[host] ?? [] } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let host = request.url?.host ?? ""
+        var body = request.httpBody ?? Data()
+        if body.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                body.append(buffer, count: count)
+            }
+            stream.close()
+        }
+        let request = Seen(method: request.httpMethod ?? "GET", url: request.url!, headers: request.allHTTPHeaderFields ?? [:], body: body)
+        let handler = Self.lock.withLock { () -> Handler? in
+            Self.seen[host, default: []].append(request)
+            return Self.handlers[host]
+        }
+        do {
+            guard let handler else { throw URLError(.cannotFindHost) }
+            let answer = try handler(request)
+            let response = HTTPURLResponse(url: request.url, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: answer.body)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+/// A host of its own for each test.
+func testHost(_ name: String = #function) -> String {
+    "\(name.filter { $0.isLetter || $0.isNumber }.lowercased())-\(UUID().uuidString.prefix(8).lowercased()).test"
+}
+
+/// Answers in turn, the last one again once they run out.
+final class Answers: @unchecked Sendable {
+    private let lock = NSLock()
+    private var queue: [RouteProtocol.Answer]
+
+    init(_ answers: [RouteProtocol.Answer]) { queue = answers }
+
+    func next() -> RouteProtocol.Answer {
+        lock.withLock { queue.count > 1 ? queue.removeFirst() : queue[0] }
+    }
+}
+
+final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func next() -> Int { lock.withLock { count += 1; return count } }
+}

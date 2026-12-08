@@ -1104,7 +1104,7 @@ struct CardPendingInstallRow: View {
         var parts = [package.version]
         parts.append(package.kind == .service ? l("Service", "服务", "サービス", "服務") : l("App", "应用", "アプリ", "應用"))
         if let store = package.store {
-            parts.append(store.repo.hasPrefix("github.com/") ? String(store.repo.dropFirst("github.com/".count)) : store.repo)
+            parts.append(StoreRepo.shortName(of: store.repo))
         } else {
             parts.append(l("from a file", "文件安装", "ファイルから", "檔案安裝"))
         }

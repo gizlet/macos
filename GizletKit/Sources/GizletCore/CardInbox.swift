@@ -81,8 +81,8 @@ public struct CardOrigin: Decodable, Equatable, Sendable {
         channel = (try? container.decodeIfPresent(StoreChannel.self, forKey: .channel)) ?? .stable
     }
 
-    /// `owner/repo` for display.
-    public var shortRepo: String { repo.hasPrefix("github.com/") ? String(repo.dropFirst("github.com/".count)) : repo }
+    /// `owner/repo` for display; a hosted gizlet keeps its whole key, `gizlet.io/<owner>/<slug>`.
+    public var shortRepo: String { StoreRepo.shortName(of: repo) }
 }
 
 /// `device/info.json`, which the handheld rewrites at every boot and change.
