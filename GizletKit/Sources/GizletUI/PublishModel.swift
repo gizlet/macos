@@ -235,10 +235,10 @@ public final class PublishModel {
                 open(code.browserURL)
                 let token = try await DeviceFlow.waitForToken(code, client: client)
                 guard generation == accountGeneration else { return }
-                try tokens.write(token)
-                self.token = token
                 let info = try await client.signedIn(token).me()
                 guard generation == accountGeneration else { return }
+                try tokens.write(token)
+                self.token = token
                 account = .signedIn(info)
                 app.log.record("Signed in to gizlet.io as \(info.handle ?? "?").")
                 banner = Banner(kind: .success, text: l("Signed in as \(info.displayName).", "已登录 \(info.displayName)。", "\(info.displayName) としてサインインしました。", "已登入 \(info.displayName)。"))
@@ -370,6 +370,10 @@ public final class PublishModel {
             // A submitted upload whose build is no longer listed (dropped or cleaned up) makes way for the next.
             if let upload, upload.repo == key, upload.phase == .checking, let build = upload.build,
                !state.builds.contains(where: { !$0.isStable && $0.build == build }) {
+                if settings.uploads[key]?.build == build {
+                    settings.uploads[key] = nil
+                    saveSettings()
+                }
                 self.upload = nil
                 resumePending()
             }
@@ -385,6 +389,12 @@ public final class PublishModel {
             // A gizlet that is gone or not this account's will never say how its build ended: the next upload goes on.
             if let error = error as? PublishAPIError, ["not_found", "not_owner", "scope"].contains(error.code),
                let upload, upload.repo == key, upload.phase == .checking {
+                if error.code == "not_found", let build = upload.build, settings.uploads[key]?.build == build {
+                    settings.uploads[key] = nil
+                    saveSettings()
+                } else if ["not_owner", "scope"].contains(error.code) {
+                    refused.insert(key)
+                }
                 self.upload = nil
                 resumePending()
             }
@@ -477,6 +487,10 @@ public final class PublishModel {
                 say(.failure, l.buildFailure(build), notify: true)
             }
             if mine {
+                if settings.uploads[key]?.build == build.build {
+                    settings.uploads[key] = nil
+                    saveSettings()
+                }
                 upload = nil
                 freed = true
                 app.log.record("Publish: build #\(build.build) of \(key) is \(build.status).")
@@ -637,14 +651,18 @@ public final class PublishModel {
     private func send(_ pending: PendingUpload, as caller: Caller) async {
         let uploader = BuildUploader(client: caller.client)
         do {
-            let (_, submitted) = try await uploader.finish(pending, saved: { [weak self] upload in
+            let (done, submitted) = try await uploader.finish(pending, saved: { [weak self] upload in
                 await self?.saved(upload, as: caller)
             }, sending: { [weak self] platform, bytes in
                 Task { @MainActor in self?.sending(platform, bytes, as: caller) }
             })
             guard isCurrent(caller) else { return }
-            if settings.uploads[pending.repo]?.build == pending.build { settings.uploads[pending.repo] = nil }
+            var checking = done
+            checking.submitted = true
+            checking.tag = submitted.tag
+            settings.uploads[pending.repo] = checking
             saveSettings()
+            upload?.pending = checking
             upload?.phase = .checking
             upload?.inFlight = [:]
             upload?.tag = submitted.tag
@@ -760,18 +778,16 @@ public final class PublishModel {
         let mine = settings.uploads.values
             .filter { saved in gizlets.contains { $0.repo == saved.repo } && !refused.contains(saved.repo) }
             .sorted { $0.repo < $1.repo }
-        let expired = mine.filter { $0.isExpired(now: now) }
+        let expired = mine.filter { !$0.submitted && $0.isExpired(now: now) }
         for pending in expired {
             settings.uploads[pending.repo] = nil
             forget(pending.build, of: pending.repo)
             say(.failure, l.publishError(PublishAPIError(status: 410, code: "build_expired", message: "expired"), build: pending.build))
         }
         if !expired.isEmpty { saveSettings() }
-        guard let pending = mine.first(where: { !$0.isExpired(now: now) }) else { return }
+        guard let pending = mine.first(where: { $0.submitted || !$0.isExpired(now: now) }) else { return }
         upload = Upload(repo: pending.repo, phase: pending.submitted ? .checking : .interrupted, pending: pending, build: pending.build, tag: pending.tag)
         if pending.submitted {
-            settings.uploads[pending.repo] = nil
-            saveSettings()
             Task { await loadState(pending.repo); watch() }
         } else {
             resumeUpload()

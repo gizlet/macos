@@ -157,11 +157,11 @@ let snailKey = "gizlet.io/idy/rocket-snail"
 
 @Suite(.serialized) @MainActor struct PublishModelTests {
     /// A model signed in with `token` (or not), whose gizlet.io is `handler` at an origin of its own.
-    func publishModel(_ root: DataRoot, token: String? = "tok", _ handler: @escaping PublishSiteProtocol.Handler) throws -> (AppModel, String) {
+    func publishModel(_ root: DataRoot, token: String? = "tok", tokens: MemoryTokenStore? = nil, _ handler: @escaping PublishSiteProtocol.Handler) throws -> (AppModel, String) {
         let host = "p\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(12)).test"
         setenv("GIZLET_MIRROR", "https://\(host)", 1)
         defer { unsetenv("GIZLET_MIRROR") }
-        let model = AppModel(root: root, tokens: MemoryTokenStore(token))
+        let model = AppModel(root: root, tokens: tokens ?? MemoryTokenStore(token))
         model.update { $0.language = .english }
         try #require(model.site.host == host)
         let publish = model.publishModel!
@@ -766,6 +766,72 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(Page.device == [.library, .updates, .card, .publish, .logs])
         #expect(Page(name: "publish") == .publish)
         #expect(Page.publish.title(Localizer(language: .chinese)) == "发布")
+    }
+
+    /// Cancelling sign-in while `/me` is in flight must not keep the token in the keychain.
+    @Test func cancellingSignInDuringAccountCheckLeavesNoToken() async throws {
+        let root = try scratchRoot()
+        let server = FakePublishServer()
+        let store = MemoryTokenStore(nil)
+        let (model, host) = try publishModel(root, token: nil, tokens: store) { request in
+            switch (request.method, request.path) {
+            case ("POST", "/api/v1/auth/device/code"):
+                return (200, #"{"device_code":"d1","user_code":"AAAA-BBBB","verification_uri":"https://gizlet.io/device","expires_in":900,"interval":0}"#)
+            case ("POST", "/api/v1/auth/device/token"):
+                return (200, #"{"access_token":"late-tok"}"#)
+            case ("GET", "/api/v1/me"):
+                while server["release"] == nil { Thread.sleep(forTimeInterval: 0.01) }
+                return (200, #"{"user":{"name":"Idy","handle":"idy"}}"#)
+            default:
+                return (404, #"{"error":{"code":"not_found","message":"no"}}"#)
+            }
+        }
+        let publish = model.publishModel!
+        publish.signIn()
+        try await eventually(5, "the /me check") { PublishSiteProtocol.requests(to: host).contains { $0.path == "/api/v1/me" } }
+        publish.cancelSignIn()
+        server["release"] = "1"
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(publish.account == .signedOut)
+        #expect(store.read() == nil)
+        // Starting a fresh model against the same token store stays signed out.
+        let (second, _) = try publishModel(root, token: nil, tokens: store) { _ in (404, "{}") }
+        second.publishModel!.start()
+        try await eventually(5, "signed out on restart") { second.publishModel!.account == .signedOut }
+    }
+
+    /// A submitted build stays in `publish.json` until its checks finish, so restarting while another
+    /// gizlet is selected still watches and announces it.
+    @Test func aSubmittedBuildIsKeptUntilCheckedAcrossRestart() async throws {
+        let root = try scratchRoot()
+        let server = FakePublishServer()
+        let moonKey = "gizlet.io/idy/moon-garden"
+        let submitted = PendingUpload(repo: moonKey, build: 4, tag: "v0.1.0-dev.4", version: "0.1.0-dev.4",
+                                      partSize: 64 << 20, expiresAt: "2020-01-01T00:00:00Z", fingerprint: "f",
+                                      totals: [:], blobs: [], submitted: true)
+        try PublishSettings(selected: snailKey, uploads: [moonKey: submitted]).save(to: root)
+        let list = #"{"gizlets":[{"repo":"gizlet.io/idy/rocket-snail","owner":"idy","slug":"rocket-snail","id":"io.gizlet.rocket-snail","name":"Rocket Snail","version":"0.1.0","next_build":1,"share_url":"https://gizlet.io/idy/rocket-snail"},{"repo":"gizlet.io/idy/moon-garden","owner":"idy","slug":"moon-garden","id":"io.gizlet.moon-garden","name":"Moon Garden","version":"0.1.0","next_build":5,"share_url":"https://gizlet.io/idy/moon-garden"}]}"#
+        let (model, _) = try publishModel(root) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user":{"name":"Idy","handle":"idy"}}"#)
+            case ("GET", "/api/v1/hosted"): return (200, list)
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds"): return (200, state(next: 1))
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/moon-garden/builds"):
+                let status = server["done"] == nil ? "checking" : "ready"
+                return (200, state(next: 5, builds: devBuild(4, status: status, role: status == "ready" ? "latest" : "pending"), slug: "moon-garden"))
+            default: return (404, #"{"error":{"code":"not_found","message":"no"}}"#)
+            }
+        }
+        let publish = model.publishModel!
+        var notices: [String] = []
+        publish.notify = { (_: String, body: String) in notices.append(body) }
+        publish.start()
+        try await eventually(10, "watching moon-garden") { publish.upload?.repo == moonKey && publish.upload?.phase == .checking }
+        // Still persisted while checking.
+        #expect(PublishSettings.load(from: root).uploads[moonKey]?.submitted == true)
+        server["done"] = "1"
+        try await eventually(10, "moon-garden ready") { publish.upload == nil && notices == ["Build #4 is ready: v0.1.0-dev.4."] }
+        #expect(PublishSettings.load(from: root).uploads.isEmpty)
     }
 }
 
