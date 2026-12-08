@@ -33,6 +33,14 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
     var failing: [String: String] = [:]
     /// What `check` finds; false gives a problem.
     var checkOK = true
+
+    /// Where the next `stage` fails, as `gizlet-card stage` can once it changed the
+    /// inbox: after copying its new files, with the plan as it was; or after
+    /// writing the plan and deleting what it no longer names, as it reads back.
+    enum StageFailure: String, CaseIterable, Sendable {
+        case afterCopy, afterPlan
+    }
+    var stageFailure: StageFailure?
     private(set) var requests: [[String: Any]] = []
     /// Runs on the helper's side as a request arrives, before it is answered.
     var beforeAnswer: ((_ op: String, _ request: [String: Any]) -> Void)?
@@ -108,8 +116,16 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
                 named.insert(name)
                 if dir["src"] != nil { inbox[name] = 1 << 20 } else if inbox[name] == nil { throw CardToolError(code: "not_found", message: name) }
             }
+            if stageFailure == .afterCopy {
+                stageFailure = nil
+                throw CardToolError(code: "io", message: "writing plan.json.new failed")
+            }
             plan = request["plan"] as? [String: Any]
             inbox = inbox.filter { named.contains($0.key) }
+            if stageFailure == .afterPlan {
+                stageFailure = nil
+                throw CardToolError(code: "checksum", message: "a file read back is not what was written")
+            }
             return ["written": written, "verified": true]
         case "install":
             let id = request[CardInstallRequest.appKey] as! String
@@ -613,5 +629,98 @@ func handheldGZL(id: String, name: String, version: String, kind: String? = nil,
                 == "Put it in the handheld: at its first start it installs 1 app, starred on Home, and 1 service.")
         #expect(card.newCardDetail(apps: 2, services: 0, direct: false)
                 == "Put it in the handheld: at its first start it installs 2 apps and stars them on Home.")
+    }
+
+    // MARK: A write that fails
+
+    /// Contract §6 amendment: a write whose first stage fails once it changed the inbox,
+    /// before any app is made, reads the card back and keeps every change on the page:
+    /// the app changes to make, the service to stage, and the undo of the one waiting.
+    /// Written again, it makes them all.
+    @Test(arguments: FakeCard.StageFailure.allCases)
+    func aFailedFirstStageKeepsEveryChangeOnThePage(_ failure: FakeCard.StageFailure) async throws {
+        let root = try scratchRoot()
+        let fake = FakeCard()
+        let gnu = "aarch64-unknown-linux-gnu"
+        let waitingFile = "io.gizlet.tailscale-0.2.0-\(gnu)-lite.gzl"
+        fake.packages = ["io.gizlet.hello": .init(version: "0.1.0", name: "Hello")]
+        fake.inbox = [waitingFile: 9_000_000]
+        fake.plan = ["schema": 1, "id": "p1", "from": "Gizlet for macOS 0.2.4", "created": "c", "changes": [
+            ["op": "install", "file": waitingFile, "id": "io.gizlet.tailscale", "version": "0.2.0", "kind": "service", "size": 9_000_000, "sha256": String(repeating: "d", count: 64)],
+        ]]
+        let model = try await open(fake, root: root)
+        let card = model.cardModel!
+        let directory = root.url.appendingPathComponent("packages", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // The page: the waiting service undone, a new service, a new app, an app uninstalled.
+        card.undo("io.gizlet.tailscale")
+        await card.addPackage(try handheldGZL(id: "io.gizlet.relay", name: "Relay", version: "1.0.0", kind: "service", in: directory))
+        card.confirmService(try #require(card.serviceRequest))
+        let one = try handheldGZL(id: "io.example.one", name: "One", version: "1.2.0", in: directory)
+        fake.versions[try GizletCore.sha256(of: one)] = "1.2.0"
+        await card.addPackage(one)
+        card.uninstall(try #require(card.session?.contents.package("io.gizlet.hello")))
+        let chosen = card.changes.map(\.key)
+        #expect(chosen == ["io.gizlet.relay", "io.example.one", "io.gizlet.hello"])
+        fake.stageFailure = failure
+
+        #expect(await card.writeChanges() == .failed)
+        #expect(fake.ops == ["open", "info", "check", "stage", "info"])
+        guard case .failed = card.phase else {
+            Issue.record("expected failed, got \(card.phase)")
+            return
+        }
+        // The stage changed the inbox: the relay's package went in, and with the new plan the waiting one went.
+        let relayFile = "io.gizlet.relay-1.0.0-\(gnu)-lite.gzl"
+        #expect(fake.inbox.keys.sorted() == (failure == .afterCopy ? [waitingFile, relayFile] : [relayFile]).sorted())
+        #expect((fake.plan?["id"] as? String == "p1") == (failure == .afterCopy))
+        // The page shows the inbox and the plan as the card left them...
+        let contents = try #require(card.session?.contents)
+        #expect(contents.inbox.map(\.name).sorted() == fake.inbox.keys.sorted())
+        #expect(contents.plan?.id == fake.plan?["id"] as? String)
+        #expect(card.isOnCard("io.gizlet.relay") == (failure == .afterPlan))
+        // ...and keeps every change chosen: nothing disappears, and the undone service stays undone.
+        #expect(card.changes.map(\.key).sorted() == chosen.sorted())
+        #expect(card.change(for: "io.gizlet.tailscale") == nil)
+        let relay = try #require(card.change(for: "io.gizlet.relay"))
+        #expect(card.tag(for: relay).state == (failure == .afterPlan ? .onCard : .edit))
+        #expect(card.tag(for: try #require(card.change(for: "io.example.one"))) == CardChangeTag(action: .install, state: .edit))
+        #expect(card.tag(for: try #require(card.change(for: "io.gizlet.hello"))) == CardChangeTag(action: .uninstall, state: .edit))
+        #expect(card.canWrite)
+        #expect(launcherLog(root).contains("Card: the write failed; done on the card: none; kept on the page to write again: "))
+
+        // Written again, everything is made; a plan already on the card is not staged again.
+        #expect(await card.writeChanges() == .written)
+        let retry = Array(fake.ops.dropFirst(5))
+        #expect(retry == (failure == .afterCopy ? ["check", "stage", "uninstall", "install", "check", "info", "close"]
+                                                : ["check", "uninstall", "install", "check", "info", "close"]))
+        #expect(((fake.plan?["changes"] as? [[String: Any]])?.map { $0["id"] as? String }) == ["io.gizlet.relay"])
+        #expect(fake.inbox.keys.sorted() == [relayFile])
+        #expect(fake.packages.keys.sorted() == ["io.example.one"])
+    }
+
+    /// The same once an app is made: a write stopped among its apps keeps on the page
+    /// the service it staged as on the card, and the app changes not made.
+    @Test func aWriteThatFailsAfterAnAppKeepsTheRestOnThePage() async throws {
+        let root = try scratchRoot()
+        let fake = FakeCard()
+        fake.packages = ["io.gizlet.hello": .init(version: "0.1.0", name: "Hello")]
+        fake.failing = ["io.example.one": "no_space"]
+        let model = try await open(fake, root: root)
+        let card = model.cardModel!
+        let directory = root.url.appendingPathComponent("packages", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        await card.addPackage(try handheldGZL(id: "io.gizlet.relay", name: "Relay", version: "1.0.0", kind: "service", in: directory))
+        card.confirmService(try #require(card.serviceRequest))
+        await card.addPackage(try handheldGZL(id: "io.example.one", name: "One", version: "1.2.0", in: directory))
+        card.uninstall(try #require(card.session?.contents.package("io.gizlet.hello")))
+
+        #expect(await card.writeChanges() == .failed)
+        #expect(fake.ops == ["open", "info", "check", "stage", "uninstall", "install", "info"])
+        // Hello is uninstalled: done, it leaves the page. The service is on the card; One is still to install.
+        #expect(card.changes.map(\.key) == ["io.gizlet.relay", "io.example.one"])
+        #expect(card.isOnCard("io.gizlet.relay"))
+        #expect(card.tag(for: try #require(card.change(for: "io.example.one"))).state == .edit)
+        #expect(launcherLog(root).contains("Card: the write failed; done on the card: io.gizlet.hello; kept on the page to write again: io.gizlet.relay, io.example.one (plan "))
     }
 }

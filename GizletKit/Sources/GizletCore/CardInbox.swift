@@ -494,6 +494,16 @@ public enum CardChange: Equatable, Sendable {
 
     public static let systemKey = "\u{0}system"
 
+    /// What a plan says of it. Two changes saying the same are the same change,
+    /// whether it is copied from this Mac or already in the inbox.
+    public var planChange: PlanChange {
+        switch self {
+        case .uninstall(let id, let kind): .uninstall(id, kind: kind)
+        case .install(let package): package.change
+        case .system(let system): .system(tag: system.tag)
+        }
+    }
+
     /// An app's install, update or uninstall.
     public var isApp: Bool {
         switch self {
@@ -551,15 +561,15 @@ public enum CardPlan {
         var files: [CardStageFile] = [], dirs: [CardStageDirectory] = []
         for change in changes {
             switch change {
-            case .uninstall(let id, let kind):
-                uninstalls.append(.uninstall(id, kind: kind))
+            case .uninstall:
+                uninstalls.append(change.planChange)
             case .install(let package):
                 guard isInboxName(package.file) else { throw CardPlanError.badName(package.file) }
-                installs.append(package.change)
+                installs.append(change.planChange)
                 files.append(CardStageFile(name: package.file, src: package.source?.path, size: package.size, sha256: package.sha256))
             case .system(let system):
                 guard isInboxName(system.directory) else { throw CardPlanError.badName(system.directory) }
-                systems.append(.system(tag: system.tag))
+                systems.append(change.planChange)
                 dirs.append(CardStageDirectory(name: system.directory, src: system.source?.path))
             }
         }

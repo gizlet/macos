@@ -918,8 +918,9 @@ public final class CardModel {
     /// partition, write the services and the system update with the plan into
     /// the inbox, uninstall apps and install them one at a time, check again
     /// and eject. A failure of one app stops the rest: each finished app stays
-    /// installed, and the page keeps the ones not done to write again. An older
-    /// card whose system was just updated stays open so its apps can be changed.
+    /// installed. Whatever fails, the page keeps every change not made to write
+    /// again (`keepWhatWasNotDone`). An older card whose system was just
+    /// updated stays open so its apps can be changed.
     @discardableResult
     public func writeChanges() async -> WriteOutcome {
         guard canWrite, let session, let client else { return .notStarted }
@@ -953,7 +954,7 @@ public final class CardModel {
         var apps = appResults(write)
         // Set once staging may have changed the inbox: a failure after it re-reads the card.
         var stageStarted = false
-        // Set once an app is being changed: a failure after it keeps the ones not done.
+        // Set once an app is being changed: a failure after it re-reads the card, and writes the plan again if it must.
         var appsStarted = false
         // The plan on the card, and the carried app changes made: what the last stage, or a re-stage after a stop, starts from.
         var currentPlan = session.contents.plan?.changes
@@ -1069,14 +1070,15 @@ public final class CardModel {
             return .written
         } catch {
             // The page is still busy here: nothing else starts before the card is read back.
+            // What the user chose, as the page had it when the write stopped.
+            let page = changes
             if appsStarted, !helperStopped, !lastStageTried, self.session != nil {
                 // Stopped part-way: the carried app changes made leave the plan, the rest stay for the handheld.
                 await restageAfterStop(write, made: made, current: currentPlan)
             }
-            if appsStarted, !helperStopped, self.session != nil {
-                await keepWhatWasNotDone(write, apps: apps)
-            } else if stageStarted, !helperStopped, self.session != nil {
-                await rereadAfterFailedWrite()
+            // Before any stage nothing on the card changed, and the page is as it was.
+            if stageStarted || appsStarted, !helperStopped, self.session != nil {
+                await keepWhatWasNotDone(page, made: made)
             }
             failRun(error, apps: appsStarted ? apps : nil, keptOnPage: true)
         }
@@ -1144,44 +1146,42 @@ public final class CardModel {
         }
     }
 
-    /// After a write stopped among its apps: the page shows what the card holds
-    /// now, and keeps the app changes not done, so Write Changes tries them
-    /// again. One from the inbox is kept only while its package is still there.
-    private func keepWhatWasNotDone(_ write: CardWrite, apps: [AppResult]) async {
+    /// After a write failed once it may have changed the card (at its first
+    /// stage, among its apps, or after them; contract §6 amendment): reads what
+    /// the card holds now, and keeps on the page every change of `page`, the
+    /// page as it was, but the app changes `made`. So nothing the user chose
+    /// disappears, nothing undone comes back, and Write Changes tries the rest
+    /// again. A change the card's plan now holds as the page had it shows as on
+    /// the card; one whose package was only in the inbox is kept while that
+    /// package is still there. If the card cannot be read, it is read-only
+    /// until it is opened again.
+    private func keepWhatWasNotDone(_ page: [CardChange], made: Set<String>) async {
         guard let client else { return }
-        let done = Set(apps.filter { $0.status == .done }.map(\.id))
-        let notDone: [CardChange] = write.uninstalls.filter { !done.contains($0) }.map { .uninstall(id: $0, kind: .app) }
-            + write.installs.filter { !done.contains($0.id) }.map { .install($0) }
         do {
             let contents = try await client.info()
             guard session != nil else { return }
             session?.contents = contents
             loadPending()
-            let inbox = Dictionary(contents.inbox.map { ($0.name, $0.bytes) }, uniquingKeysWith: { first, _ in first })
-            for change in notDone where self.change(for: change.key) == nil {
-                if case .install(let package) = change, package.source == nil, inbox[package.file] != package.size { continue }
-                set(change)
+            let present = Dictionary(contents.inbox.map { ($0.name, $0.bytes) }, uniquingKeysWith: { first, _ in first })
+            let chosen = page.filter { !made.contains($0.key) }
+            // First what the card's plan holds as the page had it, in the plan's order, as an opened card lists it; then the rest in the page's.
+            var kept = onCard.filter { written in chosen.contains { $0.key == written.key && $0.planChange == written.planChange } }
+            var gone: [CardChange] = []
+            for change in chosen where !kept.contains(where: { $0.key == change.key }) {
+                switch change {
+                case .install(let package) where package.source == nil && present[package.file] != package.size:
+                    gone.append(change)
+                case .system(let system) where system.source == nil && present[system.directory] == nil:
+                    gone.append(change)
+                default:
+                    kept.append(change)
+                }
             }
-            app.log.record("Card: the write stopped among its apps; done: \(done.sorted().joined(separator: ", ")); kept to write again: \(notDone.map(\.key).joined(separator: ", ")).")
-        } catch {
-            session?.health.markStateUnknown()
-            app.log.record("Card: the card could not be read back after a failed write; it is read-only until it is opened again", error: error)
-        }
-    }
-
-    /// After a write failed once staging had begun: reads what the card holds
-    /// now, which becomes the page's starting point if it changed. If it cannot
-    /// be read, the card is read-only until it is opened again.
-    private func rereadAfterFailedWrite() async {
-        guard let client, let before = session?.contents else { return }
-        do {
-            let contents = try await client.info()
-            guard session != nil else { return }
-            session?.contents = contents
-            if contents.plan != before.plan || contents.inbox != before.inbox || contents.planUnreadable != before.planUnreadable {
-                loadPending()
-                app.log.record("Card: the write failed after it changed the inbox; the page now shows what the card holds (plan \(contents.plan?.id ?? "none")).")
+            changes = kept
+            func names(_ list: [CardChange]) -> String {
+                list.isEmpty ? "none" : list.map { $0.key == CardChange.systemKey ? "the system update" : $0.key }.joined(separator: ", ")
             }
+            app.log.record("Card: the write failed; done on the card: \(made.isEmpty ? "none" : made.sorted().joined(separator: ", ")); kept on the page to write again: \(names(kept))\(gone.isEmpty ? "" : "; dropped, as their packages are no longer in the inbox: \(names(gone))") (plan \(contents.plan?.id ?? "none")).")
         } catch {
             session?.health.markStateUnknown()
             app.log.record("Card: the card could not be read back after a failed write; it is read-only until it is opened again", error: error)
