@@ -483,9 +483,7 @@ private struct UploadCard: View {
     }
 
     @ViewBuilder private func ready(_ publish: PublishModel, _ scan: ProjectScan) -> some View {
-        let unchanged = publish.unchangedBuild(state.repo, scan)
-        let checking = publish.upload?.repo == state.repo && publish.upload?.phase == .checking
-        if let unchanged, !checking {
+        if let unchanged = publish.unchangedBuild(state.repo, scan) {
             let failed = state.builds.first { $0.build == unchanged && !$0.isStable }?.isFailed ?? false
             Text(failed ? l("Build #\(unchanged) did not pass the checks. Fix it, package again, then choose Scan Again.", "build #\(unchanged) 没通过检查。修好后重新打包，再点「重新扫描」。",
                             "ビルド #\(unchanged) はチェックに通りませんでした。修正してパッケージを作り直し、「再スキャン」を選んでください。", "build #\(unchanged) 沒通過檢查。修好後重新打包，再點「重新掃描」。")

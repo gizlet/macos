@@ -252,7 +252,10 @@ private struct AccountSettings: View {
                 Text(l("Confirm \(code.userCode) in your browser…", "在浏览器里确认 \(code.userCode)…", "ブラウザで \(code.userCode) を確認してください…", "在瀏覽器裡確認 \(code.userCode)…"))
                 Spacer()
                 Button(l("Cancel", "取消", "キャンセル", "取消")) { publish.cancelSignIn() }
-            case .signedOut, .unknown:
+            case .unknown:
+                ProgressView().controlSize(.small)
+                Spacer()
+            case .signedOut:
                 VStack(alignment: .leading, spacing: 2) {
                     Text(l("Not signed in", "没有登录", "サインインしていません", "沒有登入"))
                     if let problem = publish.signInProblem { Text(problem).font(.caption).foregroundStyle(.orange) }
