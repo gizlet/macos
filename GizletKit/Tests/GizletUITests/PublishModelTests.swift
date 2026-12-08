@@ -1,0 +1,443 @@
+import Foundation
+@testable import GizletCore
+@testable import GizletUI
+import Testing
+
+/// A gizlet.io for one test's model at its own origin, answering by method and path.
+final class PublishSiteProtocol: URLProtocol {
+    struct Seen: Sendable {
+        var method: String
+        var path: String
+        var headers: [String: String]
+        var body: Data
+    }
+
+    typealias Handler = @Sendable (Seen) -> (Int, String)
+
+    nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
+    nonisolated(unsafe) private static var seen: [String: [Seen]] = [:]
+    private static let lock = NSLock()
+
+    static func serve(_ host: String, _ handler: @escaping Handler) -> URLSession {
+        lock.withLock { handlers[host] = handler }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PublishSiteProtocol.self]
+        return URLSession(configuration: configuration)
+    }
+
+    static func requests(to host: String) -> [Seen] { lock.withLock { seen[host] ?? [] } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let host = request.url?.host ?? ""
+        var body = request.httpBody ?? Data()
+        if body.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                body.append(buffer, count: count)
+            }
+            stream.close()
+        }
+        let request = Seen(method: request.httpMethod ?? "GET", path: request.url?.path ?? "", headers: request.allHTTPHeaderFields ?? [:], body: body)
+        let handler = Self.lock.withLock { () -> Handler? in
+            Self.seen[host, default: []].append(request)
+            return Self.handlers[host]
+        }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        let (status, text) = handler(request)
+        let response = HTTPURLResponse(url: self.request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(text.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// What the fake gizlet.io knows, changed as the test goes.
+final class FakePublishServer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: String] = [:]
+
+    subscript(key: String) -> String? {
+        get { lock.withLock { values[key] } }
+        set { lock.withLock { values[key] = newValue } }
+    }
+}
+
+/// Waits until `condition` holds, up to `timeout` seconds.
+@MainActor func eventually(_ timeout: TimeInterval = 15, _ what: String = "", _ condition: () -> Bool) async throws {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() {
+        guard Date() < deadline else {
+            Issue.record("Timed out waiting for \(what)")
+            throw CancellationError()
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+    }
+}
+
+func state(next: Int, version: String = "0.1.0", builds: String = "") -> String {
+    """
+    {"repo": "gizlet.io/idy/rocket-snail", "owner": "idy", "slug": "rocket-snail", "id": "io.gizlet.rocket-snail", "name": "Rocket Snail",
+     "repository_id": 1000000000042, "version": "\(version)", "next_build": \(next), "stable": null, "dev": null, "github": null,
+     "short_link": "k3x9", "share_url": "https://gizlet.io/idy/rocket-snail", "visibility": "published", "builds": [\(builds)]}
+    """
+}
+
+func devBuild(_ n: Int, status: String, role: String) -> String {
+    #"{"build": \#(n), "tag": "v0.1.0-dev.\#(n)", "version": "0.1.0-dev.\#(n)", "channel": "dev", "status": "\#(status)", "role": "\#(role)", "promotable": \#(status == "ready"), "source": {"kind": "macos"}, "platforms": ["gizlet-os"], "error": \#(status == "failed" ? #""entry is not executable""# : "null")}"#
+}
+
+let snailList = #"{"gizlets": [{"repo": "gizlet.io/idy/rocket-snail", "owner": "idy", "slug": "rocket-snail", "id": "io.gizlet.rocket-snail", "name": "Rocket Snail", "version": "0.1.0", "next_build": 4}]}"#
+let snailInspect = #"{"id": "io.gizlet.rocket-snail", "name": "Rocket Snail", "version": "0.1.0", "kind": "app", "files": ["store/icon.png"], "packages": [{"target": "aarch64-unknown-linux-gnu", "tier": "lite", "platform": "gizlet-os"}]}"#
+let snailKey = "gizlet.io/idy/rocket-snail"
+
+@Suite(.serialized) @MainActor struct PublishModelTests {
+    /// A model signed in with `token` (or not), whose gizlet.io is `handler` at an origin of its own.
+    func publishModel(_ root: DataRoot, token: String? = "tok", _ handler: @escaping PublishSiteProtocol.Handler) throws -> (AppModel, String) {
+        let host = "p\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(12)).test"
+        setenv("GIZLET_MIRROR", "https://\(host)", 1)
+        defer { unsetenv("GIZLET_MIRROR") }
+        let model = AppModel(root: root, tokens: MemoryTokenStore(token))
+        model.update { $0.language = .english }
+        try #require(model.site.host == host)
+        let publish = model.publishModel!
+        publish.session = PublishSiteProtocol.serve(host, handler)
+        publish.openInBrowser = { _ in }
+        publish.notify = { _, _ in }
+        return (model, host)
+    }
+
+    /// A project folder with its `gizlet.toml`, store icon and a handheld package in `dist/`.
+    func project(_ root: DataRoot) throws -> (URL, Data) {
+        let folder = root.url.appendingPathComponent("code/rocket-snail", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("store"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("dist"), withIntermediateDirectories: true)
+        try Data("id = \"io.gizlet.rocket-snail\"\nname = \"Rocket Snail\"\nversion = \"0.1.0\"\n\n[[packages]]\ntarget = \"aarch64-unknown-linux-gnu\"\n".utf8)
+            .write(to: folder.appendingPathComponent("gizlet.toml"))
+        try Data("icon".utf8).write(to: folder.appendingPathComponent("store/icon.png"))
+        let manifest = #"{"schema": 1, "id": "io.gizlet.rocket-snail", "name": "Rocket Snail", "version": "0.1.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/snail"}"#
+        let package = uiTestPackage(manifest: manifest)
+        try package.write(to: folder.appendingPathComponent("dist/rocket-snail-os.gzl"))
+        return (folder, package)
+    }
+
+    @Test func signsInWithTheDeviceFlowAndOut() async throws {
+        let root = try scratchRoot()
+        let (model, host) = try publishModel(root, token: nil) { request in
+            switch (request.method, request.path) {
+            case ("POST", "/api/v1/auth/device/code"):
+                return (200, #"{"device_code": "dc", "user_code": "WDJB-MJHT", "verification_uri": "https://gizlet.io/device", "verification_uri_complete": "https://gizlet.io/device?user_code=WDJB-MJHT", "expires_in": 600, "interval": 1}"#)
+            case ("POST", "/api/v1/auth/device/token"):
+                return (200, #"{"access_token": "secret-token", "token_type": "Bearer"}"#)
+            case ("GET", "/api/v1/me"):
+                return request.headers["Authorization"] == "Bearer secret-token"
+                    ? (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#) : (401, #"{"error": {"code": "unauthorized", "message": "sign in first"}}"#)
+            case ("GET", "/api/v1/hosted"):
+                return (200, #"{"gizlets": []}"#)
+            default:
+                return (404, #"{"error": {"code": "not_found", "message": "no"}}"#)
+            }
+        }
+        let publish = model.publishModel!
+        var opened: [URL] = []
+        publish.openInBrowser = { opened.append($0) }
+        publish.start()
+        #expect(publish.account == .signedOut)
+        publish.signIn()
+        try await eventually(5, "the code") { if case .authorizing = publish.account { true } else { false } }
+        #expect(opened.map(\.absoluteString) == ["https://gizlet.io/device?user_code=WDJB-MJHT"])
+        try await eventually(10, "signing in") { publish.isSignedIn && publish.gizletsLoaded }
+        #expect(publish.accountInfo == GizletAccount(name: "Idy", handle: "idy"))
+        #expect(publish.tokens.read() == "secret-token")
+        #expect(publish.gizlets.isEmpty)
+        #expect(PublishSiteProtocol.requests(to: host).allSatisfy { $0.headers["X-Gizlet-Client"] == "macos" })
+        #expect(!launcherLog(root).contains("secret-token"))
+
+        publish.signOut()
+        #expect(publish.account == .signedOut)
+        #expect(publish.tokens.read() == nil)
+    }
+
+    @Test func aRevokedTokenSignsOut() async throws {
+        let root = try scratchRoot()
+        let (model, _) = try publishModel(root) { _ in (401, #"{"error": {"code": "unauthorized", "message": "sign in first"}}"#) }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(5, "signing out") { publish.account == .signedOut }
+        #expect(publish.tokens.read() == nil)
+        #expect(publish.signInProblem == "The sign-in has expired; sign in again.")
+    }
+
+    @Test func uploadsABuildAndSaysWhenItIsReady() async throws {
+        let root = try scratchRoot()
+        let (folder, package) = try project(root)
+        let sha = GizletCore.sha256(of: package)
+        let server = FakePublishServer()
+        server["state"] = state(next: 4)
+        let (model, host) = try publishModel(root) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+            case ("GET", "/api/v1/hosted"): return (200, snailList)
+            case ("POST", "/api/v1/hosted/inspect"): return (200, snailInspect)
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds"):
+                // Checking once asked, ready the next time.
+                let current = server["state"]!
+                if server["checking"] == "1" { server["checking"] = nil; server["state"] = state(next: 5, builds: devBuild(4, status: "ready", role: "latest")) }
+                return (200, current)
+            case ("POST", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds"):
+                server["state"] = state(next: 5, builds: devBuild(4, status: "uploading", role: "pending"))
+                return (201, #"{"build": 4, "version": "0.1.0-dev.4", "tag": "v0.1.0-dev.4", "status": "uploading", "part_size": 67108864, "missing": [{"sha256": "\#(sha)", "size": \#(package.count), "parts": 1}], "expires_at": "2099-01-01T00:00:00Z"}"#)
+            case ("PUT", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/blobs/\(sha)/1"):
+                return (201, #"{"sha256": "\#(sha)", "size": \#(package.count)}"#)
+            case ("POST", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds/4/submit"):
+                server["state"] = state(next: 5, builds: devBuild(4, status: "checking", role: "pending"))
+                server["checking"] = "1"
+                return (202, #"{"build": 4, "tag": "v0.1.0-dev.4", "status": "checking"}"#)
+            default:
+                return (404, #"{"error": {"code": "not_found", "message": "no"}}"#)
+            }
+        }
+        let publish = model.publishModel!
+        var notices: [String] = []
+        publish.notify = { _, body in notices.append(body) }
+        publish.start()
+        try await eventually(5, "the gizlets") { publish.selected == snailKey && publish.states[snailKey] != nil }
+        try await eventually(5, "no folder yet") { publish.scans[snailKey] == .noFolder }
+
+        publish.setFolder(folder, for: snailKey)
+        try await eventually(10, "the scan") { if case .ready = publish.scans[snailKey] { true } else { false } }
+        guard case .ready(let scan) = publish.scans[snailKey] else { return }
+        #expect(scan.isComplete && scan.packages.count == 1 && scan.files.count == 1)
+        #expect(PublishSettings.load(from: root).folder(for: snailKey)?.lastPathComponent == "rocket-snail")
+
+        publish.startUpload(snailKey)
+        #expect(publish.upload?.phase == .opening)
+        #expect(publish.statusLine == "Starting the upload…")
+        try await eventually(20, "the build to be ready") { publish.upload == nil && publish.banner?.text == "Build #4 is ready: v0.1.0-dev.4." }
+        #expect(notices == ["Build #4 is ready: v0.1.0-dev.4."])
+        #expect(publish.banner?.installLink == "https://\(host)/k3x9")
+        #expect(publish.statusLine == nil)
+
+        let requests = PublishSiteProtocol.requests(to: host)
+        let opened = try #require(requests.first { $0.method == "POST" && $0.path.hasSuffix("/builds") })
+        let body = try #require(try JSONSerialization.jsonObject(with: opened.body) as? [String: Any])
+        #expect((body["gizlet_toml"] as? String)?.hasPrefix("id = \"io.gizlet.rocket-snail\"") == true)
+        #expect((body["packages"] as? [[String: Any]])?.first?["sha256"] as? String == sha)
+        #expect((body["files"] as? [[String: Any]])?.first?["path"] as? String == "store/icon.png")
+        #expect(requests.first { $0.method == "PUT" }?.body == package)
+
+        let settings = PublishSettings.load(from: root)
+        #expect(settings.pending == nil)
+        #expect(settings.projects[snailKey]?.lastBuild == 4)
+        // Scanned again with nothing changed, the card says it is the same as build #4.
+        #expect(publish.unchangedBuild(snailKey, scan) == 4)
+        #expect(publish.storeFilesUnchanged(snailKey, scan))
+        #expect(launcherLog(root).contains("Publish: build #4 of gizlet.io/idy/rocket-snail is ready."))
+    }
+
+    @Test func anUploadCutShortGoesOnAfterARestart() async throws {
+        let root = try scratchRoot()
+        let (_, package) = try project(root)
+        let file = root.url.appendingPathComponent("code/rocket-snail/dist/rocket-snail-os.gzl")
+        let info = try #require(try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let sha = GizletCore.sha256(of: package)
+        let partSize = UInt64(package.count / 2 + 1)
+        let pending = PendingUpload(repo: snailKey, build: 7, tag: "v0.1.0-dev.7", version: "0.1.0-dev.7", partSize: partSize, expiresAt: "2099-01-01T00:00:00Z",
+                                    fingerprint: "f", totals: ["gizlet-os": UInt64(package.count)],
+                                    blobs: [.init(sha256: sha, size: UInt64(package.count), parts: 2, file: file.path, platform: "gizlet-os", modified: info, done: [1])])
+        try PublishSettings(projects: [snailKey: .init(folder: file.deletingLastPathComponent().deletingLastPathComponent().path, lastBuild: 7)], pending: pending).save(to: root)
+        let server = FakePublishServer()
+        server["state"] = state(next: 8, builds: devBuild(7, status: "uploading", role: "pending"))
+        let (model, host) = try publishModel(root) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+            case ("GET", "/api/v1/hosted"): return (200, snailList)
+            case ("POST", "/api/v1/hosted/inspect"): return (200, snailInspect)
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds"):
+                let current = server["state"]!
+                if server["checking"] == "1" { server["checking"] = nil; server["state"] = state(next: 8, builds: devBuild(7, status: "failed", role: "failed")) }
+                return (200, current)
+            case ("PUT", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/blobs/\(sha)/2"):
+                return (201, "{}")
+            case ("POST", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds/7/submit"):
+                server["state"] = state(next: 8, builds: devBuild(7, status: "checking", role: "pending"))
+                server["checking"] = "1"
+                return (202, #"{"build": 7, "tag": "v0.1.0-dev.7", "status": "checking"}"#)
+            default:
+                return (404, #"{"error": {"code": "not_found", "message": "no"}}"#)
+            }
+        }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(20, "the build to be checked") { publish.upload == nil && publish.banner != nil }
+        #expect(publish.banner?.text == "Build #7 did not pass the checks: entry is not executable. Fix it, package again and upload; build number #7 is not used again.")
+        let parts = PublishSiteProtocol.requests(to: host).filter { $0.method == "PUT" }
+        #expect(parts.map(\.path) == ["/api/v1/gizlets/gizlet.io/idy/rocket-snail/blobs/\(sha)/2"])
+        #expect(parts.first?.body == package.subdata(in: Int(partSize)..<package.count))
+        #expect(PublishSettings.load(from: root).pending == nil)
+    }
+
+    @Test func createsAGizletAndWritesHostedIntoItsProject() async throws {
+        let root = try scratchRoot()
+        let (folder, _) = try project(root)
+        let server = FakePublishServer()
+        let (model, host) = try publishModel(root) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+            case ("GET", "/api/v1/hosted"): return (200, server["created"] == nil ? #"{"gizlets": []}"# : snailList)
+            case ("POST", "/api/v1/hosted/inspect"): return (200, snailInspect)
+            case ("POST", "/api/v1/hosted"):
+                server["created"] = "1"
+                return (201, state(next: 1))
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds"): return (200, state(next: 1))
+            default: return (404, #"{"error": {"code": "not_found", "message": "no"}}"#)
+            }
+        }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(5, "the empty list") { publish.gizletsLoaded }
+        publish.newGizlet()
+        publish.readDraftFolder(folder)
+        try await eventually(5, "gizlet.toml") { publish.draft?.inspect != nil }
+        #expect(publish.draft?.slug == "rocket-snail")
+        #expect(publish.draft?.writeHosted == true)
+        await publish.createFromDraft()
+        #expect(publish.draft == nil)
+        #expect(publish.selected == snailKey)
+        #expect(try GizletToml.read(in: folder).hasPrefix("id = \"io.gizlet.rocket-snail\"\nname = \"Rocket Snail\"\nversion = \"0.1.0\"\nhosted = \"gizlet.io/idy/rocket-snail\"\n\n[[packages]]"))
+        #expect(PublishSettings.load(from: root).folder(for: snailKey)?.path == folder.standardizedFileURL.path)
+        #expect(publish.banner?.text == "Created gizlet.io/idy/rocket-snail and wrote hosted into gizlet.toml.")
+        let created = try #require(PublishSiteProtocol.requests(to: host).first { $0.method == "POST" && $0.path == "/api/v1/hosted" })
+        let body = try #require(try JSONSerialization.jsonObject(with: created.body) as? [String: String])
+        #expect(body == ["slug": "rocket-snail", "id": "io.gizlet.rocket-snail", "name": "Rocket Snail", "version": "0.1.0"])
+    }
+
+    @Test func anIDTakenSaysToChangeIt() async throws {
+        let root = try scratchRoot()
+        let (folder, _) = try project(root)
+        let (model, _) = try publishModel(root) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+            case ("GET", "/api/v1/hosted"): return (200, #"{"gizlets": []}"#)
+            case ("POST", "/api/v1/hosted/inspect"): return (200, snailInspect)
+            case ("POST", "/api/v1/hosted"): return (409, #"{"error": {"code": "id_taken", "message": "taken"}}"#)
+            default: return (404, #"{"error": {"code": "not_found", "message": "no"}}"#)
+            }
+        }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(5, "the empty list") { publish.gizletsLoaded }
+        publish.newGizlet()
+        publish.readDraftFolder(folder)
+        try await eventually(5, "gizlet.toml") { publish.draft?.inspect != nil }
+        await publish.createFromDraft()
+        #expect(publish.draft?.problem == "io.gizlet.rocket-snail is already another gizlet's id. Change the id in gizlet.toml and try again.")
+        #expect(publish.draft?.needsOtherFolder == true)
+        #expect(!(try GizletToml.read(in: folder).contains("hosted")))
+    }
+
+    @Test func aFolderOfAnotherGizletIsSaidSo() async throws {
+        let root = try scratchRoot()
+        let (folder, _) = try project(root)
+        let (model, _) = try publishModel(root) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+            case ("GET", "/api/v1/hosted"): return (200, snailList)
+            case ("POST", "/api/v1/hosted/inspect"): return (200, #"{"id": "io.gizlet.moon-garden", "name": "Moon Garden", "files": [], "packages": []}"#)
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds"): return (200, state(next: 1))
+            default: return (404, #"{"error": {"code": "not_found", "message": "no"}}"#)
+            }
+        }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(5, "the state") { publish.states[snailKey] != nil }
+        publish.setFolder(folder, for: snailKey)
+        try await eventually(5, "the scan") { publish.scans[snailKey] == .failed(.idMismatch("io.gizlet.moon-garden")) }
+    }
+
+    @Test func wordsInEveryLanguage() {
+        let error = PublishAPIError(status: 409, code: "exists", message: "x")
+        #expect(Localizer(language: .english).publishError(error, slug: "rocket-snail") == "You already have a gizlet named rocket-snail.")
+        #expect(Localizer(language: .chinese).publishError(error, slug: "rocket-snail") == "你已经有一个叫 rocket-snail 的 gizlet。")
+        #expect(Localizer(language: .japanese).publishError(error, slug: "rocket-snail") == "rocket-snail という gizlet はすでにあります。")
+        #expect(Localizer(language: .traditionalChinese).publishError(error, slug: "rocket-snail") == "你已經有一個叫 rocket-snail 的 gizlet。")
+        let expired = PublishAPIError(status: 410, code: "build_expired", message: "x")
+        #expect(Localizer(language: .chinese).publishError(expired, build: 3) == "build #3 开了 24 小时还没传完，已经作废。重新上传；build 号 #3 不会再用。")
+        #expect(Localizer(language: .chinese).publishError(PublishAPIError.offline) == "无法连接 gizlet.io，请检查网络。")
+        #expect(Localizer(language: .chinese).platform("gizlet-os") == "质子 OS")
+        let failed = HostedBuild(build: 3, tag: "v0.2.0-dev.3", version: "0.2.0-dev.3", channel: "dev", status: "failed", role: "failed",
+                                 error: "Windows 包的 entry bin/rocket-snail.exe 不是 Windows 可执行文件")
+        #expect(Localizer(language: .chinese).buildFailure(failed) == "build #3 没通过检查：Windows 包的 entry bin/rocket-snail.exe 不是 Windows 可执行文件。修好后重新打包再上传；build 号 #3 不会再用。")
+        // Every code the contract names has words of its own, not the fallback.
+        for code in ["bad_slug", "bad_id", "bad_version", "unverified", "exists", "id_taken", "too_many_gizlets", "bad_toml", "id_mismatch", "hosted_mismatch",
+                     "missing_package", "extra_package", "missing_file", "extra_file", "bad_file", "too_many_builds", "scope", "not_owner", "not_bound",
+                     "bad_part", "unknown_blob", "build_expired", "incomplete", "not_promotable", "stable_in_progress", "version_not_higher",
+                     "browser_required", "github_not_linked", "forbidden", "app_not_installed", "not_found", "repo_taken", "access_denied", "expired_token", "unauthorized"] {
+            let text = Localizer(language: .english).publishError(PublishAPIError(status: 400, code: code, message: "raw"))
+            #expect(!text.hasPrefix("gizlet.io: "), "\(code)")
+        }
+    }
+
+    @Test func suggestsASlugFromTheFolder() {
+        let inspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket Snail")
+        #expect(PublishModel.suggestedSlug(folder: URL(fileURLWithPath: "/x/Rocket Snail!"), inspect: inspect) == "rocket-snail")
+        #expect(PublishModel.suggestedSlug(folder: URL(fileURLWithPath: "/x/火箭"), inspect: inspect) == "rocket-snail")
+        var hosted = inspect
+        hosted.hosted = "gizlet.io/idy/snail-two"
+        #expect(PublishModel.suggestedSlug(folder: URL(fileURLWithPath: "/x/whatever"), inspect: hosted) == "snail-two")
+    }
+
+    @Test func thePublishPageIsInTheSidebar() {
+        #expect(Page.device == [.library, .updates, .card, .publish, .logs])
+        #expect(Page(name: "publish") == .publish)
+        #expect(Page.publish.title(Localizer(language: .chinese)) == "发布")
+    }
+}
+
+/// A package with `manifest.json`, one entry and its `CHECKSUMS`, stored, as a `.gzl` build writes one.
+func uiTestPackage(manifest: String) -> Data {
+    let files: [(String, Data)] = [("manifest.json", Data(manifest.utf8)), ("bin/snail", Data("#!/bin/sh\n".utf8))]
+    let sums = files.map { "\(GizletCore.sha256(of: $0.1))  \($0.0)\n" }.joined()
+    let all = files + [("CHECKSUMS", Data(sums.utf8))]
+    var out = Data()
+    var directory = Data()
+    func u16(_ value: Int, _ data: inout Data) { data.append(contentsOf: [UInt8(value & 0xFF), UInt8(value >> 8 & 0xFF)]) }
+    func u32(_ value: UInt32, _ data: inout Data) { for shift in stride(from: 0, to: 32, by: 8) { data.append(UInt8(value >> UInt32(shift) & 0xFF)) } }
+    for (name, body) in all {
+        let nameData = Data(name.utf8)
+        let crc = crc32(body)
+        let offset = UInt32(out.count)
+        u32(0x0403_4B50, &out); u16(20, &out); u16(0x800, &out); u16(0, &out); u16(0, &out); u16(0, &out)
+        u32(crc, &out); u32(UInt32(body.count), &out); u32(UInt32(body.count), &out)
+        u16(nameData.count, &out); u16(0, &out); out.append(nameData); out.append(body)
+        u32(0x0201_4B50, &directory); u16(0x31E, &directory); u16(20, &directory); u16(0x800, &directory); u16(0, &directory)
+        u16(0, &directory); u16(0, &directory); u32(crc, &directory); u32(UInt32(body.count), &directory); u32(UInt32(body.count), &directory)
+        u16(nameData.count, &directory); u16(0, &directory); u16(0, &directory); u16(0, &directory); u16(0, &directory)
+        u32(UInt32(0o100644) << 16, &directory); u32(offset, &directory); directory.append(nameData)
+    }
+    let directoryOffset = UInt32(out.count)
+    out.append(directory)
+    u32(0x0605_4B50, &out); u16(0, &out); u16(0, &out); u16(all.count, &out); u16(all.count, &out)
+    u32(UInt32(directory.count), &out); u32(directoryOffset, &out); u16(0, &out)
+    return out
+}
+
+/// CRC-32 (IEEE), as zip entries carry it.
+func crc32(_ data: Data) -> UInt32 {
+    var crc: UInt32 = 0xFFFF_FFFF
+    for byte in data {
+        crc ^= UInt32(byte)
+        for _ in 0..<8 { crc = crc & 1 == 1 ? (crc >> 1) ^ 0xEDB8_8320 : crc >> 1 }
+    }
+    return ~crc
+}

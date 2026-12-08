@@ -5,15 +5,15 @@ import Observation
 import SwiftUI
 
 /// The launcher's pages: the Store's Discover, Games and Apps, what is installed,
-/// updates, the TF card page that writes and manages cards, and Settings (from
-/// the profile button or ⌘,).
+/// updates, the TF card page that writes and manages cards, the publish console
+/// of hosted gizlets, and Settings (from the profile button or ⌘,).
 public enum Page: String, CaseIterable, Identifiable, Hashable {
-    case discover, games, apps, library, updates, card, logs, settings
+    case discover, games, apps, library, updates, card, publish, logs, settings
     public var id: String { rawValue }
 
     /// The pages in the sidebar, in its two groups.
     static let store: [Page] = [.discover, .games, .apps]
-    static let device: [Page] = [.library, .updates, .card, .logs]
+    static let device: [Page] = [.library, .updates, .card, .publish, .logs]
 
     /// A page by name, as `GIZLET_PAGE` gives it; `flash` is the TF card page's earlier name.
     public init?(name: String) {
@@ -91,6 +91,7 @@ public final class AppModel {
     public var cardModel: CardModel!
     public var handheldModel: HandheldModel!
     public var updateModel: UpdateModel!
+    public var publishModel: PublishModel!
 
     public var l: Localizer { Localizer.resolve(settings.language) }
 
@@ -98,14 +99,16 @@ public final class AppModel {
     /// before SwiftUI starts and outside any view or scene body. A body must
     /// never make one: a body runs again whenever what it read changes, and a
     /// model made there reads its own state, so each one made would make the next.
-    public static let shared = AppModel()
+    public static let shared = AppModel(tokens: KeychainTokenStore())
 
     /// How many models this process made, for the test that scenes make none.
     static private(set) var made = 0
 
     /// Makes a model of `root`. Nothing starts until `start()`: no timers,
-    /// no hashing, no network; the app has exactly one model, `shared`.
-    public init(root: DataRoot = .standard(), platform: Platform = .current) {
+    /// no hashing, no network; the app has exactly one model, `shared`. The
+    /// gizlet.io sign-in is kept in `tokens`: the keychain for `shared`, and
+    /// only in memory for any other model, so tests never reach the keychain.
+    public init(root: DataRoot = .standard(), platform: Platform = .current, tokens: AccountTokenStore = MemoryTokenStore()) {
         Self.made += 1
         self.root = root
         self.platform = platform
@@ -135,6 +138,7 @@ public final class AppModel {
         handheldModel = HandheldModel(app: self)
         cardModel = CardModel(app: self)
         updateModel = UpdateModel(app: self)
+        publishModel = PublishModel(app: self, tokens: tokens)
         log.record("Gizlet Launcher \(updateModel.currentVersion) on \(ProcessInfo.processInfo.operatingSystemVersionString) (\(platform.targets.joined(separator: ", "))).")
     }
 
@@ -486,6 +490,7 @@ public final class AppModel {
         runningWatch = RepeatingMainTimer(interval: 2) { [weak self] in self?.refreshRunning() }
         handheldModel.start()
         flashModel.start()
+        publishModel.start()
         startNetworkMonitoring()
         if let existing = initialSiteTask {
             Task {
@@ -622,6 +627,7 @@ public final class AppModel {
             sawInitialPath = true
             return
         }
+        if satisfied { publishModel?.networkReturned() }
         guard satisfied, !site.isOverride else { return }
         pathDebounceTask?.cancel()
         pathDebounceTask = Task {
