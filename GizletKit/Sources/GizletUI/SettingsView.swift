@@ -63,6 +63,18 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            SwiftUI.Section {
+                AccountSettings()
+            } header: {
+                Text(l("Gizlet Account", "Gizlet 账号", "Gizlet アカウント", "Gizlet 帳號"))
+            } footer: {
+                Text(l("The publish console uploads your hosted gizlets with this account. It is shared by all profiles; signing out forgets it on this Mac.",
+                       "发布台用这个账号上传你的托管 gizlet。所有 Profile 共用；退出后这台 Mac 不再记住它。",
+                       "公開コンソールはこのアカウントでホスト型 gizlet をアップロードします。すべてのプロフィールで共有され、サインアウトするとこの Mac から消去されます。",
+                       "發佈台用這個帳號上傳你的託管 gizlet。所有 Profile 共用；登出後這台 Mac 不再記住它。"))
+                    .foregroundStyle(.secondary)
+            }
+
             SwiftUI.Section(l("Updates", "更新", "更新", "更新")) { UpdateSettings() }
 
             SwiftUI.Section {
@@ -215,6 +227,41 @@ private struct GizletSiteSettings: View {
                 Text(l("Looking up network and sites…", "正在查询网络和站点…", "ネットワークとサイトを確認中…", "正在查詢網路與站點…"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// The gizlet.io account of the publish console, with Sign In or Sign Out.
+private struct AccountSettings: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        let publish = model.publishModel!
+        HStack {
+            switch publish.account {
+            case .signedIn(let account):
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(account.displayName.isEmpty ? "gizlet.io" : account.displayName)
+                    if let handle = account.handle { Text("@\(handle) · \(model.site.displaySite)").font(.caption).foregroundStyle(.secondary) }
+                }
+                Spacer()
+                Button(l("Sign Out", "退出", "サインアウト", "登出")) { publish.signOut() }
+            case .authorizing(let code):
+                Text(l("Confirm \(code.userCode) in your browser…", "在浏览器里确认 \(code.userCode)…", "ブラウザで \(code.userCode) を確認してください…", "在瀏覽器裡確認 \(code.userCode)…"))
+                Spacer()
+                Button(l("Cancel", "取消", "キャンセル", "取消")) { publish.cancelSignIn() }
+            case .unknown:
+                ProgressView().controlSize(.small)
+                Spacer()
+            case .signedOut:
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(l("Not signed in", "没有登录", "サインインしていません", "沒有登入"))
+                    if let problem = publish.signInProblem { Text(problem).font(.caption).foregroundStyle(.orange) }
+                }
+                Spacer()
+                Button(l("Sign In to gizlet.io", "登录 gizlet.io", "gizlet.io にサインイン", "登入 gizlet.io")) { publish.signIn() }
             }
         }
     }

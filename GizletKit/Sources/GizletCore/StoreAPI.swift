@@ -262,9 +262,11 @@ public struct StoreClient: Sendable {
     /// launcher marks each with whether it has a Mac package, so gizlets made
     /// for handhelds still show (and show up the moment a Mac package lands).
     /// `channel=dev` lists gizlets with only development releases too, and gives
-    /// every card its `channels`.
+    /// every card its `channels`; `hosted=1` lists hosted gizlets
+    /// (`gizlet.io/<owner>/<slug>`), which this Launcher installs.
     private var catalogQuery: [URLQueryItem] {
-        [URLQueryItem(name: "kind", value: "app"), URLQueryItem(name: "channel", value: StoreChannel.dev.rawValue)]
+        [URLQueryItem(name: "kind", value: "app"), URLQueryItem(name: "channel", value: StoreChannel.dev.rawValue),
+         URLQueryItem(name: "hosted", value: "1")]
     }
 
     public func featured() async throws -> StoreFeatured {
@@ -407,12 +409,12 @@ public struct StoreClient: Sendable {
         return copy
     }
 
+    /// The key as the API's path takes it, `github.com/<owner>/<repo>` or `gizlet.io/<owner>/<slug>`, unchanged.
     private func repoPath(_ repo: String) throws -> String {
-        let parts = repo.split(separator: "/")
-        guard parts.count == 3, parts[0] == "github.com",
-              parts[1...].allSatisfy({ $0.allSatisfy { $0.isLetter || $0.isNumber || "-_.".contains($0) } && $0 != "." && $0 != ".." })
-        else { throw StoreAPIError(status: 400, code: "bad_repo", message: "\(repo) is not a GitHub repository") }
-        return parts.joined(separator: "/")
+        guard let key = StoreRepo(repo) else {
+            throw StoreAPIError(status: 400, code: "bad_repo", message: "\(repo) is not a GitHub repository or a hosted gizlet")
+        }
+        return key.key
     }
 
     private func get<T: Decodable>(_ path: String, _ query: [URLQueryItem]) async throws -> T {

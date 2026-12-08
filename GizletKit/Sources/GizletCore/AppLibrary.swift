@@ -109,6 +109,11 @@ public final class AppLibrary: @unchecked Sendable {
 
     /// Reads a package's manifest without unpacking it.
     public func peek(_ package: URL) throws -> Manifest {
+        try Self.readManifest(of: package)
+    }
+
+    /// Reads and checks the manifest of any package, for any target, without unpacking it.
+    public static func readManifest(of package: URL) throws -> Manifest {
         let zip = try ZipArchive(url: package)
         guard let entry = zip.entry(named: "manifest.json") else { throw PackageError.invalid("no manifest.json") }
         return try Manifest.parse(zip.read(entry, limit: Self.maxManifestBytes))

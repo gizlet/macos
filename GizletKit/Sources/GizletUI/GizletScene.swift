@@ -52,9 +52,14 @@ public struct GizletScene: Scene {
     }
 }
 
+/// The `g_` icon in the menu bar. While a hosted gizlet is uploaded or checked
+/// it shows how far the upload is, and its menu says what is going on and opens
+/// the publish console.
 @MainActor
 private final class GizletStatusItem: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let publishItem = NSMenuItem(title: "", action: #selector(openPublish), keyEquivalent: "")
+    private let publishSeparator = NSMenuItem.separator()
     private let openItem = NSMenuItem(title: "", action: #selector(open), keyEquivalent: "")
     private let quitItem = NSMenuItem(title: "", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     private let model: AppModel
@@ -67,24 +72,59 @@ private final class GizletStatusItem: NSObject, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         let symbols = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        publishItem.image = NSImage(systemSymbolName: "paperplane", accessibilityDescription: nil)?.withSymbolConfiguration(symbols)
         openItem.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)?.withSymbolConfiguration(symbols)
         quitItem.image = NSImage(systemSymbolName: "xmark.rectangle", accessibilityDescription: nil)?.withSymbolConfiguration(symbols)
+        publishItem.target = self
         openItem.target = self
+        menu.addItem(publishItem)
+        menu.addItem(publishSeparator)
         menu.addItem(openItem)
         menu.addItem(.separator())
         quitItem.target = NSApp
         menu.addItem(quitItem)
         item.menu = menu
         item.button?.image = Self.menuBarIcon
+        item.button?.imagePosition = .imageLeading
         item.button?.toolTip = "Gizlet"
+        showPublishing()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        let status = model.publishModel.statusLine
+        publishItem.title = status ?? ""
+        publishItem.isHidden = status == nil
+        publishSeparator.isHidden = status == nil
         openItem.title = model.l("Open Gizlet", "打开 Gizlet", "Gizlet を開く", "開啟 Gizlet")
         quitItem.title = model.l("Quit Gizlet", "退出 Gizlet", "Gizlet を終了", "結束 Gizlet")
     }
 
+    /// Shows the upload's percentage beside the icon while one runs, and follows it as it changes.
+    private func showPublishing() {
+        let publish = model.publishModel!
+        let (status, fraction) = withObservationTracking {
+            (publish.statusLine, publish.statusFraction)
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.showPublishing() }
+        }
+        if let fraction {
+            item.length = NSStatusItem.variableLength
+            item.button?.title = " \(Int((fraction * 100).rounded(.down)))%"
+        } else {
+            item.length = NSStatusItem.squareLength
+            item.button?.title = ""
+        }
+        item.button?.toolTip = status.map { "Gizlet · \($0)" } ?? "Gizlet"
+    }
+
     @objc private func open() { showWindow() }
+
+    @objc private func openPublish() {
+        model.storeModel.query = ""
+        model.storeModel.path = []
+        model.section = .publish
+        showWindow()
+    }
 
     private static let menuBarIcon: NSImage = {
         let image = NSImage(size: NSSize(width: 16, height: 16), flipped: true) { _ in
