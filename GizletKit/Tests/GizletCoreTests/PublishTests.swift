@@ -664,15 +664,25 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         let root = DataRoot(url: try temporaryDirectory())
         #expect(PublishSettings.load(from: root) == PublishSettings())
         let (upload, _) = try pending(try temporaryDirectory(), done: [2])
+        var other = upload
+        other.repo = "gizlet.io/idy/moon-garden"
+        other.build = 2
+        // One upload per hosted gizlet, so two gizlets cut short both go on.
         let settings = PublishSettings(projects: [snail.key: .init(folder: "/Users/x/rocket-snail", lastBuild: 4, lastFingerprint: "abc")],
-                                       selected: snail.key, pending: upload)
+                                       selected: snail.key, uploads: [snail.key: upload, other.repo: other])
         try settings.save(to: root)
         #expect(PublishSettings.fileURL(in: root).path.hasSuffix("device/settings/publish.json"))
         let loaded = PublishSettings.load(from: root)
         #expect(loaded == settings)
+        #expect(loaded.uploads.keys.sorted() == ["gizlet.io/idy/moon-garden", "gizlet.io/idy/rocket-snail"])
+        #expect(loaded.uploads[other.repo]?.build == 2 && loaded.uploads[snail.key]?.blobs[0].done == [2])
         #expect(loaded.folder(for: snail.key)?.path == "/Users/x/rocket-snail")
-        #expect(loaded.pending?.isExpired(now: Date(timeIntervalSince1970: 0)) == false)
-        #expect(loaded.pending?.isExpired(now: parseServerDate("2026-12-09T00:00:00Z")!) == true)
+        #expect(loaded.uploads[snail.key]?.isExpired(now: Date(timeIntervalSince1970: 0)) == false)
+        #expect(loaded.uploads[snail.key]?.isExpired(now: parseServerDate("2026-12-09T00:00:00Z")!) == true)
+        // An upload filed under another key is kept under its own.
+        let misfiled = PublishSettings(uploads: ["gizlet.io/idy/elsewhere": other])
+        try misfiled.save(to: root)
+        #expect(PublishSettings.load(from: root).uploads == [other.repo: other])
         try Data("not json".utf8).write(to: PublishSettings.fileURL(in: root))
         #expect(PublishSettings.load(from: root) == PublishSettings())
     }

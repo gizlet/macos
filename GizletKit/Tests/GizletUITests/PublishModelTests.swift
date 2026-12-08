@@ -52,14 +52,27 @@ final class PublishSiteProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
             return
         }
-        let (status, text) = handler(request)
-        let response = HTTPURLResponse(url: self.request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(text.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        // Answered off the thread URLSession runs every custom protocol on, so an answer held
+        // back holds back only its own request; delivered on that thread's run loop.
+        let runLoop: CFRunLoop = CFRunLoopGetCurrent()
+        let url = self.request.url!
+        DispatchQueue.global().async {
+            let (status, text) = handler(request)
+            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
+                guard !self.stopped else { return }
+                let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: Data(text.utf8))
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
+            CFRunLoopWakeUp(runLoop)
+        }
     }
 
-    override func stopLoading() {}
+    /// Set on the same thread the answer is delivered on, so a cancelled request gets none.
+    private var stopped = false
+
+    override func stopLoading() { stopped = true }
 }
 
 /// What the fake gizlet.io knows, changed as the test goes.
@@ -85,12 +98,48 @@ final class FakePublishServer: @unchecked Sendable {
     }
 }
 
-func state(next: Int, version: String = "0.1.0", builds: String = "") -> String {
+func state(next: Int, version: String = "0.1.0", builds: String = "", slug: String = "rocket-snail") -> String {
     """
-    {"repo": "gizlet.io/idy/rocket-snail", "owner": "idy", "slug": "rocket-snail", "id": "io.gizlet.rocket-snail", "name": "Rocket Snail",
+    {"repo": "gizlet.io/idy/\(slug)", "owner": "idy", "slug": "\(slug)", "id": "io.gizlet.\(slug)", "name": "\(slug == "rocket-snail" ? "Rocket Snail" : slug)",
      "repository_id": 1000000000042, "version": "\(version)", "next_build": \(next), "stable": null, "dev": null, "github": null,
-     "short_link": "k3x9", "share_url": "https://gizlet.io/idy/rocket-snail", "visibility": "published", "builds": [\(builds)]}
+     "short_link": "k3x9", "share_url": "https://gizlet.io/idy/\(slug)", "visibility": "published", "builds": [\(builds)]}
     """
+}
+
+let notFound = #"{"error": {"code": "not_found", "message": "no"}}"#
+let deviceCodeAnswer = #"{"device_code": "dc", "user_code": "WDJB-MJHT", "verification_uri": "https://gizlet.io/device", "expires_in": 600, "interval": 1}"#
+
+/// A gizlet.io holding uploads kept from before, one build of each gizlet in `builds` (by slug):
+/// uploading until submitted, checking the first time it is asked after that, then ready.
+/// While `server["offline"]` is set, the list of gizlets cannot be read.
+func keptUploadsSite(_ server: FakePublishServer, builds: [String: Int]) -> PublishSiteProtocol.Handler {
+    { request in
+        switch (request.method, request.path) {
+        case ("POST", "/api/v1/auth/device/code"): return (200, deviceCodeAnswer)
+        case ("POST", "/api/v1/auth/device/token"): return (200, #"{"access_token": "tok-new"}"#)
+        case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+        case ("GET", "/api/v1/hosted"):
+            if server["offline"] != nil { return (503, #"{"error": {"code": "unavailable", "message": "down"}}"#) }
+            let list = builds.keys.sorted().map { #"{"repo": "gizlet.io/idy/\#($0)", "owner": "idy", "slug": "\#($0)", "id": "io.gizlet.\#($0)", "name": "\#($0)"}"# }
+            return (200, #"{"gizlets": [\#(list.joined(separator: ", "))]}"#)
+        case ("POST", "/api/v1/hosted/inspect"): return (200, snailInspect)
+        default: break
+        }
+        let parts = request.path.split(separator: "/").map(String.init)
+        guard parts.count >= 7, Array(parts.prefix(5)) == ["api", "v1", "gizlets", "gizlet.io", "idy"], let n = builds[parts[5]] else { return (404, notFound) }
+        let slug = parts[5], rest = Array(parts.dropFirst(6))
+        switch (request.method, rest.first, rest.last) {
+        case ("GET", "builds", "builds"):
+            let status = server["status-\(slug)"] ?? "uploading"
+            if status == "checking" { server["status-\(slug)"] = "ready" }
+            return (200, state(next: n + 1, builds: devBuild(n, status: status, role: status == "ready" ? "latest" : "pending"), slug: slug))
+        case ("PUT", "blobs", _): return (201, "{}")
+        case ("POST", "builds", "submit"):
+            server["status-\(slug)"] = "checking"
+            return (202, #"{"build": \#(n), "tag": "v0.1.0-dev.\#(n)", "status": "checking"}"#)
+        default: return (404, notFound)
+        }
+    }
 }
 
 func devBuild(_ n: Int, status: String, role: String) -> String {
@@ -241,7 +290,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         let root = try scratchRoot()
         let pending = PendingUpload(repo: "gizlet.io/maya/moon-garden", build: 3, tag: "v0.1.0-dev.3", version: "0.1.0-dev.3", partSize: 4,
                                     expiresAt: "2099-01-01T00:00:00Z", fingerprint: "f", totals: [:], blobs: [])
-        try PublishSettings(pending: pending).save(to: root)
+        try PublishSettings(uploads: [pending.repo: pending]).save(to: root)
         let (model, host) = try publishModel(root) { request in
             switch (request.method, request.path) {
             case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
@@ -253,7 +302,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         publish.start()
         try await eventually(5, "the state") { publish.states[snailKey] != nil }
         #expect(publish.upload == nil)
-        #expect(PublishSettings.load(from: root).pending == pending)
+        #expect(PublishSettings.load(from: root).uploads == [pending.repo: pending])
         #expect(!PublishSiteProtocol.requests(to: host).contains { $0.path.contains("moon-garden") })
     }
 
@@ -262,7 +311,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         let root = try scratchRoot()
         let pending = PendingUpload(repo: snailKey, build: 7, tag: "v0.1.0-dev.7", version: "0.1.0-dev.7", partSize: 4, expiresAt: "2020-01-01T00:00:00Z",
                                     fingerprint: "f", totals: [:], blobs: [])
-        try PublishSettings(projects: [snailKey: .init(folder: "/nowhere", lastBuild: 7, lastFingerprint: "f", lastFiles: ["a"])], pending: pending).save(to: root)
+        try PublishSettings(projects: [snailKey: .init(folder: "/nowhere", lastBuild: 7, lastFingerprint: "f", lastFiles: ["a"])], uploads: [pending.repo: pending]).save(to: root)
         let (model, _) = try publishModel(root) { request in
             switch (request.method, request.path) {
             case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
@@ -276,9 +325,147 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(publish.banner?.text == "Build #7 was not finished within 24 hours and was dropped. Upload again; build number #7 is not used again.")
         #expect(publish.upload == nil)
         let settings = PublishSettings.load(from: root)
-        #expect(settings.pending == nil)
+        #expect(settings.uploads.isEmpty)
         #expect(settings.projects[snailKey]?.lastFingerprint == nil)
         #expect(settings.projects[snailKey]?.lastBuild == 7)
+    }
+
+    /// An upload of the project's package to `repo` as `build`, opened and not sent yet, as `publish.json` keeps it.
+    func keptUpload(_ root: DataRoot, repo: String = snailKey, build: Int) throws -> (PendingUpload, Data) {
+        let file = root.url.appendingPathComponent("code/rocket-snail/dist/rocket-snail-os.gzl")
+        let package = try Data(contentsOf: file)
+        let modified = try #require(try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let blob = PendingUpload.Blob(sha256: GizletCore.sha256(of: package), size: UInt64(package.count), parts: 1, file: file.path, platform: "gizlet-os", modified: modified)
+        return (PendingUpload(repo: repo, build: build, tag: "v0.1.0-dev.\(build)", version: "0.1.0-dev.\(build)", partSize: 64 << 20, expiresAt: "2099-01-01T00:00:00Z",
+                              fingerprint: "f", totals: ["gizlet-os": UInt64(package.count)], blobs: [blob]), package)
+    }
+
+    /// Two gizlets' uploads cut short are both kept, and both go on, one after the other.
+    @Test func twoGizletsKeptUploadsBothGoOn() async throws {
+        let root = try scratchRoot()
+        _ = try project(root)
+        let (snail, package) = try keptUpload(root, build: 7)
+        let (moon, _) = try keptUpload(root, repo: "gizlet.io/idy/moon-garden", build: 2)
+        try PublishSettings(uploads: [snail.repo: snail, moon.repo: moon]).save(to: root)
+        let server = FakePublishServer()
+        let (model, host) = try publishModel(root, keptUploadsSite(server, builds: ["rocket-snail": 7, "moon-garden": 2]))
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(30, "both uploads to be checked") {
+            publish.upload == nil && publish.banner?.text == "Build #7 is ready: v0.1.0-dev.7."
+        }
+        let requests = PublishSiteProtocol.requests(to: host)
+        let parts = requests.filter { $0.method == "PUT" }
+        #expect(parts.map { $0.path.split(separator: "/")[5] } == ["moon-garden", "rocket-snail"])
+        #expect(parts.allSatisfy { $0.body == package })
+        // One at a time: the second goes on once the first is checked.
+        let moonSubmitted = try #require(requests.firstIndex { $0.path.hasSuffix("/moon-garden/builds/2/submit") })
+        let snailSent = try #require(requests.firstIndex { $0.method == "PUT" && $0.path.contains("/rocket-snail/") })
+        #expect(moonSubmitted < snailSent)
+        #expect(requests.contains { $0.path.hasSuffix("/rocket-snail/builds/7/submit") })
+        #expect(PublishSettings.load(from: root).uploads.isEmpty)
+    }
+
+    /// An upload kept while signed out goes on once the account is signed in again.
+    @Test func aKeptUploadGoesOnAfterALaterSignIn() async throws {
+        let root = try scratchRoot()
+        _ = try project(root)
+        let (pending, package) = try keptUpload(root, build: 7)
+        try PublishSettings(uploads: [pending.repo: pending]).save(to: root)
+        let (model, host) = try publishModel(root, token: nil, keptUploadsSite(FakePublishServer(), builds: ["rocket-snail": 7]))
+        let publish = model.publishModel!
+        publish.start()
+        #expect(publish.account == .signedOut)
+        #expect(publish.upload == nil)
+        publish.signIn()
+        try await eventually(20, "the upload to go on") { PublishSiteProtocol.requests(to: host).contains { $0.path.hasSuffix("/builds/7/submit") } }
+        let part = try #require(PublishSiteProtocol.requests(to: host).first { $0.method == "PUT" })
+        #expect(part.headers["Authorization"] == "Bearer tok-new")
+        #expect(part.body == package)
+        try await eventually(5, "the saved upload to go") { PublishSettings.load(from: root).uploads.isEmpty }
+    }
+
+    /// An upload kept from before, which could not go on while the account's gizlets could not be
+    /// read, goes on when the network returns.
+    @Test func aKeptUploadGoesOnWhenTheNetworkReturns() async throws {
+        let root = try scratchRoot()
+        _ = try project(root)
+        let (pending, _) = try keptUpload(root, build: 7)
+        try PublishSettings(uploads: [pending.repo: pending]).save(to: root)
+        let server = FakePublishServer()
+        server["offline"] = "1"
+        let (model, host) = try publishModel(root, keptUploadsSite(server, builds: ["rocket-snail": 7]))
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(5, "the list to fail") { publish.listProblem != nil }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(publish.upload == nil)
+        #expect(!PublishSiteProtocol.requests(to: host).contains { $0.method == "PUT" })
+        #expect(PublishSettings.load(from: root).uploads == [pending.repo: pending])
+
+        server["offline"] = nil
+        publish.networkReturned()
+        try await eventually(20, "the upload to go on") { PublishSiteProtocol.requests(to: host).contains { $0.path.hasSuffix("/builds/7/submit") } }
+        #expect(publish.gizletsLoaded && publish.listProblem == nil)
+    }
+
+    /// An answer to Publish Stable, New Version, binding, unbinding or deleting that comes back after
+    /// the account changed is dropped: it signs the new account out of nothing, changes nothing
+    /// shown, and nothing after it is sent with the new account's token.
+    @Test func answersFromBeforeAnAccountSwitchAreDropped() async throws {
+        let root = try scratchRoot()
+        let server = FakePublishServer()
+        let (model, host) = try publishModel(root, token: nil) { request in
+            let maya = request.headers["Authorization"] == "Bearer tok-b"
+            switch (request.method, request.path) {
+            case ("POST", "/api/v1/auth/device/code"): return (200, deviceCodeAnswer)
+            case ("POST", "/api/v1/auth/device/token"): return (200, #"{"access_token": "tok-\#(server["next"] ?? "a")"}"#)
+            case ("GET", "/api/v1/me"): return (200, maya ? #"{"user": {"name": "Maya", "handle": "maya"}}"# : #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+            case ("GET", "/api/v1/hosted"): return (200, maya ? #"{"gizlets": []}"# : snailList)
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds"): return (200, state(next: 5, builds: devBuild(4, status: "ready", role: "latest")))
+            default:
+                // An action: held until the account has changed, then refused as a revoked token is.
+                let deadline = Date().addingTimeInterval(10)
+                while server["hold"] != nil && Date() < deadline { usleep(5_000) }
+                return (401, #"{"error": {"code": "unauthorized", "message": "sign in first"}}"#)
+            }
+        }
+        let publish = model.publishModel!
+        publish.start()
+        let build = HostedBuild(build: 4, tag: "v0.1.0-dev.4", version: "0.1.0-dev.4", channel: "dev", status: "ready", role: "latest", promotable: true)
+        let actions: [(String, String, @MainActor (PublishModel) async -> Void)] = [
+            ("POST", "/rocket-snail/stable", { await $0.publishStable(build, of: snailKey) }),
+            ("PUT", "/rocket-snail/version", { _ = await $0.setVersion("0.2.0", of: snailKey) }),
+            ("PUT", "/rocket-snail/github", { await $0.bind("idy/rocket-snail", to: snailKey) }),
+            ("DELETE", "/rocket-snail/github", { await $0.unbind(snailKey) }),
+            ("DELETE", "/idy/rocket-snail", { _ = await $0.delete(snailKey, confirm: "rocket-snail") }),
+        ]
+        for (method, path, action) in actions {
+            let name = "\(method) \(path)"
+            server["next"] = "a"
+            publish.signIn()
+            try await eventually(10, "signing in as idy") { publish.accountInfo?.handle == "idy" && publish.states[snailKey] != nil }
+            server["hold"] = "1"
+            let before = PublishSiteProtocol.requests(to: host).count
+            let task = Task { await action(publish) }
+            try await eventually(5, name) {
+                PublishSiteProtocol.requests(to: host).dropFirst(before).contains { $0.method == method && $0.path.hasSuffix(path) && $0.headers["Authorization"] == "Bearer tok-a" }
+            }
+            publish.signOut()
+            server["next"] = "b"
+            publish.signIn()
+            try await eventually(10, "signing in as maya") { publish.accountInfo?.handle == "maya" && publish.gizletsLoaded }
+            let switched = PublishSiteProtocol.requests(to: host).count
+            server["hold"] = nil
+            await task.value
+            try await Task.sleep(nanoseconds: 150_000_000)
+            #expect(publish.accountInfo?.handle == "maya", "\(name)")
+            #expect(publish.tokens.read() == "tok-b", "\(name)")
+            #expect(publish.banner?.text == "Signed in as Maya.", "\(name)")
+            #expect(publish.stableRequests.isEmpty && publish.states.isEmpty && publish.selected == nil, "\(name)")
+            #expect(!PublishSiteProtocol.requests(to: host).dropFirst(switched).contains { $0.path.contains("rocket-snail") }, "\(name)")
+            publish.signOut()
+        }
     }
 
     @Test func uploadsABuildAndSaysWhenItIsReady() async throws {
@@ -340,7 +527,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(requests.first { $0.method == "PUT" }?.body == package)
 
         let settings = PublishSettings.load(from: root)
-        #expect(settings.pending == nil)
+        #expect(settings.uploads.isEmpty)
         #expect(settings.projects[snailKey]?.lastBuild == 4)
         // Scanned again with nothing changed, the card says it is the same as build #4.
         #expect(publish.unchangedBuild(snailKey, scan) == 4)
@@ -358,7 +545,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         let pending = PendingUpload(repo: snailKey, build: 7, tag: "v0.1.0-dev.7", version: "0.1.0-dev.7", partSize: partSize, expiresAt: "2099-01-01T00:00:00Z",
                                     fingerprint: "f", totals: ["gizlet-os": UInt64(package.count)],
                                     blobs: [.init(sha256: sha, size: UInt64(package.count), parts: 2, file: file.path, platform: "gizlet-os", modified: info, done: [1])])
-        try PublishSettings(projects: [snailKey: .init(folder: file.deletingLastPathComponent().deletingLastPathComponent().path, lastBuild: 7)], pending: pending).save(to: root)
+        try PublishSettings(projects: [snailKey: .init(folder: file.deletingLastPathComponent().deletingLastPathComponent().path, lastBuild: 7)], uploads: [pending.repo: pending]).save(to: root)
         let server = FakePublishServer()
         server["state"] = state(next: 8, builds: devBuild(7, status: "uploading", role: "pending"))
         let (model, host) = try publishModel(root) { request in
@@ -387,7 +574,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         let parts = PublishSiteProtocol.requests(to: host).filter { $0.method == "PUT" }
         #expect(parts.map(\.path) == ["/api/v1/gizlets/gizlet.io/idy/rocket-snail/blobs/\(sha)/2"])
         #expect(parts.first?.body == package.subdata(in: Int(partSize)..<package.count))
-        #expect(PublishSettings.load(from: root).pending == nil)
+        #expect(PublishSettings.load(from: root).uploads.isEmpty)
     }
 
     @Test func createsAGizletAndWritesHostedIntoItsProject() async throws {

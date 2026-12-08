@@ -114,6 +114,8 @@ public final class PublishModel {
     private var token: String?
     /// Goes up on every sign-in and sign-out, so an answer to a request made before is dropped.
     private var accountGeneration = 0
+    /// Gizlets whose kept upload this account was refused: it waits for the account it belongs to.
+    private var refused: Set<String> = []
     private var signInTask: Task<Void, Never>?
     public private(set) var signInProblem: String?
 
@@ -156,6 +158,17 @@ public final class PublishModel {
     var l: Localizer { app.l }
     var client: PublishClient { PublishClient(site: app.site, token: token, session: session) }
 
+    /// Who a request is made for: the sign-in it belongs to, and a client holding that sign-in's
+    /// token. An answer that comes back after a sign-out or another sign-in is dropped, and what
+    /// would follow it is not sent, so no request goes out with another account's token.
+    struct Caller: Sendable {
+        let generation: Int
+        let client: PublishClient
+    }
+
+    private func currentCaller() -> Caller { Caller(generation: accountGeneration, client: client) }
+    private func isCurrent(_ caller: Caller) -> Bool { caller.generation == accountGeneration }
+
     public var isSignedIn: Bool { if case .signedIn = account { true } else { false } }
 
     public var accountInfo: GizletAccount? { if case .signedIn(let info) = account { info } else { nil } }
@@ -174,25 +187,25 @@ public final class PublishModel {
         Task { await refreshAccount() }
     }
 
+    /// Reads the account, then its gizlets, which goes on with an upload kept from before.
     private func refreshAccount() async {
         let generation = accountGeneration
         await app.ensureSiteReady()
+        guard generation == accountGeneration else { return }
+        let caller = currentCaller()
         do {
-            let info = try await client.me()
-            guard generation == accountGeneration else { return }
+            let info = try await caller.client.me()
+            guard isCurrent(caller) else { return }
             account = .signedIn(info)
             await loadGizlets()
-            guard generation == accountGeneration else { return }
-            resumePending()
         } catch let error as PublishAPIError where error.status == 401 {
-            guard generation == accountGeneration else { return }
+            guard isCurrent(caller) else { return }
             signedOutByServer()
         } catch {
-            guard generation == accountGeneration else { return }
-            // Offline: keep the token, show what can be shown, and try again on the page.
+            guard isCurrent(caller) else { return }
+            // Offline: keep the token and show what can be shown; the page, or the network coming back, tries again.
             if case .unknown = account { account = .signedIn(GizletAccount(name: nil, handle: nil)) }
             listProblem = l.publishError(error)
-            resumePending()
         }
     }
 
@@ -206,21 +219,24 @@ public final class PublishModel {
         let generation = accountGeneration
         signInTask = Task {
             await app.ensureSiteReady()
+            guard generation == accountGeneration else { return }
+            let client = self.client
             do {
                 let code = try await client.deviceCode()
+                guard generation == accountGeneration else { return }
                 account = .authorizing(code)
                 open(code.browserURL)
                 let token = try await DeviceFlow.waitForToken(code, client: client)
                 guard generation == accountGeneration else { return }
                 try tokens.write(token)
                 self.token = token
-                let info = try await client.me()
+                let info = try await client.signedIn(token).me()
                 guard generation == accountGeneration else { return }
                 account = .signedIn(info)
                 app.log.record("Signed in to gizlet.io as \(info.handle ?? "?").")
                 banner = Banner(kind: .success, text: l("Signed in as \(info.displayName).", "已登录 \(info.displayName)。", "\(info.displayName) としてサインインしました。", "已登入 \(info.displayName)。"))
+                // Its gizlets, and an upload of one of them kept from before, which goes on.
                 await loadGizlets()
-                resumePending()
             } catch is CancellationError {
             } catch {
                 guard !Task.isCancelled, generation == accountGeneration else { return }
@@ -259,6 +275,7 @@ public final class PublishModel {
         scans = [:]
         repos = [:]
         stableRequests = [:]
+        refused = []
         selected = nil
         draft = nil
         banner = nil
@@ -282,20 +299,24 @@ public final class PublishModel {
 
     // MARK: Gizlets
 
+    /// Reads the account's gizlets. Once they are known, an upload of one of them kept from
+    /// before (the Launcher quit, a sign-out or the connection dropped) goes on.
     public func loadGizlets(select key: String? = nil) async {
         guard token != nil else { return }
-        let generation = accountGeneration
+        let caller = currentCaller()
         do {
-            let list = try await client.hostedGizlets()
-            guard generation == accountGeneration else { return }
+            let list = try await caller.client.hostedGizlets()
+            guard isCurrent(caller) else { return }
             gizlets = list
             gizletsLoaded = true
             listProblem = nil
             let wanted = key ?? selected ?? settings.selected
             let choice = gizlets.first { $0.repo == wanted }?.repo ?? gizlets.first?.repo
             if let choice { await select(choice) } else { selected = nil }
+            guard isCurrent(caller) else { return }
+            resumePending()
         } catch {
-            guard generation == accountGeneration else { return }
+            guard isCurrent(caller) else { return }
             if failed(error) { return }
             listProblem = l.publishError(error)
         }
@@ -312,7 +333,9 @@ public final class PublishModel {
             saveSettings()
         }
         if changed { tab = .builds }
+        let generation = accountGeneration
         await loadState(key)
+        guard generation == accountGeneration else { return }
         if scans[key] == nil || scans[key] == .noFolder { scan(key) }
     }
 
@@ -327,20 +350,26 @@ public final class PublishModel {
     /// Reads a gizlet's state, and announces builds and stable releases that finished since.
     public func loadState(_ key: String) async {
         guard let repo = StoreRepo(key), token != nil else { return }
-        let generation = accountGeneration
+        let caller = currentCaller()
         do {
-            let state = try await client.state(repo)
-            guard generation == accountGeneration else { return }
+            let state = try await caller.client.state(repo)
+            guard isCurrent(caller) else { return }
             let before = states[key]
             states[key] = state
             stateProblems[key] = nil
             announce(state, before: before)
+            // A submitted upload whose build is no longer listed (dropped or cleaned up) makes way for the next.
+            if let upload, upload.repo == key, upload.phase == .checking, let build = upload.build,
+               !state.builds.contains(where: { !$0.isStable && $0.build == build }) {
+                self.upload = nil
+                resumePending()
+            }
             if gizlets.contains(where: { $0.repo == key }) == false, state.repo == key, selected == key {
                 await loadGizlets(select: key)
             }
             if needsWatching(key) { watch() }
         } catch {
-            guard generation == accountGeneration else { return }
+            guard isCurrent(caller) else { return }
             if failed(error) { return }
             stateProblems[key] = l.publishError(error)
         }
@@ -372,6 +401,7 @@ public final class PublishModel {
 
     private func announce(_ state: HostedState, before: HostedState?) {
         let key = state.repo
+        var freed = false
         for build in state.builds where build.isReady || build.isFailed {
             let id = "\(key) \(build.id) \(build.status)"
             guard !announced.contains(id) else { continue }
@@ -400,9 +430,12 @@ public final class PublishModel {
             }
             if mine {
                 upload = nil
+                freed = true
                 app.log.record("Publish: build #\(build.build) of \(key) is \(build.status).")
             }
         }
+        // The next gizlet's upload goes on once this one's build is checked.
+        if freed { resumePending() }
         // A stable release that failed and was taken out of the list ends with the next version unchanged.
         if let request = stableRequests[key], !state.builds.contains(where: { $0.tag == request.release.tag }), before?.builds.contains(where: { $0.tag == request.release.tag }) == true {
             stableRequests[key] = nil
@@ -463,7 +496,8 @@ public final class PublishModel {
         let generation = scanGenerations[key]
         scans[key] = .scanning
         let appID = states[key]?.appID ?? gizlets.first { $0.repo == key }?.appID
-        let client = client, scanner = scanner, l = l
+        let caller = currentCaller()
+        let client = caller.client, scanner = scanner, l = l
         Task {
             let result: ScanState
             do {
@@ -481,7 +515,7 @@ public final class PublishModel {
             } catch {
                 result = .failed(.other(l.publishError(error)))
             }
-            guard scanGenerations[key] == generation else { return }
+            guard isCurrent(caller), scanGenerations[key] == generation else { return }
             scans[key] = result
         }
     }
@@ -506,47 +540,62 @@ public final class PublishModel {
 
     // MARK: Uploading
 
+    /// The upload of `key` kept for later: cut short, or waiting for another gizlet's to finish.
+    public func savedUpload(_ key: String) -> PendingUpload? { settings.uploads[key] }
+
     /// Opens a build of what the scan found, sends what the server does not have, and submits it.
+    /// A gizlet with an upload kept from before goes on with that one instead.
     public func startUpload(_ key: String) {
-        guard upload == nil, case .ready(let scan) = scans[key], scan.isComplete, let repo = StoreRepo(key) else { return }
+        guard upload == nil, token != nil, let repo = StoreRepo(key) else { return }
+        if settings.uploads[key] != nil, !refused.contains(key) {
+            resumePending()
+            return
+        }
+        guard case .ready(let scan) = scans[key], scan.isComplete else { return }
+        let caller = currentCaller()
         upload = Upload(repo: key, phase: .opening)
         banner = nil
         SystemNotification.requestPermission()
-        uploadTask = Task { await runUpload(repo, scan: scan) }
+        uploadTask = Task { await runUpload(repo, scan: scan, as: caller) }
     }
 
-    private func runUpload(_ repo: StoreRepo, scan: ProjectScan) async {
+    private func runUpload(_ repo: StoreRepo, scan: ProjectScan, as caller: Caller) async {
         let key = repo.key
         do {
-            let opened = try await client.openBuild(repo, gizletToml: scan.gizletToml, files: scan.buildFiles, packages: scan.buildPackages)
+            let opened = try await caller.client.openBuild(repo, gizletToml: scan.gizletToml, files: scan.buildFiles, packages: scan.buildPackages)
+            guard isCurrent(caller) else { return }
             let pending = try PendingUpload(opened: opened, repo: key, scan: scan)
             var project = settings.projects[key] ?? PublishSettings.Project(folder: scan.folder.path)
             project.lastBuild = opened.build
             project.lastFingerprint = scan.fingerprint
             project.lastFiles = scan.files.map(\.sha256)
             settings.projects[key] = project
-            settings.pending = pending
+            settings.uploads[key] = pending
             saveSettings()
             app.log.record("Publish: opened build #\(opened.build) of \(key); \(pending.blobs.count) of \(scan.files.count + scan.packages.count) files to send.")
             upload = Upload(repo: key, phase: .sending, pending: pending, build: opened.build, tag: opened.tag)
             await loadState(key)
-            await send(pending)
+            guard isCurrent(caller) else { return }
+            await send(pending, as: caller)
         } catch is CancellationError {
-            upload = nil
+            if isCurrent(caller), upload?.repo == key { upload = nil }
         } catch {
-            endUpload(error, build: nil)
+            guard isCurrent(caller) else { return }
+            endUpload(error, key: key, build: nil)
         }
     }
 
-    private func send(_ pending: PendingUpload) async {
-        let uploader = BuildUploader(client: client)
+    /// Sends what is left of `pending` with the token of the sign-in it was started in, and submits it.
+    private func send(_ pending: PendingUpload, as caller: Caller) async {
+        let uploader = BuildUploader(client: caller.client)
         do {
             let (_, submitted) = try await uploader.finish(pending, saved: { [weak self] upload in
-                await self?.saved(upload)
+                await self?.saved(upload, as: caller)
             }, sending: { [weak self] platform, bytes in
-                Task { @MainActor in self?.sending(platform, bytes) }
+                Task { @MainActor in self?.sending(platform, bytes, as: caller) }
             })
-            settings.pending = nil
+            guard isCurrent(caller) else { return }
+            if settings.uploads[pending.repo]?.build == pending.build { settings.uploads[pending.repo] = nil }
             saveSettings()
             upload?.phase = .checking
             upload?.inFlight = [:]
@@ -556,50 +605,55 @@ public final class PublishModel {
             watch()
         } catch is CancellationError {
         } catch let error as PublishAPIError where error.isTransient {
+            guard isCurrent(caller) else { return }
             upload?.phase = .interrupted
             upload?.inFlight = [:]
             app.log.record("Publish: upload of build #\(pending.build) interrupted", error: error)
             scheduleResume()
         } catch {
-            endUpload(error, build: pending.build)
+            guard isCurrent(caller) else { return }
+            endUpload(error, key: pending.repo, build: pending.build)
         }
     }
 
-    private func saved(_ pending: PendingUpload) {
-        guard upload?.repo == pending.repo, upload?.build == pending.build else { return }
+    private func saved(_ pending: PendingUpload, as caller: Caller) {
+        guard isCurrent(caller), upload?.repo == pending.repo, upload?.build == pending.build else { return }
         upload?.pending = pending
-        settings.pending = pending
+        settings.uploads[pending.repo] = pending
         saveSettings()
     }
 
-    private func sending(_ platform: String, _ bytes: UInt64) {
-        guard upload?.phase == .sending else { return }
+    private func sending(_ platform: String, _ bytes: UInt64, as caller: Caller) {
+        guard isCurrent(caller), upload?.phase == .sending else { return }
         let before = upload?.inFlight[platform] ?? 0
         // Progress is drawn once a megabyte moves, and when a part ends.
         guard bytes == 0 || bytes < before || bytes - before >= 1 << 20 else { return }
         upload?.inFlight[platform] = bytes
     }
 
-    /// Ends an upload that cannot go on: the build it opened is dropped, so the same files may be uploaded again.
-    /// One refused to this account is kept for the account it belongs to.
-    private func endUpload(_ error: Error, build: Int?) {
+    /// Ends an upload that cannot go on: the build it opened is dropped, so the same files may be
+    /// uploaded again, and the next gizlet's upload goes on. One refused to this account is kept
+    /// for the account it belongs to.
+    private func endUpload(_ error: Error, key: String, build: Int?) {
         if failed(error) { return }
-        let key = upload?.repo
-        upload = nil
+        if upload?.repo == key { upload = nil }
         if let error = error as? PublishAPIError, ["not_owner", "scope"].contains(error.code) {
+            refused.insert(key)
             say(.failure, l.publishError(error))
+            resumePending()
             return
         }
-        settings.pending = nil
-        if let key, let build { forget(build, of: key) }
+        if let build {
+            if settings.uploads[key]?.build == build { settings.uploads[key] = nil }
+            forget(build, of: key)
+        }
         saveSettings()
         app.log.record("Publish: upload\(build.map { " of build #\($0)" } ?? "") failed", error: error)
-        let name = key.flatMap { key in states[key]?.name ?? gizlets.first { $0.repo == key }?.name }
+        let name = states[key]?.name ?? gizlets.first { $0.repo == key }?.name
         say(.failure, l.publishError(error, build: build, name: name, key: key), notify: build != nil)
-        if let key {
-            Task { await loadState(key) }
-            if case PublishProjectError.fileChanged = error { scan(key) }
-        }
+        Task { await loadState(key) }
+        if case PublishProjectError.fileChanged = error { scan(key) }
+        resumePending()
     }
 
     /// Goes on with an interrupted upload now.
@@ -607,11 +661,12 @@ public final class PublishModel {
         guard let upload, upload.phase == .interrupted, let pending = upload.pending, token != nil else { return }
         resumeTask?.cancel()
         if pending.isExpired() {
-            endUpload(PublishAPIError(status: 410, code: "build_expired", message: "expired"), build: pending.build)
+            endUpload(PublishAPIError(status: 410, code: "build_expired", message: "expired"), key: pending.repo, build: pending.build)
             return
         }
         self.upload?.phase = .sending
-        uploadTask = Task { await send(pending) }
+        let caller = currentCaller()
+        uploadTask = Task { await send(pending, as: caller) }
     }
 
     /// Tries an interrupted upload again by itself, every 20 seconds and when the network comes back.
@@ -624,25 +679,44 @@ public final class PublishModel {
         }
     }
 
-    /// The network is back: an interrupted upload goes on.
+    /// The network is back: an interrupted upload goes on, and one kept from before is picked up,
+    /// reading the account and its gizlets first when they could not be read offline.
     func networkReturned() {
-        if upload?.phase == .interrupted { resumeUpload() }
-    }
-
-    /// Picks up the upload `publish.json` kept from before the Launcher quit or signed
-    /// out, when it is one of this account's gizlets; another account's waits for it.
-    private func resumePending() {
-        guard upload == nil, let pending = settings.pending, token != nil, gizlets.contains(where: { $0.repo == pending.repo }) else { return }
-        if pending.isExpired() {
-            settings.pending = nil
-            forget(pending.build, of: pending.repo)
-            saveSettings()
-            say(.failure, l.publishError(PublishAPIError(status: 410, code: "build_expired", message: "expired"), build: pending.build))
+        guard token != nil else { return }
+        if upload?.phase == .interrupted {
+            resumeUpload()
             return
         }
+        guard upload == nil, !settings.uploads.isEmpty, case .signedIn(let info) = account else { return }
+        if info.handle == nil {
+            Task { await refreshAccount() }
+        } else if !gizletsLoaded {
+            Task { await loadGizlets() }
+        } else {
+            resumePending()
+        }
+    }
+
+    /// Goes on with an upload kept in `publish.json` (from before the Launcher quit, a sign-out
+    /// or a dropped connection, or waiting for another gizlet's), once the account's gizlets are
+    /// known: one at a time, and only of this account's gizlets; another account's waits for it.
+    private func resumePending() {
+        guard upload == nil, token != nil, gizletsLoaded else { return }
+        let now = Date()
+        let mine = settings.uploads.values
+            .filter { saved in gizlets.contains { $0.repo == saved.repo } && !refused.contains(saved.repo) }
+            .sorted { $0.repo < $1.repo }
+        let expired = mine.filter { $0.isExpired(now: now) }
+        for pending in expired {
+            settings.uploads[pending.repo] = nil
+            forget(pending.build, of: pending.repo)
+            say(.failure, l.publishError(PublishAPIError(status: 410, code: "build_expired", message: "expired"), build: pending.build))
+        }
+        if !expired.isEmpty { saveSettings() }
+        guard let pending = mine.first(where: { !$0.isExpired(now: now) }) else { return }
         upload = Upload(repo: pending.repo, phase: pending.submitted ? .checking : .interrupted, pending: pending, build: pending.build, tag: pending.tag)
         if pending.submitted {
-            settings.pending = nil
+            settings.uploads[pending.repo] = nil
             saveSettings()
             Task { await loadState(pending.repo); watch() }
         } else {
@@ -693,13 +767,17 @@ public final class PublishModel {
         busy.insert(key)
         defer { busy.remove(key) }
         SystemNotification.requestPermission()
+        let caller = currentCaller()
         do {
-            let release = try await client.publishStable(repo, build: build.build)
+            let release = try await caller.client.publishStable(repo, build: build.build)
+            guard isCurrent(caller) else { return }
             stableRequests[key] = (release, Date())
             app.log.record("Publish: stable \(release.tag) of \(key) from build #\(build.build).")
             await loadState(key)
+            guard isCurrent(caller) else { return }
             watch()
         } catch {
+            guard isCurrent(caller) else { return }
             if failed(error) { return }
             say(.failure, l.publishError(error, build: build.build))
             await loadState(key)
@@ -711,12 +789,15 @@ public final class PublishModel {
         guard let repo = StoreRepo(key) else { return false }
         busy.insert(key)
         defer { busy.remove(key) }
+        let caller = currentCaller()
         do {
-            let answer = try await client.setVersion(repo, version: version)
+            let answer = try await caller.client.setVersion(repo, version: version)
+            guard isCurrent(caller) else { return false }
             say(.success, l("The next stable is now \(answer.version).", "下一正式版改成 \(answer.version)。", "次の正式版を \(answer.version) に変更しました。", "下一正式版改成 \(answer.version)。"))
             await loadState(key)
             return true
         } catch {
+            guard isCurrent(caller) else { return false }
             if failed(error) { return false }
             say(.failure, l.publishError(error))
             return false
@@ -741,16 +822,16 @@ public final class PublishModel {
     // MARK: GitHub
 
     public func loadRepos(_ key: String, matching words: String = "") async {
-        let generation = accountGeneration
+        let caller = currentCaller()
         do {
-            let list = try await client.githubRepos(matching: words)
-            guard generation == accountGeneration else { return }
+            let list = try await caller.client.githubRepos(matching: words)
+            guard isCurrent(caller) else { return }
             repos[key] = list
             repoProblems[key] = nil
             if repos[key]?.linked == true { connectingGitHub = false }
         } catch is CancellationError {
         } catch {
-            guard generation == accountGeneration else { return }
+            guard isCurrent(caller) else { return }
             if failed(error) { return }
             repoProblems[key] = l.publishError(error)
         }
@@ -766,11 +847,14 @@ public final class PublishModel {
         guard let hosted = StoreRepo(key) else { return }
         busy.insert(key)
         defer { busy.remove(key) }
+        let caller = currentCaller()
         do {
-            _ = try await client.bindGitHub(hosted, repo: repo)
+            _ = try await caller.client.bindGitHub(hosted, repo: repo)
+            guard isCurrent(caller) else { return }
             say(.success, l("Bound \(repo).", "已绑定 \(repo)。", "\(repo) を連携しました。", "已綁定 \(repo)。"))
             await loadState(key)
         } catch {
+            guard isCurrent(caller) else { return }
             if failed(error) { return }
             let problem = error as? PublishAPIError
             say(.failure, l.publishError(error))
@@ -783,12 +867,16 @@ public final class PublishModel {
         let repo = states[key]?.github?.shortName ?? ""
         busy.insert(key)
         defer { busy.remove(key) }
+        let caller = currentCaller()
         do {
-            try await client.unbindGitHub(hosted)
+            try await caller.client.unbindGitHub(hosted)
+            guard isCurrent(caller) else { return }
             say(.success, l("Unbound \(repo).", "已解除和 \(repo) 的绑定。", "\(repo) との連携を解除しました。", "已解除和 \(repo) 的綁定。"))
             await loadState(key)
+            guard isCurrent(caller) else { return }
             await loadRepos(key)
         } catch {
+            guard isCurrent(caller) else { return }
             if failed(error) { return }
             say(.failure, l.publishError(error))
         }
@@ -800,9 +888,12 @@ public final class PublishModel {
         guard let repo = StoreRepo(key) else { return false }
         busy.insert(key)
         defer { busy.remove(key) }
+        let caller = currentCaller()
         do {
-            try await client.delete(repo, confirm: slug)
+            try await caller.client.delete(repo, confirm: slug)
+            guard isCurrent(caller) else { return false }
             settings.projects[key] = nil
+            settings.uploads[key] = nil
             if settings.selected == key { settings.selected = nil }
             saveSettings()
             states[key] = nil
@@ -813,6 +904,7 @@ public final class PublishModel {
             await loadGizlets()
             return true
         } catch {
+            guard isCurrent(caller) else { return false }
             if failed(error) { return false }
             say(.failure, l.publishError(error))
             return false
@@ -831,12 +923,13 @@ public final class PublishModel {
         draft.writeHosted = self.draft?.writeHosted ?? true
         draft.reading = true
         self.draft = draft
+        let caller = currentCaller()
         Task {
             var next = draft
             next.reading = false
             do {
                 let toml = try GizletToml.read(in: folder)
-                let inspect = try await client.inspect(toml)
+                let inspect = try await caller.client.inspect(toml)
                 next.gizletToml = toml
                 next.inspect = inspect
                 next.slug = Self.suggestedSlug(folder: folder, inspect: inspect)
@@ -847,7 +940,7 @@ public final class PublishModel {
                 next.problem = l.publishError(error)
                 next.needsOtherFolder = true
             }
-            guard self.draft?.folder == next.folder else { return }
+            guard isCurrent(caller), self.draft?.folder == next.folder else { return }
             self.draft = next
         }
     }
@@ -877,8 +970,10 @@ public final class PublishModel {
         draft.problem = nil
         self.draft = draft
         let version = inspect.version.flatMap { GizletVersion.isPlain($0) ? $0 : nil }
+        let caller = currentCaller()
         do {
-            let state = try await client.create(.init(slug: draft.slug, id: inspect.appID, name: inspect.name, version: version))
+            let state = try await caller.client.create(.init(slug: draft.slug, id: inspect.appID, name: inspect.name, version: version))
+            guard isCurrent(caller) else { return }
             let key = state.repo
             states[key] = state
             settings.projects[key] = PublishSettings.Project(folder: folder.path)
@@ -897,6 +992,7 @@ public final class PublishModel {
             app.log.record("Publish: created \(key)\(wrote ? " and wrote hosted into gizlet.toml" : "").")
             self.draft = nil
             await loadGizlets(select: key)
+            guard isCurrent(caller) else { return }
             if let problem {
                 say(.failure, l("Created \(key), but gizlet.toml could not be changed: \(problem)", "已建立 \(key)，但改不了 gizlet.toml：\(problem)",
                                 "\(key) を作成しましたが、gizlet.toml を変更できませんでした：\(problem)", "已建立 \(key)，但改不了 gizlet.toml：\(problem)"))
@@ -907,6 +1003,7 @@ public final class PublishModel {
                 say(.success, l("Created \(key).", "已建立 \(key)。", "\(key) を作成しました。", "已建立 \(key)。"))
             }
         } catch {
+            guard isCurrent(caller) else { return }
             if failed(error) { return }
             draft.creating = false
             draft.problem = l.publishError(error, slug: draft.slug, appID: inspect.appID)

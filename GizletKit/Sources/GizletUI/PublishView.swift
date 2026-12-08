@@ -504,6 +504,11 @@ private struct UploadCard: View {
                         "gizlet.toml が指定している \(files) がフォルダにありません。追加してから「再スキャン」を選んでください。", "gizlet.toml 用到的 \(files) 在資料夾裡沒找到。補上後點「重新掃描」。"),
                       systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
             }
+            if let saved = publish.savedUpload(state.repo), publish.upload?.repo != state.repo {
+                Label(l("The upload of build #\(saved.build) goes on after the one in progress.", "build #\(saved.build) 的上传会在当前的上传完成后继续。",
+                        "ビルド #\(saved.build) のアップロードは、進行中のアップロードが終わると再開します。", "build #\(saved.build) 的上傳會在目前的上傳完成後繼續。"),
+                      systemImage: "clock").foregroundStyle(.secondary)
+            }
             Divider()
             HStack {
                 Text(summary(publish, scan)).foregroundStyle(.secondary)

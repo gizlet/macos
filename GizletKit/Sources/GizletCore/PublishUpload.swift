@@ -229,7 +229,7 @@ public struct BuildUploader: Sendable {
 }
 
 /// What the publish console keeps on this Mac, in `device/settings/publish.json`:
-/// each hosted gizlet's project folder, the last build uploaded from it, and the
+/// each hosted gizlet's project folder, the last build uploaded from it, and its
 /// upload in progress.
 public struct PublishSettings: Codable, Equatable, Sendable {
     public struct Project: Codable, Equatable, Sendable {
@@ -259,21 +259,24 @@ public struct PublishSettings: Codable, Equatable, Sendable {
     public var projects: [String: Project]
     /// The hosted gizlet shown last.
     public var selected: String?
-    public var pending: PendingUpload?
+    /// Uploads not finished yet, by key: one per hosted gizlet, each going on where it stopped.
+    public var uploads: [String: PendingUpload]
 
-    public init(projects: [String: Project] = [:], selected: String? = nil, pending: PendingUpload? = nil) {
+    public init(projects: [String: Project] = [:], selected: String? = nil, uploads: [String: PendingUpload] = [:]) {
         self.projects = projects
         self.selected = selected
-        self.pending = pending
+        self.uploads = uploads
     }
 
-    enum CodingKeys: String, CodingKey { case projects, selected, pending }
+    enum CodingKeys: String, CodingKey { case projects, selected, uploads }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         projects = (try? container.decodeIfPresent([String: Project].self, forKey: .projects)) ?? [:]
         selected = try? container.decodeIfPresent(String.self, forKey: .selected)
-        pending = try? container.decodeIfPresent(PendingUpload.self, forKey: .pending)
+        // Each kept under its own key, whatever the file says.
+        let uploads = (try? container.decodeIfPresent([String: PendingUpload].self, forKey: .uploads)) ?? [:]
+        self.uploads = Dictionary(uploads.values.map { ($0.repo, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     public static func fileURL(in root: DataRoot) -> URL { root.settings.appendingPathComponent("publish.json") }
