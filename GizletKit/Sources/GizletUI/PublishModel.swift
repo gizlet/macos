@@ -487,11 +487,13 @@ public final class PublishModel {
     }
 
     /// Whether the scan holds the same as the last build uploaded from this Mac, which
-    /// was submitted (being checked, ready or failed): that build's number. A build
-    /// that was dropped before it was submitted, or is no longer kept, does not count.
+    /// was submitted (being checked, ready or failed) and is of the next version: that
+    /// build's number. A build dropped before it was submitted, no longer kept, or of
+    /// a version before New Version raised it, does not count.
     public func unchangedBuild(_ key: String, _ scan: ProjectScan) -> Int? {
         guard let project = settings.projects[key], project.lastFingerprint == scan.fingerprint, let build = project.lastBuild,
-              states[key]?.builds.contains(where: { !$0.isStable && $0.build == build && ["checking", "ready", "failed"].contains($0.status) }) == true
+              let state = states[key],
+              state.builds.contains(where: { !$0.isStable && $0.build == build && $0.baseVersion == state.version && ["checking", "ready", "failed"].contains($0.status) })
         else { return nil }
         return build
     }
@@ -579,10 +581,15 @@ public final class PublishModel {
     }
 
     /// Ends an upload that cannot go on: the build it opened is dropped, so the same files may be uploaded again.
+    /// One refused to this account is kept for the account it belongs to.
     private func endUpload(_ error: Error, build: Int?) {
         if failed(error) { return }
         let key = upload?.repo
         upload = nil
+        if let error = error as? PublishAPIError, ["not_owner", "scope"].contains(error.code) {
+            say(.failure, l.publishError(error))
+            return
+        }
         settings.pending = nil
         if let key, let build { forget(build, of: key) }
         saveSettings()
@@ -622,9 +629,10 @@ public final class PublishModel {
         if upload?.phase == .interrupted { resumeUpload() }
     }
 
-    /// Picks up the upload `publish.json` kept from before the Launcher quit.
+    /// Picks up the upload `publish.json` kept from before the Launcher quit or signed
+    /// out, when it is one of this account's gizlets; another account's waits for it.
     private func resumePending() {
-        guard upload == nil, let pending = settings.pending, token != nil else { return }
+        guard upload == nil, let pending = settings.pending, token != nil, gizlets.contains(where: { $0.repo == pending.repo }) else { return }
         if pending.isExpired() {
             settings.pending = nil
             forget(pending.build, of: pending.repo)

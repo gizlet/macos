@@ -217,7 +217,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
             case ("POST", "/api/v1/hosted/inspect"): return (200, snailInspect)
             case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds"):
                 let status = server["status"]!
-                return (200, state(next: 8, builds: devBuild(7, status: status, role: status == "failed" ? "failed" : "pending")))
+                return (200, state(next: 8, version: server["version"] ?? "0.1.0", builds: devBuild(7, status: status, role: status == "failed" ? "failed" : "pending")))
             default: return (404, #"{"error": {"code": "not_found", "message": "no"}}"#)
             }
         }
@@ -230,6 +230,31 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         server["status"] = "failed"
         await publish.loadState(snailKey)
         #expect(publish.unchangedBuild(snailKey, scan) == 7)
+        // After New Version, the same files make a build of the new version.
+        server["version"] = "0.2.0"
+        await publish.loadState(snailKey)
+        #expect(publish.unchangedBuild(snailKey, scan) == nil)
+    }
+
+    /// An upload kept from another account waits for that account instead of being dropped.
+    @Test func anotherAccountsUploadWaits() async throws {
+        let root = try scratchRoot()
+        let pending = PendingUpload(repo: "gizlet.io/maya/moon-garden", build: 3, tag: "v0.1.0-dev.3", version: "0.1.0-dev.3", partSize: 4,
+                                    expiresAt: "2099-01-01T00:00:00Z", fingerprint: "f", totals: [:], blobs: [])
+        try PublishSettings(pending: pending).save(to: root)
+        let (model, host) = try publishModel(root) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+            case ("GET", "/api/v1/hosted"): return (200, snailList)
+            default: return (200, state(next: 1))
+            }
+        }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(5, "the state") { publish.states[snailKey] != nil }
+        #expect(publish.upload == nil)
+        #expect(PublishSettings.load(from: root).pending == pending)
+        #expect(!PublishSiteProtocol.requests(to: host).contains { $0.path.contains("moon-garden") })
     }
 
     /// An upload whose build expired while the Launcher was closed is dropped, and the same files may be uploaded again.

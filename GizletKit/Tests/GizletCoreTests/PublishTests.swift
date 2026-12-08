@@ -645,6 +645,21 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         #expect(throws: PublishAPIError.self) { try PendingUpload(opened: stranger, repo: snail.key, scan: scan) }
     }
 
+    /// A store file changed to other bytes of the same size after the scan is refused, not sent under its old hash.
+    @Test func aStoreFileChangedAfterTheScanIsRefused() async throws {
+        let folder = try makeProject(try temporaryDirectory())
+        let icon = folder.appendingPathComponent("store/icon.png")
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: icon.path)
+        let inspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket Snail", files: ["store/icon.png"])
+        let scan = try ProjectScanner().scan(folder: folder, gizletToml: "t", inspect: inspect)
+        try Data("ICON".utf8).write(to: icon)
+        let opened = OpenedBuild(build: 4, version: "0.1.0-dev.4", tag: "v0.1.0-dev.4", partSize: 4, missing: [.init(sha256: scan.files[0].sha256, size: 4, parts: 1)])
+        let upload = try PendingUpload(opened: opened, repo: snail.key, scan: scan)
+        #expect(upload.blobs[0].platform == "files")
+        let client = publishClient(testHost()) { _ in RouteProtocol.Answer(status: 201) }
+        await #expect(throws: PublishProjectError.fileChanged("icon.png")) { try await BuildUploader(client: client).sendParts(upload) }
+    }
+
     @Test func settingsKeepFoldersAndTheUploadInProgress() throws {
         let root = DataRoot(url: try temporaryDirectory())
         #expect(PublishSettings.load(from: root) == PublishSettings())

@@ -156,6 +156,8 @@ public struct ProjectFile: Equatable, Sendable {
     public var url: URL
     public var size: UInt64
     public var sha256: String
+    /// When it was modified as it was hashed; a file changed since is not sent.
+    public var modified: Date
 }
 
 /// The package a project has for one `[[packages]]` entry: the newest `.gzl` of its target and tier.
@@ -268,7 +270,7 @@ public final class ProjectScanner: @unchecked Sendable {
                 continue
             }
             let sha = try hash(url, size: info.size, modified: info.modified) { done += $0; hashed?(done) }
-            files.append(ProjectFile(path: path, url: url, size: info.size, sha256: sha))
+            files.append(ProjectFile(path: path, url: url, size: info.size, sha256: sha, modified: info.modified))
         }
         let packageFolder = Self.packageFolder(in: folder)
         let found = Self.newestPackages(in: packageFolder)

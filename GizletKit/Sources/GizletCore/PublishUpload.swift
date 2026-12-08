@@ -75,7 +75,8 @@ public struct PendingUpload: Codable, Equatable, Sendable {
                 throw PublishAPIError(status: 0, code: "bad_answer", message: "gizlet.io asked for a file that was not handed in")
             }
             let size = missing.size ?? scan.packages.first { $0.sha256 == missing.sha256 }?.size ?? scan.files.first { $0.sha256 == missing.sha256 }?.size ?? 0
-            let modified = scan.packages.first { $0.sha256 == missing.sha256 }?.modified ?? ProjectScanner.info(file)?.modified ?? .distantPast
+            // The date the file had when it was hashed, so one changed since is refused rather than sent under the old hash.
+            let modified = scan.packages.first { $0.sha256 == missing.sha256 }?.modified ?? scan.files.first { $0.sha256 == missing.sha256 }?.modified ?? .distantPast
             blobs.append(Blob(sha256: missing.sha256, size: size, parts: max(missing.parts, PartPlan.count(size: size, partSize: opened.partSize)),
                               file: file.path, platform: scan.platform(for: missing.sha256), modified: modified))
         }
