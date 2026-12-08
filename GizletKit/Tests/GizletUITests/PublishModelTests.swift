@@ -111,7 +111,8 @@ let deviceCodeAnswer = #"{"device_code": "dc", "user_code": "WDJB-MJHT", "verifi
 
 /// A gizlet.io holding uploads kept from before, one build of each gizlet in `builds` (by slug):
 /// uploading until submitted, checking the first time it is asked after that, then ready.
-/// While `server["offline"]` is set, the list of gizlets cannot be read.
+/// While `server["offline"]` is set, the list of gizlets cannot be read; with `server["fail-<slug>"]`,
+/// the first read of that gizlet once its build is checked fails.
 func keptUploadsSite(_ server: FakePublishServer, builds: [String: Int]) -> PublishSiteProtocol.Handler {
     { request in
         switch (request.method, request.path) {
@@ -131,6 +132,10 @@ func keptUploadsSite(_ server: FakePublishServer, builds: [String: Int]) -> Publ
         switch (request.method, rest.first, rest.last) {
         case ("GET", "builds", "builds"):
             let status = server["status-\(slug)"] ?? "uploading"
+            if status == "checking", server["fail-\(slug)"] != nil {
+                server["fail-\(slug)"] = nil
+                return (503, #"{"error": {"code": "unavailable", "message": "down"}}"#)
+            }
             if status == "checking" { server["status-\(slug)"] = "ready" }
             return (200, state(next: n + 1, builds: devBuild(n, status: status, role: status == "ready" ? "latest" : "pending"), slug: slug))
         case ("PUT", "blobs", _): return (201, "{}")
@@ -163,6 +168,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         publish.session = PublishSiteProtocol.serve(host, handler)
         publish.openInBrowser = { _ in }
         publish.notify = { _, _ in }
+        publish.pollInterval = 0.1
         return (model, host)
     }
 
@@ -366,6 +372,75 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(PublishSettings.load(from: root).uploads.isEmpty)
     }
 
+    /// A failed read of the build being checked, of a gizlet that is not the one shown, is asked
+    /// again until the build is ready, and the next gizlet's upload goes on after it.
+    @Test func aFailedReadDoesNotStopTheCheck() async throws {
+        let root = try scratchRoot()
+        _ = try project(root)
+        let (moon, _) = try keptUpload(root, repo: "gizlet.io/idy/moon-garden", build: 2)
+        let (snail, _) = try keptUpload(root, build: 7)
+        try PublishSettings(selected: snailKey, uploads: [moon.repo: moon, snail.repo: snail]).save(to: root)
+        let server = FakePublishServer()
+        server["fail-moon-garden"] = "1"
+        let (model, host) = try publishModel(root, keptUploadsSite(server, builds: ["rocket-snail": 7, "moon-garden": 2]))
+        let publish = model.publishModel!
+        var notices: [String] = []
+        publish.notify = { _, body in notices.append(body) }
+        publish.start()
+        try await eventually(20, "both builds to be checked") { publish.upload == nil && notices.count == 2 }
+        #expect(notices == ["Build #2 is ready: v0.1.0-dev.2.", "Build #7 is ready: v0.1.0-dev.7."])
+        #expect(publish.selected == snailKey)
+        #expect(server["fail-moon-garden"] == nil)
+        let requests = PublishSiteProtocol.requests(to: host)
+        let submitted = try #require(requests.firstIndex { $0.path.hasSuffix("/moon-garden/builds/2/submit") })
+        // The failed read, then checking, then ready.
+        #expect(requests.dropFirst(submitted).filter { $0.method == "GET" && $0.path.hasSuffix("/moon-garden/builds") }.count >= 3)
+        #expect(PublishSettings.load(from: root).uploads.isEmpty)
+    }
+
+    /// A stable release that fails, then fails again for the same version, is announced both times
+    /// and leaves nothing busy: whether one is being checked comes from the server's list.
+    @Test func aStableReleaseFailingTwiceLeavesNothingBusy() async throws {
+        let root = try scratchRoot()
+        let server = FakePublishServer()
+        let pendingStable = #"{"build": 4, "tag": "v0.1.0", "version": "0.1.0", "channel": "stable", "status": "checking", "role": "pending", "promotable": false, "platforms": ["gizlet-os"]}"#
+        let failedStable = #"{"build": 4, "tag": "v0.1.0", "version": "0.1.0", "channel": "stable", "status": "failed", "role": "failed", "promotable": false, "platforms": ["gizlet-os"], "error": "the Windows entry is not an executable"}"#
+        let (model, _) = try publishModel(root) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+            case ("GET", "/api/v1/hosted"): return (200, snailList)
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds"):
+                var stable = ""
+                switch server["stable"] {
+                case "pending"?: server["stable"] = "failed"; stable = ", " + pendingStable
+                case "failed"?: stable = ", " + failedStable
+                default: break
+                }
+                return (200, state(next: 5, builds: devBuild(4, status: "ready", role: "latest") + stable))
+            case ("POST", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/stable"):
+                server["stable"] = "pending"
+                return (202, #"{"tag": "v0.1.0", "status": "checking", "from": "v0.1.0-dev.4", "next_version": "0.1.1"}"#)
+            default: return (404, notFound)
+            }
+        }
+        let publish = model.publishModel!
+        var notices: [String] = []
+        publish.notify = { _, body in notices.append(body) }
+        publish.start()
+        try await eventually(5, "the state") { publish.states[snailKey]?.latestDev != nil }
+        let failure = "Stable 0.1.0 did not pass the checks; the next stable is still 0.1.0. You can publish another development build."
+        for attempt in 1...2 {
+            let build = try #require(publish.states[snailKey]?.latestDev)
+            await publish.publishStable(build, of: snailKey)
+            #expect(publish.stableBusy(snailKey), "attempt \(attempt)")
+            #expect(publish.statusLine == "Checking stable 0.1.0…", "attempt \(attempt)")
+            try await eventually(10, "attempt \(attempt) to fail") { notices.count == attempt }
+            #expect(notices.last == failure)
+            #expect(!publish.stableBusy(snailKey), "attempt \(attempt)")
+            #expect(publish.statusLine == nil, "attempt \(attempt)")
+        }
+    }
+
     /// An upload kept while signed out goes on once the account is signed in again.
     @Test func aKeptUploadGoesOnAfterALaterSignIn() async throws {
         let root = try scratchRoot()
@@ -462,7 +537,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
             #expect(publish.accountInfo?.handle == "maya", "\(name)")
             #expect(publish.tokens.read() == "tok-b", "\(name)")
             #expect(publish.banner?.text == "Signed in as Maya.", "\(name)")
-            #expect(publish.stableRequests.isEmpty && publish.states.isEmpty && publish.selected == nil, "\(name)")
+            #expect(!publish.stableBusy(snailKey) && publish.statusLine == nil && publish.states.isEmpty && publish.selected == nil, "\(name)")
             #expect(!PublishSiteProtocol.requests(to: host).dropFirst(switched).contains { $0.path.contains("rocket-snail") }, "\(name)")
             publish.signOut()
         }

@@ -132,8 +132,10 @@ public final class PublishModel {
     public private(set) var upload: Upload?
     private var uploadTask: Task<Void, Never>?
     private var resumeTask: Task<Void, Never>?
-    /// Stable releases asked for and not live or failed yet, by key, with when they were asked.
-    public private(set) var stableRequests: [String: (release: StableRelease, asked: Date)] = [:]
+    /// The stable release asked for from this Mac, by key, with when: only to announce how it
+    /// ended, and to keep asking until the server lists it. Whether one is being checked comes
+    /// from the server's list (`stableBusy`), and this is cleared on every ready or failed answer.
+    private var stableAsked: [String: (tag: String, asked: Date)] = [:]
     /// Failed builds whose "OK" was clicked.
     public private(set) var dismissed: Set<String> = []
     public private(set) var busy: Set<String> = []
@@ -145,6 +147,11 @@ public final class PublishModel {
     /// When GitHub was last offered to be connected in the browser, to look again on return.
     public private(set) var connectingGitHub = false
     private var watchTask: Task<Void, Never>?
+    private var watchID = UUID()
+    /// Seconds between two reads of a build being checked, doubled after each failed read, up to a minute.
+    var pollInterval: TimeInterval = 3
+    /// Reads of a gizlet's state that failed in a row, for backing off.
+    private var readFailures: [String: Int] = [:]
     /// What was already announced, so a build is announced once.
     private var announced: Set<String> = []
     private var started = false
@@ -274,7 +281,8 @@ public final class PublishModel {
         states = [:]
         scans = [:]
         repos = [:]
-        stableRequests = [:]
+        stableAsked = [:]
+        readFailures = [:]
         refused = []
         selected = nil
         draft = nil
@@ -358,6 +366,7 @@ public final class PublishModel {
             states[key] = state
             stateProblems[key] = nil
             announce(state, before: before)
+            readFailures[key] = nil
             // A submitted upload whose build is no longer listed (dropped or cleaned up) makes way for the next.
             if let upload, upload.repo == key, upload.phase == .checking, let build = upload.build,
                !state.builds.contains(where: { !$0.isStable && $0.build == build }) {
@@ -367,51 +376,90 @@ public final class PublishModel {
             if gizlets.contains(where: { $0.repo == key }) == false, state.repo == key, selected == key {
                 await loadGizlets(select: key)
             }
-            if needsWatching(key) { watch() }
+            watch()
         } catch {
             guard isCurrent(caller) else { return }
             if failed(error) { return }
             stateProblems[key] = l.publishError(error)
+            readFailures[key, default: 0] += 1
+            // A gizlet that is gone or not this account's will never say how its build ended: the next upload goes on.
+            if let error = error as? PublishAPIError, ["not_found", "not_owner", "scope"].contains(error.code),
+               let upload, upload.repo == key, upload.phase == .checking {
+                self.upload = nil
+                resumePending()
+            }
+            // Any other failed read is asked again, later each time.
+            watch()
         }
     }
 
     // MARK: Watching
 
+    /// Whether a stable release of `key` is being written and checked, as the server lists it.
+    public func stableBusy(_ key: String) -> Bool { states[key]?.stableInProgress != nil }
+
     private func needsWatching(_ key: String) -> Bool {
         if let upload, upload.repo == key, upload.phase == .checking { return true }
-        if let request = stableRequests[key], Date().timeIntervalSince(request.asked) < 15 * 60 { return true }
-        return states[key]?.builds.contains { $0.status == "checking" } ?? false
+        if let asked = stableAsked[key], Date().timeIntervalSince(asked.asked) < 15 * 60 { return true }
+        guard let state = states[key] else { return false }
+        return state.stableInProgress != nil || state.builds.contains { $0.status == "checking" }
     }
 
-    /// Asks for the state of every gizlet with a build or stable release being checked, every few seconds, until none is.
+    /// The gizlets to keep asking about: the one whose submitted upload is being checked, whichever
+    /// is shown and whether or not its state could be read yet, and every one with a build or stable
+    /// release being checked.
+    private var watchedKeys: [String] {
+        var keys = Set(states.keys).union(stableAsked.keys).filter(needsWatching)
+        if let upload, upload.phase == .checking { keys.insert(upload.repo) }
+        return keys.sorted()
+    }
+
+    /// How long to wait before asking again: `pollInterval`, longer after two minutes, and doubled
+    /// for each read in a row that failed, up to a minute.
+    private func watchDelay(waited: TimeInterval, keys: [String]) -> TimeInterval {
+        let base = waited < 120 ? pollInterval : pollInterval * 10 / 3
+        let failures = keys.map { readFailures[$0] ?? 0 }.max() ?? 0
+        return min(60, base * pow(2, Double(min(failures, 5))))
+    }
+
+    /// Asks for the state of every gizlet in `watchedKeys`, until none is left: a failed read is
+    /// asked again, later each time, so a build is followed until it is ready or failed.
     private func watch() {
-        guard watchTask == nil else { return }
+        guard watchTask == nil, !watchedKeys.isEmpty else { return }
+        let id = UUID()
+        watchID = id
         watchTask = Task { [weak self] in
             var waited: TimeInterval = 0
             while !Task.isCancelled {
-                guard let keys = self.map({ model in Array(model.states.keys).filter(model.needsWatching) }), !keys.isEmpty else { break }
-                let delay: TimeInterval = waited < 120 ? 3 : 10
+                guard let keys = self?.watchedKeys, !keys.isEmpty, let delay = self?.watchDelay(waited: waited, keys: keys) else { break }
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled else { break }
                 waited += delay
                 for key in keys { await self?.loadState(key) }
             }
-            self?.watchTask = nil
+            if self?.watchID == id { self?.watchTask = nil }
         }
     }
 
     private func announce(_ state: HostedState, before: HostedState?) {
         let key = state.repo
         var freed = false
+        // A build or stable release being checked (again: a stable version can be tried once more after
+        // it failed) is announced when it ends, even if the same one was announced before.
+        for build in state.builds where build.isPending || build.role == "pending" {
+            announced = announced.filter { !$0.hasPrefix("\(key) \(build.id) ") }
+        }
         for build in state.builds where build.isReady || build.isFailed {
+            let asked = build.isStable && stableAsked[key]?.tag == build.tag
+            // Every ready or failed answer ends the stable release asked for, announced already or not.
+            if asked { stableAsked[key] = nil }
             let id = "\(key) \(build.id) \(build.status)"
             guard !announced.contains(id) else { continue }
             let mine = upload?.repo == key && upload?.build == build.build && !build.isStable
-            let wasChecking = before?.builds.first { $0.id == build.id }.map(\.isPending) ?? false
-            let stableAsked = build.isStable && stableRequests[key]?.release.tag == build.tag
-            guard mine || wasChecking || stableAsked else { continue }
+            let wasChecking = before?.builds.first { $0.id == build.id }.map { $0.isPending || $0.role == "pending" } ?? false
+            guard mine || wasChecking || asked else { continue }
             announced.insert(id)
             if build.isStable {
-                stableRequests[key] = nil
                 if build.isReady {
                     say(.success, l("Stable \(build.version) is live. The next stable is \(state.version).", "正式版 \(build.version) 已上线。下一正式版是 \(state.version)。",
                                     "正式版 \(build.version) を公開しました。次の正式版は \(state.version) です。", "正式版 \(build.version) 已上線。下一正式版是 \(state.version)。"),
@@ -437,8 +485,8 @@ public final class PublishModel {
         // The next gizlet's upload goes on once this one's build is checked.
         if freed { resumePending() }
         // A stable release that failed and was taken out of the list ends with the next version unchanged.
-        if let request = stableRequests[key], !state.builds.contains(where: { $0.tag == request.release.tag }), before?.builds.contains(where: { $0.tag == request.release.tag }) == true {
-            stableRequests[key] = nil
+        if let asked = stableAsked[key], !state.builds.contains(where: { $0.tag == asked.tag }), before?.builds.contains(where: { $0.tag == asked.tag }) == true {
+            stableAsked[key] = nil
         }
     }
 
@@ -679,12 +727,18 @@ public final class PublishModel {
         }
     }
 
-    /// The network is back: an interrupted upload goes on, and one kept from before is picked up,
-    /// reading the account and its gizlets first when they could not be read offline.
+    /// The network is back: an interrupted upload goes on, a build being checked is asked about at
+    /// once, and an upload kept from before is picked up, reading the account and its gizlets first
+    /// when they could not be read offline.
     func networkReturned() {
         guard token != nil else { return }
         if upload?.phase == .interrupted {
             resumeUpload()
+            return
+        }
+        if let upload, upload.phase == .checking {
+            readFailures[upload.repo] = nil
+            Task { await loadState(upload.repo) }
             return
         }
         guard upload == nil, !settings.uploads.isEmpty, case .signedIn(let info) = account else { return }
@@ -740,8 +794,8 @@ public final class PublishModel {
                 return l("Checking build \(build)…", "build \(build) 检查中…", "ビルド \(build) を確認中…", "build \(build) 檢查中…")
             }
         }
-        if let request = stableRequests.values.first {
-            let version = request.release.tag.hasPrefix("v") ? String(request.release.tag.dropFirst()) : request.release.tag
+        if let stable = states.keys.sorted().lazy.compactMap({ self.states[$0]?.stableInProgress }).first {
+            let version = stable.version
             return l("Checking stable \(version)…", "正式版 \(version) 检查中…", "正式版 \(version) を確認中…", "正式版 \(version) 檢查中…")
         }
         return nil
@@ -771,7 +825,7 @@ public final class PublishModel {
         do {
             let release = try await caller.client.publishStable(repo, build: build.build)
             guard isCurrent(caller) else { return }
-            stableRequests[key] = (release, Date())
+            stableAsked[key] = (release.tag, Date())
             app.log.record("Publish: stable \(release.tag) of \(key) from build #\(build.build).")
             await loadState(key)
             guard isCurrent(caller) else { return }

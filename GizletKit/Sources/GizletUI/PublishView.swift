@@ -361,7 +361,7 @@ private struct BuildsTab: View {
                 Text(l("Next build", "下一个 build", "次のビルド", "下一個 build")) + Text(" ") + Text("#\(state.nextBuild)").bold()
                 Spacer()
                 Button(l("New Version…", "新版本…", "新しいバージョン…", "新版本…")) { versioning = true }
-                    .disabled(state.stableInProgress != nil || publish.stableRequests[state.repo] != nil || publish.busy.contains(state.repo))
+                    .disabled(publish.stableBusy(state.repo) || publish.busy.contains(state.repo))
             }
             UploadCard(state: state)
             DevBuilds(state: state, promoting: $promoting)
@@ -644,7 +644,7 @@ private struct DevBuilds: View {
         let publish = model.publishModel!
         let key = state.repo
         let builds = state.devBuilds.filter { !($0.isFailed && publish.isDismissed($0, of: key)) }
-        let stableBusy = state.stableInProgress != nil || publish.stableRequests[key] != nil
+        let stableBusy = publish.stableBusy(key)
         VStack(alignment: .leading, spacing: 4) {
             GroupHeader(title: l("Development builds", "开发版", "開発版", "開發版"),
                         note: l("The newest 2 are kept: the newest for the dev channel, the one before as a spare", "保留最新 2 个：最新的给 dev 通道，上一个备用",

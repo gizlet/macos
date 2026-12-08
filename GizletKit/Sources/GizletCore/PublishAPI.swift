@@ -310,8 +310,8 @@ public struct HostedState: Decodable, Equatable, Sendable {
     public var stableBuilds: [HostedBuild] { builds.filter(\.isStable) }
     /// The newest ready development build, which the dev channel installs.
     public var latestDev: HostedBuild? { devBuilds.first { $0.role == "latest" } ?? devBuilds.first(where: \.isReady) }
-    /// A stable release being written and checked.
-    public var stableInProgress: HostedBuild? { stableBuilds.first(where: \.isPending) }
+    /// A stable release being written and checked: the stable entry the server lists as `pending`.
+    public var stableInProgress: HostedBuild? { stableBuilds.first { $0.role == "pending" || $0.isPending } }
 }
 
 /// A file or package handed in when a build is opened.
