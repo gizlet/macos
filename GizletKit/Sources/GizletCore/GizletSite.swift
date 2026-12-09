@@ -849,9 +849,12 @@ public struct SiteResolver: Sendable {
         let previousLocation = SiteLocation.load(from: root)
         let sameNetworkPrevious = previousLocation?.network == network ? previousLocation : nil
         let ((mirrors, mirrorsCurrent), address) = await (mirrorsTask, addressTask)
+        // When offline on a new or transient network (neither IP nor region resolved), keep the last
+        // known location until connectivity returns so the active site does not flap to the default host.
+        let fallbackPrevious = (address.ip == nil && address.region == nil) ? previousLocation : sameNetworkPrevious
         let location = SiteLocation(
-            ip: address.ip ?? sameNetworkPrevious?.ip,
-            region: address.region ?? sameNetworkPrevious?.region,
+            ip: address.ip ?? fallbackPrevious?.ip,
+            region: address.region ?? fallbackPrevious?.region,
             network: network,
             complete: address.ip != nil && address.region != nil && mirrorsCurrent,
             checkedAt: now()

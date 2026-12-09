@@ -15,6 +15,12 @@ final class FakeSiteProtocol: URLProtocol {
         lock.withLock { stored.merge(responses) { $1 } }
     }
 
+    static func drop(_ keys: some Sequence<String>) {
+        lock.withLock {
+            for key in keys { stored.removeValue(forKey: key) }
+        }
+    }
+
     /// Keeps the answer to `url` back until `release`, as a slow site does.
     static func hold(_ url: String) { lock.withLock { _ = held.insert(url) } }
     static func release(_ url: String) { lock.withLock { _ = held.remove(url) } }

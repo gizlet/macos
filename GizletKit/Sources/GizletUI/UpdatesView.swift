@@ -141,7 +141,7 @@ private struct OSImageUpdateRow: View {
                     Button(l("Download", "下载", "ダウンロード", "下載")) { Task { await flash.download(board) } }
                         .disabled(!flash.canDownload(board))
                 } else {
-                    Button(l("Check Now", "立即检查", "今すぐ確認", "立即檢查")) { Task { await flash.loadRelease() } }
+                    Button(l("Check Now", "立即检查", "今すぐ確認", "立即檢查")) { Task { await flash.loadRelease(manual: true) } }
                         .disabled(flash.isCheckingRelease)
                 }
             }

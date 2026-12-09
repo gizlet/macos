@@ -1,36 +1,57 @@
 import Foundation
+import GizletCore
 import Observation
 
 @MainActor @Observable
 final class LauncherLog {
-    private let file: URL
-    private let limit = 128 * 1024
-    private(set) var text = ""
+    nonisolated static let defaultRetainedLimit = 128 * 1024
+    nonisolated static let defaultCompactThreshold = 160 * 1024
+    nonisolated static let maxEntryLength = 2048
 
-    init(directory: URL) {
-        file = directory.appendingPathComponent("launcher.log")
+    private let file: URL
+    private let retainedLimit: Int
+    private let compactThreshold: Int
+    private var fileSize = 0
+
+    private(set) var text = ""
+    /// Increments on every append, compaction, or clear so views update only when needed.
+    private(set) var revision: UInt64 = 0
+    /// Increments on compaction or clear when the full text must replace any incremental view state.
+    private(set) var resetCount: UInt64 = 0
+
+    init(directory: URL, retainedLimit: Int = LauncherLog.defaultRetainedLimit, compactThreshold: Int = LauncherLog.defaultCompactThreshold) {
+        self.file = directory.appendingPathComponent("launcher.log")
+        self.retainedLimit = max(1, retainedLimit)
+        self.compactThreshold = max(self.retainedLimit, compactThreshold)
         if let handle = try? FileHandle(forReadingFrom: file) {
             defer { try? handle.close() }
             if let length = try? handle.seekToEnd() {
-                let start = length > UInt64(limit) ? length - UInt64(limit) : 0
+                fileSize = Int(min(length, UInt64(Int.max)))
+                let start = length > UInt64(self.retainedLimit) ? length - UInt64(self.retainedLimit) : 0
                 try? handle.seek(toOffset: start)
-                if let bytes = try? handle.read(upToCount: limit) {
+                if let bytes = try? handle.read(upToCount: self.retainedLimit) {
                     let tail = String(decoding: bytes, as: UTF8.self)
-                    text = start == 0 ? tail : String(tail.drop(while: { !$0.isNewline }).dropFirst())
+                    text = start == 0 ? tail : Self.dropLeadingPartialLine(tail)
                 }
             }
         }
     }
 
     func record(_ message: String, error: Error? = nil) {
-        let detail = error.map { ": \(String(describing: $0))" } ?? ""
-        let entry = "\(Date.now.ISO8601Format()) \(String((message + detail).prefix(2048)))\n"
+        let base = Self.singleLine(message)
+        let body = error.map { "\(base): \(Self.formatError($0))" } ?? base
+        let entry = "\(Date.now.ISO8601Format()) \(String(body.prefix(Self.maxEntryLength)))\n"
         text.append(entry)
+        fileSize += entry.utf8.count
+        revision &+= 1
         do {
-            if text.utf8.count > limit {
-                let tail = text.utf8.suffix(limit)
-                text = String(decoding: tail.drop(while: { $0 != 10 }).dropFirst(), as: UTF8.self)
-                try Data(text.utf8).write(to: file, options: .atomic)
+            if text.utf8.count > compactThreshold || fileSize > compactThreshold {
+                text = Self.trimTail(text, to: retainedLimit)
+                let data = Data(text.utf8)
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: file, options: .atomic)
+                fileSize = data.count
+                resetCount &+= 1
             } else {
                 try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
                 let bytes = Data(entry.utf8)
@@ -46,5 +67,90 @@ final class LauncherLog {
         } catch {
             return
         }
+    }
+
+    /// Removes persisted and in-memory logs without writing a placeholder entry.
+    @discardableResult
+    func clear() -> Bool {
+        do {
+            if FileManager.default.fileExists(atPath: file.path) {
+                try FileManager.default.removeItem(at: file)
+            }
+        } catch {
+            do {
+                try Data().write(to: file, options: .atomic)
+            } catch {
+                return false
+            }
+        }
+        text = ""
+        fileSize = 0
+        revision &+= 1
+        resetCount &+= 1
+        return true
+    }
+
+    /// Formats an error as a compact, single-line English summary without raw NSError dictionary dumps.
+    static func formatError(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            return "URLError \(urlError.code.rawValue): \(singleLine(urlError.localizedDescription))"
+        }
+        if let apiError = error as? PublishAPIError {
+            let prefix = apiError.status > 0 ? "HTTP \(apiError.status) " : ""
+            let detail = singleLine(apiError.message)
+            if detail.isEmpty || detail == apiError.code {
+                return "\(prefix)\(apiError.code)"
+            }
+            return "\(prefix)\(apiError.code): \(detail)"
+        }
+        if error is LocalizedError {
+            let described = singleLine(Localizer(language: .english).describe(error))
+            if !described.isEmpty { return described }
+        }
+        let ns = error as NSError
+        var summary = "\(ns.domain) \(ns.code): \(singleLine(ns.localizedDescription))"
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain != ns.domain || underlying.code != ns.code {
+            summary += " (\(underlying.domain) \(underlying.code))"
+        }
+        return summary
+    }
+
+    /// Collapses newlines, tabs and runs of spaces into single spaces, trimming leading and trailing whitespace.
+    static func singleLine(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        var pendingSpace = false
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" || scalar == "\t" || scalar == " " {
+                if !out.isEmpty { pendingSpace = true }
+            } else {
+                if pendingSpace {
+                    out.append(" ")
+                    pendingSpace = false
+                }
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
+    private static func dropLeadingPartialLine(_ text: String) -> String {
+        guard let newline = text.firstIndex(where: { $0.isNewline }) else { return text }
+        let after = text.index(after: newline)
+        return after < text.endIndex ? String(text[after...]) : text
+    }
+
+    private static func trimTail(_ text: String, to limit: Int) -> String {
+        let utf8 = text.utf8
+        guard utf8.count > limit else { return text }
+        let tail = utf8.suffix(limit)
+        if let newline = tail.firstIndex(of: 10) {
+            let after = tail.index(after: newline)
+            if after < tail.endIndex {
+                return String(decoding: tail[after...], as: UTF8.self)
+            }
+        }
+        return String(decoding: tail, as: UTF8.self)
     }
 }
