@@ -68,7 +68,8 @@ import Testing
         #expect(log.resetCount == 0)
 
         // Append until over retainedLimit (200) but still below compactThreshold (360): no compaction yet.
-        for i in 1...4 {
+        // Each entry is 65 bytes (5 * 65 = 325).
+        for i in 1...5 {
             log.record("entry-\(i) " + String(repeating: "a", count: 35))
         }
         #expect(log.text.utf8.count > 200)
@@ -76,21 +77,21 @@ import Testing
         #expect(log.resetCount == 0)
         let revBeforeCompact = log.revision
 
-        // Pushing past compactThreshold compacts back to <= retainedLimit and bumps resetCount once.
-        for i in 5...7 {
-            log.record("entry-\(i) " + String(repeating: "a", count: 35))
-        }
+        // Entry 6 crosses compactThreshold (390 > 360), compacting immediately back to <= retainedLimit (195).
+        log.record("entry-6 " + String(repeating: "a", count: 35))
         #expect(log.resetCount == 1)
-        #expect(log.revision == revBeforeCompact + 3)
+        #expect(log.revision == revBeforeCompact + 1)
         #expect(log.text.utf8.count <= 200)
         #expect(!log.text.contains("entry-1"))
-        #expect(log.text.contains("entry-7"))
+        #expect(log.text.contains("entry-6"))
         #expect(launcherLog(root) == log.text)
 
-        // Next line after compaction stays well under compactThreshold and does not compact again.
-        log.record("entry-8 short")
+        // Entry 7 grows past retainedLimit (260) while staying under compactThreshold (360): no second compaction.
+        log.record("entry-7 " + String(repeating: "a", count: 35))
         #expect(log.resetCount == 1)
-        #expect(launcherLog(root).contains("entry-8 short"))
+        #expect(log.text.utf8.count > 200)
+        #expect(log.text.utf8.count <= 360)
+        #expect(launcherLog(root).contains("entry-7"))
     }
 
     @Test func clearRemovesMemoryAndDiskLog() throws {
