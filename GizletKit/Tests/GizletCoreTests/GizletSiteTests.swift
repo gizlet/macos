@@ -339,6 +339,25 @@ private final class SiteStubProtocol: URLProtocol {
         #expect(retried.host == "cn2.gizlet.io")
         #expect(retried.location?.complete == true)
 
+        // Switching network while offline keeps the previous region (complete: false) instead of
+        // flapping to the default host, then switches once the new network answers.
+        state.networkKey = 300
+        responses[myip] = .init(status: 503, body: Data())
+        responses[ipip] = .init(status: 503, body: Data())
+        SiteStubProtocol.responses = responses
+        let offlineSwitch = await makeResolver().refresh(force: false)
+        #expect(offlineSwitch.host == "cn2.gizlet.io")
+        #expect(offlineSwitch.effectiveRegion == "cn")
+        #expect(offlineSwitch.location?.complete == false)
+
+        state.now = state.now.addingTimeInterval(35)
+        responses[myip] = .init(status: 200, body: Data(#"{"ip":"198.51.100.99","location":{"country_code":"JP"}}"#.utf8))
+        SiteStubProtocol.responses = responses
+        let backOnline = await makeResolver().refresh(force: false)
+        #expect(backOnline.host == "gizlet.io")
+        #expect(backOnline.effectiveRegion == "jp")
+        #expect(backOnline.location?.complete == true)
+
         // Oversized mirrors.txt (>32 KiB) is ignored.
         let oversized = Data(repeating: UInt8(ascii: " "), count: GizletSite.maxMirrorsBytes + 1)
         try writeAtomically(oversized, to: SiteMirrorTable.fileURL(in: root))

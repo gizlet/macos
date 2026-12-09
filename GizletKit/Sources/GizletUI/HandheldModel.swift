@@ -184,11 +184,28 @@ public final class HandheldModel {
                 unavailable.insert(id)
             } catch is CancellationError {
             } catch let error as URLError where error.code == .cancelled {
+            } catch where Self.isTransientOffline(error) {
+                errors[id] = nil
             } catch {
                 errors[id] = app.l.describe(error)
                 app.log.record("Could not download \(id)'s handheld package", error: error)
             }
         }
+    }
+
+    private static func isTransientOffline(_ error: Error) -> Bool {
+        if let api = error as? StoreAPIError, api == .offline { return true }
+        if let download = error as? DownloadError, download == .offline { return true }
+        if let url = error as? URLError {
+            switch url.code {
+            case .notConnectedToInternet, .networkConnectionLost, .timedOut,
+                 .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
     }
 
     func cancel(_ id: String) {

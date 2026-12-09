@@ -370,7 +370,7 @@ public final class AppModel {
 
     func checkForUpdates() async {
         async let launcher: Void = updateModel.check(manual: true)
-        async let os: Void = flashModel.loadRelease()
+        async let os: Void = flashModel.loadRelease(manual: true)
         async let apps: Void = checkAppUpdates()
         _ = await (launcher, os, apps)
     }

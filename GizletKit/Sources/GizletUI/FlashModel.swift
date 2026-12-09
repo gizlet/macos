@@ -57,6 +57,9 @@ public final class FlashModel {
     public var selection: String?
     private var started = false
     private var releaseCheck: Task<Void, Never>?
+    private var releaseCheckManual = false
+    /// The last background OS release check error written to the log, to suppress 2-minute duplicates.
+    private var lastLoggedReleaseError: String?
     /// The TF Card page's check for its newest image, while it runs.
     private var cardImageRefresh: Task<Void, Never>?
     /// The page's last check found the site unreachable: the next release
@@ -96,6 +99,8 @@ public final class FlashModel {
         siteGeneration += 1
         releaseCheck?.cancel()
         releaseCheck = nil
+        releaseCheckManual = false
+        lastLoggedReleaseError = nil
         releases = [:]
         latestSystem = nil
         lastReleaseCheck = nil
@@ -103,22 +108,26 @@ public final class FlashModel {
         Task { await loadRelease() }
     }
 
-    public func loadRelease() async {
+    public func loadRelease(manual: Bool = false) async {
         if let releaseCheck {
+            if manual { releaseCheckManual = true }
             await releaseCheck.value
             return
         }
         await app.ensureSiteReady()
         if let releaseCheck {
+            if manual { releaseCheckManual = true }
             await releaseCheck.value
             return
         }
         let generation = siteGeneration
         let site = app.site
+        releaseCheckManual = manual
         let check = Task {
             defer {
                 if siteGeneration == generation {
                     releaseCheck = nil
+                    releaseCheckManual = false
                 }
             }
             do {
@@ -128,6 +137,10 @@ public final class FlashModel {
                 latestSystem = loaded.system
                 lastReleaseCheck = Date()
                 releaseError = nil
+                if lastLoggedReleaseError != nil {
+                    lastLoggedReleaseError = nil
+                    app.log.record("Gizlet OS update check recovered.")
+                }
                 if cardImageWaitsForSite, cardImageRefresh == nil {
                     cardImageWaitsForSite = false
                     Task { await refreshCardImage(reason: "the Gizlet site answered again") }
@@ -135,7 +148,11 @@ public final class FlashModel {
             } catch is CancellationError {
             } catch {
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                app.log.record("Could not check for Gizlet OS updates", error: error)
+                let summary = LauncherLog.formatError(error)
+                if releaseCheckManual || summary != lastLoggedReleaseError {
+                    lastLoggedReleaseError = summary
+                    app.log.record("Could not check for Gizlet OS updates: \(summary)")
+                }
                 releaseError = app.l.describe(error)
             }
         }
