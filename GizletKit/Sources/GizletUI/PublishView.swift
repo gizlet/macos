@@ -68,21 +68,24 @@ private struct SignInPanel: View {
 
     var body: some View {
         let publish = model.publishModel!
-        VStack(spacing: 12) {
-            Image(systemName: "paperplane.circle").font(.system(size: 52, weight: .light)).foregroundStyle(.tint)
-            Text(l("Sign in to gizlet.io to publish", "登录 gizlet.io 后才能发布", "公開するには gizlet.io にサインインしてください", "登入 gizlet.io 後才能發佈")).font(.title2.bold())
+        CenteredPanel {
+            HeroSymbol(symbol: "paperplane.fill")
+            Text(l("Sign in to gizlet.io to publish", "登录 gizlet.io 后才能发布", "公開するには gizlet.io にサインインしてください", "登入 gizlet.io 後才能發佈"))
+                .font(.title2.bold()).multilineTextAlignment(.center)
             Text(l("The publish console uploads builds with your Gizlet account. You sign in in your browser; the Launcher never sees your password.",
                    "发布台用你的 Gizlet 账号上传 build。登录在浏览器里完成，启动器不会看到你的密码。",
                    "公開コンソールは Gizlet アカウントでビルドをアップロードします。サインインはブラウザで行うので、ランチャーがパスワードを見ることはありません。",
                    "發佈台用你的 Gizlet 帳號上傳 build。登入在瀏覽器裡完成，啟動器不會看到你的密碼。"))
-                .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             if let problem = publish.signInProblem {
-                Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).frame(maxWidth: 420)
+                NoticeBox(text: problem)
             }
-            Button(l("Sign In to gizlet.io", "登录 gizlet.io", "gizlet.io にサインイン", "登入 gizlet.io")) { publish.signIn() }
-                .buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 4)
+            Button { publish.signIn() } label: {
+                Label(l("Sign In to gizlet.io", "登录 gizlet.io", "gizlet.io にサインイン", "登入 gizlet.io"), systemImage: "person.crop.circle.badge.checkmark")
+                    .labelStyle(.titleAndIcon)
+            }
+            .buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 4)
         }
-        .padding(40)
     }
 }
 
@@ -94,26 +97,31 @@ private struct CodePanel: View {
     var body: some View {
         let publish = model.publishModel!
         let page = "\(code.verificationURI.host ?? "gizlet.io")\(code.verificationURI.path)"
-        VStack(spacing: 14) {
-            Text(l("Confirm this code in your browser", "在浏览器里确认这个代码", "ブラウザでこのコードを確認してください", "在瀏覽器裡確認這個代碼")).font(.title2.bold())
+        CenteredPanel {
+            HeroSymbol(symbol: "key.fill")
+            Text(l("Confirm this code in your browser", "在浏览器里确认这个代码", "ブラウザでこのコードを確認してください", "在瀏覽器裡確認這個代碼"))
+                .font(.title2.bold()).multilineTextAlignment(.center)
             Text(code.userCode)
-                .font(.system(size: 36, weight: .bold, design: .monospaced)).tracking(4)
-                .padding(.horizontal, 22).padding(.vertical, 10)
-                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+                .font(.system(size: 34, weight: .bold, design: .monospaced)).tracking(5)
+                .padding(.horizontal, 24).padding(.vertical, 12)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.accentColor.opacity(0.35), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])))
                 .textSelection(.enabled)
             Text(l("Your browser opened \(page). If the code matches, choose Allow.", "浏览器已经打开 \(page)。代码一致就点「允许」。",
                    "ブラウザで \(page) を開きました。コードが一致したら「許可」を選んでください。", "瀏覽器已經打開 \(page)。代碼一致就點「允許」。"))
-                .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text(l("Waiting for confirmation…", "等待确认…", "確認を待っています…", "等待確認…")).foregroundStyle(.secondary)
             }
             HStack {
-                Button(l("Open Browser Again", "重新打开浏览器", "ブラウザをもう一度開く", "重新打開瀏覽器")) { publish.reopenBrowser() }
+                Button { publish.reopenBrowser() } label: {
+                    Label(l("Open Browser Again", "重新打开浏览器", "ブラウザをもう一度開く", "重新打開瀏覽器"), systemImage: "safari").labelStyle(.titleAndIcon)
+                }
                 Button(l("Cancel", "取消", "キャンセル", "取消")) { publish.cancelSignIn() }
             }
+            .padding(.top, 2)
         }
-        .padding(40)
     }
 }
 
@@ -172,23 +180,18 @@ private struct PublishConsole: View {
         let publish = model.publishModel!
         @Bindable var bindable = publish
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 20) {
                 BannerView()
                 if let gizlet = publish.current {
-                    ConsoleHeader(gizlet: gizlet, state: publish.states[gizlet.repo])
-                    Picker("", selection: $bindable.tab) {
-                        Text(l("Build", "Build", "ビルド", "Build")).tag(PublishModel.Tab.builds)
-                        HStack {
-                            Text(l("GitHub Repository", "GitHub 仓库", "GitHub リポジトリ", "GitHub 儲存庫"))
-                            if publish.states[gizlet.repo]?.github != nil { Image(systemName: "circle.fill").font(.system(size: 6)).foregroundStyle(.green) }
-                        }
-                        .tag(PublishModel.Tab.github)
-                        Text(l("Settings", "设置", "設定", "設定")).tag(PublishModel.Tab.settings)
+                    VStack(alignment: .leading, spacing: 16) {
+                        ConsoleHeader(gizlet: gizlet, state: publish.states[gizlet.repo])
+                        ConsoleTabs(selection: $bindable.tab, githubBound: publish.states[gizlet.repo]?.github != nil)
                     }
-                    .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 480)
                     if let problem = publish.stateProblems[gizlet.repo], publish.states[gizlet.repo] == nil {
-                        Label(problem, systemImage: "wifi.exclamationmark").foregroundStyle(.secondary)
-                        Button(l("Try Again", "重试", "再試行", "重試")) { Task { await publish.loadState(gizlet.repo) } }
+                        Card {
+                            NoticeBox(text: problem, symbol: "wifi.exclamationmark")
+                            Button(l("Try Again", "重试", "再試行", "重試")) { Task { await publish.loadState(gizlet.repo) } }
+                        }
                     } else if let state = publish.states[gizlet.repo] {
                         switch publish.tab {
                         case .builds: BuildsTab(gizlet: gizlet, state: state)
@@ -196,15 +199,59 @@ private struct PublishConsole: View {
                         case .settings: GizletSettingsTab(state: state)
                         }
                     } else {
-                        ProgressView().frame(maxWidth: .infinity)
+                        ProgressView().frame(maxWidth: .infinity).padding(.vertical, 40)
                     }
                 }
             }
-            .padding(.horizontal, 36)
-            .padding(.vertical, 20)
-            .frame(maxWidth: 1000, alignment: .leading)
+            .padding(.horizontal, 32)
+            .padding(.top, 20)
+            .padding(.bottom, 32)
+            .frame(maxWidth: 980, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
+    }
+}
+
+/// Build, GitHub Repository and Settings, as tabs underlined in the accent color.
+private struct ConsoleTabs: View {
+    @Environment(\.l) private var l
+    @Binding var selection: PublishModel.Tab
+    let githubBound: Bool
+    @Namespace private var underline
+
+    var body: some View {
+        HStack(spacing: 2) {
+            tab(.builds, l("Build", "Build", "ビルド", "Build"), symbol: "shippingbox")
+            tab(.github, l("GitHub Repository", "GitHub 仓库", "GitHub リポジトリ", "GitHub 儲存庫"), symbol: "chevron.left.forwardslash.chevron.right", dot: githubBound)
+            tab(.settings, l("Settings", "设置", "設定", "設定"), symbol: "gearshape")
+            Spacer(minLength: 0)
+        }
+        .background(alignment: .bottom) { Rectangle().fill(Color.primary.opacity(0.1)).frame(height: 1) }
+    }
+
+    private func tab(_ value: PublishModel.Tab, _ title: String, symbol: String, dot: Bool = false) -> some View {
+        let selected = selection == value
+        return Button {
+            withAnimation(.snappy(duration: 0.22)) { selection = value }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+                Text(title)
+                if dot { Circle().fill(.green).frame(width: 6, height: 6) }
+            }
+            .font(.body.weight(.medium))
+            .foregroundStyle(selected ? Color.primary : Color.secondary)
+            .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 10)
+            .contentShape(Rectangle())
+            .overlay(alignment: .bottom) {
+                if selected {
+                    Capsule().fill(Color.accentColor).frame(height: 2.5)
+                        .matchedGeometryEffect(id: "underline", in: underline)
+                }
+            }
+        }
+        .buttonStyle(HoverButtonStyle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -216,21 +263,28 @@ private struct BannerView: View {
     var body: some View {
         let publish = model.publishModel!
         if let banner = publish.banner {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+            let tint = banner.kind == .failure ? Color.orange : banner.kind == .success ? Color.green : Color.accentColor
+            HStack(alignment: .center, spacing: 12) {
                 Image(systemName: banner.kind == .failure ? "exclamationmark.triangle.fill" : banner.kind == .success ? "checkmark.circle.fill" : "info.circle.fill")
-                    .foregroundStyle(banner.kind == .failure ? Color.orange : banner.kind == .success ? Color.green : Color.accentColor)
-                Text(banner.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(banner.text).fontWeight(.medium).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if let page = banner.page {
                     Button(page.host == "github.com" ? l("Install App", "安装 App", "App をインストール", "安裝 App") : l("Open Page", "打开页面", "ページを開く", "打開頁面")) { publish.open(page) }
                 }
                 if let link = banner.installLink {
                     Button(l("Copy Install Link", "复制安装链接", "インストールリンクをコピー", "複製安裝連結")) { publish.copy(link) }
                 }
-                Button { publish.banner = nil } label: { Image(systemName: "xmark") }
-                    .buttonStyle(.borderless).help(l("Close", "关闭", "閉じる", "關閉"))
+                Button { publish.banner = nil } label: {
+                    Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22).contentShape(Rectangle())
+                }
+                .buttonStyle(HoverButtonStyle(radius: 11)).help(l("Close", "关闭", "閉じる", "關閉"))
             }
-            .padding(12)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+            .padding(.leading, 14).padding(.trailing, 10).padding(.vertical, 10)
+            .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(tint.opacity(0.25)))
             .task(id: banner.id) {
                 // A plain note goes by itself; what happened to a build stays until closed.
                 guard banner.kind == .info else { return }
@@ -249,9 +303,9 @@ private struct ConsoleHeader: View {
 
     var body: some View {
         let publish = model.publishModel!
-        HStack(alignment: .center, spacing: 14) {
-            AppIcon(remote: gizlet.iconURL, name: state?.name ?? gizlet.name, size: 56)
-            VStack(alignment: .leading, spacing: 3) {
+        HStack(alignment: .center, spacing: 16) {
+            AppIcon(remote: gizlet.iconURL, name: state?.name ?? gizlet.name, size: 64)
+            VStack(alignment: .leading, spacing: 4) {
                 Menu {
                     ForEach(publish.gizlets) { item in
                         Button {
@@ -269,57 +323,202 @@ private struct ConsoleHeader: View {
                 .fixedSize()
                 .help(l("Switch gizlets or make a new one", "切换 gizlet，或者新建一个", "gizlet を切り替えるか、新しく作成します", "切換 gizlet，或者新建一個"))
                 Text(gizlet.repo).font(.callout.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                if let state { VisibilityLabel(state: state) }
             }
-            Spacer()
-            if let state {
-                Text(l.visibility(state))
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 10).padding(.vertical, 4)
-                    .background(.quaternary, in: Capsule())
-                    .help(state.visibilityReason ?? "")
-                if state.builds.contains(where: \.isReady) {
+            Spacer(minLength: 16)
+            if let state, state.builds.contains(where: \.isReady) {
+                HStack(spacing: 8) {
                     if let page = state.shareURL {
-                        Button(l("Open Page", "打开页面", "ページを開く", "打開頁面")) { publish.open(page) }
+                        Button { publish.open(page) } label: {
+                            Label(l("Open Page", "打开页面", "ページを開く", "打開頁面"), systemImage: "arrow.up.right.square").labelStyle(.titleAndIcon)
+                        }
                     }
                     if let link = publish.installLink(state) {
-                        Button(l("Copy Short Link", "复制短链", "短縮リンクをコピー", "複製短鏈")) { publish.copy(link) }
+                        Button { publish.copy(link) } label: {
+                            Label(l("Copy Short Link", "复制短链", "短縮リンクをコピー", "複製短鏈"), systemImage: "link").labelStyle(.titleAndIcon)
+                        }
                     }
                 }
+                .controlSize(.large)
             }
         }
     }
 }
 
-/// A rounded card, as the console's sections are.
-private struct Card<Content: View>: View {
-    @ViewBuilder var content: () -> Content
+/// Whether the Store shows the gizlet: a colored dot and the words.
+private struct VisibilityLabel: View {
+    @Environment(\.l) private var l
+    let state: HostedState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) { content() }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.06)))
+        HStack(spacing: 6) {
+            Circle().fill(color).frame(width: 7, height: 7)
+                .overlay(Circle().strokeBorder(color.opacity(0.35), lineWidth: 3).frame(width: 13, height: 13))
+            Text(l.visibility(state)).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+        }
+        .padding(.top, 2)
+        .help(state.visibilityReason ?? "")
+    }
+
+    private var color: Color {
+        guard state.builds.contains(where: \.isReady) else { return .secondary }
+        switch state.visibility {
+        case "listed": return .green
+        case "blocked": return .red
+        case "unpublished": return .secondary
+        default: return .orange
+        }
     }
 }
 
-private struct StatusPill: View {
-    enum Tone { case plain, dev, stable, busy, bad }
-    let text: String
-    var tone: Tone = .plain
+// MARK: Style
+
+/// The surface of the console's cards: raised a little off the page, in light and dark.
+private struct CardSurface: View {
+    @Environment(\.colorScheme) private var scheme
+    var radius: CGFloat = 12
 
     var body: some View {
-        let color: Color = switch tone {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        shape.fill(scheme == .dark ? Color.white.opacity(0.045) : Color(nsColor: .controlBackgroundColor))
+            .overlay(shape.strokeBorder(Color.primary.opacity(scheme == .dark ? 0.1 : 0.08)))
+            .shadow(color: .black.opacity(scheme == .dark ? 0 : 0.05), radius: 3, y: 1)
+    }
+}
+
+/// A rounded card, as the console's sections are.
+private struct Card<Content: View>: View {
+    var padding: CGFloat = 16
+    var spacing: CGFloat = 12
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: spacing) { content() }
+            .padding(padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(CardSurface())
+    }
+}
+
+/// A card's content centered on the page, for signing in.
+private struct CenteredPanel<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        VStack(spacing: 14) { content() }
+            .padding(.horizontal, 36).padding(.vertical, 32)
+            .frame(maxWidth: 480)
+            .background(CardSurface(radius: 18))
+            .padding(40)
+    }
+}
+
+/// A large white symbol on a circle of the accent color.
+private struct HeroSymbol: View {
+    let symbol: String
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: 26, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 64, height: 64)
+            .background(Circle().fill(LinearGradient(colors: [Color.accentColor.opacity(0.8), Color.accentColor], startPoint: .top, endPoint: .bottom)))
+            .shadow(color: Color.accentColor.opacity(0.3), radius: 8, y: 3)
+            .padding(.bottom, 2)
+    }
+}
+
+/// A symbol on a rounded square of its own color.
+private struct IconTile: View {
+    let symbol: String
+    var tint: Color = .accentColor
+    var size: CGFloat = 32
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: size * 0.44, weight: .semibold))
+            .foregroundStyle(tint)
+            .frame(width: size, height: size)
+            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
+    }
+}
+
+/// A line of warning or failure, on a tint of its color.
+private struct NoticeBox: View {
+    let text: String
+    var symbol = "exclamationmark.triangle.fill"
+    var tint: Color = .orange
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol).foregroundStyle(tint)
+            Text(text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.callout)
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+/// A plain button that shows a soft background under the pointer.
+private struct HoverButtonStyle: ButtonStyle {
+    var radius: CGFloat = 7
+
+    func makeBody(configuration: Configuration) -> some View {
+        HoverBody(configuration: configuration, radius: radius)
+    }
+
+    private struct HoverBody: View {
+        let configuration: Configuration
+        let radius: CGFloat
+        @State private var hovering = false
+
+        var body: some View {
+            configuration.label
+                .background(RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(Color.primary.opacity(configuration.isPressed ? 0.1 : hovering ? 0.05 : 0)))
+                .onHover { hovering = $0 }
+        }
+    }
+}
+
+/// How a build stands: its pill's and icon's color.
+private enum Tone { case plain, dev, stable, busy, bad }
+
+extension Tone {
+    var color: Color {
+        switch self {
         case .plain: .secondary
         case .dev: .orange
         case .stable: .green
         case .busy: .accentColor
         case .bad: .red
         }
+    }
+}
+
+private struct StatusPill: View {
+    let text: String
+    var tone: Tone = .plain
+
+    var body: some View {
         Text(text).font(.caption.weight(.semibold))
-            .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(color.opacity(0.14), in: Capsule())
-            .foregroundStyle(color)
+            .padding(.horizontal, 8).padding(.vertical, 2.5)
+            .background(tone.color.opacity(tone == .plain ? 0.12 : 0.14), in: Capsule())
+            .foregroundStyle(tone.color)
+            .fixedSize()
+    }
+}
+
+/// The SF Symbol of a platform slot.
+func platformSymbol(_ platform: String) -> String {
+    switch platform {
+    case "gizlet-os": "gamecontroller"
+    case "windows": "pc"
+    case "macos": "laptopcomputer"
+    case "web": "globe"
+    default: "doc"
     }
 }
 
@@ -329,11 +528,16 @@ private struct PlatformChips: View {
     let platforms: [String]
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 5) {
             ForEach(platforms, id: \.self) { platform in
-                Text(l.platform(platform)).font(.caption2.weight(.medium))
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+                HStack(spacing: 4) {
+                    Image(systemName: platformSymbol(platform)).font(.system(size: 9, weight: .semibold))
+                    Text(l.platform(platform))
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7).padding(.vertical, 3)
+                .background(Color.primary.opacity(0.06), in: Capsule())
             }
         }
     }
@@ -354,16 +558,18 @@ private struct BuildsTab: View {
 
     var body: some View {
         let publish = model.publishModel!
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 10) {
-                Text(l("Next stable", "下一正式版", "次の正式版", "下一正式版")) + Text(" ") + Text(state.version).bold()
-                Text("·").foregroundStyle(.secondary)
-                Text(l("Next build", "下一个 build", "次のビルド", "下一個 build")) + Text(" ") + Text("#\(state.nextBuild)").bold()
-                Spacer()
-                Button(l("New Version…", "新版本…", "新しいバージョン…", "新版本…")) { versioning = true }
-                    .disabled(publish.stableBusy(state.repo) || publish.busy.contains(state.repo))
+        VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    StatTile(symbol: "tag.fill", title: l("Next stable", "下一正式版", "次の正式版", "下一正式版"), value: state.version) {
+                        Button(l("New Version…", "新版本…", "新しいバージョン…", "新版本…")) { versioning = true }
+                            .disabled(publish.stableBusy(state.repo) || publish.busy.contains(state.repo))
+                    }
+                    StatTile(symbol: "number", title: l("Next build", "下一个 build", "次のビルド", "下一個 build"), value: "#\(state.nextBuild)",
+                             detail: "v\(state.version)-dev.\(state.nextBuild)") { EmptyView() }
+                }
+                UploadCard(state: state)
             }
-            UploadCard(state: state)
             DevBuilds(state: state, promoting: $promoting)
             StableBuilds(state: state)
         }
@@ -400,6 +606,35 @@ private struct BuildsTab: View {
     }
 }
 
+/// A figure with its name, on a card: the next stable version, the next build.
+private struct StatTile<Accessory: View>: View {
+    let symbol: String
+    let title: String
+    let value: String
+    var detail: String?
+    @ViewBuilder var accessory: () -> Accessory
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            IconTile(symbol: symbol, size: 36)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(value).font(.system(.title2, design: .rounded).weight(.semibold)).monospacedDigit().textSelection(.enabled)
+                    if let detail {
+                        Text(detail).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                }
+            }
+            Spacer(minLength: 8)
+            accessory()
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(CardSurface())
+    }
+}
+
 /// Where the next build comes from: the project folder, the newest package of each platform, and the upload.
 private struct UploadCard: View {
     @Environment(AppModel.self) private var model
@@ -411,7 +646,7 @@ private struct UploadCard: View {
         let publish = model.publishModel!
         let key = state.repo
         let upload = publish.upload?.repo == key ? publish.upload : nil
-        Card {
+        Card(spacing: 14) {
             source(publish, uploading: upload != nil)
             if let upload, upload.phase != .checking {
                 progress(upload)
@@ -427,14 +662,29 @@ private struct UploadCard: View {
     @ViewBuilder private func source(_ publish: PublishModel, uploading: Bool) -> some View {
         if let folder = publish.folder(for: state.repo) {
             HStack(spacing: 12) {
-                Label {
-                    Text(l("Project folder", "项目文件夹", "プロジェクトフォルダ", "專案資料夾")) + Text(" ") + Text(abbreviated(folder)).font(.callout.monospaced())
-                } icon: { Image(systemName: "folder") }
-                if case .ready = publish.scans[state.repo] { Text("gizlet.toml ✓").foregroundStyle(.secondary) }
-                Spacer()
-                Button(l("Change…", "更换…", "変更…", "更換…")) { choosing = true }.disabled(uploading)
-                Button(l("Scan Again", "重新扫描", "再スキャン", "重新掃描")) { publish.scan(state.repo) }
-                    .disabled(uploading || publish.scans[state.repo] == .scanning)
+                IconTile(symbol: "folder.fill", size: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text(l("Project folder", "项目文件夹", "プロジェクトフォルダ", "專案資料夾")).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        if case .ready = publish.scans[state.repo] {
+                            Label("gizlet.toml", systemImage: "checkmark.circle.fill")
+                                .font(.caption2.weight(.semibold)).foregroundStyle(.green)
+                                .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                .background(Color.green.opacity(0.12), in: Capsule())
+                        }
+                    }
+                    Text(abbreviated(folder)).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                        .textSelection(.enabled).help(folder.path)
+                }
+                Spacer(minLength: 12)
+                Button { choosing = true } label: {
+                    Label(l("Change…", "更换…", "変更…", "更換…"), systemImage: "folder").labelStyle(.titleAndIcon)
+                }
+                .disabled(uploading)
+                Button { publish.scan(state.repo) } label: {
+                    Label(l("Scan Again", "重新扫描", "再スキャン", "重新掃描"), systemImage: "arrow.clockwise").labelStyle(.titleAndIcon)
+                }
+                .disabled(uploading || publish.scans[state.repo] == .scanning)
             }
         }
     }
@@ -442,18 +692,35 @@ private struct UploadCard: View {
     @ViewBuilder private func scanned(_ publish: PublishModel) -> some View {
         switch publish.scans[state.repo] ?? .noFolder {
         case .noFolder:
-            Text(l("This Mac has no project folder for \(state.name) yet.", "这台 Mac 上还没有记下 \(state.name) 的项目文件夹。",
-                   "この Mac には \(state.name) のプロジェクトフォルダがまだ登録されていません。", "這台 Mac 上還沒有記下 \(state.name) 的專案資料夾。"))
-            Button(l("Choose Project Folder…", "选择项目文件夹…", "プロジェクトフォルダを選択…", "選擇專案資料夾…")) { choosing = true }
-                .buttonStyle(.borderedProminent)
+            VStack(spacing: 10) {
+                IconTile(symbol: "folder.badge.plus", size: 48)
+                Text(l("This Mac has no project folder for \(state.name) yet.", "这台 Mac 上还没有记下 \(state.name) 的项目文件夹。",
+                       "この Mac には \(state.name) のプロジェクトフォルダがまだ登録されていません。", "這台 Mac 上還沒有記下 \(state.name) 的專案資料夾。"))
+                    .font(.headline).multilineTextAlignment(.center)
+                Text(l("Choose the folder with its gizlet.toml; its newest packages are uploaded as build #\(state.nextBuild).",
+                       "选择放着 gizlet.toml 的文件夹，里面最新的包会作为 build #\(state.nextBuild) 上传。",
+                       "gizlet.toml のあるフォルダを選ぶと、その中の最新のパッケージがビルド #\(state.nextBuild) としてアップロードされます。",
+                       "選擇放著 gizlet.toml 的資料夾，裡面最新的套件會作為 build #\(state.nextBuild) 上傳。"))
+                    .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 440)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button { choosing = true } label: {
+                    Label(l("Choose Project Folder…", "选择项目文件夹…", "プロジェクトフォルダを選択…", "選擇專案資料夾…"), systemImage: "folder").labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 4)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
         case .scanning:
+            Divider()
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text(l("Reading the project…", "正在读取项目…", "プロジェクトを読み込み中…", "正在讀取專案…")).foregroundStyle(.secondary)
             }
         case .failed(let failure):
+            Divider()
             problem(failure)
         case .ready(let scan):
+            Divider()
             ready(publish, scan)
         }
     }
@@ -462,64 +729,62 @@ private struct UploadCard: View {
         let otherFolder = Button(l("Choose Another Folder", "换文件夹", "別のフォルダを選択", "換資料夾")) { choosing = true }
         switch failure {
         case .noGizletToml:
-            Label(l("This folder has no gizlet.toml.", "这个文件夹里没有 gizlet.toml。", "このフォルダには gizlet.toml がありません。", "這個資料夾裡沒有 gizlet.toml。"), systemImage: "exclamationmark.triangle")
-                .foregroundStyle(.orange)
+            NoticeBox(text: l("This folder has no gizlet.toml.", "这个文件夹里没有 gizlet.toml。", "このフォルダには gizlet.toml がありません。", "這個資料夾裡沒有 gizlet.toml。"))
             otherFolder
         case .idMismatch(let found):
-            Label(l("This folder's gizlet.toml is \(found), not \(state.name)'s \(state.appID).", "这个文件夹的 gizlet.toml 是 \(found)，不是 \(state.name) 的 \(state.appID)。",
-                    "このフォルダの gizlet.toml は \(found) で、\(state.name) の \(state.appID) ではありません。", "這個資料夾的 gizlet.toml 是 \(found)，不是 \(state.name) 的 \(state.appID)。"),
-                  systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            NoticeBox(text: l("This folder's gizlet.toml is \(found), not \(state.name)'s \(state.appID).", "这个文件夹的 gizlet.toml 是 \(found)，不是 \(state.name) 的 \(state.appID)。",
+                           "このフォルダの gizlet.toml は \(found) で、\(state.name) の \(state.appID) ではありません。", "這個資料夾的 gizlet.toml 是 \(found)，不是 \(state.name) 的 \(state.appID)。"))
             otherFolder
         case .hostedMismatch(let found):
-            Label(l("This folder's gizlet.toml says hosted = \"\(found)\", not \(state.repo). Change that line or choose another folder.",
-                    "这个文件夹的 gizlet.toml 写着 hosted = \"\(found)\"，不是 \(state.repo)。改掉这一行，或者换文件夹。",
-                    "このフォルダの gizlet.toml には hosted = \"\(found)\" とあり、\(state.repo) ではありません。この行を直すか、別のフォルダを選んでください。",
-                    "這個資料夾的 gizlet.toml 寫著 hosted = \"\(found)\"，不是 \(state.repo)。改掉這一行，或者換資料夾。"),
-                  systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            NoticeBox(text: l("This folder's gizlet.toml says hosted = \"\(found)\", not \(state.repo). Change that line or choose another folder.",
+                           "这个文件夹的 gizlet.toml 写着 hosted = \"\(found)\"，不是 \(state.repo)。改掉这一行，或者换文件夹。",
+                           "このフォルダの gizlet.toml には hosted = \"\(found)\" とあり、\(state.repo) ではありません。この行を直すか、別のフォルダを選んでください。",
+                           "這個資料夾的 gizlet.toml 寫著 hosted = \"\(found)\"，不是 \(state.repo)。改掉這一行，或者換資料夾。"))
             otherFolder
         case .other(let message):
-            Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            NoticeBox(text: message)
         }
     }
 
     @ViewBuilder private func ready(_ publish: PublishModel, _ scan: ProjectScan) -> some View {
         if let unchanged = publish.unchangedBuild(state.repo, scan) {
             let failed = state.builds.first { $0.build == unchanged && !$0.isStable }?.isFailed ?? false
-            Text(failed ? l("Build #\(unchanged) did not pass the checks. Fix it, package again, then choose Scan Again.", "build #\(unchanged) 没通过检查。修好后重新打包，再点「重新扫描」。",
-                            "ビルド #\(unchanged) はチェックに通りませんでした。修正してパッケージを作り直し、「再スキャン」を選んでください。", "build #\(unchanged) 沒通過檢查。修好後重新打包，再點「重新掃描」。")
-                        : l("Same as build #\(unchanged). Package again, then choose Scan Again; only what changed is uploaded.", "和 build #\(unchanged) 相同。重新打包后点「重新扫描」，只上传有变化的文件。",
-                            "ビルド #\(unchanged) と同じです。もう一度パッケージを作ってから「再スキャン」を選ぶと、変更分だけアップロードされます。", "和 build #\(unchanged) 相同。重新打包後點「重新掃描」，只上傳有變化的檔案。"))
-                .foregroundStyle(.secondary)
+            NoticeBox(text: failed ? l("Build #\(unchanged) did not pass the checks. Fix it, package again, then choose Scan Again.", "build #\(unchanged) 没通过检查。修好后重新打包，再点「重新扫描」。",
+                                    "ビルド #\(unchanged) はチェックに通りませんでした。修正してパッケージを作り直し、「再スキャン」を選んでください。", "build #\(unchanged) 沒通過檢查。修好後重新打包，再點「重新掃描」。")
+                                : l("Same as build #\(unchanged). Package again, then choose Scan Again; only what changed is uploaded.", "和 build #\(unchanged) 相同。重新打包后点「重新扫描」，只上传有变化的文件。",
+                                    "ビルド #\(unchanged) と同じです。もう一度パッケージを作ってから「再スキャン」を選ぶと、変更分だけアップロードされます。", "和 build #\(unchanged) 相同。重新打包後點「重新掃描」，只上傳有變化的檔案。"),
+                   symbol: failed ? "exclamationmark.triangle.fill" : "checkmark.circle.fill", tint: failed ? .orange : .secondary)
         } else {
             platformRows(scan)
             if !scan.missingPackages.isEmpty {
                 let names = ListFormatter.localizedString(byJoining: orderedPlatforms(scan.missingPackages.map(\.platform)).map(l.platform))
-                Label(l("gizlet.toml lists a \(names) package, but the folder has none. Package it, then choose Scan Again.", "gizlet.toml 列了 \(names) 包，文件夹里没找到。打包后点「重新扫描」。",
-                        "gizlet.toml に \(names) のパッケージがありますが、フォルダに見つかりません。パッケージを作ってから「再スキャン」を選んでください。", "gizlet.toml 列了 \(names) 套件，資料夾裡沒找到。打包後點「重新掃描」。"),
-                      systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                NoticeBox(text: l("gizlet.toml lists a \(names) package, but the folder has none. Package it, then choose Scan Again.", "gizlet.toml 列了 \(names) 包，文件夹里没找到。打包后点「重新扫描」。",
+                               "gizlet.toml に \(names) のパッケージがありますが、フォルダに見つかりません。パッケージを作ってから「再スキャン」を選んでください。", "gizlet.toml 列了 \(names) 套件，資料夾裡沒找到。打包後點「重新掃描」。"))
             }
             if !scan.missingFiles.isEmpty {
                 let files = scan.missingFiles.joined(separator: ", ")
-                Label(l("\(files), which gizlet.toml names, is not in the folder. Add it, then choose Scan Again.", "gizlet.toml 用到的 \(files) 在文件夹里没找到。补上后点「重新扫描」。",
-                        "gizlet.toml が指定している \(files) がフォルダにありません。追加してから「再スキャン」を選んでください。", "gizlet.toml 用到的 \(files) 在資料夾裡沒找到。補上後點「重新掃描」。"),
-                      systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                NoticeBox(text: l("\(files), which gizlet.toml names, is not in the folder. Add it, then choose Scan Again.", "gizlet.toml 用到的 \(files) 在文件夹里没找到。补上后点「重新扫描」。",
+                               "gizlet.toml が指定している \(files) がフォルダにありません。追加してから「再スキャン」を選んでください。", "gizlet.toml 用到的 \(files) 在資料夾裡沒找到。補上後點「重新掃描」。"))
             }
             if let saved = publish.savedUpload(state.repo), publish.upload?.repo != state.repo {
-                Label(l("The upload of build #\(saved.build) goes on after the one in progress.", "build #\(saved.build) 的上传会在当前的上传完成后继续。",
-                        "ビルド #\(saved.build) のアップロードは、進行中のアップロードが終わると再開します。", "build #\(saved.build) 的上傳會在目前的上傳完成後繼續。"),
-                      systemImage: "clock").foregroundStyle(.secondary)
+                NoticeBox(text: l("The upload of build #\(saved.build) goes on after the one in progress.", "build #\(saved.build) 的上传会在当前的上传完成后继续。",
+                               "ビルド #\(saved.build) のアップロードは、進行中のアップロードが終わると再開します。", "build #\(saved.build) 的上傳會在目前的上傳完成後繼續。"),
+                       symbol: "clock", tint: .secondary)
             }
-            Divider()
-            HStack {
-                Text(summary(publish, scan)).foregroundStyle(.secondary)
-                Spacer()
-                Button(l("Upload as Build #\(state.nextBuild) (v\(state.version)-dev.\(state.nextBuild))", "上传为 build #\(state.nextBuild)（v\(state.version)-dev.\(state.nextBuild)）",
-                         "ビルド #\(state.nextBuild) としてアップロード（v\(state.version)-dev.\(state.nextBuild)）", "上傳為 build #\(state.nextBuild)（v\(state.version)-dev.\(state.nextBuild)）")) {
+            HStack(spacing: 12) {
+                Text(summary(publish, scan)).font(.callout).foregroundStyle(.secondary)
+                Spacer(minLength: 12)
+                Button {
                     publish.startUpload(state.repo)
+                } label: {
+                    Label(l("Upload as Build #\(state.nextBuild) (v\(state.version)-dev.\(state.nextBuild))", "上传为 build #\(state.nextBuild)（v\(state.version)-dev.\(state.nextBuild)）",
+                            "ビルド #\(state.nextBuild) としてアップロード（v\(state.version)-dev.\(state.nextBuild)）", "上傳為 build #\(state.nextBuild)（v\(state.version)-dev.\(state.nextBuild)）"),
+                          systemImage: "arrow.up.circle.fill").labelStyle(.titleAndIcon)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(!scan.isComplete || publish.upload != nil)
             }
+            .padding(.top, 2)
         }
     }
 
@@ -538,19 +803,24 @@ private struct UploadCard: View {
     /// One row per platform `gizlet.toml` lists: what was found for it, or that nothing was.
     @ViewBuilder private func platformRows(_ scan: ProjectScan) -> some View {
         let wanted = orderedPlatforms(scan.inspect.packages.map(\.platform))
-        ForEach(wanted, id: \.self) { platform in
-            let found = scan.packages.filter { $0.platform == platform }
-            let missing = scan.missingPackages.contains { $0.platform == platform }
-            let entries = scan.inspect.packages.filter { $0.platform == platform }
-            HStack(spacing: 10) {
-                Image(systemName: missing ? "xmark.circle.fill" : "checkmark.circle.fill").foregroundStyle(missing ? Color.orange : Color.green)
-                Text(l.platform(platform)).frame(width: 90, alignment: .leading)
-                Text(entries.map(\.target).joined(separator: " · ") + " · " + Set(entries.map(\.tier)).sorted().joined(separator: "/"))
-                    .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                Spacer()
-                Text(found.isEmpty ? "—" : l.bytes(found.reduce(0) { $0 + $1.size })).monospacedDigit().foregroundStyle(.secondary)
+        InsetList {
+            ForEach(Array(wanted.enumerated()), id: \.element) { index, platform in
+                let found = scan.packages.filter { $0.platform == platform }
+                let missing = scan.missingPackages.contains { $0.platform == platform }
+                let entries = scan.inspect.packages.filter { $0.platform == platform }
+                if index > 0 { Divider().padding(.leading, 46) }
+                HStack(spacing: 10) {
+                    IconTile(symbol: platformSymbol(platform), tint: missing ? .orange : .secondary, size: 26)
+                    Text(l.platform(platform)).fontWeight(.medium).frame(width: 96, alignment: .leading)
+                    Text(entries.map(\.target).joined(separator: " · ") + " · " + Set(entries.map(\.tier)).sorted().joined(separator: "/"))
+                        .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 12)
+                    Text(found.isEmpty ? "—" : l.bytes(found.reduce(0) { $0 + $1.size })).monospacedDigit().foregroundStyle(.secondary)
+                    Image(systemName: missing ? "xmark.circle.fill" : "checkmark.circle.fill").foregroundStyle(missing ? Color.orange : Color.green)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .help(found.map(\.url.lastPathComponent).joined(separator: ", "))
             }
-            .help(found.map(\.url.lastPathComponent).joined(separator: ", "))
         }
     }
 
@@ -558,13 +828,20 @@ private struct UploadCard: View {
         let publish = model.publishModel!
         let fractions = upload.fractions
         let platforms = orderedPlatforms(Array(fractions.keys).filter { $0 != "files" }) + (fractions["files"] != nil ? ["files"] : [])
-        ForEach(platforms, id: \.self) { platform in
-            let fraction = fractions[platform] ?? 0
-            HStack(spacing: 10) {
-                Image(systemName: fraction >= 1 ? "checkmark.circle.fill" : "arrow.up.circle").foregroundStyle(fraction >= 1 ? Color.green : Color.accentColor)
-                Text(l.platform(platform)).frame(width: 110, alignment: .leading)
-                ProgressView(value: fraction)
-                Text("\(Int((fraction * 100).rounded(.down)))%").monospacedDigit().frame(width: 44, alignment: .trailing).foregroundStyle(.secondary)
+        Divider()
+        if !platforms.isEmpty {
+            InsetList {
+                ForEach(Array(platforms.enumerated()), id: \.element) { index, platform in
+                    let fraction = fractions[platform] ?? 0
+                    if index > 0 { Divider().padding(.leading, 46) }
+                    HStack(spacing: 10) {
+                        IconTile(symbol: platformSymbol(platform), tint: fraction >= 1 ? .green : .accentColor, size: 26)
+                        Text(l.platform(platform)).fontWeight(.medium).frame(width: 110, alignment: .leading)
+                        ProgressView(value: fraction).tint(fraction >= 1 ? .green : .accentColor)
+                        Text("\(Int((fraction * 100).rounded(.down)))%").monospacedDigit().frame(width: 44, alignment: .trailing).foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                }
             }
         }
         if upload.phase == .opening {
@@ -573,23 +850,21 @@ private struct UploadCard: View {
                 Text(l("Starting the build…", "正在开始 build…", "ビルドを開始しています…", "正在開始 build…")).foregroundStyle(.secondary)
             }
         }
-        Divider()
         if upload.phase == .interrupted {
-            HStack {
-                Label(l("The upload was interrupted. What was sent is kept for 24 hours, and it goes on by itself when the connection is back.",
-                        "上传中断了，已传的部分保留 24 小时。网络恢复后自动继续。",
-                        "アップロードが中断されました。送信済みの部分は 24 時間保持され、接続が戻ると自動で再開します。",
-                        "上傳中斷了，已傳的部分保留 24 小時。網路恢復後自動繼續。"), systemImage: "wifi.exclamationmark")
-                    .foregroundStyle(.orange)
-                Spacer()
+            HStack(spacing: 12) {
+                NoticeBox(text: l("The upload was interrupted. What was sent is kept for 24 hours, and it goes on by itself when the connection is back.",
+                               "上传中断了，已传的部分保留 24 小时。网络恢复后自动继续。",
+                               "アップロードが中断されました。送信済みの部分は 24 時間保持され、接続が戻ると自動で再開します。",
+                               "上傳中斷了，已傳的部分保留 24 小時。網路恢復後自動繼續。"), symbol: "wifi.exclamationmark")
                 Button(l("Resume Upload", "继续上传", "アップロードを再開", "繼續上傳")) { publish.resumeUpload() }
             }
         } else if let build = upload.build {
-            HStack {
+            HStack(spacing: 12) {
+                ProgressView(value: upload.fraction).progressViewStyle(.circular).controlSize(.small)
                 Text(l("Uploading build #\(build): \(l.bytes(upload.sentBytes)) of \(l.bytes(upload.totalBytes))", "上传 build #\(build)：\(l.bytes(upload.sentBytes)) / \(l.bytes(upload.totalBytes))",
                        "ビルド #\(build) をアップロード中：\(l.bytes(upload.sentBytes)) / \(l.bytes(upload.totalBytes))", "上傳 build #\(build)：\(l.bytes(upload.sentBytes)) / \(l.bytes(upload.totalBytes))"))
-                    .monospacedDigit()
-                Spacer()
+                    .fontWeight(.medium).monospacedDigit()
+                Spacer(minLength: 12)
                 Text(l("Uploading goes on with the window closed.", "关掉窗口也会继续上传。", "ウインドウを閉じてもアップロードは続きます。", "關掉視窗也會繼續上傳。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -606,31 +881,96 @@ func orderedPlatforms(_ platforms: [String]) -> [String] {
     return unique.sorted { (platformOrder.firstIndex(of: $0) ?? 99, $0) < (platformOrder.firstIndex(of: $1) ?? 99, $1) }
 }
 
+/// Rows on a faint inset panel, inside a card.
+private struct InsetList<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) { content() }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.025), in: shape)
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.07)))
+    }
+}
+
+/// One build or stable release: its channel's icon, tag and state, where it came from, its platforms and its actions.
 private struct BuildRow<Actions: View>: View {
-    let number: Int?
+    let symbol: String
+    let tone: Tone
     let tag: String
+    let status: String
     let platforms: [String]
     let meta: String
+    var busy = false
     var failure: String?
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Text(number.map { "#\($0)" } ?? "").font(.callout.monospacedDigit()).foregroundStyle(.secondary).frame(width: 40, alignment: .leading)
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .center, spacing: 14) {
+            Group {
+                if busy {
+                    ProgressView().controlSize(.small).frame(width: 36, height: 36)
+                        .background(Tone.busy.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else {
+                    IconTile(symbol: symbol, tint: tone.color, size: 36)
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
-                    Text(tag).font(.body.monospaced().weight(.medium)).textSelection(.enabled)
-                    PlatformChips(platforms: orderedPlatforms(platforms))
+                    Text(tag).font(.system(.body, design: .monospaced).weight(.semibold)).textSelection(.enabled)
+                    StatusPill(text: status, tone: tone)
                 }
                 Text(meta).font(.caption).foregroundStyle(.secondary)
+                if !platforms.isEmpty { PlatformChips(platforms: orderedPlatforms(platforms)).padding(.top, 1) }
                 if let failure {
-                    Text(failure).font(.callout).foregroundStyle(.red).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    NoticeBox(text: failure, symbol: "xmark.octagon.fill", tint: .red).padding(.top, 3)
                 }
             }
             Spacer(minLength: 12)
             HStack(spacing: 8) { actions() }
         }
-        .padding(.vertical, 8)
+        .padding(.horizontal, 16).padding(.vertical, 13)
+    }
+}
+
+/// A row saying a list has nothing yet.
+private struct EmptyRow: View {
+    let symbol: String
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            IconTile(symbol: symbol, tint: .secondary, size: 36)
+            Text(text).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 13)
+    }
+}
+
+extension HostedBuild {
+    /// The tone of its pill and icon.
+    fileprivate var tone: Tone {
+        if isFailed { return .bad }
+        if isPending { return .busy }
+        switch role {
+        case "latest": return .dev
+        case "stable": return .stable
+        default: return .plain
+        }
+    }
+
+    /// The symbol of its icon.
+    fileprivate var symbol: String {
+        if isFailed { return "xmark.octagon.fill" }
+        switch role {
+        case "latest": return "hammer.fill"
+        case "spare": return "hammer"
+        case "stable": return "checkmark.seal.fill"
+        case "previous_stable": return "clock.arrow.circlepath"
+        default: return isStable ? "checkmark.seal" : "hammer"
+        }
     }
 }
 
@@ -645,42 +985,52 @@ private struct DevBuilds: View {
         let key = state.repo
         let builds = state.devBuilds.filter { !($0.isFailed && publish.isDismissed($0, of: key)) }
         let stableBusy = publish.stableBusy(key)
-        VStack(alignment: .leading, spacing: 4) {
-            GroupHeader(title: l("Development builds", "开发版", "開発版", "開發版"),
+        VStack(alignment: .leading, spacing: 10) {
+            GroupHeader(title: l("Development builds", "开发版", "開発版", "開發版"), count: builds.count,
                         note: l("The newest 2 are kept: the newest for the dev channel, the one before as a spare", "保留最新 2 个：最新的给 dev 通道，上一个备用",
                                 "最新の 2 つを保持：最新は dev チャンネル用、ひとつ前は予備", "保留最新 2 個：最新的給 dev 通道，上一個備用"))
-            if builds.isEmpty {
-                Text(l("Builds show here once the first is uploaded.", "上传第一个 build 后显示在这里。", "最初のビルドをアップロードするとここに表示されます。", "上傳第一個 build 後顯示在這裡。"))
-                    .foregroundStyle(.secondary).padding(.vertical, 6)
-            }
-            ForEach(builds) { build in
-                BuildRow(number: build.build, tag: build.tag, platforms: build.platforms, meta: meta(build),
-                         failure: build.isFailed ? l.buildFailure(build) : nil) {
-                    StatusPill(text: l.role(build), tone: build.isFailed ? .bad : build.isPending ? .busy : build.role == "latest" ? .dev : .plain)
-                    if build.isFailed {
-                        Button(l("OK", "知道了", "OK", "知道了")) { publish.dismiss(build, of: key) }
-                    }
-                    if build.isReady && build.promotable && build.baseVersion == state.version && !stableBusy {
-                        Button(l("Publish Stable \(build.baseVersion)", "发布正式版 \(build.baseVersion)", "正式版 \(build.baseVersion) を公開", "發佈正式版 \(build.baseVersion)")) { promoting = build }
-                            .disabled(publish.busy.contains(key))
-                    }
-                    if build.isReady && build.role == "latest" {
-                        if publish.installing.contains(key) {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Button(l("Install on This Mac", "在这台 Mac 上安装", "この Mac にインストール", "在這台 Mac 上安裝")) { Task { await publish.installLatestDev(of: key) } }
-                                .disabled(!build.platforms.contains("macos"))
-                                .help(build.platforms.contains("macos") ? "" : l("This build has no macOS package", "这个 build 没有 macOS 包", "このビルドには macOS パッケージがありません", "這個 build 沒有 macOS 套件"))
-                        }
-                    }
+            Card(padding: 0, spacing: 0) {
+                if builds.isEmpty {
+                    EmptyRow(symbol: "hammer", text: l("Builds show here once the first is uploaded.", "上传第一个 build 后显示在这里。", "最初のビルドをアップロードするとここに表示されます。", "上傳第一個 build 後顯示在這裡。"))
                 }
-                Divider()
+                ForEach(Array(builds.enumerated()), id: \.element.id) { index, build in
+                    if index > 0 { Divider().padding(.leading, 66) }
+                    row(build, publish: publish, key: key, stableBusy: stableBusy)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func row(_ build: HostedBuild, publish: PublishModel, key: String, stableBusy: Bool) -> some View {
+        BuildRow(symbol: build.symbol, tone: build.tone, tag: build.tag, status: l.role(build), platforms: build.platforms, meta: meta(build),
+                 busy: build.isPending, failure: build.isFailed ? l.buildFailure(build) : nil) {
+            if build.isFailed {
+                Button(l("OK", "知道了", "OK", "知道了")) { publish.dismiss(build, of: key) }
+            }
+            if build.isReady && build.promotable && build.baseVersion == state.version && !stableBusy {
+                Button { promoting = build } label: {
+                    Label(l("Publish Stable \(build.baseVersion)", "发布正式版 \(build.baseVersion)", "正式版 \(build.baseVersion) を公開", "發佈正式版 \(build.baseVersion)"),
+                          systemImage: "checkmark.seal.fill").labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(.borderedProminent).tint(.green)
+                .disabled(publish.busy.contains(key))
+            }
+            if build.isReady && build.role == "latest" {
+                if publish.installing.contains(key) {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button { Task { await publish.installLatestDev(of: key) } } label: {
+                        Label(l("Install on This Mac", "在这台 Mac 上安装", "この Mac にインストール", "在這台 Mac 上安裝"), systemImage: "arrow.down.circle").labelStyle(.titleAndIcon)
+                    }
+                    .disabled(!build.platforms.contains("macos"))
+                    .help(build.platforms.contains("macos") ? "" : l("This build has no macOS package", "这个 build 没有 macOS 包", "このビルドには macOS パッケージがありません", "這個 build 沒有 macOS 套件"))
+                }
             }
         }
     }
 
     private func meta(_ build: HostedBuild) -> String {
-        var parts = [l.source(build.source)]
+        var parts = ["#\(build.build)", l.source(build.source)]
         if let commit = build.source?.commit { parts.append(String(commit.prefix(7))) }
         if let date = build.createdAt.flatMap(parseServerDate) {
             parts.append(date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(l.locale)))
@@ -698,43 +1048,53 @@ private struct StableBuilds: View {
         let publish = model.publishModel!
         let key = state.repo
         let builds = state.stableBuilds.filter { !($0.isFailed && publish.isDismissed($0, of: key)) }
-        VStack(alignment: .leading, spacing: 4) {
-            GroupHeader(title: l("Stable releases", "正式版", "正式版", "正式版"), note: l("The newest 2 are kept", "保留最新 2 个", "最新の 2 つを保持", "保留最新 2 個"))
-            if builds.isEmpty {
-                Text(l("No stable release yet. Choose Publish Stable on a development build.", "还没有正式版。在开发版那一行点「发布正式版」。",
-                       "正式版はまだありません。開発版の行で「正式版を公開」を選んでください。", "還沒有正式版。在開發版那一行點「發佈正式版」。"))
-                    .foregroundStyle(.secondary).padding(.vertical, 6)
-            }
-            ForEach(builds) { build in
-                let failure = build.isFailed
-                    ? l("Stable \(build.version) did not pass the checks; the next stable is still \(state.version). You can publish another development build.",
-                        "正式版 \(build.version) 没通过检查，下一正式版还是 \(state.version)。可以换一个开发版再发。",
-                        "正式版 \(build.version) はチェックに通りませんでした。次の正式版は \(state.version) のままです。別の開発版を公開できます。",
-                        "正式版 \(build.version) 沒通過檢查，下一正式版還是 \(state.version)。可以換一個開發版再發。") + (build.error.map { " (\($0))" } ?? "")
-                    : nil
-                BuildRow(number: nil, tag: build.tag, platforms: build.platforms,
-                         meta: l("Published from build #\(build.build)", "由 build #\(build.build) 发布", "ビルド #\(build.build) から公開", "由 build #\(build.build) 發佈"), failure: failure) {
-                    StatusPill(text: l.role(build), tone: build.isFailed ? .bad : build.isPending ? .busy : build.role == "stable" ? .stable : .plain)
-                    if build.isFailed {
-                        Button(l("OK", "知道了", "OK", "知道了")) { publish.dismiss(build, of: key) }
+        VStack(alignment: .leading, spacing: 10) {
+            GroupHeader(title: l("Stable releases", "正式版", "正式版", "正式版"), count: builds.count, note: l("The newest 2 are kept", "保留最新 2 个", "最新の 2 つを保持", "保留最新 2 個"))
+            Card(padding: 0, spacing: 0) {
+                if builds.isEmpty {
+                    EmptyRow(symbol: "checkmark.seal", text: l("No stable release yet. Choose Publish Stable on a development build.", "还没有正式版。在开发版那一行点「发布正式版」。",
+                                                               "正式版はまだありません。開発版の行で「正式版を公開」を選んでください。", "還沒有正式版。在開發版那一行點「發佈正式版」。"))
+                }
+                ForEach(Array(builds.enumerated()), id: \.element.id) { index, build in
+                    let failure = build.isFailed
+                        ? l("Stable \(build.version) did not pass the checks; the next stable is still \(state.version). You can publish another development build.",
+                            "正式版 \(build.version) 没通过检查，下一正式版还是 \(state.version)。可以换一个开发版再发。",
+                            "正式版 \(build.version) はチェックに通りませんでした。次の正式版は \(state.version) のままです。別の開発版を公開できます。",
+                            "正式版 \(build.version) 沒通過檢查，下一正式版還是 \(state.version)。可以換一個開發版再發。") + (build.error.map { " (\($0))" } ?? "")
+                        : nil
+                    if index > 0 { Divider().padding(.leading, 66) }
+                    BuildRow(symbol: build.symbol, tone: build.tone, tag: build.tag, status: l.role(build), platforms: build.platforms,
+                             meta: l("Published from build #\(build.build)", "由 build #\(build.build) 发布", "ビルド #\(build.build) から公開", "由 build #\(build.build) 發佈"),
+                             busy: build.isPending, failure: failure) {
+                        if build.isFailed {
+                            Button(l("OK", "知道了", "OK", "知道了")) { publish.dismiss(build, of: key) }
+                        }
                     }
                 }
-                Divider()
             }
         }
     }
 }
 
+/// A list's title with how many it holds, and a note on what is kept.
 private struct GroupHeader: View {
     let title: String
+    var count: Int?
     let note: String
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(title).font(.title3.bold())
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title).font(.title3.weight(.semibold))
+                if let count, count > 0 {
+                    Text("\(count)").font(.caption.weight(.semibold)).monospacedDigit().foregroundStyle(.secondary)
+                        .padding(.horizontal, 7).padding(.vertical, 1.5)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                }
+            }
             Text(note).font(.caption).foregroundStyle(.secondary)
         }
-        .padding(.bottom, 4)
+        .padding(.leading, 2)
     }
 }
 
@@ -893,11 +1253,15 @@ private struct GitHubTab: View {
     }
 
     @ViewBuilder private func unlinked(_ publish: PublishModel) -> some View {
-        Card {
-            Text(l("Your Gizlet account is not connected to GitHub yet. Connect it so your permission on repositories can be checked.",
-                   "你的 Gizlet 账号还没有连接 GitHub。连接后才能确认你对仓库的权限。",
-                   "Gizlet アカウントはまだ GitHub に接続されていません。接続すると、リポジトリへの権限を確認できます。",
-                   "你的 Gizlet 帳號還沒有連接 GitHub。連接後才能確認你對儲存庫的權限。"))
+        Card(spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                IconTile(symbol: "person.badge.key.fill", size: 36)
+                Text(l("Your Gizlet account is not connected to GitHub yet. Connect it so your permission on repositories can be checked.",
+                       "你的 Gizlet 账号还没有连接 GitHub。连接后才能确认你对仓库的权限。",
+                       "Gizlet アカウントはまだ GitHub に接続されていません。接続すると、リポジトリへの権限を確認できます。",
+                       "你的 Gizlet 帳號還沒有連接 GitHub。連接後才能確認你對儲存庫的權限。"))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button(l("Connect GitHub", "连接 GitHub", "GitHub を接続", "連接 GitHub")) { publish.connectGitHub() }.buttonStyle(.borderedProminent)
                 if publish.connectingGitHub {
@@ -910,32 +1274,40 @@ private struct GitHubTab: View {
     }
 
     @ViewBuilder private func repositories(_ list: GitHubRepoList, _ publish: PublishModel) -> some View {
-        Card {
-            TextField(l("Search repositories, or type owner/repo", "搜索仓库，或者输入 owner/repo", "リポジトリを検索、または owner/repo を入力", "搜尋儲存庫，或者輸入 owner/repo"), text: $query)
-                .textFieldStyle(.roundedBorder)
-            ForEach(list.repos) { repo in
-                HStack(spacing: 10) {
-                    Image(systemName: "book.closed").foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(repo.repo).fontWeight(.medium)
-                        Text([repo.permission ?? "", repo.isPrivate ? l("Private", "私有", "非公開", "私有") : l("Public", "公开", "公開", "公開")].filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if repo.bindable {
-                        Button(l("Bind", "绑定", "連携", "綁定")) { binding = repo.repo }.disabled(publish.busy.contains(state.repo))
-                    } else {
-                        Text(l.bindReason(repo)).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
-                        if repo.reason == "app_not_installed" {
-                            Button(l("Install App", "安装 App", "App をインストール", "安裝 App")) { publish.open(githubAppInstall) }
+        VStack(alignment: .leading, spacing: 8) {
+            Card(padding: 0, spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField(l("Search repositories, or type owner/repo", "搜索仓库，或者输入 owner/repo", "リポジトリを検索、または owner/repo を入力", "搜尋儲存庫，或者輸入 owner/repo"), text: $query)
+                        .textFieldStyle(.plain)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                Divider()
+                if list.repos.isEmpty {
+                    EmptyRow(symbol: "book.closed", text: l("No repositories found.", "没有找到仓库。", "リポジトリが見つかりません。", "沒有找到儲存庫。"))
+                }
+                ForEach(Array(list.repos.enumerated()), id: \.element.id) { index, repo in
+                    if index > 0 { Divider().padding(.leading, 62) }
+                    HStack(spacing: 12) {
+                        IconTile(symbol: repo.isPrivate ? "lock.fill" : "book.closed.fill", tint: repo.bindable ? .accentColor : .secondary, size: 34)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(repo.repo).fontWeight(.medium)
+                            Text([repo.permission ?? "", repo.isPrivate ? l("Private", "私有", "非公開", "私有") : l("Public", "公开", "公開", "公開")].filter { !$0.isEmpty }.joined(separator: " · "))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 12)
+                        if repo.bindable {
+                            Button(l("Bind", "绑定", "連携", "綁定")) { binding = repo.repo }.disabled(publish.busy.contains(state.repo))
+                        } else {
+                            Text(l.bindReason(repo)).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                            if repo.reason == "app_not_installed" {
+                                Button(l("Install App", "安装 App", "App をインストール", "安裝 App")) { publish.open(githubAppInstall) }
+                            }
                         }
                     }
+                    .padding(.horizontal, 14).padding(.vertical, 11)
+                    .opacity(repo.bindable ? 1 : 0.8)
                 }
-                .opacity(repo.bindable ? 1 : 0.75)
-                Divider()
-            }
-            if list.repos.isEmpty {
-                Text(l("No repositories found.", "没有找到仓库。", "リポジトリが見つかりません。", "沒有找到儲存庫。")).foregroundStyle(.secondary)
             }
             let login = list.login ?? ""
             Text(l("Lists the repositories of your GitHub account \(login) and its organizations. A repository can be bound to one gizlet only; one already published to the Store with GitHub Actions cannot be bound.",
@@ -943,15 +1315,16 @@ private struct GitHubTab: View {
                    "GitHub アカウント \(login) と所属組織のリポジトリを表示します。1 つのリポジトリに連携できる gizlet は 1 つだけで、GitHub Actions でストアに公開済みのリポジトリは連携できません。",
                    "列出你的 GitHub 帳號 \(login) 和所在組織的儲存庫。一個儲存庫只能綁定一個 gizlet；已經用 GitHub Actions 發佈到 Store 的儲存庫不能綁定。"))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 2)
         }
     }
 
     @ViewBuilder private func bound(_ github: HostedGitHub, _ publish: PublishModel) -> some View {
-        Card {
-            HStack(spacing: 10) {
-                Image(systemName: "book.closed").foregroundStyle(.secondary)
+        Card(spacing: 14) {
+            HStack(spacing: 12) {
+                IconTile(symbol: "link", tint: .green, size: 36)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(github.repo).fontWeight(.medium).textSelection(.enabled)
+                    Text(github.repo).fontWeight(.semibold).textSelection(.enabled)
                     Text(boundLine(github)).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -965,10 +1338,13 @@ private struct GitHubTab: View {
                 .fixedSize(horizontal: false, vertical: true)
             Text(workflowJob(l))
                 .font(.callout.monospaced()).textSelection(.enabled)
-                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
+                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.07)))
             HStack {
-                Button(l("Copy", "复制", "コピー", "複製")) { publish.copy(workflowJob(l)) }
+                Button { publish.copy(workflowJob(l)) } label: {
+                    Label(l("Copy", "复制", "コピー", "複製"), systemImage: "doc.on.doc").labelStyle(.titleAndIcon)
+                }
                 Spacer()
                 if let last = state.builds.first(where: { $0.source?.kind == "github-actions" && !$0.isStable }) {
                     Text(l("Latest: build #\(last.build), from GitHub Actions.", "最近一次：build #\(last.build)，来自 GitHub Actions。", "最新：GitHub Actions からのビルド #\(last.build)。", "最近一次：build #\(last.build)，來自 GitHub Actions。"))
@@ -999,55 +1375,77 @@ private struct GizletSettingsTab: View {
 
     var body: some View {
         let publish = model.publishModel!
-        VStack(alignment: .leading, spacing: 16) {
-            Card {
-                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 16, verticalSpacing: 12) {
-                    GridRow {
-                        Text(l("Address", "地址", "アドレス", "位址")).foregroundStyle(.secondary)
-                        Text(state.repo).font(.body.monospaced()).textSelection(.enabled)
-                        Text(l("Cannot change", "建立后不能改", "作成後は変更できません", "建立後不能改")).font(.caption).foregroundStyle(.secondary)
-                    }
-                    GridRow {
-                        Text("id").foregroundStyle(.secondary)
-                        Text(state.appID).font(.body.monospaced()).textSelection(.enabled)
-                        Text(l("Cannot change; the id in uploaded gizlet.toml files must match it", "建立后不能改；上传的 gizlet.toml 的 id 必须和它一样",
-                               "作成後は変更できません。アップロードする gizlet.toml の id はこれと同じにしてください", "建立後不能改；上傳的 gizlet.toml 的 id 必須和它一樣"))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    GridRow {
-                        Text(l("Short link", "短链", "短縮リンク", "短鏈")).foregroundStyle(.secondary)
-                        Text(publish.shortLinkText(state) ?? "—").font(.body.monospaced()).textSelection(.enabled)
-                        if let link = publish.installLink(state), state.shortLink != nil {
-                            Button(l("Copy", "复制", "コピー", "複製")) { publish.copy(link) }
-                        } else {
-                            Text(l("Assigned when the first build is ready", "第一个 build 就绪后分配", "最初のビルドの準備ができると割り当てられます", "第一個 build 就緒後分配"))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    GridRow {
-                        Text(l("Project folder", "项目文件夹", "プロジェクトフォルダ", "專案資料夾")).foregroundStyle(.secondary)
-                        Text(publish.folder(for: state.repo).map { $0.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") } ?? "—")
-                            .font(.body.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
-                        Button(publish.folder(for: state.repo) == nil ? l("Choose…", "选择…", "選択…", "選擇…") : l("Change…", "更换…", "変更…", "更換…")) { choosing = true }
-                            .disabled(publish.upload?.repo == state.repo)
+        VStack(alignment: .leading, spacing: 20) {
+            Card(padding: 0, spacing: 0) {
+                SettingRow(symbol: "globe", title: l("Address", "地址", "アドレス", "位址"), value: state.repo,
+                           note: l("Cannot change", "建立后不能改", "作成後は変更できません", "建立後不能改")) { EmptyView() }
+                Divider().padding(.leading, 62)
+                SettingRow(symbol: "number", title: "id", value: state.appID,
+                           note: l("Cannot change; the id in uploaded gizlet.toml files must match it", "建立后不能改；上传的 gizlet.toml 的 id 必须和它一样",
+                                   "作成後は変更できません。アップロードする gizlet.toml の id はこれと同じにしてください", "建立後不能改；上傳的 gizlet.toml 的 id 必須和它一樣")) { EmptyView() }
+                Divider().padding(.leading, 62)
+                let link = state.shortLink != nil ? publish.installLink(state) : nil
+                SettingRow(symbol: "link", title: l("Short link", "短链", "短縮リンク", "短鏈"), value: publish.shortLinkText(state) ?? "—",
+                           note: link == nil ? l("Assigned when the first build is ready", "第一个 build 就绪后分配", "最初のビルドの準備ができると割り当てられます", "第一個 build 就緒後分配") : nil) {
+                    if let link {
+                        Button { publish.copy(link) } label: { Label(l("Copy", "复制", "コピー", "複製"), systemImage: "doc.on.doc").labelStyle(.titleAndIcon) }
                     }
                 }
+                Divider().padding(.leading, 62)
+                SettingRow(symbol: "folder", title: l("Project folder", "项目文件夹", "プロジェクトフォルダ", "專案資料夾"),
+                           value: publish.folder(for: state.repo).map { $0.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") } ?? "—") {
+                    Button(publish.folder(for: state.repo) == nil ? l("Choose…", "选择…", "選択…", "選擇…") : l("Change…", "更换…", "変更…", "更換…")) { choosing = true }
+                        .disabled(publish.upload?.repo == state.repo)
+                }
             }
-            Card {
-                Text(l("Delete This Gizlet", "删除这个 gizlet", "この gizlet を削除", "刪除這個 gizlet")).font(.headline)
-                Text(l("Its page, installs and updates stop. The address \(state.repo) is never used again by anyone. Type its slug to confirm.",
-                       "页面、安装和更新都会停止。地址 \(state.repo) 以后不会再给任何人用。删除前要输入 slug 确认。",
-                       "ページ、インストール、アップデートはすべて停止します。アドレス \(state.repo) は今後だれにも使われません。削除するには slug を入力して確認してください。",
-                       "頁面、安裝和更新都會停止。位址 \(state.repo) 以後不會再給任何人用。刪除前要輸入 slug 確認。"))
-                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Button(l("Delete…", "删除…", "削除…", "刪除…"), role: .destructive) { deleting = true }
-                    .disabled(publish.upload?.repo == state.repo)
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top, spacing: 12) {
+                    IconTile(symbol: "trash.fill", tint: .red, size: 36)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(l("Delete This Gizlet", "删除这个 gizlet", "この gizlet を削除", "刪除這個 gizlet")).font(.headline)
+                        Text(l("Its page, installs and updates stop. The address \(state.repo) is never used again by anyone. Type its slug to confirm.",
+                               "页面、安装和更新都会停止。地址 \(state.repo) 以后不会再给任何人用。删除前要输入 slug 确认。",
+                               "ページ、インストール、アップデートはすべて停止します。アドレス \(state.repo) は今後だれにも使われません。削除するには slug を入力して確認してください。",
+                               "頁面、安裝和更新都會停止。位址 \(state.repo) 以後不會再給任何人用。刪除前要輸入 slug 確認。"))
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 12)
+                    Button(l("Delete…", "删除…", "削除…", "刪除…"), role: .destructive) { deleting = true }
+                        .disabled(publish.upload?.repo == state.repo)
+                }
             }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.red.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.red.opacity(0.25)))
         }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
             if case .success(let folder) = result { publish.setFolder(folder, for: state.repo) }
         }
         .sheet(isPresented: $deleting) { DeleteSheet(state: state).environment(model).environment(\.l, l) }
+    }
+}
+
+/// One setting of a hosted gizlet: its icon and name, its value with a note under it, and an action.
+private struct SettingRow<Action: View>: View {
+    let symbol: String
+    let title: String
+    let value: String
+    var note: String?
+    @ViewBuilder var action: () -> Action
+
+    var body: some View {
+        HStack(spacing: 12) {
+            IconTile(symbol: symbol, tint: .secondary, size: 34)
+            Text(title).foregroundStyle(.secondary).frame(width: 120, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(value).font(.body.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                if let note { Text(note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            }
+            Spacer(minLength: 12)
+            action()
+        }
+        .padding(.horizontal, 14).padding(.vertical, 11)
     }
 }
 
