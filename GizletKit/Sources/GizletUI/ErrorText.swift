@@ -181,6 +181,26 @@ extension Localizer {
             return self(error.localizedDescription, "更改清单有问题：\(error.localizedDescription)", "変更リストに問題があります：\(error.localizedDescription)", "更改清單有問題：\(error.localizedDescription)")
         case let error as SignatureError:
             return self(error.localizedDescription, "签名校验失败：\(error.localizedDescription)", "署名の検証に失敗しました：\(error.localizedDescription)", "簽章驗證失敗：\(error.localizedDescription)")
+        case let error as BootLogsError:
+            switch error {
+            case .readOnlyVolume(let name):
+                return self("“\(name)” is read-only; diagnostic options can only be written to GIZLETBOOT.",
+                            "卷「\(name)」为只读；诊断选项只能写入 GIZLETBOOT。",
+                            "ボリューム「\(name)」は読み取り専用です。診断オプションは GIZLETBOOT にのみ書き込めます。",
+                            "卷「\(name)」為唯讀；診斷選項只能寫入 GIZLETBOOT。")
+            case .unsafePath(let name):
+                return self("Refused to access an unsafe path or symbolic link (\(name)).",
+                            "已拒绝访问不安全的路径或符号链接（\(name)）。",
+                            "安全でないパスまたはシンボリックリンク（\(name)）へのアクセスを拒否しました。",
+                            "已拒絕存取不安全的路徑或符號連結（\(name)）。")
+            case .fileTooLarge(let name, let limit):
+                return self("“\(name)” exceeds the \(bytes(UInt64(limit))) limit.",
+                            "「\(name)」超过了 \(bytes(UInt64(limit))) 大小上限。",
+                            "「\(name)」は上限の \(bytes(UInt64(limit))) を超えています。",
+                            "「\(name)」超過了 \(bytes(UInt64(limit))) 大小上限。")
+            case .io(let detail):
+                return self(detail, "读取或写入日志失败：\(detail)", "ログの読み書きに失敗しました：\(detail)", "讀取或寫入日誌失敗：\(detail)")
+            }
         default:
             return error.localizedDescription
         }

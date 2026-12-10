@@ -1,0 +1,1711 @@
+import Darwin
+import Foundation
+import zlib
+
+/// Errors raised while reading, exporting, or toggling boot logs on a TF card's FAT volume.
+public enum BootLogsError: Error, Equatable, LocalizedError, Sendable {
+    /// Refused a write/delete on a non-`GIZLETBOOT` volume (stock cards are strictly read-only).
+    case readOnlyVolume(String)
+    /// A candidate file or directory is a symlink or escapes the volume root.
+    case unsafePath(String)
+    /// A file exceeded the safety size limit.
+    case fileTooLarge(String, Int)
+    /// Underlying filesystem or archive error.
+    case io(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .readOnlyVolume(let name):
+            "Volume “\(name)” is read-only; diagnostic options can only be written to GIZLETBOOT"
+        case .unsafePath(let name):
+            "Refused unsafe path or symlink “\(name)”"
+        case .fileTooLarge(let name, let limit):
+            "“\(name)” exceeds the \(limit) byte limit"
+        case .io(let detail):
+            detail
+        }
+    }
+}
+
+/// A mounted FAT/exFAT volume inspected for boot logs without privilege elevation.
+public struct BootLogVolume: Equatable, Hashable, Sendable {
+    public var name: String
+    public var kind: String?
+    public var mountPoint: URL
+
+    public init(name: String, kind: String? = nil, mountPoint: URL) {
+        self.name = name
+        self.kind = kind
+        self.mountPoint = mountPoint
+    }
+
+    public var isGizletBoot: Bool {
+        name.caseInsensitiveCompare(CardBootLogs.gizletBootVolumeName) == .orderedSame
+    }
+}
+
+/// Automatic 5-stage diagnostic classification of a TF card.
+public enum BootLogStage: String, Equatable, Hashable, Sendable {
+    case stage0NoBootLog = "STAGE_0_NO_BOOT_LOG"
+    case stage1UBootHalt = "STAGE_1_UBOOT_HALT"
+    case stage1UBootOnly = "STAGE_1_UBOOT_ONLY"
+    case stage2LinuxBooted = "STAGE_2_LINUX_BOOTED"
+    case stockCard = "STOCK_CARD"
+}
+
+/// Supported `force-*` DTB override flags written to `GIZLETBOOT`.
+public enum DiagnosticForceBoard: String, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
+    case g80c = "force-g80c"
+    case r36sV20 = "force-r36s-v20"
+    case r36s = "force-r36s"
+    case r36max1024 = "force-r36max-1024"
+
+    public var id: String { rawValue }
+}
+
+/// Active diagnostic override flag files present in `GIZLETBOOT`.
+public struct DiagnosticOptions: Equatable, Sendable {
+    public var diagSafe: Bool
+    public var forceBoard: DiagnosticForceBoard?
+    public var otherForceFlags: [String]
+
+    public init(diagSafe: Bool = false, forceBoard: DiagnosticForceBoard? = nil, otherForceFlags: [String] = []) {
+        self.diagSafe = diagSafe
+        self.forceBoard = forceBoard
+        self.otherForceFlags = otherForceFlags
+    }
+
+    public var activeOverrides: [String] {
+        var list: [String] = []
+        if diagSafe { list.append(CardBootLogs.diagSafeFileName) }
+        if let forceBoard { list.append(forceBoard.rawValue) }
+        list.append(contentsOf: otherForceFlags.sorted())
+        return list
+    }
+}
+
+/// Category of a log or hardware file found on a mounted card volume.
+public enum BootLogFileKind: Equatable, Hashable, Sendable {
+    case ubootLog
+    case emmcDTB
+    case emmcBootConfig
+    case linuxBootLog
+    case linuxLateLog
+    case stockDTB
+    case stockBootConfig
+}
+
+/// One relevant log, config, or DTB file discovered on a mounted volume.
+public struct BootLogFile: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { "\(volume.name):\(relativePath)" }
+    public var volume: BootLogVolume
+    public var url: URL
+    public var relativePath: String
+    public var displayName: String
+    public var size: UInt64
+    public var modifiedAt: Date?
+    public var kind: BootLogFileKind
+    public var isOpenable: Bool
+
+    public init(volume: BootLogVolume, url: URL, relativePath: String, displayName: String,
+                size: UInt64, modifiedAt: Date? = nil, kind: BootLogFileKind, isOpenable: Bool) {
+        self.volume = volume
+        self.url = url
+        self.relativePath = relativePath
+        self.displayName = displayName
+        self.size = size
+        self.modifiedAt = modifiedAt
+        self.kind = kind
+        self.isOpenable = isOpenable
+    }
+}
+
+/// Parsed representation of `uboot.log` (both legacy v1 `env export` and v2 structured format).
+public struct UBootLogInfo: Equatable, Sendable {
+    public var formatVersion: Int
+    public var topLevel: [String: String]
+    public var topLevelOrder: [String]
+    public var sections: [String: [String]]
+    public var sectionOrder: [String]
+
+    public init(formatVersion: Int, topLevel: [String: String], topLevelOrder: [String],
+                sections: [String: [String]], sectionOrder: [String]) {
+        self.formatVersion = formatVersion
+        self.topLevel = topLevel
+        self.topLevelOrder = topLevelOrder
+        self.sections = sections
+        self.sectionOrder = sectionOrder
+    }
+
+    public var gizletStage: String? { topLevel["gizlet_stage"] }
+    public var hwrev: String? { topLevel["hwrev"] }
+    public var dtbName: String? { topLevel["dtb_name"] }
+    public var gizletEMMC: String? { topLevel["gizlet_emmc"] }
+    public var gizletLCDRst: String? { topLevel["gizlet_lcd_rst"] }
+    public var gizletSelection: String? { topLevel["gizlet_selection"] }
+    public var gizletDTB: String? { topLevel["gizlet_dtb"] }
+    public var gizletDiag: String? { topLevel["gizlet_diag"] }
+    public var bootargs: String? { topLevel["bootargs"] }
+
+    /// Extracts `vbat_mv` from the `[pmic]` section when present.
+    public var vbatMillivolts: Int? {
+        guard let pmicLines = sections["pmic"] else { return nil }
+        for line in pmicLines {
+            for token in line.split(whereSeparator: \.isWhitespace) where token.hasPrefix("vbat_mv=") {
+                if let val = Int(token.dropFirst("vbat_mv=".count)) {
+                    return val
+                }
+            }
+        }
+        return nil
+    }
+}
+
+/// Parsed summary extracted from `gizlet.log` and `gizlet-late.log`.
+public struct LinuxBootLogInfo: Equatable, Sendable {
+    public var diagSummaryLines: [String]
+    public var osVersion: String?
+    public var kernelVersion: String?
+    public var machineModel: String?
+    public var dsiProbe: String?
+    public var drmStatus: [String]
+    public var backlight: String?
+    public var audioCards: [String]
+    public var usbDevices: [String]
+    public var failedUnits: [String]
+    public var dataMountsStatus: String?
+    public var keyDmesgLines: [String]
+
+    public init(diagSummaryLines: [String] = [], osVersion: String? = nil, kernelVersion: String? = nil,
+                machineModel: String? = nil, dsiProbe: String? = nil, drmStatus: [String] = [],
+                backlight: String? = nil, audioCards: [String] = [], usbDevices: [String] = [],
+                failedUnits: [String] = [], dataMountsStatus: String? = nil, keyDmesgLines: [String] = []) {
+        self.diagSummaryLines = diagSummaryLines
+        self.osVersion = osVersion
+        self.kernelVersion = kernelVersion
+        self.machineModel = machineModel
+        self.dsiProbe = dsiProbe
+        self.drmStatus = drmStatus
+        self.backlight = backlight
+        self.audioCards = audioCards
+        self.usbDevices = usbDevices
+        self.failedUnits = failedUnits
+        self.dataMountsStatus = dataMountsStatus
+        self.keyDmesgLines = keyDmesgLines
+    }
+}
+
+/// Complete read-only inspection result for a TF card's boot logs.
+public struct BootLogReport: Equatable, Sendable {
+    public var isGizletCard: Bool
+    public var stage: BootLogStage
+    public var primaryVolume: BootLogVolume?
+    public var volumes: [BootLogVolume]
+    public var files: [BootLogFile]
+    public var uboot: UBootLogInfo?
+    public var linux: LinuxBootLogInfo?
+    public var inspectedDTBs: [FDTInspection]
+    public var stockBootConfig: String?
+    public var diagnosticOptions: DiagnosticOptions
+    public var summary: String
+
+    public init(isGizletCard: Bool, stage: BootLogStage, primaryVolume: BootLogVolume?,
+                volumes: [BootLogVolume], files: [BootLogFile], uboot: UBootLogInfo?,
+                linux: LinuxBootLogInfo?, inspectedDTBs: [FDTInspection],
+                stockBootConfig: String?, diagnosticOptions: DiagnosticOptions, summary: String) {
+        self.isGizletCard = isGizletCard
+        self.stage = stage
+        self.primaryVolume = primaryVolume
+        self.volumes = volumes
+        self.files = files
+        self.uboot = uboot
+        self.linux = linux
+        self.inspectedDTBs = inspectedDTBs
+        self.stockBootConfig = stockBootConfig
+        self.diagnosticOptions = diagnosticOptions
+        self.summary = summary
+    }
+}
+
+/// Privacy redactor applied to clipboard summaries and exported Linux logs.
+public enum BootLogRedactor {
+    private static let passphraseRegex = try! NSRegularExpression(
+        pattern: #"(?i)(--passphrase)(?:=|\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#
+    )
+    private static let sshPasswordRegex = try! NSRegularExpression(
+        pattern: #"(?i)(ssh-password)(?:=|\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#
+    )
+    private static let secretKVRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b(psk|wpa_passphrase|passphrase|password|passwd|wifi_pass|secret|token)(\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"#
+    )
+    private static let ssidKVRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b(e?ssid)(\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"#
+    )
+    private static let connectedNetworkRegex = try! NSRegularExpression(
+        pattern: #"(?i)(Connected network\s*:\s*)([^\r\n]+)"#
+    )
+    private static let stationConnectRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b(station\s+)\S+(\s+connect\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#
+    )
+    private static let macUserPathRegex = try! NSRegularExpression(
+        pattern: #"/Users/[^/\s"'`,;:\)\]]+"#
+    )
+    private static let winUserPathRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b[A-Z]:\\Users\\[^\\\s"'`,;:\)\]]+"#
+    )
+    private static let macAddressRegex = try! NSRegularExpression(
+        pattern: #"(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2})(?![0-9A-Fa-f:])"#
+    )
+    private static let ipv4Regex = try! NSRegularExpression(
+        pattern: #"(?<![0-9.])(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})(?:\.(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})){3}(?:/(?:3[0-2]|[12]?[0-9]))?(?![0-9.])"#
+    )
+    // Candidate tokens with at least two colons that might be IPv6 (verified via inet_pton).
+    private static let ipv6CandidateRegex = try! NSRegularExpression(
+        pattern: #"(?<![0-9A-Za-z:_])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9._-]+)?(?:/\d{1,3})?(?![0-9A-Za-z:_])"#
+    )
+
+    /// Redacts credentials, SSIDs, local user paths, MAC addresses, IPv4, and IPv6 addresses.
+    public static func redact(_ text: String) -> String {
+        var result = text
+        result = replace(result, regex: passphraseRegex, template: "$1 [REDACTED]")
+        result = replace(result, regex: sshPasswordRegex, template: "$1 [REDACTED]")
+        result = replace(result, regex: secretKVRegex, template: "$1$2[REDACTED]")
+        result = replace(result, regex: ssidKVRegex, template: "$1$2[REDACTED]")
+        result = replace(result, regex: connectedNetworkRegex, template: "$1[REDACTED]")
+        result = replace(result, regex: stationConnectRegex, template: "$1[REDACTED]$2[REDACTED]")
+        result = replace(result, regex: macUserPathRegex, template: "/Users/[REDACTED]")
+        result = replace(result, regex: winUserPathRegex, template: #"C:\\Users\\[REDACTED]"#)
+        result = replace(result, regex: macAddressRegex, template: "[REDACTED_MAC]")
+        result = replace(result, regex: ipv4Regex, template: "[REDACTED_IP]")
+        result = redactIPv6(result)
+        return result
+    }
+
+    private static func replace(_ input: String, regex: NSRegularExpression, template: String) -> String {
+        let range = NSRange(input.startIndex..<input.endIndex, in: input)
+        return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: template)
+    }
+
+    private static func redactIPv6(_ input: String) -> String {
+        let ns = input as NSString
+        let matches = ipv6CandidateRegex.matches(in: input, options: [], range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return input }
+
+        let mutable = NSMutableString(string: input)
+        for match in matches.reversed() {
+            let token = ns.substring(with: match.range)
+            if isValidIPv6Token(token) {
+                mutable.replaceCharacters(in: match.range, with: "[REDACTED_IPV6]")
+            }
+        }
+        return mutable as String
+    }
+
+    private static func isValidIPv6Token(_ token: String) -> Bool {
+        var base = token
+        var hasPrefixLen = false
+        if let slash = base.firstIndex(of: "/") {
+            let prefixText = base[base.index(after: slash)...]
+            guard let prefix = Int(prefixText), (0...128).contains(prefix) else { return false }
+            base = String(base[..<slash])
+            hasPrefixLen = true
+        }
+        if let pct = base.firstIndex(of: "%") {
+            base = String(base[..<pct])
+        }
+        guard base.count >= 2, base.contains(":") else { return false }
+        // Avoid false positives on bare `::` separators unless given a CIDR prefix like `::/0`.
+        if base == "::" && !hasPrefixLen { return false }
+        var addr = in6_addr()
+        return base.withCString { inet_pton(AF_INET6, $0, &addr) == 1 }
+    }
+}
+
+/// Zero-elevation boot log reader, summary formatter, ZIP exporter, and diagnostic flag manager.
+///
+/// Operates exclusively on mounted FAT/exFAT volumes (never raw disks, never `authopen`,
+/// never `gizlet-card`, never partition 3 `/data`). Diagnostic writes are strictly limited
+/// to `GIZLETBOOT` volumes and refuse any symlink or path traversal outside the volume root.
+public enum CardBootLogs {
+    public static let gizletBootVolumeName = "GIZLETBOOT"
+    public static let diagSafeFileName = "diag-safe"
+    public static let summaryHeader = "--- GIZLET BOOT LOG v2 ---"
+    public static let summaryFooter = "--- END GIZLET BOOT LOG ---"
+    public static let maxSummaryLength = 4_000
+    public static let maxFileBytes = 2 << 20
+    public static let maxDmesgKeyLines = 20
+
+    private static let haltStages: Set<String> = ["low-battery", "load-failed", "booti-returned"]
+    private static let fatVolumeKinds: Set<String> = ["msdos", "exfat", "fat", "vfat", "fat16", "fat32"]
+    private static let clearableLogNames: [String] = [
+        "uboot.log", "gizlet.log", "gizlet-late.log",
+        "emmc-0.dtb", "emmc-1.dtb", "emmc-2.dtb", "emmc-3.dtb",
+        "emmc-boot.txt",
+    ]
+    private static let maxStockDTBs = 8
+
+    /// Formats the `[client]` identification string for the current Mac.
+    public static func defaultClientInfo(appVersion: String) -> String {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        let osVer = v.patchVersion > 0
+            ? "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+            : "\(v.majorVersion).\(v.minorVersion)"
+        #if arch(arm64)
+        let arch = "arm64"
+        #else
+        let arch = "x86_64"
+        #endif
+        return "Gizlet macOS \(appVersion) (macOS \(osVer) \(arch))"
+    }
+
+    /// Returns mounted FAT/exFAT volumes belonging to `disk`.
+    public static func volumes(of disk: DiskInfo) -> [BootLogVolume] {
+        disk.volumes.compactMap { vol in
+            guard let mountPoint = vol.mountPoint else { return nil }
+            let name = (vol.name?.isEmpty == false ? vol.name! : mountPoint.lastPathComponent)
+            let isGizlet = name.caseInsensitiveCompare(gizletBootVolumeName) == .orderedSame
+            let kindAllowed: Bool
+            if let kind = vol.kind?.lowercased(), !kind.isEmpty {
+                kindAllowed = isGizlet || fatVolumeKinds.contains(kind)
+            } else {
+                kindAllowed = true
+            }
+            guard kindAllowed else { return nil }
+            return BootLogVolume(name: name, kind: vol.kind, mountPoint: mountPoint)
+        }
+    }
+
+    /// Inspects mounted FAT/exFAT volumes of `disk` without any privilege elevation.
+    public static func inspect(disk: DiskInfo, appVersion: String = "0.0.0") -> BootLogReport {
+        let mounted = volumes(of: disk)
+        let clientInfo = defaultClientInfo(appVersion: appVersion)
+        let hasUnmountedGizlet = !mounted.contains(where: \.isGizletBoot)
+            && disk.volumes.contains(where: { $0.name?.caseInsensitiveCompare(gizletBootVolumeName) == .orderedSame })
+        if hasUnmountedGizlet {
+            let summary = buildGizletSummary(
+                clientInfo: clientInfo,
+                stage: .stage0NoBootLog,
+                files: [],
+                options: DiagnosticOptions(),
+                uboot: nil,
+                linux: nil,
+                emmcDTBs: []
+            )
+            return BootLogReport(
+                isGizletCard: true,
+                stage: .stage0NoBootLog,
+                primaryVolume: nil,
+                volumes: mounted,
+                files: [],
+                uboot: nil,
+                linux: nil,
+                inspectedDTBs: [],
+                stockBootConfig: nil,
+                diagnosticOptions: DiagnosticOptions(),
+                summary: summary
+            )
+        }
+        return inspect(volumes: mounted, clientInfo: clientInfo)
+    }
+
+    /// Inspects an explicit list of mounted volumes (used directly by unit tests).
+    public static func inspect(volumes: [BootLogVolume], clientInfo: String = "Gizlet macOS") -> BootLogReport {
+        if let gizletVol = volumes.first(where: \.isGizletBoot) {
+            return inspectGizletCard(volume: gizletVol, allVolumes: volumes, clientInfo: clientInfo)
+        }
+        return inspectStockCard(volumes: volumes, clientInfo: clientInfo)
+    }
+
+    // MARK: - Gizlet Card Inspection
+
+    private static func inspectGizletCard(volume: BootLogVolume, allVolumes: [BootLogVolume], clientInfo: String) -> BootLogReport {
+        let fs = SafeVolumeFS(volume: volume)
+        var files: [BootLogFile] = []
+
+        func findFile(_ name: String, kind: BootLogFileKind, openable: Bool) -> BootLogFile? {
+            guard let meta = fs.locateRegularFile(relativePath: name) else { return nil }
+            return BootLogFile(volume: volume, url: meta.url, relativePath: meta.relativePath,
+                               displayName: meta.relativePath, size: meta.size,
+                               modifiedAt: meta.modifiedAt, kind: kind, isOpenable: openable)
+        }
+
+        let ubootFile = findFile("uboot.log", kind: .ubootLog, openable: true)
+        if let ubootFile { files.append(ubootFile) }
+
+        var emmcDTBFiles: [BootLogFile] = []
+        for idx in 0..<4 {
+            if let dtbFile = findFile("emmc-\(idx).dtb", kind: .emmcDTB, openable: false) {
+                files.append(dtbFile)
+                emmcDTBFiles.append(dtbFile)
+            }
+        }
+
+        if let emmcBoot = findFile("emmc-boot.txt", kind: .emmcBootConfig, openable: true) {
+            files.append(emmcBoot)
+        }
+
+        let gizletLogFile = findFile("gizlet.log", kind: .linuxBootLog, openable: true)
+        if let gizletLogFile { files.append(gizletLogFile) }
+
+        let gizletLateFile = findFile("gizlet-late.log", kind: .linuxLateLog, openable: true)
+        if let gizletLateFile { files.append(gizletLateFile) }
+
+        // Parse uboot.log
+        let ubootInfo: UBootLogInfo? = ubootFile.flatMap { file in
+            guard let data = try? fs.readRegularFile(relativePath: file.relativePath, limit: maxFileBytes, truncate: true) else { return nil }
+            return parseUBootLog(data)
+        }
+
+        // Parse gizlet.log & gizlet-late.log
+        let gizletLogText: String? = gizletLogFile.flatMap { file in
+            guard let data = try? fs.readRegularFile(relativePath: file.relativePath, limit: maxFileBytes, truncate: true) else { return nil }
+            return decodeText(data)
+        }
+        let gizletLateText: String? = gizletLateFile.flatMap { file in
+            guard let data = try? fs.readRegularFile(relativePath: file.relativePath, limit: maxFileBytes, truncate: true) else { return nil }
+            return decodeText(data)
+        }
+        let linuxInfo: LinuxBootLogInfo? = (gizletLogText != nil || gizletLateText != nil)
+            ? parseLinuxLogs(bootLog: gizletLogText, lateLog: gizletLateText)
+            : nil
+
+        // Inspect emmc-*.dtb via FDTInspector
+        var inspectedDTBs: [FDTInspection] = []
+        for dtbFile in emmcDTBFiles {
+            if let data = try? fs.readRegularFile(relativePath: dtbFile.relativePath, limit: FDTInspector.maxDTBSize),
+               let inspected = try? FDTInspector.inspect(data: data, fileName: dtbFile.displayName) {
+                inspectedDTBs.append(inspected)
+            }
+        }
+
+        let options = readDiagnosticOptions(volume: volume)
+        let stage = classifyGizletStage(hasUBootLog: ubootFile != nil, uboot: ubootInfo, hasGizletLog: gizletLogFile != nil)
+
+        let summary = buildGizletSummary(
+            clientInfo: clientInfo,
+            stage: stage,
+            files: files,
+            options: options,
+            uboot: ubootInfo,
+            linux: linuxInfo,
+            emmcDTBs: inspectedDTBs
+        )
+
+        return BootLogReport(
+            isGizletCard: true,
+            stage: stage,
+            primaryVolume: volume,
+            volumes: allVolumes,
+            files: files,
+            uboot: ubootInfo,
+            linux: linuxInfo,
+            inspectedDTBs: inspectedDTBs,
+            stockBootConfig: nil,
+            diagnosticOptions: options,
+            summary: summary
+        )
+    }
+
+    private static func classifyGizletStage(hasUBootLog: Bool, uboot: UBootLogInfo?, hasGizletLog: Bool) -> BootLogStage {
+        if hasGizletLog {
+            return .stage2LinuxBooted
+        }
+        guard hasUBootLog else {
+            return .stage0NoBootLog
+        }
+        if let stageValue = uboot?.gizletStage?.lowercased(), haltStages.contains(stageValue) {
+            return .stage1UBootHalt
+        }
+        return .stage1UBootOnly
+    }
+
+    // MARK: - Stock Card Inspection (Strictly Read-Only)
+
+    private static func inspectStockCard(volumes: [BootLogVolume], clientInfo: String) -> BootLogReport {
+        var dtbFiles: [BootLogFile] = []
+        var configFiles: [BootLogFile] = []
+        var bootConfigSummary: String?
+        var referencedDTBName: String?
+
+        for volume in volumes {
+            let fs = SafeVolumeFS(volume: volume)
+
+            // Boot config files
+            for candidate in ["boot.ini", "extlinux/extlinux.conf", "boot/extlinux/extlinux.conf"] {
+                if let meta = fs.locateRegularFile(relativePath: candidate) {
+                    let file = BootLogFile(volume: volume, url: meta.url, relativePath: meta.relativePath,
+                                           displayName: meta.relativePath, size: meta.size,
+                                           modifiedAt: meta.modifiedAt, kind: .stockBootConfig, isOpenable: true)
+                    configFiles.append(file)
+                    if bootConfigSummary == nil,
+                       let data = try? fs.readRegularFile(relativePath: meta.relativePath, limit: 256 << 10, truncate: true) {
+                        let parsed = parseStockBootConfig(text: decodeText(data), fileName: meta.relativePath)
+                        if let parsed {
+                            bootConfigSummary = parsed.summary
+                            referencedDTBName = parsed.dtbName
+                        }
+                    }
+                }
+            }
+
+            // Root *.dtb and dtb/*.dtb
+            for dir in ["", "dtb"] {
+                let entries = fs.listRegularFiles(inSubdirectory: dir, suffix: ".dtb")
+                for meta in entries {
+                    let file = BootLogFile(volume: volume, url: meta.url, relativePath: meta.relativePath,
+                                           displayName: meta.relativePath, size: meta.size,
+                                           modifiedAt: meta.modifiedAt, kind: .stockDTB, isOpenable: false)
+                    dtbFiles.append(file)
+                }
+            }
+        }
+
+        // Prioritize referenced DTB first, then alphabetical by path
+        let refLower = referencedDTBName?.lowercased()
+        dtbFiles.sort { a, b in
+            let aMatch = refLower != nil && (a.relativePath.lowercased() == refLower || (a.relativePath as NSString).lastPathComponent.lowercased() == refLower)
+            let bMatch = refLower != nil && (b.relativePath.lowercased() == refLower || (b.relativePath as NSString).lastPathComponent.lowercased() == refLower)
+            if aMatch != bMatch { return aMatch }
+            return a.relativePath.localizedStandardCompare(b.relativePath) == .orderedAscending
+        }
+        if dtbFiles.count > maxStockDTBs {
+            dtbFiles = Array(dtbFiles.prefix(maxStockDTBs))
+        }
+
+        var inspectedDTBs: [FDTInspection] = []
+        for dtbFile in dtbFiles {
+            let fs = SafeVolumeFS(volume: dtbFile.volume)
+            if let data = try? fs.readRegularFile(relativePath: dtbFile.relativePath, limit: FDTInspector.maxDTBSize),
+               let inspected = try? FDTInspector.inspect(data: data, fileName: dtbFile.displayName) {
+                inspectedDTBs.append(inspected)
+            }
+        }
+
+        let files = dtbFiles + configFiles
+        let primaryVolume = files.first?.volume ?? volumes.first
+        let summary = buildStockSummary(
+            clientInfo: clientInfo,
+            files: files,
+            bootConfig: bootConfigSummary,
+            dtbs: inspectedDTBs
+        )
+
+        return BootLogReport(
+            isGizletCard: false,
+            stage: .stockCard,
+            primaryVolume: primaryVolume,
+            volumes: volumes,
+            files: files,
+            uboot: nil,
+            linux: nil,
+            inspectedDTBs: inspectedDTBs,
+            stockBootConfig: bootConfigSummary,
+            diagnosticOptions: DiagnosticOptions(),
+            summary: summary
+        )
+    }
+
+    // MARK: - Diagnostic Flag Helpers (GIZLETBOOT Only)
+
+    /// Reads active diagnostic override flags (`diag-safe`, `force-*`) from a volume.
+    public static func readDiagnosticOptions(volume: BootLogVolume) -> DiagnosticOptions {
+        guard volume.isGizletBoot else { return DiagnosticOptions() }
+        let fs = SafeVolumeFS(volume: volume)
+        let diagSafe = fs.locateRegularFile(relativePath: diagSafeFileName) != nil
+
+        var knownForce: DiagnosticForceBoard?
+        var otherForce: [String] = []
+        for entry in fs.listRootRegularFiles() {
+            let lower = entry.relativePath.lowercased()
+            guard lower.hasPrefix("force-") else { continue }
+            if let board = DiagnosticForceBoard(rawValue: lower) {
+                if knownForce == nil { knownForce = board }
+            } else {
+                otherForce.append(entry.relativePath)
+            }
+        }
+        return DiagnosticOptions(diagSafe: diagSafe, forceBoard: knownForce, otherForceFlags: otherForce.sorted())
+    }
+
+    /// Creates or removes the empty `diag-safe` flag file on a `GIZLETBOOT` volume.
+    public static func setDiagSafe(_ enabled: Bool, on volume: BootLogVolume) throws {
+        guard volume.isGizletBoot else { throw BootLogsError.readOnlyVolume(volume.name) }
+        let fs = SafeVolumeFS(volume: volume)
+        if enabled {
+            try fs.createEmptyRootFile(named: diagSafeFileName)
+        } else {
+            try fs.deleteRootFileIfPresent(named: diagSafeFileName)
+        }
+    }
+
+    /// Sets a single `force-<dtb>` flag (or clears all known `force-*` flags when `nil`) on `GIZLETBOOT`.
+    public static func setForceBoard(_ board: DiagnosticForceBoard?, on volume: BootLogVolume) throws {
+        guard volume.isGizletBoot else { throw BootLogsError.readOnlyVolume(volume.name) }
+        let fs = SafeVolumeFS(volume: volume)
+        for option in DiagnosticForceBoard.allCases {
+            try fs.deleteRootFileIfPresent(named: option.rawValue)
+        }
+        if let board {
+            try fs.createEmptyRootFile(named: board.rawValue)
+        }
+    }
+
+    /// Deletes only the old diagnostic log/dump files from `GIZLETBOOT` and returns the removed filenames.
+    @discardableResult
+    public static func clearOldLogs(on volume: BootLogVolume) throws -> [String] {
+        guard volume.isGizletBoot else { throw BootLogsError.readOnlyVolume(volume.name) }
+        let fs = SafeVolumeFS(volume: volume)
+        var removed: [String] = []
+        for name in clearableLogNames {
+            if let deleted = try fs.deleteRootFileIfPresent(named: name) {
+                removed.append(deleted)
+            }
+        }
+        return removed
+    }
+
+    // MARK: - .zip Bundle Export
+
+    /// Exports `summary.txt` and all relevant logs/DTBs (with text logs redacted) to a `.zip` file.
+    ///
+    /// Every source file is verified to be a regular non-symlink file inside its volume root
+    /// and capped at `maxFileBytes` (2 MiB).
+    public static func exportZip(report: BootLogReport, to destination: URL) throws {
+        var entries: [(name: String, data: Data)] = [
+            ("summary.txt", Data((report.summary + "\n").utf8))
+        ]
+        var seenLower = Set<String>(["summary.txt"])
+        let multipleVolumes = Set(report.files.map(\.volume.name)).count > 1
+
+        for file in report.files {
+            let fs = SafeVolumeFS(volume: file.volume)
+            let isTextFile: Bool
+            switch file.kind {
+            case .linuxBootLog, .linuxLateLog, .emmcBootConfig, .stockBootConfig, .ubootLog:
+                isTextFile = true
+            case .emmcDTB, .stockDTB:
+                isTextFile = false
+            }
+
+            let rawData: Data
+            do {
+                rawData = try fs.readRegularFile(relativePath: file.relativePath, limit: maxFileBytes, truncate: isTextFile)
+            } catch BootLogsError.fileTooLarge {
+                // Skip oversized binary files rather than aborting the whole export.
+                continue
+            }
+            let payload: Data
+            switch file.kind {
+            case .linuxBootLog, .linuxLateLog, .emmcBootConfig, .stockBootConfig:
+                let redacted = BootLogRedactor.redact(decodeText(rawData))
+                payload = Data(redacted.utf8)
+            case .ubootLog, .emmcDTB, .stockDTB:
+                payload = rawData
+            }
+
+            let basePath = sanitizeZipPath(file.relativePath)
+            guard !basePath.isEmpty else { continue }
+            var candidate = basePath
+            if multipleVolumes && !report.isGizletCard {
+                let prefix = sanitizeZipSegment(file.volume.name)
+                if !prefix.isEmpty {
+                    candidate = "\(prefix)/\(basePath)"
+                }
+            }
+            candidate = deduplicateZipName(candidate, seenLower: &seenLower)
+            entries.append((candidate, payload))
+        }
+
+        let archiveData = try SimpleZipWriter.build(entries: entries)
+        do {
+            try archiveData.write(to: destination, options: .atomic)
+        } catch {
+            throw BootLogsError.io("Could not write \(destination.lastPathComponent): \(error.localizedDescription)")
+        }
+    }
+
+    private static func sanitizeZipSegment(_ segment: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        let cleaned = segment.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let str = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return str.isEmpty ? "volume" : str
+    }
+
+    private static func sanitizeZipPath(_ path: String) -> String {
+        let parts = path.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+        return parts.joined(separator: "/")
+    }
+
+    private static func deduplicateZipName(_ name: String, seenLower: inout Set<String>) -> String {
+        let key = name.decomposedStringWithCanonicalMapping.lowercased()
+        if seenLower.insert(key).inserted { return name }
+        let ns = name as NSString
+        let ext = ns.pathExtension
+        let stem = ns.deletingPathExtension
+        var index = 2
+        while true {
+            let candidate = ext.isEmpty ? "\(stem)-\(index)" : "\(stem)-\(index).\(ext)"
+            if seenLower.insert(candidate.decomposedStringWithCanonicalMapping.lowercased()).inserted {
+                return candidate
+            }
+            index += 1
+        }
+    }
+
+    // MARK: - Parsers
+
+    /// Parses both legacy `uboot.log` v1 (`env export`) and v2 (`# GIZLET UBOOT LOG v2`).
+    public static func parseUBootLog(_ data: Data) -> UBootLogInfo {
+        let text = decodeText(data)
+        var formatVersion = 1
+        var topLevel: [String: String] = [:]
+        var topLevelOrder: [String] = []
+        var sections: [String: [String]] = [:]
+        var sectionOrder: [String] = []
+        var currentSection: String?
+
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#") {
+                if line.uppercased().contains("GIZLET UBOOT LOG V2") {
+                    formatVersion = 2
+                }
+                continue
+            }
+            if line.hasPrefix("[") && line.hasSuffix("]") && line.count > 2 {
+                let name = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces).lowercased()
+                if !name.isEmpty {
+                    currentSection = name
+                    formatVersion = 2
+                    if sections[name] == nil {
+                        sections[name] = []
+                        sectionOrder.append(name)
+                    }
+                    continue
+                }
+            }
+            if let section = currentSection {
+                sections[section, default: []].append(line)
+            } else if let eq = line.firstIndex(of: "=") {
+                let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
+                let val = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                if !key.isEmpty {
+                    if topLevel[key] == nil {
+                        topLevelOrder.append(key)
+                    }
+                    topLevel[key] = val
+                }
+            }
+        }
+
+        return UBootLogInfo(
+            formatVersion: formatVersion,
+            topLevel: topLevel,
+            topLevelOrder: topLevelOrder,
+            sections: sections,
+            sectionOrder: sectionOrder
+        )
+    }
+
+    /// Parses `gizlet.log` and optional `gizlet-late.log` into structured fields and key dmesg lines.
+    public static func parseLinuxLogs(bootLog: String?, lateLog: String?) -> LinuxBootLogInfo {
+        var info = LinuxBootLogInfo()
+        var dmesgSourceLines: [String] = []
+
+        if let bootLog {
+            let sections = splitEqualsSections(bootLog)
+            for (header, lines) in sections {
+                let lower = header.lowercased()
+                if lower.contains("diag summary") {
+                    for line in lines {
+                        let trimmed = line.trimmingCharacters(in: .whitespaces)
+                        if trimmed.isEmpty { continue }
+                        info.diagSummaryLines.append(trimmed)
+                        if trimmed.hasPrefix("os_version=") {
+                            info.osVersion = String(trimmed.dropFirst("os_version=".count))
+                        } else if trimmed.hasPrefix("machine_model=") {
+                            info.machineModel = String(trimmed.dropFirst("machine_model=".count))
+                        } else if trimmed.hasPrefix("dsi_probe=") {
+                            info.dsiProbe = String(trimmed.dropFirst("dsi_probe=".count))
+                        }
+                    }
+                } else if lower.contains("boot log") {
+                    if let uname = lines.first(where: { $0.hasPrefix("Linux ") }) {
+                        info.kernelVersion = uname.trimmingCharacters(in: .whitespaces)
+                    }
+                } else if lower.contains("services") {
+                    parseServiceSection(lines, into: &info)
+                } else if lower.contains("display and input") {
+                    parseDisplaySection(lines, into: &info)
+                } else if lower == "dmesg" {
+                    dmesgSourceLines = lines
+                }
+            }
+        }
+
+        if let lateLog {
+            let sections = splitEqualsSections(lateLog)
+            for (header, lines) in sections {
+                let lower = header.lowercased()
+                if lower.contains("sound cards") {
+                    for line in lines {
+                        let trimmed = line.trimmingCharacters(in: .whitespaces)
+                        if let parsed = parseSoundCardLine(trimmed) {
+                            if !info.audioCards.contains(parsed) {
+                                info.audioCards.append(parsed)
+                            }
+                        }
+                    }
+                } else if lower.contains("usb devices") {
+                    for line in lines {
+                        let trimmed = line.trimmingCharacters(in: .whitespaces)
+                        guard !trimmed.isEmpty, trimmed.contains(":") else { continue }
+                        if let vidPid = extractUSBDeviceSummary(trimmed), !info.usbDevices.contains(vidPid) {
+                            info.usbDevices.append(vidPid)
+                        }
+                    }
+                } else if lower.contains("failed units") {
+                    parseFailedUnits(lines, into: &info)
+                } else if lower == "dmesg", dmesgSourceLines.isEmpty {
+                    dmesgSourceLines = lines
+                }
+            }
+        }
+
+        // Extract Machine model, panel DSI probe, and up to 20 high-signal dmesg lines
+        for line in dmesgSourceLines {
+            if info.machineModel == nil, line.hasPrefix("["), let range = line.range(of: "] Machine model: ") {
+                let model = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if !model.isEmpty { info.machineModel = model }
+            }
+            if info.dsiProbe == nil, line.contains("display ID ") || line.contains("panel-generic-dsi") {
+                if let idx = line.range(of: "display ID ") {
+                    info.dsiProbe = String(line[idx.lowerBound...]).trimmingCharacters(in: .whitespaces)
+                }
+            }
+        }
+        info.keyDmesgLines = selectKeyDmesgLines(dmesgSourceLines, maxLines: maxDmesgKeyLines)
+        return info
+    }
+
+    private static func splitEqualsSections(_ text: String) -> [(header: String, lines: [String])] {
+        var result: [(String, [String])] = []
+        var currentHeader = ""
+        var currentLines: [String] = []
+        for raw in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = String(raw)
+            if line.hasPrefix("== ") {
+                if !currentHeader.isEmpty || !currentLines.isEmpty {
+                    result.append((currentHeader, currentLines))
+                }
+                currentHeader = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                currentLines = []
+            } else {
+                currentLines.append(line)
+            }
+        }
+        if !currentHeader.isEmpty || !currentLines.isEmpty {
+            result.append((currentHeader, currentLines))
+        }
+        return result
+    }
+
+    private static func parseServiceSection(_ lines: [String], into info: inout LinuxBootLogInfo) {
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed == "data mounts ready" || trimmed == "data mounts unavailable" {
+                info.dataMountsStatus = trimmed
+            }
+        }
+        parseFailedUnits(lines, into: &info)
+    }
+
+    private static func parseFailedUnits(_ lines: [String], into info: inout LinuxBootLogInfo) {
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let parts = trimmed.split(whereSeparator: \.isWhitespace)
+            if parts.count >= 3, parts[1] == "loaded", parts[2] == "failed" {
+                let unit = String(parts[0])
+                if !info.failedUnits.contains(unit) {
+                    info.failedUnits.append(unit)
+                }
+            }
+        }
+    }
+
+    private static func parseDisplaySection(_ lines: [String], into info: inout LinuxBootLogInfo) {
+        var connectorStatus: [String: String] = [:]
+        var connectorEnabled: [String: String] = [:]
+        var connectorOrder: [String] = []
+        var brightness: String?
+        var blPower: String?
+
+        for line in lines {
+            guard let colon = line.range(of: ": ") else { continue }
+            let path = String(line[..<colon.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let val = String(line[colon.upperBound...]).trimmingCharacters(in: .whitespaces)
+            if path.hasPrefix("/sys/class/drm/") {
+                let parts = path.split(separator: "/")
+                // ["sys", "class", "drm", "card0-DSI-1", "status"]
+                if parts.count >= 5 {
+                    let conn = String(parts[3]).replacingOccurrences(of: "card0-", with: "")
+                    let attr = String(parts[4])
+                    if !connectorOrder.contains(conn) { connectorOrder.append(conn) }
+                    if attr == "status" { connectorStatus[conn] = val }
+                    if attr == "enabled" { connectorEnabled[conn] = val }
+                }
+            } else if path.hasPrefix("/sys/class/backlight/") {
+                if path.hasSuffix("/brightness") { brightness = val }
+                if path.hasSuffix("/bl_power") { blPower = val }
+            }
+        }
+
+        for conn in connectorOrder {
+            if let st = connectorStatus[conn] {
+                if let en = connectorEnabled[conn] {
+                    info.drmStatus.append("\(conn):\(st)(\(en))")
+                } else {
+                    info.drmStatus.append("\(conn):\(st)")
+                }
+            }
+        }
+        if let brightness {
+            info.backlight = blPower.map { "\(brightness)(bl_power=\($0))" } ?? brightness
+        }
+    }
+
+    private static func parseSoundCardLine(_ line: String) -> String? {
+        // Format: " 0 [G80C           ]: simple-card - G80C"
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard let first = trimmed.first, first.isNumber,
+              let open = trimmed.firstIndex(of: "["),
+              let close = trimmed.firstIndex(of: "]"),
+              open < close else { return nil }
+        let idx = trimmed[..<open].trimmingCharacters(in: .whitespaces)
+        guard !idx.isEmpty, idx.allSatisfy(\.isNumber) else { return nil }
+        let name = trimmed[trimmed.index(after: open)..<close].trimmingCharacters(in: .whitespaces)
+        return "card\(idx):\(name)"
+    }
+
+    private static func extractUSBDeviceSummary(_ line: String) -> String? {
+        // Format: "1-1: 0bda:8179 speed=480 Realtek 802.11n NIC"
+        guard let colon = line.range(of: ": ") else { return nil }
+        let rest = String(line[colon.upperBound...]).trimmingCharacters(in: .whitespaces)
+        let tokens = rest.split(whereSeparator: \.isWhitespace)
+        guard let vidPid = tokens.first, vidPid.count == 9, vidPid[vidPid.index(vidPid.startIndex, offsetBy: 4)] == ":" else {
+            return nil
+        }
+        // Skip Linux root hubs (1d6b:0001 / 1d6b:0002 / 1d6b:0003)
+        if vidPid.lowercased().hasPrefix("1d6b:") { return nil }
+        let tail = tokens.dropFirst().filter { !$0.hasPrefix("speed=") }.prefix(3).joined(separator: " ")
+        return tail.isEmpty ? String(vidPid) : "\(vidPid)(\(tail))"
+    }
+
+    private static func selectKeyDmesgLines(_ lines: [String], maxLines: Int) -> [String] {
+        let keywords = [
+            "machine model:", "panel", "dsi", "drm", "backlight",
+            "rk817", "rk809", "rk808", "pmic", "dwmmc", "mmc0", "mmc1", "mmcblk",
+            "joypad", "saradc", "asoc", "simple-audio", "sound", "audio",
+            "cpufreq", "opp", "oops", "panic", "bug:", "call trace",
+            "rtl8", "aic8800", "brcm", "bluetooth", "iwd",
+            "error", "failed", "timeout", "busy",
+        ]
+        var selected: [String] = []
+        var lastMessage = ""
+        for raw in lines {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let lower = trimmed.lowercased()
+            guard keywords.contains(where: { lower.contains($0) }) else { continue }
+            let body: String
+            if trimmed.hasPrefix("["), let bracket = trimmed.firstIndex(of: "]") {
+                body = String(trimmed[trimmed.index(after: bracket)...]).trimmingCharacters(in: .whitespaces)
+            } else {
+                body = trimmed
+            }
+            if body == lastMessage { continue }
+            lastMessage = body
+            selected.append(String(trimmed.prefix(180)))
+            if selected.count >= maxLines { break }
+        }
+        return selected
+    }
+
+    private static func parseStockBootConfig(text: String, fileName: String) -> (summary: String, dtbName: String?)? {
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            let tokens = line.split(whereSeparator: \.isWhitespace).map(String.init)
+            // extlinux: "FDT /rk3326-r36s-linux.dtb"
+            if tokens.count >= 2, tokens[0].caseInsensitiveCompare("FDT") == .orderedSame {
+                let dtb = tokens[1].trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                let cleaned = dtb.hasPrefix("/") ? String(dtb.dropFirst()) : dtb
+                return ("\(fileName) -> dtb=\(cleaned)", cleaned)
+            }
+            // boot.ini: "load mmc 1:1 ${dtb_loadaddr} rk3326-r36s-linux.dtb" or "setenv dtb_name ..."
+            if let dtbToken = tokens.first(where: { $0.lowercased().hasSuffix(".dtb") || $0.lowercased().contains(".dtb\"") }) {
+                let cleaned = dtbToken.trimmingCharacters(in: CharacterSet(charactersIn: "\"'/,;"))
+                if !cleaned.isEmpty {
+                    return ("\(fileName) -> dtb=\(cleaned)", cleaned)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func decodeText(_ data: Data) -> String {
+        // U-Boot `env export` pads with NUL bytes; strip NULs cleanly.
+        if data.contains(0) {
+            return String(decoding: data.filter { $0 != 0 }, as: UTF8.self)
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    // MARK: - Summary Builder (<= 4000 characters)
+
+    private static func buildGizletSummary(
+        clientInfo: String,
+        stage: BootLogStage,
+        files: [BootLogFile],
+        options: DiagnosticOptions,
+        uboot: UBootLogInfo?,
+        linux: LinuxBootLogInfo?,
+        emmcDTBs: [FDTInspection]
+    ) -> String {
+        let overrides = options.activeOverrides.isEmpty ? "none" : options.activeOverrides.joined(separator: ",")
+        let fileList = files.isEmpty ? "none" : files.map(\.displayName).joined(separator: ",")
+
+        var headerLines = [
+            summaryHeader,
+            "[client]",
+            "app=\(clientInfo)",
+            "[card]",
+            "kind=gizlet-os",
+            "stage=\(stage.rawValue)",
+            "overrides=\(overrides)",
+            "files=\(fileList)",
+        ]
+
+        var ubootLines = buildUBootSummaryLines(uboot: uboot, emmcDTBs: emmcDTBs)
+        var linuxLines = buildLinuxSummaryLines(stage: stage, uboot: uboot, linux: linux)
+        var dmesgLines = buildDmesgSummaryLines(stage: stage, uboot: uboot, linux: linux, hasEMMCDTB: !emmcDTBs.isEmpty)
+
+        // Redact every section before length budgeting so final character count is exact
+        headerLines = headerLines.map(BootLogRedactor.redact)
+        ubootLines = ubootLines.map(BootLogRedactor.redact)
+        linuxLines = linuxLines.map(BootLogRedactor.redact)
+        dmesgLines = dmesgLines.map(BootLogRedactor.redact)
+
+        return assembleWithBudget(
+            fixedHead: headerLines,
+            sections: [
+                (title: "[uboot]", lines: ubootLines, trimPriority: 3),
+                (title: "[linux]", lines: linuxLines, trimPriority: 2),
+                (title: "[dmesg_key]", lines: dmesgLines, trimPriority: 1),
+            ]
+        )
+    }
+
+    private static func buildStockSummary(
+        clientInfo: String,
+        files: [BootLogFile],
+        bootConfig: String?,
+        dtbs: [FDTInspection]
+    ) -> String {
+        let fileList = files.isEmpty ? "none" : files.map(\.displayName).joined(separator: ",")
+        let headerLines = [
+            summaryHeader,
+            "[client]",
+            "app=\(clientInfo)",
+            "[card]",
+            "kind=stock-card",
+            "stage=\(BootLogStage.stockCard.rawValue)",
+            "overrides=none",
+            "files=\(fileList)",
+        ].map(BootLogRedactor.redact)
+
+        var dtbLines: [String] = []
+        if let bootConfig {
+            dtbLines.append("boot_cfg=\(bootConfig)")
+        }
+        if dtbs.isEmpty {
+            dtbLines.append("dtb=NONE")
+        } else {
+            for (idx, dtb) in dtbs.enumerated() {
+                dtbLines.append(contentsOf: dtb.summaryLines(index: idx))
+            }
+        }
+        dtbLines = dtbLines.map(BootLogRedactor.redact)
+
+        return assembleWithBudget(
+            fixedHead: headerLines,
+            sections: [
+                (title: "[stock_dtb]", lines: dtbLines, trimPriority: 1)
+            ]
+        )
+    }
+
+    private static func buildUBootSummaryLines(uboot: UBootLogInfo?, emmcDTBs: [FDTInspection]) -> [String] {
+        guard let uboot else {
+            return ["uboot.log=MISSING"]
+        }
+        var lines: [String] = []
+        if uboot.formatVersion == 1 {
+            lines.append("format=v1")
+        }
+        if let stage = uboot.gizletStage { lines.append("gizlet_stage=\(stage)") }
+        let line1 = [
+            uboot.hwrev.map { "hwrev=\($0)" },
+            uboot.gizletEMMC.map { "gizlet_emmc=\($0)" },
+            uboot.gizletLCDRst.map { "gizlet_lcd_rst=\($0)" },
+        ].compactMap { $0 }.joined(separator: " ")
+        if !line1.isEmpty { lines.append(line1) }
+
+        let line2 = [
+            uboot.gizletSelection.map { "gizlet_selection=\($0)" },
+            uboot.gizletDTB.map { "gizlet_dtb=\($0)" },
+            uboot.dtbName.map { "dtb_name=\($0)" },
+        ].compactMap { $0 }.joined(separator: " ")
+        if !line2.isEmpty { lines.append(line2) }
+
+        if let diag = uboot.gizletDiag, !diag.isEmpty, uboot.formatVersion == 1 {
+            lines.append("gizlet_diag=\(diag)")
+        }
+
+        // Preserve v2 sections cleanly
+        for sec in uboot.sectionOrder {
+            guard let secLines = uboot.sections[sec], !secLines.isEmpty else { continue }
+            switch sec {
+            case "soc", "pmic", "adc":
+                lines.append(secLines.joined(separator: " "))
+            case "emmc":
+                lines.append("emmc: " + secLines.joined(separator: " "))
+            case "gpio":
+                for gl in secLines { lines.append(gl) }
+            case "emmc_dtb":
+                lines.append("emmc_dtb: " + secLines.joined(separator: " "))
+            default:
+                for sl in secLines { lines.append("\(sec): \(sl)") }
+            }
+        }
+
+        if let bootargs = uboot.bootargs, !bootargs.isEmpty {
+            lines.append("bootargs=\(bootargs.prefix(240))")
+        }
+
+        // Include desktop FDTInspector results for any emmc-*.dtb found on GIZLETBOOT
+        for (idx, dtb) in emmcDTBs.enumerated() {
+            lines.append(contentsOf: dtb.summaryLines(index: idx))
+        }
+
+        return lines.isEmpty ? ["uboot.log=EMPTY"] : lines
+    }
+
+    private static func buildLinuxSummaryLines(stage: BootLogStage, uboot: UBootLogInfo?, linux: LinuxBootLogInfo?) -> [String] {
+        guard let linux else {
+            switch stage {
+            case .stage0NoBootLog:
+                return ["gizlet.log=MISSING"]
+            case .stage1UBootHalt:
+                let reason = uboot?.gizletStage ?? "halted"
+                return ["gizlet.log=MISSING (halted in U-Boot: \(reason))"]
+            case .stage1UBootOnly:
+                return ["gizlet.log=MISSING (kernel stalled before save-boot-log)"]
+            case .stage2LinuxBooted, .stockCard:
+                return ["gizlet.log=MISSING"]
+            }
+        }
+
+        var lines: [String] = []
+        if !linux.diagSummaryLines.isEmpty {
+            lines.append(contentsOf: linux.diagSummaryLines)
+        } else {
+            if let osVer = linux.osVersion { lines.append("os_version=\(osVer)") }
+            if let model = linux.machineModel { lines.append("machine_model=\(model)") }
+            if let kernel = linux.kernelVersion { lines.append("kernel=\(kernel)") }
+            if let dsi = linux.dsiProbe { lines.append("dsi_probe=\(dsi)") }
+        }
+
+        if !linux.drmStatus.isEmpty || linux.backlight != nil {
+            var parts: [String] = []
+            if !linux.drmStatus.isEmpty { parts.append("drm=\(linux.drmStatus.joined(separator: ","))") }
+            if let bl = linux.backlight { parts.append("backlight=\(bl)") }
+            let joined = parts.joined(separator: " ")
+            if !lines.contains(where: { $0.hasPrefix("drm=") }) {
+                lines.append(joined)
+            }
+        }
+
+        var tailParts: [String] = []
+        if !linux.audioCards.isEmpty { tailParts.append("audio=\(linux.audioCards.joined(separator: ","))") }
+        if !linux.usbDevices.isEmpty { tailParts.append("usb=\(linux.usbDevices.joined(separator: ","))") }
+        let failedText = linux.failedUnits.isEmpty ? "none" : linux.failedUnits.joined(separator: ",")
+        tailParts.append("failed_units=\(failedText)")
+        if let dataStatus = linux.dataMountsStatus { tailParts.append("data=\(dataStatus)") }
+        if !tailParts.isEmpty {
+            lines.append(tailParts.joined(separator: " "))
+        }
+
+        return lines.isEmpty ? ["gizlet.log=PRESENT"] : lines
+    }
+
+    private static func buildDmesgSummaryLines(stage: BootLogStage, uboot: UBootLogInfo?, linux: LinuxBootLogInfo?, hasEMMCDTB: Bool) -> [String] {
+        if let linux, !linux.keyDmesgLines.isEmpty {
+            return linux.keyDmesgLines
+        }
+        switch stage {
+        case .stage0NoBootLog:
+            return ["(no logs written to GIZLETBOOT; fault occurred before U-Boot)"]
+        case .stage1UBootHalt:
+            if uboot?.gizletStage?.lowercased() == "low-battery" {
+                return ["(charge battery >= 3.6V or plug USB power and retry)"]
+            }
+            return ["(U-Boot halted at stage=\(uboot?.gizletStage ?? "unknown"))"]
+        case .stage1UBootOnly:
+            if hasEMMCDTB {
+                return ["(open folder to share emmc-0.dtb, or enable diag-safe and boot once more)"]
+            }
+            return ["(enable diag-safe in Diagnostic Boot Options and boot once more)"]
+        case .stage2LinuxBooted:
+            return ["(no key dmesg warnings)"]
+        case .stockCard:
+            return []
+        }
+    }
+
+    private static func assembleWithBudget(
+        fixedHead: [String],
+        sections: [(title: String, lines: [String], trimPriority: Int)]
+    ) -> String {
+        var mutableSections = sections
+
+        func render(_ secs: [(title: String, lines: [String], trimPriority: Int)]) -> String {
+            var out = fixedHead
+            for sec in secs {
+                out.append(sec.title)
+                out.append(contentsOf: sec.lines)
+            }
+            out.append(summaryFooter)
+            return out.joined(separator: "\n")
+        }
+
+        var text = render(mutableSections)
+        if text.count <= maxSummaryLength {
+            return text
+        }
+
+        // Trim sections in ascending trimPriority order (1 = trimmed first)
+        let trimOrder = mutableSections.indices.sorted { mutableSections[$0].trimPriority < mutableSections[$1].trimPriority }
+        for secIdx in trimOrder {
+            var trimmedAny = false
+            while text.count > maxSummaryLength && mutableSections[secIdx].lines.count > 1 {
+                mutableSections[secIdx].lines.removeLast()
+                trimmedAny = true
+                text = render(mutableSections)
+            }
+            if trimmedAny {
+                let marker = "...(truncated)"
+                if mutableSections[secIdx].lines.last != marker {
+                    mutableSections[secIdx].lines.append(marker)
+                    text = render(mutableSections)
+                    while text.count > maxSummaryLength && mutableSections[secIdx].lines.count > 1 {
+                        mutableSections[secIdx].lines.remove(at: mutableSections[secIdx].lines.count - 2)
+                        text = render(mutableSections)
+                    }
+                }
+            }
+            if text.count <= maxSummaryLength {
+                return text
+            }
+        }
+
+        // Hard fallback: guarantee <= maxSummaryLength while preserving header and footer
+        let suffix = "\n...(truncated)\n\(summaryFooter)"
+        let allowedBody = max(0, maxSummaryLength - suffix.count)
+        let bodyOnly = text.hasSuffix("\n\(summaryFooter)")
+            ? String(text.dropLast(summaryFooter.count + 1))
+            : text
+        let cut = String(bodyOnly.prefix(allowedBody))
+        return cut + suffix
+    }
+}
+
+// MARK: - Safe Volume Filesystem Guard (No Symlink / Traversal Escape)
+
+private struct SafeVolumeFS {
+    struct FileMeta {
+        var url: URL
+        var relativePath: String
+        var size: UInt64
+        var modifiedAt: Date?
+    }
+
+    let volume: BootLogVolume
+    private let canonicalRoot: URL
+    private let rootPrefix: String
+
+    init(volume: BootLogVolume) {
+        self.volume = volume
+        let resolved = volume.mountPoint.resolvingSymlinksInPath().standardizedFileURL
+        self.canonicalRoot = resolved
+        self.rootPrefix = resolved.path.hasSuffix("/") ? resolved.path : resolved.path + "/"
+    }
+
+    /// Resolves a relative path inside the volume case-insensitively while verifying every
+    /// component via `lstat` is non-symlink and stays strictly inside `canonicalRoot`.
+    func locateRegularFile(relativePath: String) -> FileMeta? {
+        let components = relativePath.split(separator: "/").map(String.init)
+        guard !components.isEmpty else { return nil }
+        for part in components {
+            if part.isEmpty || part == "." || part == ".." || part.contains("\0") { return nil }
+        }
+
+        var currentURL = canonicalRoot
+        var matchedComponents: [String] = []
+        let fm = FileManager.default
+
+        for (index, component) in components.enumerated() {
+            let isLast = index == components.count - 1
+            guard let names = try? fm.contentsOfDirectory(atPath: currentURL.path) else { return nil }
+            guard let matched = names.first(where: { $0.caseInsensitiveCompare(component) == .orderedSame }) else {
+                return nil
+            }
+            let nextURL = currentURL.appendingPathComponent(matched, isDirectory: !isLast)
+            var st = stat()
+            guard lstat(nextURL.path, &st) == 0 else { return nil }
+            let fileType = st.st_mode & S_IFMT
+            if isLast {
+                guard fileType == S_IFREG else { return nil }
+                guard isStrictlyInsideRoot(nextURL) else { return nil }
+                let modDate = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
+                matchedComponents.append(matched)
+                return FileMeta(
+                    url: nextURL,
+                    relativePath: matchedComponents.joined(separator: "/"),
+                    size: UInt64(max(0, st.st_size)),
+                    modifiedAt: modDate
+                )
+            } else {
+                guard fileType == S_IFDIR else { return nil }
+                guard isStrictlyInsideRoot(nextURL) else { return nil }
+                matchedComponents.append(matched)
+                currentURL = nextURL
+            }
+        }
+        return nil
+    }
+
+    func listRootRegularFiles() -> [FileMeta] {
+        listRegularFiles(inSubdirectory: "", suffix: nil)
+    }
+
+    func listRegularFiles(inSubdirectory sub: String, suffix: String?) -> [FileMeta] {
+        let fm = FileManager.default
+        let dirURL: URL
+        let prefixComponents: [String]
+
+        if sub.isEmpty {
+            var st = stat()
+            guard lstat(canonicalRoot.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return [] }
+            dirURL = canonicalRoot
+            prefixComponents = []
+        } else {
+            let parts = sub.split(separator: "/").map(String.init)
+            var cur = canonicalRoot
+            var matchedParts: [String] = []
+            for part in parts {
+                guard !part.isEmpty, part != ".", part != "..", !part.contains("\0"),
+                      let entries = try? fm.contentsOfDirectory(atPath: cur.path),
+                      let match = entries.first(where: { $0.caseInsensitiveCompare(part) == .orderedSame }) else {
+                    return []
+                }
+                let next = cur.appendingPathComponent(match, isDirectory: true)
+                var st = stat()
+                guard lstat(next.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, isStrictlyInsideRoot(next) else {
+                    return []
+                }
+                cur = next
+                matchedParts.append(match)
+            }
+            dirURL = cur
+            prefixComponents = matchedParts
+        }
+
+        guard let entries = try? fm.contentsOfDirectory(atPath: dirURL.path) else { return [] }
+        let lowerSuffix = suffix?.lowercased()
+        var results: [FileMeta] = []
+
+        for entry in entries.sorted() {
+            if entry.hasPrefix("._") || entry == ".DS_Store" { continue }
+            if let lowerSuffix, !entry.lowercased().hasSuffix(lowerSuffix) { continue }
+            let fileURL = dirURL.appendingPathComponent(entry, isDirectory: false)
+            var st = stat()
+            guard lstat(fileURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            guard isStrictlyInsideRoot(fileURL) else { continue }
+            let rel = (prefixComponents + [entry]).joined(separator: "/")
+            let modDate = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
+            results.append(FileMeta(url: fileURL, relativePath: rel, size: UInt64(max(0, st.st_size)), modifiedAt: modDate))
+        }
+        return results
+    }
+
+    func readRegularFile(relativePath: String, limit: Int, truncate: Bool = false) throws -> Data {
+        guard let meta = locateRegularFile(relativePath: relativePath) else {
+            throw BootLogsError.unsafePath(relativePath)
+        }
+        // Walk each path segment from canonicalRoot using openat(..., O_NOFOLLOW) so
+        // neither intermediate directories nor the final file can be swapped for symlinks.
+        let segments = meta.relativePath.split(separator: "/").map(String.init)
+        guard !segments.isEmpty else { throw BootLogsError.unsafePath(relativePath) }
+
+        var dirFD = open(canonicalRoot.path, O_RDONLY | O_DIRECTORY)
+        guard dirFD >= 0 else {
+            throw BootLogsError.io("Cannot open volume \(volume.name): \(String(cString: strerror(errno)))")
+        }
+        defer { if dirFD >= 0 { close(dirFD) } }
+
+        for dirSeg in segments.dropLast() {
+            let nextFD = openat(dirFD, dirSeg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard nextFD >= 0 else {
+                if errno == ELOOP || errno == ENOTDIR { throw BootLogsError.unsafePath(relativePath) }
+                throw BootLogsError.io("Cannot open directory \(dirSeg): \(String(cString: strerror(errno)))")
+            }
+            close(dirFD)
+            dirFD = nextFD
+        }
+
+        let fileName = segments.last!
+        let fd = openat(dirFD, fileName, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            if errno == ELOOP { throw BootLogsError.unsafePath(relativePath) }
+            throw BootLogsError.io("Cannot read \(relativePath): \(String(cString: strerror(errno)))")
+        }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw BootLogsError.unsafePath(relativePath)
+        }
+        if !truncate && st.st_size > Int64(limit) {
+            throw BootLogsError.fileTooLarge(relativePath, limit)
+        }
+
+        var data = Data()
+        let chunkSize = 65_536
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+        while data.count < limit {
+            let toRead = min(chunkSize, limit - data.count)
+            let n = read(fd, &buffer, toRead)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw BootLogsError.io("Read error on \(relativePath): \(String(cString: strerror(errno)))")
+            }
+            if n == 0 { break }
+            data.append(buffer, count: n)
+        }
+        if !truncate {
+            var extra: UInt8 = 0
+            let more = read(fd, &extra, 1)
+            if more > 0 {
+                throw BootLogsError.fileTooLarge(relativePath, limit)
+            }
+        }
+        return data
+    }
+
+    func createEmptyRootFile(named name: String) throws {
+        guard isSafeRootFileName(name) else { throw BootLogsError.unsafePath(name) }
+        let dirFD = open(canonicalRoot.path, O_RDONLY | O_DIRECTORY)
+        guard dirFD >= 0 else {
+            throw BootLogsError.io("Cannot open volume \(volume.name): \(String(cString: strerror(errno)))")
+        }
+        defer { close(dirFD) }
+
+        var st = stat()
+        if fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard (st.st_mode & S_IFMT) == S_IFREG else {
+                throw BootLogsError.unsafePath(name)
+            }
+        }
+        let fd = openat(dirFD, name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+        guard fd >= 0 else {
+            if errno == ELOOP { throw BootLogsError.unsafePath(name) }
+            throw BootLogsError.io("Cannot write \(name): \(String(cString: strerror(errno)))")
+        }
+        close(fd)
+    }
+
+    @discardableResult
+    func deleteRootFileIfPresent(named name: String) throws -> String? {
+        guard isSafeRootFileName(name) else { throw BootLogsError.unsafePath(name) }
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: canonicalRoot.path),
+              let matched = entries.first(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) else {
+            return nil
+        }
+        let dirFD = open(canonicalRoot.path, O_RDONLY | O_DIRECTORY)
+        guard dirFD >= 0 else {
+            throw BootLogsError.io("Cannot open volume \(volume.name): \(String(cString: strerror(errno)))")
+        }
+        defer { close(dirFD) }
+
+        var st = stat()
+        guard fstatat(dirFD, matched, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return nil }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw BootLogsError.unsafePath(matched)
+        }
+        guard unlinkat(dirFD, matched, 0) == 0 else {
+            throw BootLogsError.io("Cannot remove \(matched): \(String(cString: strerror(errno)))")
+        }
+        return matched
+    }
+
+    private func isSafeRootFileName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
+    }
+
+    private func isStrictlyInsideRoot(_ url: URL) -> Bool {
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return resolved.hasPrefix(rootPrefix) && resolved.count > rootPrefix.count
+    }
+}
+
+// MARK: - Minimal Pure-Swift ZIP Writer (zlib DEFLATE / STORE)
+
+private enum SimpleZipWriter {
+    static func build(entries: [(name: String, data: Data)]) throws -> Data {
+        var out = Data()
+        var centralDirectory = Data()
+
+        func appendU16(_ value: UInt16, to data: inout Data) {
+            data.append(contentsOf: [UInt8(value & 0xFF), UInt8((value >> 8) & 0xFF)])
+        }
+        func appendU32(_ value: UInt32, to data: inout Data) {
+            data.append(contentsOf: [
+                UInt8(value & 0xFF),
+                UInt8((value >> 8) & 0xFF),
+                UInt8((value >> 16) & 0xFF),
+                UInt8((value >> 24) & 0xFF),
+            ])
+        }
+
+        let (dosTime, dosDate) = currentDOSTimestamp()
+
+        for entry in entries {
+            let nameBytes = Data(entry.name.utf8)
+            guard nameBytes.count <= Int(UInt16.max) else {
+                throw BootLogsError.io("ZIP entry name too long: \(entry.name)")
+            }
+            let raw = entry.data
+            let crc = raw.withUnsafeBytes { buf -> UInt32 in
+                guard let base = buf.bindMemory(to: Bytef.self).baseAddress else { return 0 }
+                return UInt32(crc32(0, base, uInt(buf.count)))
+            }
+
+            let method: UInt16
+            let payload: Data
+            if !raw.isEmpty, let deflated = deflateRaw(raw), deflated.count < raw.count {
+                method = 8
+                payload = deflated
+            } else {
+                method = 0
+                payload = raw
+            }
+
+            let localOffset = UInt32(out.count)
+            // Local file header
+            appendU32(0x0403_4B50, to: &out)
+            appendU16(20, to: &out)             // version needed
+            appendU16(0x0800, to: &out)         // UTF-8 filename flag
+            appendU16(method, to: &out)
+            appendU16(dosTime, to: &out)
+            appendU16(dosDate, to: &out)
+            appendU32(crc, to: &out)
+            appendU32(UInt32(payload.count), to: &out)
+            appendU32(UInt32(raw.count), to: &out)
+            appendU16(UInt16(nameBytes.count), to: &out)
+            appendU16(0, to: &out)              // extra len
+            out.append(nameBytes)
+            out.append(payload)
+
+            // Central directory header
+            appendU32(0x0201_4B50, to: &centralDirectory)
+            appendU16(0x031E, to: &centralDirectory) // UNIX + ZIP 3.0
+            appendU16(20, to: &centralDirectory)
+            appendU16(0x0800, to: &centralDirectory)
+            appendU16(method, to: &centralDirectory)
+            appendU16(dosTime, to: &centralDirectory)
+            appendU16(dosDate, to: &centralDirectory)
+            appendU32(crc, to: &centralDirectory)
+            appendU32(UInt32(payload.count), to: &centralDirectory)
+            appendU32(UInt32(raw.count), to: &centralDirectory)
+            appendU16(UInt16(nameBytes.count), to: &centralDirectory)
+            appendU16(0, to: &centralDirectory) // extra len
+            appendU16(0, to: &centralDirectory) // comment len
+            appendU16(0, to: &centralDirectory) // disk start
+            appendU16(0, to: &centralDirectory) // internal attrs
+            appendU32(0o100644 << 16, to: &centralDirectory) // external attrs
+            appendU32(localOffset, to: &centralDirectory)
+            centralDirectory.append(nameBytes)
+        }
+
+        let centralOffset = UInt32(out.count)
+        out.append(centralDirectory)
+
+        // End of central directory record
+        appendU32(0x0605_4B50, to: &out)
+        appendU16(0, to: &out)
+        appendU16(0, to: &out)
+        appendU16(UInt16(entries.count), to: &out)
+        appendU16(UInt16(entries.count), to: &out)
+        appendU32(UInt32(centralDirectory.count), to: &out)
+        appendU32(centralOffset, to: &out)
+        appendU16(0, to: &out)
+        return out
+    }
+
+    private static func deflateRaw(_ data: Data) -> Data? {
+        var stream = z_stream()
+        let initStatus = deflateInit2_(
+            &stream,
+            Z_DEFAULT_COMPRESSION,
+            Z_DEFLATED,
+            -15,
+            8,
+            Z_DEFAULT_STRATEGY,
+            ZLIB_VERSION,
+            Int32(MemoryLayout<z_stream>.size)
+        )
+        guard initStatus == Z_OK else { return nil }
+        defer { deflateEnd(&stream) }
+
+        let bound = Int(deflateBound(&stream, uLong(data.count))) + 64
+        var output = [UInt8](repeating: 0, count: bound)
+        var input = [UInt8](data)
+        let status: Int32 = input.withUnsafeMutableBufferPointer { inBuf in
+            output.withUnsafeMutableBufferPointer { outBuf in
+                stream.next_in = inBuf.baseAddress
+                stream.avail_in = uInt(inBuf.count)
+                stream.next_out = outBuf.baseAddress
+                stream.avail_out = uInt(outBuf.count)
+                return deflate(&stream, Z_FINISH)
+            }
+        }
+        guard status == Z_STREAM_END else { return nil }
+        return Data(output.prefix(Int(stream.total_out)))
+    }
+
+    private static func currentDOSTimestamp() -> (time: UInt16, date: UInt16) {
+        let cal = Calendar(identifier: .gregorian)
+        let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: Date())
+        let year = max(1980, min(2107, c.year ?? 2026))
+        let month = max(1, min(12, c.month ?? 1))
+        let day = max(1, min(31, c.day ?? 1))
+        let hour = max(0, min(23, c.hour ?? 0))
+        let minute = max(0, min(59, c.minute ?? 0))
+        let second = max(0, min(59, c.second ?? 0))
+        let dosTime = UInt16((hour << 11) | (minute << 5) | (second >> 1))
+        let dosDate = UInt16(((year - 1980) << 9) | (month << 5) | day)
+        return (dosTime, dosDate)
+    }
+}

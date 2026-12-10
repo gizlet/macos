@@ -352,6 +352,7 @@ struct GizletIcon: View {
 struct CardPickView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
+    @State private var bootLogsDisk: DiskInfo?
 
     var body: some View {
         let card = model.cardModel!
@@ -388,6 +389,10 @@ struct CardPickView: View {
                     }
                 }
                 HStack {
+                    Button(l("Boot Logs…", "启动日志…", "起動ログ…", "啟動日誌…")) {
+                        bootLogsDisk = disk
+                    }
+                    .disabled(card.isBusy || disk == nil)
                     Spacer()
                     if let disk, card.isGizletCard(disk) {
                         Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(disk) }
@@ -406,6 +411,11 @@ struct CardPickView: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(item: $bootLogsDisk) { selected in
+            BootLogsSheet(disk: selected)
+                .environment(model)
+                .environment(\.l, l)
+        }
         // A selected card gets the newest image, so its Update System… and Erase and Write use it.
         .task(id: disk?.identity) {
             if let disk { await flash.refreshCardImage(reason: "\(disk.bsdName) selected") }
