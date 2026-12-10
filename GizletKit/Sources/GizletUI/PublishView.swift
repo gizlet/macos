@@ -374,7 +374,7 @@ private struct VisibilityLabel: View {
 // MARK: Style
 
 /// The surface of the console's cards: raised a little off the page, in light and dark.
-private struct CardSurface: View {
+struct CardSurface: View {
     @Environment(\.colorScheme) private var scheme
     var radius: CGFloat = 12
 
@@ -387,7 +387,7 @@ private struct CardSurface: View {
 }
 
 /// A rounded card, as the console's sections are.
-private struct Card<Content: View>: View {
+struct Card<Content: View>: View {
     var padding: CGFloat = 16
     var spacing: CGFloat = 12
     @ViewBuilder var content: () -> Content
@@ -401,7 +401,7 @@ private struct Card<Content: View>: View {
 }
 
 /// A card's content centered on the page, for signing in.
-private struct CenteredPanel<Content: View>: View {
+struct CenteredPanel<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {
@@ -414,7 +414,7 @@ private struct CenteredPanel<Content: View>: View {
 }
 
 /// A large white symbol on a circle of the accent color.
-private struct HeroSymbol: View {
+struct HeroSymbol: View {
     let symbol: String
 
     var body: some View {
@@ -429,7 +429,7 @@ private struct HeroSymbol: View {
 }
 
 /// A symbol on a rounded square of its own color.
-private struct IconTile: View {
+struct IconTile: View {
     let symbol: String
     var tint: Color = .accentColor
     var size: CGFloat = 32
@@ -444,7 +444,7 @@ private struct IconTile: View {
 }
 
 /// A line of warning or failure, on a tint of its color.
-private struct NoticeBox: View {
+struct NoticeBox: View {
     let text: String
     var symbol = "exclamationmark.triangle.fill"
     var tint: Color = .orange
@@ -484,7 +484,7 @@ private struct HoverButtonStyle: ButtonStyle {
 }
 
 /// How a build stands: its pill's and icon's color.
-private enum Tone { case plain, dev, stable, busy, bad }
+enum Tone { case plain, dev, stable, busy, bad }
 
 extension Tone {
     var color: Color {
@@ -498,7 +498,7 @@ extension Tone {
     }
 }
 
-private struct StatusPill: View {
+struct StatusPill: View {
     let text: String
     var tone: Tone = .plain
 
@@ -1025,6 +1025,7 @@ private struct DevBuilds: View {
                     .disabled(!build.platforms.contains("macos"))
                     .help(build.platforms.contains("macos") ? "" : l("This build has no macOS package", "这个 build 没有 macOS 包", "このビルドには macOS パッケージがありません", "這個 build 沒有 macOS 套件"))
                 }
+                InstallOnHandheldMenu(repo: key, channel: .dev, hasPackage: build.platforms.contains("gizlet-os"))
             }
         }
     }
@@ -1068,6 +1069,9 @@ private struct StableBuilds: View {
                              busy: build.isPending, failure: failure) {
                         if build.isFailed {
                             Button(l("OK", "知道了", "OK", "知道了")) { publish.dismiss(build, of: key) }
+                        }
+                        if build.isReady && build.role == "stable" {
+                            InstallOnHandheldMenu(repo: key, channel: .stable, hasPackage: build.platforms.contains("gizlet-os"))
                         }
                     }
                 }

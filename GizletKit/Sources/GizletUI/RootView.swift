@@ -12,6 +12,7 @@ extension Page {
         case .card: l("TF Card", "TF 卡", "TF カード", "TF 卡")
         case .publish: l("Publish", "发布", "公開", "發佈")
         case .logs: l("Logs", "日志", "ログ", "日誌")
+        case .handhelds: l.handheldsTitle
         case .settings: l("Settings", "设置", "設定", "設定")
         }
     }
@@ -26,6 +27,7 @@ extension Page {
         case .card: "sdcard"
         case .publish: "paperplane"
         case .logs: "doc.text"
+        case .handhelds: "dot.radiowaves.left.and.right"
         case .settings: "gearshape"
         }
     }
@@ -74,6 +76,7 @@ struct RootView: View {
             case .card: CardView()
             case .publish: PublishView()
             case .logs: LogsView()
+            case .handhelds: HandheldsView()
             case .settings: SettingsView()
             }
         }
@@ -84,16 +87,34 @@ extension LauncherRelease: Identifiable {
     public var id: String { version }
 }
 
+/// A row of the sidebar: a page, or one of the account's handhelds.
+enum SidebarItem: Hashable {
+    case page(Page)
+    case handheld(String)
+}
+
 struct Sidebar: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
 
     var body: some View {
-        let selection = Binding<Page?>(get: { model.storeModel.isSearching ? nil : model.section }, set: { page in
-            guard let page else { return }
-            model.storeModel.query = ""
-            model.storeModel.path = []
-            model.section = page
+        let remote = model.remoteModel!
+        let selection = Binding<SidebarItem?>(get: {
+            if model.storeModel.isSearching { return nil }
+            if model.section == .handhelds, let id = remote.selected { return .handheld(id) }
+            return .page(model.section)
+        }, set: { item in
+            switch item {
+            case .page(let page)?:
+                model.storeModel.query = ""
+                model.storeModel.path = []
+                if page == .handhelds { remote.selected = nil }
+                model.section = page
+            case .handheld(let id)?:
+                remote.open(id)
+            case nil:
+                break
+            }
         })
         List(selection: selection) {
             SwiftUI.Section {
@@ -101,6 +122,23 @@ struct Sidebar: View {
             }
             SwiftUI.Section(l("On This Mac", "本机", "このMac", "本機")) {
                 ForEach(Page.device) { row($0) }
+            }
+            SwiftUI.Section(l.handheldsTitle) {
+                if model.publishModel.isSignedIn {
+                    Label(l.allHandhelds, systemImage: Page.handhelds.symbol).tag(SidebarItem.page(.handhelds))
+                    ForEach(remote.devices) { device in
+                        let status = remote.status(of: device)
+                        Label {
+                            Text(device.displayName).lineLimit(1)
+                        } icon: {
+                            StatusDot(color: status.color)
+                        }
+                        .help(l.handheldStatus(status, lastActive: device.lastActive, searching: remote.searching))
+                        .tag(SidebarItem.handheld(device.id))
+                    }
+                } else {
+                    Label(l.findHandhelds, systemImage: "magnifyingglass").tag(SidebarItem.page(.handhelds))
+                }
             }
         }
         .listStyle(.sidebar)
@@ -110,7 +148,7 @@ struct Sidebar: View {
     private func row(_ page: Page) -> some View {
         Label(page.title(l), systemImage: page.symbol)
             .badge(badge(for: page))
-            .tag(page)
+            .tag(SidebarItem.page(page))
     }
 
     private func badge(for page: Page) -> Int {

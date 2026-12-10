@@ -1,0 +1,211 @@
+import Foundation
+@testable import GizletCore
+@testable import GizletUI
+import Network
+import Testing
+
+private let keyA = String(repeating: "a", count: 64)
+private let keyB = String(repeating: "b", count: 64)
+private let keyC = String(repeating: "c", count: 64)
+private let keyImpostor = String(repeating: "d", count: 64)
+
+private let devicesAnswer = """
+    {"devices": [
+      {"id": "sa", "client_id": "gizlet-os", "name": "gizlet-a1b2", "model": "R36S", "os_version": "0.6.0",
+       "lan": {"key": "\(keyA)", "host": "gizlet-a1b2", "addresses": ["10.0.8.23"], "access": true}},
+      {"id": "sb", "client_id": "gizlet-os", "name": "yan-max2", "model": "R36MAX2", "os_version": "0.6.0", "last_active_at": "2026-12-10T01:00:00Z",
+       "lan": {"key": "\(keyB)", "host": "yan-max2", "addresses": ["192.168.1.40"], "access": true}},
+      {"id": "sc", "client_id": "gizlet-os", "name": "kid-r36s", "model": "R36S", "os_version": "0.6.0",
+       "lan": {"key": "\(keyC)", "host": "kid-r36s", "addresses": [], "access": true}},
+      {"id": "sd", "client_id": "gizlet-os", "name": "off-r36s", "lan": {"key": "\(keyB.replacingOccurrences(of: "b", with: "e"))", "host": "off", "addresses": [], "access": false}},
+      {"id": "se", "client_id": "gizlet-os", "name": "gizlet-77c0", "os_version": "0.5.12"},
+      {"id": "mac", "client_id": "gizlet-desktop", "name": "Yan's MacBook Pro"}
+    ]}
+    """
+
+/// Probes answered from a table: address → key presented.
+final class FakeLAN: @unchecked Sendable {
+    private let lock = NSLock()
+    private var keys: [String: String] = [:]
+    private var probes: [String] = []
+
+    subscript(address: String) -> String? {
+        get { lock.withLock { keys[address] } }
+        set { lock.withLock { keys[address] = newValue } }
+    }
+
+    var probed: [String] { lock.withLock { probes } }
+
+    func probe(_ address: String, _ expected: String?) -> HandheldProbe.Answer {
+        lock.withLock {
+            probes.append(address)
+            guard let key = keys[address] else { return .none }
+            return key == expected ? .confirmed : .other(key)
+        }
+    }
+}
+
+@Suite(.serialized) @MainActor struct RemoteModelTests {
+    /// A signed-in model whose gizlet.io answers with `devicesAnswer` and signs tickets, whose
+    /// network is `network`, and whose Bonjour results come from the callback it returns.
+    func model(_ network: FakeLAN, handheld: PublishSiteProtocol.Handler? = nil) throws
+        -> (AppModel, @Sendable ([HandheldBrowser.Service], HandheldBrowser.State) -> Void) {
+        let root = try scratchRoot()
+        let host = "p\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(12)).test"
+        setenv("GIZLET_MIRROR", "https://\(host)", 1)
+        defer { unsetenv("GIZLET_MIRROR") }
+        let model = AppModel(root: root, tokens: MemoryTokenStore("tok"))
+        model.update { $0.language = .english }
+        let publish = model.publishModel!
+        publish.session = PublishSiteProtocol.serve(host) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Yan", "handle": "yan"}}"#)
+            case ("GET", "/api/v1/hosted"): return (200, #"{"gizlets": []}"#)
+            case ("GET", "/api/v1/me/devices"): return (200, devicesAnswer)
+            case ("POST", "/api/v1/me/devices/sa/lan-ticket"):
+                let nonce = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any])?["nonce"] as? String ?? ""
+                return (200, #"{"ticket": "ticket(\#(nonce))", "expires_in": 120}"#)
+            default: return (404, #"{"error": {"code": "not_found", "message": "no"}}"#)
+            }
+        }
+        publish.openInBrowser = { _ in }
+        publish.notify = { _, _ in }
+        let remote = model.remoteModel!
+        let callback = Callback()
+        remote.makeBrowser = { onChange in
+            callback.set(onChange)
+            return nil
+        }
+        remote.probe = { network.probe($0, $1) }
+        remote.resolve = { service in service.name == "kid-r36s" ? "10.0.8.99" : service.name == "stranger" ? "10.0.8.77" : nil }
+        // Handhelds answer in memory; with none given, every request is refused at once.
+        let lanHost = "h\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(12)).test"
+        let session = PublishSiteProtocol.serve(lanHost, handheld ?? { _ in (503, #"{"code": "unavailable", "message": "no handheld here"}"#) })
+        remote.makeLink = { id, key, _, ticket in HandheldLink(deviceID: id, key: key, base: URL(string: "https://\(lanHost)")!, session: session, ticket: ticket) }
+        remote.start()
+        publish.start()
+        return (model, { callback.call($0, $1) })
+    }
+
+    final class Callback: @unchecked Sendable {
+        private let lock = NSLock()
+        private var onChange: (@Sendable ([HandheldBrowser.Service], HandheldBrowser.State) -> Void)?
+        func set(_ value: @escaping @Sendable ([HandheldBrowser.Service], HandheldBrowser.State) -> Void) { lock.withLock { onChange = value } }
+        func call(_ services: [HandheldBrowser.Service], _ state: HandheldBrowser.State) { lock.withLock { onChange }?(services, state) }
+    }
+
+    func service(_ name: String, key: String) -> HandheldBrowser.Service {
+        HandheldBrowser.Service(name: name, keyPrefix: LANKey.prefix(key), endpoint: .service(name: name, type: "_gizlet._tcp", domain: "local.", interface: nil))
+    }
+
+    @Test func listsTheAccountsHandheldsWithWhereEachStands() async throws {
+        let network = FakeLAN()
+        network["10.0.8.23"] = keyA
+        let (model, _) = try model(network)
+        let remote = model.remoteModel!
+        try await eventually(10, "the list") { remote.loaded && !remote.searching }
+        #expect(remote.devices.map(\.id) == ["sa", "sb", "sc", "sd", "se"])
+        let statuses = Dictionary(uniqueKeysWithValues: remote.devices.map { ($0.id, remote.status(of: $0)) })
+        #expect(statuses["sa"] == .onNetwork("10.0.8.23"))
+        #expect(statuses["sb"] == .notOnNetwork)
+        #expect(statuses["sc"] == .notOnNetwork)
+        #expect(statuses["sd"] == .accessOff)
+        #expect(statuses["se"] == .needsUpdate)
+        // Only handhelds with Wi-Fi access on are looked for, each at the addresses it reported.
+        #expect(Set(network.probed) == ["10.0.8.23", "192.168.1.40"])
+    }
+
+    @Test func bonjourFindsOnesWithoutAReportedAddressAndCountsStrangers() async throws {
+        let network = FakeLAN()
+        network["10.0.8.99"] = keyC
+        let (model, browse) = try model(network)
+        let remote = model.remoteModel!
+        try await eventually(10, "the list") { remote.loaded && !remote.searching }
+        browse([service("kid-r36s", key: keyC), service("stranger", key: keyImpostor)], .browsing)
+        try await eventually(10, "kid-r36s") { remote.found["sc"] == "10.0.8.99" }
+        #expect(remote.others == 1)
+        #expect(remote.status(of: try #require(remote.device("sc"))) == .onNetwork("10.0.8.99"))
+    }
+
+    @Test func anImpostorWithTheKeyPrefixIsNotTrusted() async throws {
+        let network = FakeLAN()
+        network["10.0.8.99"] = keyC.prefix(16) + String(repeating: "0", count: 48)
+        let (model, browse) = try model(network)
+        let remote = model.remoteModel!
+        try await eventually(10, "the list") { remote.loaded && !remote.searching }
+        browse([service("kid-r36s", key: keyC)], .browsing)
+        try await eventually(10, "the impostor") { remote.presented["sc"] != nil }
+        #expect(remote.found["sc"] == nil)
+        #expect(remote.status(of: try #require(remote.device("sc"))) == .unconfirmed(presented: keyC.prefix(16) + String(repeating: "0", count: 48)))
+    }
+
+    @Test func noLocalNetworkPermissionShowsTheBanner() async throws {
+        let (model, browse) = try model(FakeLAN())
+        let remote = model.remoteModel!
+        try await eventually(10, "the list") { remote.loaded && !remote.searching }
+        browse([], .denied)
+        try await eventually(5, "the banner") { remote.localNetworkDenied }
+        browse([], .browsing)
+        try await eventually(5, "no banner") { !remote.localNetworkDenied }
+    }
+
+    @Test func anAddressTypedInFindsWhicheverHandheldAnswers() async throws {
+        let network = FakeLAN()
+        network["10.0.9.5"] = keyB
+        let (model, _) = try model(network)
+        let remote = model.remoteModel!
+        try await eventually(10, "the list") { remote.loaded && !remote.searching }
+        #expect(await remote.tryAddress("https://10.0.9.5/"))
+        #expect(remote.found["sb"] == "10.0.9.5")
+        #expect(remote.selected == "sb")
+        #expect(model.section == .handhelds)
+        #expect(!(await remote.tryAddress("10.0.9.6")))
+    }
+
+    @Test func connectsWithATicketAndShowsWhatIsInstalled() async throws {
+        let network = FakeLAN()
+        network["10.0.8.23"] = keyA
+        let tokens = FakePublishServer()
+        let (model, _) = try model(network) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/lan/v1/challenge"): return (200, #"{"nonce": "nonce-abcdefghijklmnop"}"#)
+            case ("POST", "/lan/v1/session"):
+                let ticket = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any])?["ticket"] as? String
+                guard ticket == "ticket(nonce-abcdefghijklmnop)" else { return (401, #"{"code": "ticket", "message": "bad"}"#) }
+                tokens["session"] = "lan-token"
+                return (200, #"{"token": "lan-token", "expires_in": 43200}"#)
+            case ("GET", "/api/info"):
+                guard request.headers["Authorization"] == "Bearer lan-token" else { return (401, #"{"code": "unauthorized", "message": "no"}"#) }
+                return (200, #"{"device": "gizlet-a1b2", "places": [{"id": "home", "path": "/home"}], "uploads": "/data/device/remote-uploads", "system": {"launcher": "v0.6.0", "gizlet_os": true, "storage": []}}"#)
+            case ("GET", "/api/apps"):
+                guard request.headers["Authorization"] == "Bearer lan-token" else { return (401, #"{"code": "unauthorized", "message": "no"}"#) }
+                return (200, #"{"programs": [{"id": "io.gizlet.lights-on", "name": "Lights On", "version": "0.3.2", "kind": "game"}]}"#)
+            default: return (404, #"{"code": "not_found", "message": "no"}"#)
+            }
+        }
+        let remote = model.remoteModel!
+        try await eventually(10, "the list") { remote.loaded && remote.found["sa"] != nil }
+        remote.open("sa")
+        #expect(model.section == .handhelds)
+        #expect(remote.selected == "sa")
+        try await eventually(10, "connected") { remote.connections["sa"] == .connected }
+        #expect(remote.programs["sa"]?.map(\.name) == ["Lights On"])
+        #expect(remote.infos["sa"]?.system?.launcher == "v0.6.0")
+        #expect(tokens["session"] == "lan-token")
+
+        model.publishModel.signOut()
+        #expect(remote.devices.isEmpty)
+        #expect(remote.connections.isEmpty)
+        #expect(remote.selected == nil)
+    }
+
+    @Test func theHandheldsPageIsInTheSidebar() {
+        #expect(Page(name: "handhelds") == .handhelds)
+        #expect(Page.handhelds.title(Localizer(language: .chinese)) == "掌机")
+        #expect(!Page.device.contains(.handhelds))
+        let l = Localizer(language: .chinese)
+        #expect(l.handheldStatus(.onNetwork("10.0.8.23"), lastActive: nil, searching: false) == "在这个网络上 · 10.0.8.23")
+        #expect(l.handheldStatus(.accessOff, lastActive: nil, searching: false) == "Wi-Fi 访问已关闭")
+        #expect(l.handheldStatus(.needsUpdate, lastActive: nil, searching: false) == "需要更新质子 OS")
+    }
+}

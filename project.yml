@@ -56,6 +56,9 @@ targets:
         LSApplicationCategoryType: public.app-category.utilities
         LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
         NSHumanReadableCopyright: Gizlet
+        # The Handhelds page finds the account's handhelds on this network (Bonjour) and connects to them.
+        NSLocalNetworkUsageDescription: Gizlet finds your handhelds on this network and connects to them, so you can manage them over Wi-Fi.
+        NSBonjourServices: [_gizlet._tcp]
         CFBundleDocumentTypes:
           - CFBundleTypeName: Gizlet Package
             CFBundleTypeRole: Viewer

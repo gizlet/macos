@@ -573,6 +573,27 @@ public struct PublishClient: Sendable {
         try await send("GET", "/v1/me")
     }
 
+    // MARK: Handhelds
+
+    /// The devices signed in to the account: handhelds, computers and tools.
+    public func devices() async throws -> [AccountDevice] {
+        struct Answer: Decodable { var devices: [AccountDevice] }
+        let answer: Answer = try await send("GET", "/v1/me/devices")
+        return answer.devices
+    }
+
+    /// A ticket gizlet.io signs for one of the account's handhelds, for the nonce it gave: the handheld
+    /// trades it for a session. `name` is how the handheld lists this computer.
+    public func lanTicket(device id: String, nonce: String, name: String?) async throws -> String {
+        guard id.range(of: #"^[A-Za-z0-9_-]{1,128}$"#, options: .regularExpression) != nil else {
+            throw PublishAPIError(status: 400, code: "bad_device", message: "\(id) is not a device id")
+        }
+        struct Body: Encodable { var nonce: String; var name: String? }
+        struct Answer: Decodable { var ticket: String }
+        let answer: Answer = try await send("POST", "/v1/me/devices/\(id)/lan-ticket", body: Body(nonce: nonce, name: name))
+        return answer.ticket
+    }
+
     // MARK: Hosted gizlets
 
     public func inspect(_ gizletToml: String) async throws -> HostedInspect {

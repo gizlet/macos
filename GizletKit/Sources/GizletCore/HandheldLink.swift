@@ -1,0 +1,874 @@
+import CryptoKit
+import Foundation
+import Security
+
+// Wi-Fi access to the account's handhelds: a handheld signed in to gizlet.io
+// serves its remote API on the local network, over HTTPS with a certificate
+// whose public key it reported to gizlet.io. This Mac trusts that key and no
+// other, asks the handheld for a nonce, asks gizlet.io to sign a ticket for it
+// (which gizlet.io does only for the handheld's own account), and trades the
+// ticket for a session. The gizlet.io token never goes to the handheld.
+
+// MARK: The account's devices
+
+/// A device signed in to the account, as `GET /api/v1/me/devices` lists it.
+public struct AccountDevice: Decodable, Equatable, Identifiable, Sendable {
+    /// What a handheld reported about Wi-Fi access: its LAN key, its name on
+    /// the network, its addresses and whether the switch is on.
+    public struct LAN: Decodable, Equatable, Sendable {
+        /// The SHA-256 of its certificate's public key (DER SubjectPublicKeyInfo), 64 lowercase hex.
+        public var key: String
+        /// Its hostname, without `.local`.
+        public var host: String
+        public var addresses: [String]
+        public var access: Bool
+
+        public init(key: String, host: String, addresses: [String] = [], access: Bool = true) {
+            self.key = key
+            self.host = host
+            self.addresses = addresses
+            self.access = access
+        }
+
+        enum CodingKeys: String, CodingKey { case key, host, addresses, access }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            key = try container.decode(String.self, forKey: .key).lowercased()
+            guard LANKey.isValid(key) else {
+                throw DecodingError.dataCorruptedError(forKey: .key, in: container, debugDescription: "not a LAN key")
+            }
+            host = try container.decodeIfPresent(String.self, forKey: .host) ?? ""
+            addresses = try container.decodeIfPresent([String].self, forKey: .addresses) ?? []
+            access = try container.decodeIfPresent(Bool.self, forKey: .access) ?? false
+        }
+    }
+
+    public static let handheldClientID = "gizlet-os"
+
+    /// The device's session id on gizlet.io.
+    public var id: String
+    public var clientID: String
+    public var name: String?
+    public var model: String?
+    public var osVersion: String?
+    public var lastActiveAt: String?
+    /// Nil for a handheld whose Gizlet OS has no Wi-Fi access yet.
+    public var lan: LAN?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, model, lan
+        case clientID = "client_id"
+        case osVersion = "os_version"
+        case lastActiveAt = "last_active_at"
+    }
+
+    public init(id: String, clientID: String = AccountDevice.handheldClientID, name: String? = nil, model: String? = nil, osVersion: String? = nil,
+                lastActiveAt: String? = nil, lan: LAN? = nil) {
+        self.id = id
+        self.clientID = clientID
+        self.name = name
+        self.model = model
+        self.osVersion = osVersion
+        self.lastActiveAt = lastActiveAt
+        self.lan = lan
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        clientID = try container.decodeIfPresent(String.self, forKey: .clientID) ?? ""
+        name = try container.decodeIfPresent(String.self, forKey: .name)
+        model = try container.decodeIfPresent(String.self, forKey: .model)
+        osVersion = try container.decodeIfPresent(String.self, forKey: .osVersion)
+        lastActiveAt = try container.decodeIfPresent(String.self, forKey: .lastActiveAt)
+        // A LAN entry this version cannot use counts as none.
+        lan = try? container.decodeIfPresent(LAN.self, forKey: .lan)
+    }
+
+    public var isHandheld: Bool { clientID == Self.handheldClientID }
+
+    /// Its name, else its hostname, else its model.
+    public var displayName: String {
+        for candidate in [name, lan?.host, model] {
+            if let candidate, !candidate.trimmingCharacters(in: .whitespaces).isEmpty { return candidate }
+        }
+        return "Gizlet"
+    }
+
+    public var lastActive: Date? { lastActiveAt.flatMap(parseServerDate) }
+}
+
+/// Where a handheld of the account stands, as the Handhelds list shows it.
+public enum HandheldStatus: Equatable, Sendable {
+    /// Found on this network at the address, with the key gizlet.io recorded.
+    case onNetwork(String)
+    case notOnNetwork
+    /// Wi-Fi Access is off in its settings.
+    case accessOff
+    /// Its Gizlet OS reports nothing about Wi-Fi access: it needs an update.
+    case needsUpdate
+    /// Something on this network answers for it with another key.
+    case unconfirmed(presented: String)
+
+    /// The status of `device`, given the address it was confirmed at, or the key an answer for it presented instead.
+    public static func of(_ device: AccountDevice, found: String?, presented: String? = nil) -> HandheldStatus {
+        guard let lan = device.lan else { return .needsUpdate }
+        guard lan.access else { return .accessOff }
+        if let found { return .onNetwork(found) }
+        if let presented, presented != lan.key { return .unconfirmed(presented: presented) }
+        return .notOnNetwork
+    }
+
+    public var isOnNetwork: Bool { if case .onNetwork = self { true } else { false } }
+}
+
+// MARK: The handheld's key
+
+/// A handheld's LAN key: the SHA-256 of its TLS certificate's DER SubjectPublicKeyInfo, in lowercase hex.
+public enum LANKey {
+    public static func isValid(_ key: String) -> Bool {
+        key.utf8.count == 64 && key.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    /// The first 16 hex characters, which the handheld's mDNS TXT record `k` carries.
+    public static func prefix(_ key: String) -> String { String(key.prefix(16)) }
+
+    /// The key of a DER certificate, or nil when it cannot be read.
+    public static func fingerprint(ofCertificate der: Data) -> String? {
+        spki(ofCertificate: der).map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
+    }
+
+    /// The key of the leaf certificate a TLS server presented.
+    public static func fingerprint(of trust: SecTrust) -> String? {
+        guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first else { return nil }
+        return fingerprint(ofCertificate: SecCertificateCopyData(leaf) as Data)
+    }
+
+    /// The DER SubjectPublicKeyInfo of an X.509 certificate: the seventh field of
+    /// its TBSCertificate, counting the optional version as the first.
+    static func spki(ofCertificate der: Data) -> Data? {
+        let bytes = [UInt8](der)
+        guard let certificate = element(bytes, at: 0, end: bytes.count), certificate.tag == 0x30,
+              let tbs = element(bytes, at: certificate.content, end: certificate.end), tbs.tag == 0x30 else { return nil }
+        var offset = tbs.content
+        if let version = element(bytes, at: offset, end: tbs.end), version.tag == 0xA0 { offset = version.end }
+        // serialNumber, signature, issuer, validity, subject
+        for _ in 0..<5 {
+            guard let field = element(bytes, at: offset, end: tbs.end) else { return nil }
+            offset = field.end
+        }
+        guard let spki = element(bytes, at: offset, end: tbs.end), spki.tag == 0x30 else { return nil }
+        return Data(bytes[spki.start..<spki.end])
+    }
+
+    /// One DER element at `offset`: its tag, where it starts, where its content starts and where it ends.
+    private static func element(_ bytes: [UInt8], at offset: Int, end: Int) -> (tag: UInt8, start: Int, content: Int, end: Int)? {
+        guard offset >= 0, offset + 2 <= end else { return nil }
+        var length = Int(bytes[offset + 1])
+        var content = offset + 2
+        if length & 0x80 != 0 {
+            let count = length & 0x7F
+            guard (1...4).contains(count), content + count <= end else { return nil }
+            length = 0
+            for index in 0..<count { length = length << 8 | Int(bytes[content + index]) }
+            content += count
+        }
+        guard length >= 0, content + length <= end else { return nil }
+        return (bytes[offset], offset, content, content + length)
+    }
+}
+
+/// Accepts a handheld's TLS certificate only when its key is the one gizlet.io
+/// recorded: no certificate authority, no hostname check and no exception.
+/// Without an expected key it only notes the key presented and refuses, to
+/// learn which handheld answers at an address.
+public final class LANPinning: NSObject, URLSessionDelegate, @unchecked Sendable {
+    public let expected: String?
+    private let lock = NSLock()
+    private var lastPresented: String?
+
+    public init(expected: String?) {
+        self.expected = expected
+    }
+
+    /// The key the server presented last, whether or not it was accepted.
+    public var presented: String? { lock.withLock { lastPresented } }
+
+    /// Whether a server presenting `presented` is the one expected.
+    public static func accepts(_ presented: String?, expected: String?) -> Bool {
+        guard let presented, let expected else { return false }
+        return presented == expected
+    }
+
+    public func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                           completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        let key = LANKey.fingerprint(of: trust)
+        lock.withLock { lastPresented = key }
+        if Self.accepts(key, expected: expected) {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+    }
+
+    /// A session to a handheld: nothing cached or kept, no proxy, short timeouts.
+    public static func configuration(timeout: TimeInterval = 30) -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.connectionProxyDictionary = [:]
+        configuration.waitsForConnectivity = false
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.httpMaximumConnectionsPerHost = 4
+        return configuration
+    }
+}
+
+// MARK: Errors
+
+public enum HandheldError: Error, Equatable, LocalizedError {
+    /// Nothing answered at the address.
+    case unreachable
+    /// The server presented another key than the one gizlet.io recorded; nothing was sent to it.
+    case mismatch(expected: String, presented: String)
+    /// The handheld answered with an error.
+    case refused(status: Int, code: String, message: String)
+    /// gizlet.io would not sign a ticket for this handheld.
+    case ticket(code: String, message: String)
+    case badAnswer
+    /// The local file changed while it was sent.
+    case fileChanged
+
+    public var errorDescription: String? {
+        switch self {
+        case .unreachable: "The handheld cannot be reached on this network"
+        case .mismatch: "The handheld's certificate is not the one gizlet.io recorded"
+        case .refused(_, _, let message): message
+        case .ticket(_, let message): message
+        case .badAnswer: "The handheld sent an answer this version cannot read"
+        case .fileChanged: "The file changed while it was being sent"
+        }
+    }
+
+    /// Whether the session is gone, so connecting again may help.
+    public var isUnauthorized: Bool { if case .refused(401, _, _) = self { true } else { false } }
+}
+
+// MARK: Answers of the handheld
+
+/// `GET /api/info`.
+public struct HandheldInfo: Decodable, Equatable, Sendable {
+    public struct Place: Decodable, Equatable, Identifiable, Sendable {
+        /// `home`, `tf2`, `profile`, `device` or `root`.
+        public var id: String
+        public var path: String
+
+        public init(id: String, path: String) {
+            self.id = id
+            self.path = path
+        }
+    }
+
+    public struct Storage: Decodable, Equatable, Identifiable, Sendable {
+        /// `data` or `tf2`.
+        public var id: String
+        public var path: String
+        public var fs: String?
+        public var free: UInt64
+        public var total: UInt64
+
+        public init(id: String, path: String, fs: String? = nil, free: UInt64, total: UInt64) {
+            self.id = id
+            self.path = path
+            self.fs = fs
+            self.free = free
+            self.total = total
+        }
+    }
+
+    public struct System: Decodable, Equatable, Sendable {
+        public var base: String?
+        public var launcher: String?
+        public var runtime: String?
+        public var channel: String?
+        public var os: String?
+        public var model: String?
+        public var kernel: String?
+        public var gizletOS: Bool
+        public var storage: [Storage]
+
+        enum CodingKeys: String, CodingKey {
+            case base, launcher, runtime, channel, os, model, kernel, storage
+            case gizletOS = "gizlet_os"
+        }
+
+        public init(base: String? = nil, launcher: String? = nil, runtime: String? = nil, channel: String? = nil, os: String? = nil,
+                    model: String? = nil, kernel: String? = nil, gizletOS: Bool = true, storage: [Storage] = []) {
+            self.base = base
+            self.launcher = launcher
+            self.runtime = runtime
+            self.channel = channel
+            self.os = os
+            self.model = model
+            self.kernel = kernel
+            self.gizletOS = gizletOS
+            self.storage = storage
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            base = try container.decodeIfPresent(String.self, forKey: .base)
+            launcher = try container.decodeIfPresent(String.self, forKey: .launcher)
+            runtime = try container.decodeIfPresent(String.self, forKey: .runtime)
+            channel = try container.decodeIfPresent(String.self, forKey: .channel)
+            os = try container.decodeIfPresent(String.self, forKey: .os)
+            model = try container.decodeIfPresent(String.self, forKey: .model)
+            kernel = try container.decodeIfPresent(String.self, forKey: .kernel)
+            gizletOS = try container.decodeIfPresent(Bool.self, forKey: .gizletOS) ?? false
+            storage = try container.decodeIfPresent([Storage].self, forKey: .storage) ?? []
+        }
+    }
+
+    public var device: String
+    public var places: [Place]
+    /// Where packages go on their way to being installed.
+    public var uploads: String
+    public var system: System?
+
+    public init(device: String, places: [Place] = [], uploads: String = "/data/device/remote-uploads", system: System? = nil) {
+        self.device = device
+        self.places = places
+        self.uploads = uploads
+        self.system = system
+    }
+
+    enum CodingKeys: String, CodingKey { case device, places, uploads, system }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        device = try container.decodeIfPresent(String.self, forKey: .device) ?? ""
+        places = try container.decodeIfPresent([Place].self, forKey: .places) ?? []
+        uploads = try container.decodeIfPresent(String.self, forKey: .uploads) ?? "/data/device/remote-uploads"
+        system = try? container.decodeIfPresent(System.self, forKey: .system)
+    }
+}
+
+/// A game, app or service installed on the handheld (`GET /api/apps`).
+public struct HandheldProgram: Decodable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var version: String
+    /// `game`, `app` or `service`.
+    public var kind: String
+    public var color: String?
+    public var size: UInt64?
+    /// The Store repository it came from.
+    public var source: String?
+    public var running: Bool?
+
+    public init(id: String, name: String, version: String, kind: String = "app", color: String? = nil, size: UInt64? = nil, source: String? = nil,
+                running: Bool? = nil) {
+        self.id = id
+        self.name = name
+        self.version = version
+        self.kind = kind
+        self.color = color
+        self.size = size
+        self.source = source
+        self.running = running
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, version, kind, color, size, source, running }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? id
+        version = try container.decodeIfPresent(String.self, forKey: .version) ?? ""
+        kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? "app"
+        color = try container.decodeIfPresent(String.self, forKey: .color)
+        size = try container.decodeIfPresent(UInt64.self, forKey: .size)
+        source = try container.decodeIfPresent(String.self, forKey: .source)
+        running = try container.decodeIfPresent(Bool.self, forKey: .running)
+    }
+
+    public var isService: Bool { kind == "service" }
+}
+
+/// A folder on the handheld (`GET /api/list`).
+public struct HandheldListing: Decodable, Equatable, Sendable {
+    public struct Entry: Decodable, Equatable, Identifiable, Sendable {
+        public var id: String { name }
+        public var name: String
+        public var dir: Bool
+        public var size: UInt64?
+        public var items: UInt32?
+        public var modified: String?
+        public var link: String?
+        public var special: Bool
+
+        public init(name: String, dir: Bool, size: UInt64? = nil, items: UInt32? = nil, modified: String? = nil, link: String? = nil, special: Bool = false) {
+            self.name = name
+            self.dir = dir
+            self.size = size
+            self.items = items
+            self.modified = modified
+            self.link = link
+            self.special = special
+        }
+
+        enum CodingKeys: String, CodingKey { case name, dir, size, items, modified, link, special }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            name = try container.decode(String.self, forKey: .name)
+            dir = try container.decodeIfPresent(Bool.self, forKey: .dir) ?? false
+            size = try container.decodeIfPresent(UInt64.self, forKey: .size)
+            items = try container.decodeIfPresent(UInt32.self, forKey: .items)
+            modified = try container.decodeIfPresent(String.self, forKey: .modified)
+            link = try container.decodeIfPresent(String.self, forKey: .link)
+            special = try container.decodeIfPresent(Bool.self, forKey: .special) ?? false
+        }
+
+        public var modifiedDate: Date? { modified.flatMap(parseServerDate) }
+    }
+
+    public var path: String
+    public var entries: [Entry]
+    public var free: UInt64?
+    public var total: UInt64?
+    public var readonly: Bool
+
+    public init(path: String, entries: [Entry], free: UInt64? = nil, total: UInt64? = nil, readonly: Bool = false) {
+        self.path = path
+        self.entries = entries
+        self.free = free
+        self.total = total
+        self.readonly = readonly
+    }
+
+    enum CodingKeys: String, CodingKey { case path, entries, free, total, readonly }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        path = try container.decodeIfPresent(String.self, forKey: .path) ?? "/"
+        entries = try container.decodeIfPresent([Entry].self, forKey: .entries) ?? []
+        free = try container.decodeIfPresent(UInt64.self, forKey: .free)
+        total = try container.decodeIfPresent(UInt64.self, forKey: .total)
+        readonly = try container.decodeIfPresent(Bool.self, forKey: .readonly) ?? false
+    }
+
+    /// Folders first, then by name as Finder sorts.
+    public var sorted: [Entry] {
+        entries.sorted { a, b in
+            if a.dir != b.dir { return a.dir }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+}
+
+/// What installing a package did (`POST /api/install`).
+public struct HandheldInstalled: Decodable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var version: String
+    public var updated: Bool
+
+    enum CodingKeys: String, CodingKey { case id, name, version, updated }
+
+    public init(id: String, name: String, version: String, updated: Bool) {
+        self.id = id
+        self.name = name
+        self.version = version
+        self.updated = updated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? id
+        version = try container.decodeIfPresent(String.self, forKey: .version) ?? ""
+        updated = try container.decodeIfPresent(Bool.self, forKey: .updated) ?? false
+    }
+}
+
+/// A path on the handheld: `/` and the names below it.
+public enum HandheldPath {
+    public static func join(_ folder: String, _ name: String) -> String {
+        folder.hasSuffix("/") ? folder + name : folder + "/" + name
+    }
+
+    public static func parent(_ path: String) -> String {
+        let parts = components(path)
+        return parts.isEmpty ? "/" : "/" + parts.dropLast().joined(separator: "/")
+    }
+
+    public static func components(_ path: String) -> [String] {
+        path.split(separator: "/").map(String.init)
+    }
+}
+
+// MARK: The connection
+
+/// One handheld of the account at one address, over HTTPS pinned to its key.
+/// The first request connects: the handheld's nonce, a ticket gizlet.io signs
+/// for it, and a session in exchange, kept only in memory. A request the
+/// handheld refuses with 401 connects again once.
+public actor HandheldLink {
+    /// The steps of connecting, as the connecting page shows them.
+    public enum Step: Int, Sendable { case found = 0, ticket, session }
+
+    public nonisolated let deviceID: String
+    public nonisolated let key: String
+    public nonisolated let base: URL
+    private let session: URLSession
+    private let ownsSession: Bool
+    private let pinning: LANPinning?
+    /// Asks gizlet.io for a ticket for a nonce.
+    private let ticket: @Sendable (String) async throws -> String
+    /// `X-Gizlet-Client`: the handheld matches the parts of an upload to it.
+    private let clientTag = String(UInt64.random(in: 1...UInt64.max), radix: 16)
+    private var token: String?
+    private var connecting: Task<Void, Error>?
+
+    /// The size of each part of an upload; the handheld takes at most 8 MiB.
+    public static let chunk: UInt64 = 8 << 20
+
+    public init(deviceID: String, key: String, base: URL, session: URLSession? = nil, ticket: @escaping @Sendable (String) async throws -> String) {
+        self.deviceID = deviceID
+        self.key = key
+        self.base = base
+        self.ticket = ticket
+        if let session {
+            self.session = session
+            ownsSession = false
+            pinning = nil
+        } else {
+            let pinning = LANPinning(expected: key)
+            self.pinning = pinning
+            self.session = URLSession(configuration: LANPinning.configuration(), delegate: pinning, delegateQueue: nil)
+            ownsSession = true
+        }
+    }
+
+    deinit {
+        if ownsSession { session.invalidateAndCancel() }
+    }
+
+    /// `https://<address>`, an IPv6 address in brackets; `host:port` stays as it is.
+    public static func baseURL(_ address: String) -> URL? {
+        let isIPv6 = address.filter { $0 == ":" }.count >= 2 && !address.hasPrefix("[")
+        let host = isIPv6 ? "[\(address)]" : address
+        return URL(string: "https://\(host)")
+    }
+
+    public var isConnected: Bool { token != nil }
+
+    /// Connects now, reporting each step: a nonce, a ticket for it, and the session.
+    public func connect(progress: (@Sendable (Step) -> Void)? = nil) async throws {
+        if let connecting {
+            try await connecting.value
+            return
+        }
+        let task = Task { try await self.handshake(progress: progress) }
+        connecting = task
+        defer { connecting = nil }
+        try await task.value
+    }
+
+    private func handshake(progress: (@Sendable (Step) -> Void)?) async throws {
+        token = nil
+        let nonce = try await challenge()
+        progress?(.ticket)
+        let signed = try await ticket(nonce)
+        progress?(.session)
+        struct Answer: Decodable { var token: String }
+        let answer: Answer = try await json("POST", "/lan/v1/session", body: ["ticket": signed], authorized: false)
+        guard !answer.token.isEmpty else { throw HandheldError.badAnswer }
+        token = answer.token
+    }
+
+    /// A new nonce of the handheld, valid for two minutes and once.
+    public func challenge() async throws -> String {
+        struct Answer: Decodable { var nonce: String }
+        let answer: Answer = try await json("GET", "/lan/v1/challenge", authorized: false)
+        guard !answer.nonce.isEmpty else { throw HandheldError.badAnswer }
+        return answer.nonce
+    }
+
+    /// Ends this Mac's session on the handheld.
+    public func disconnect() async {
+        guard token != nil else { return }
+        _ = try? await perform("DELETE", "/lan/v1/session", retry: false)
+        token = nil
+    }
+
+    // MARK: The remote API
+
+    public func info() async throws -> HandheldInfo {
+        try await json("GET", "/api/info")
+    }
+
+    public func programs() async throws -> [HandheldProgram] {
+        struct Answer: Decodable { var programs: [HandheldProgram] }
+        let answer: Answer = try await json("GET", "/api/apps")
+        return answer.programs
+    }
+
+    public func uninstall(_ id: String) async throws {
+        _ = try await perform("POST", "/api/apps/\(try segment(id))/uninstall")
+    }
+
+    public func start(_ id: String) async throws {
+        _ = try await perform("POST", "/api/apps/\(try segment(id))/start")
+    }
+
+    public func list(_ path: String) async throws -> HandheldListing {
+        try await json("GET", "/api/list", query: [URLQueryItem(name: "path", value: path)])
+    }
+
+    public func makeFolder(_ path: String) async throws {
+        _ = try await perform("POST", "/api/mkdir", body: try JSONEncoder().encode(["path": path]))
+    }
+
+    public func delete(_ paths: [String]) async throws {
+        _ = try await perform("POST", "/api/delete", body: try JSONEncoder().encode(["paths": paths]))
+    }
+
+    /// Downloads a file from the handheld into `destination`, replacing what is there.
+    public func download(_ path: String, to destination: URL) async throws {
+        try await save("/api/file", query: [URLQueryItem(name: "path", value: path)], to: destination)
+    }
+
+    /// Saves this boot's system journal, as text, into `destination`.
+    public func saveLog(to destination: URL) async throws {
+        try await save("/api/logs", query: [URLQueryItem(name: "unit", value: "*"), URLQueryItem(name: "download", value: "1")], to: destination, timeout: 120)
+    }
+
+    /// Sends a file to `remotePath` on the handheld in parts, and returns where it went.
+    public func upload(_ file: URL, to remotePath: String, replace: Bool = false,
+                       progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> String {
+        let size = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? UInt64 ?? 0
+        struct Start: Encodable { var path: String; var size: UInt64; var replace: Bool; var token: String }
+        struct Started: Decodable { var id: String; var path: String?; var offset: UInt64?; var done: Bool? }
+        struct Moved: Decodable { var offset: UInt64; var done: Bool? }
+        let started: Started = try await json("POST", "/api/uploads",
+                                              body: Start(path: remotePath, size: size, replace: replace, token: UUID().uuidString.lowercased()))
+        let id = try segment(started.id)
+        var offset = started.offset ?? 0
+        var done = started.done ?? (size == 0)
+        progress(done ? size : offset, size)
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        do {
+            while !done {
+                try Task.checkCancellation()
+                guard offset < size else { throw HandheldError.badAnswer }
+                let length = min(Self.chunk, size - offset)
+                try handle.seek(toOffset: offset)
+                let data = try handle.read(upToCount: Int(length)) ?? Data()
+                guard UInt64(data.count) == length else { throw HandheldError.fileChanged }
+                let (body, _) = try await perform("PUT", "/api/uploads/\(id)", body: data, contentType: "application/octet-stream",
+                                                  headers: ["Content-Range": "bytes \(offset)-\(offset + length - 1)/\(size)"], accepting: [409], timeout: 180)
+                guard let moved = try? JSONDecoder().decode(Moved.self, from: body), moved.offset <= size else { throw HandheldError.badAnswer }
+                offset = moved.offset
+                done = moved.done ?? false
+                progress(offset, size)
+            }
+        } catch {
+            _ = try? await perform("DELETE", "/api/uploads/\(id)", retry: false)
+            throw error
+        }
+        return started.path ?? remotePath
+    }
+
+    /// Uploads a `.gzl` into a folder of its own under `uploads` and installs it.
+    public func install(_ package: URL, uploads: String, progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> HandheldInstalled {
+        let name = package.pathExtension.lowercased() == "gzl" ? package.lastPathComponent : package.deletingPathExtension().lastPathComponent + ".gzl"
+        let folder = HandheldPath.join(uploads, Self.randomName())
+        let path = try await upload(package, to: HandheldPath.join(folder, name), progress: progress)
+        return try await json("POST", "/api/install", body: ["path": path], timeout: 300)
+    }
+
+    /// What a system update file does: the Runtime image, or the Launcher.
+    public enum SystemPart: String, Sendable { case runtime, launcher }
+
+    /// Uploads a Runtime image (`.sqfs`) or a signed Launcher (`.gizlet`) and applies it; returns what the handheld said.
+    public func updateSystem(_ part: SystemPart, file: URL, uploads: String,
+                             progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> String {
+        let path = try await upload(file, to: HandheldPath.join(HandheldPath.join(uploads, Self.randomName()), file.lastPathComponent), progress: progress)
+        struct Answer: Decodable { var output: String? }
+        let answer: Answer = try await json("POST", "/api/system/\(part.rawValue)", body: ["path": path], timeout: 600)
+        return answer.output ?? ""
+    }
+
+    public enum Power: String, Sendable {
+        case restartLauncher = "restart-launcher"
+        case reboot
+    }
+
+    public func power(_ what: Power) async throws {
+        _ = try await perform("POST", "/api/system/\(what.rawValue)")
+    }
+
+    // MARK: Requests
+
+    private static func randomName() -> String {
+        String(UInt64.random(in: 1...UInt64.max), radix: 36)
+    }
+
+    /// A value for one path segment.
+    private func segment(_ value: String) throws -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        guard !value.isEmpty, value != ".", value != "..", let encoded = value.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            throw HandheldError.badAnswer
+        }
+        return encoded
+    }
+
+    private func url(_ path: String, query: [URLQueryItem]) throws -> URL {
+        guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { throw HandheldError.badAnswer }
+        components.percentEncodedPath = path
+        if !query.isEmpty { components.queryItems = query }
+        guard let url = components.url else { throw HandheldError.badAnswer }
+        return url
+    }
+
+    private func sessionToken() async throws -> String {
+        if let token { return token }
+        try await connect()
+        guard let token else { throw HandheldError.refused(status: 401, code: "unauthorized", message: "The handheld did not start a session") }
+        return token
+    }
+
+    private func request(_ method: String, _ path: String, query: [URLQueryItem], contentType: String?, headers: [String: String],
+                         authorized: Bool, timeout: TimeInterval) async throws -> URLRequest {
+        var request = URLRequest(url: try url(path, query: query))
+        request.httpMethod = method
+        request.timeoutInterval = timeout
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(clientTag, forHTTPHeaderField: "X-Gizlet-Client")
+        if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        if authorized { request.setValue("Bearer \(try await sessionToken())", forHTTPHeaderField: "Authorization") }
+        return request
+    }
+
+    /// Turns a failed connection into what happened: the wrong key, a cancellation or no answer.
+    private func failure(_ error: Error) -> Error {
+        if let presented = pinning?.presented, presented != key { return HandheldError.mismatch(expected: key, presented: presented) }
+        if error is CancellationError { return error }
+        if let error = error as? URLError, error.code == .cancelled {
+            return Task.isCancelled ? CancellationError() : HandheldError.unreachable
+        }
+        return HandheldError.unreachable
+    }
+
+    private func refusal(_ data: Data, status: Int) -> HandheldError {
+        struct Body: Decodable { var code: String?; var message: String? }
+        let body = try? JSONDecoder().decode(Body.self, from: data)
+        return .refused(status: status, code: body?.code ?? "http_\(status)", message: body?.message ?? "The handheld answered \(status)")
+    }
+
+    @discardableResult
+    private func perform(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil, contentType: String? = nil,
+                         headers: [String: String] = [:], authorized: Bool = true, accepting: Set<Int> = [], timeout: TimeInterval = 30,
+                         retry: Bool = true) async throws -> (Data, HTTPURLResponse) {
+        let request = try await request(method, path, query: query, contentType: contentType ?? (body == nil ? nil : "application/json"),
+                                        headers: headers, authorized: authorized, timeout: timeout)
+        let data: Data
+        let response: URLResponse
+        do {
+            if let body {
+                (data, response) = try await session.upload(for: request, from: body)
+            } else {
+                (data, response) = try await session.data(for: request)
+            }
+        } catch {
+            throw failure(error)
+        }
+        guard let http = response as? HTTPURLResponse else { throw HandheldError.badAnswer }
+        if http.statusCode == 401, authorized, retry {
+            token = nil
+            return try await perform(method, path, query: query, body: body, contentType: contentType, headers: headers, authorized: true,
+                                     accepting: accepting, timeout: timeout, retry: false)
+        }
+        guard (200..<300).contains(http.statusCode) || accepting.contains(http.statusCode) else { throw refusal(data, status: http.statusCode) }
+        return (data, http)
+    }
+
+    private func json<T: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], authorized: Bool = true,
+                                    timeout: TimeInterval = 30) async throws -> T {
+        try decode(await perform(method, path, query: query, authorized: authorized, timeout: timeout).0)
+    }
+
+    private func json<T: Decodable, Body: Encodable>(_ method: String, _ path: String, body: Body, authorized: Bool = true,
+                                                     timeout: TimeInterval = 30) async throws -> T {
+        try decode(await perform(method, path, body: try JSONEncoder().encode(body), authorized: authorized, timeout: timeout).0)
+    }
+
+    private func decode<T: Decodable>(_ data: Data) throws -> T {
+        guard let value = try? JSONDecoder().decode(T.self, from: data) else { throw HandheldError.badAnswer }
+        return value
+    }
+
+    private func save(_ path: String, query: [URLQueryItem], to destination: URL, timeout: TimeInterval = 60, retry: Bool = true) async throws {
+        let request = try await request("GET", path, query: query, contentType: nil, headers: [:], authorized: true, timeout: timeout)
+        let file: URL
+        let response: URLResponse
+        do {
+            (file, response) = try await session.download(for: request)
+        } catch {
+            throw failure(error)
+        }
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard let http = response as? HTTPURLResponse else { throw HandheldError.badAnswer }
+        if http.statusCode == 401, retry {
+            token = nil
+            return try await save(path, query: query, to: destination, timeout: timeout, retry: false)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw refusal((try? Data(contentsOf: file)) ?? Data(), status: http.statusCode)
+        }
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.moveItem(at: file, to: destination)
+    }
+}
+
+/// Learns which handheld answers at an address: the key its certificate
+/// presents, without accepting it or sending anything.
+public enum HandheldProbe {
+    public enum Answer: Equatable, Sendable {
+        /// The expected handheld answered.
+        case confirmed
+        /// Something answered with another key.
+        case other(String)
+        case none
+    }
+
+    /// Connects to `https://<address>` and checks the key it presents against `expected`;
+    /// with `expected` nil, only notes the key (as `.other`).
+    public static func check(_ address: String, expected: String?, timeout: TimeInterval = 4) async -> Answer {
+        guard let base = HandheldLink.baseURL(address), let url = URL(string: base.absoluteString + "/lan/v1/challenge") else { return .none }
+        let pinning = LANPinning(expected: expected)
+        let session = URLSession(configuration: LANPinning.configuration(timeout: timeout), delegate: pinning, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = timeout
+        do {
+            let (_, response) = try await session.data(for: request)
+            if (response as? HTTPURLResponse) != nil, let expected, pinning.presented == expected { return .confirmed }
+        } catch {}
+        if let presented = pinning.presented { return presented == expected ? .confirmed : .other(presented) }
+        return .none
+    }
+}

@@ -1,0 +1,1026 @@
+import AppKit
+import GizletCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: Words
+
+extension Localizer {
+    /// A failure of the Handhelds page, in the interface's language.
+    func handheldError(_ error: Error) -> String {
+        switch error {
+        case HandheldError.unreachable:
+            return self("The handheld can't be reached on this network.", "在这个网络上连不上这台掌机。", "このネットワークでは携帯機に接続できません。", "在這個網路上連不上這台掌機。")
+        case HandheldError.mismatch:
+            return self("Can't Confirm This Is Your Handheld", "无法确认这是你的掌机", "あなたの携帯機であることを確認できません", "無法確認這是你的掌機")
+        case HandheldError.refused(let status, _, let message) where status == 401:
+            return self("The handheld turned the connection down: \(message)", "掌机拒绝了连接：\(message)", "携帯機が接続を拒否しました：\(message)", "掌機拒絕了連線：\(message)")
+        case HandheldError.refused(_, _, let message):
+            return self("The handheld: \(message)", "掌机：\(message)", "携帯機：\(message)", "掌機：\(message)")
+        case HandheldError.badAnswer:
+            return self("The handheld sent an answer this version can't read; update Gizlet.", "掌机的回答这个版本读不懂，请更新 Gizlet。",
+                        "携帯機の応答をこのバージョンでは読めません。Gizlet を更新してください。", "掌機的回答這個版本讀不懂，請更新 Gizlet。")
+        case HandheldError.fileChanged:
+            return self("The file changed while it was being sent; try again.", "文件在发送时被改动了，请重试。", "送信中にファイルが変更されました。もう一度お試しください。", "檔案在傳送時被改動了，請重試。")
+        case let error as PublishAPIError where error.status == 404:
+            return self("gizlet.io no longer lists Wi-Fi Access for this handheld. Turn it on in the handheld's Settings → Remote Connection.",
+                        "gizlet.io 上这台掌机的 Wi-Fi 访问已不可用。请在掌机的 设置 → 远程连接 里打开 Wi-Fi 访问。",
+                        "gizlet.io ではこの携帯機の Wi-Fi アクセスが使えなくなっています。携帯機の 設定 → リモート接続 でオンにしてください。",
+                        "gizlet.io 上這台掌機的 Wi-Fi 存取已不可用。請在掌機的 設定 → 遠端連線 裡打開 Wi-Fi 存取。")
+        case is PublishAPIError:
+            return publishError(error)
+        case HandheldCacheError.noHandheldPackage:
+            return self("There is no handheld package for it.", "它没有掌机版的包。", "携帯機用のパッケージがありません。", "它沒有掌機版的套件。")
+        default:
+            return describe(error)
+        }
+    }
+
+    /// "3 hours ago", in the interface's language.
+    func ago(_ date: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = locale
+        formatter.unitsStyle = .full
+        return formatter.localizedString(for: date, relativeTo: Date())
+    }
+
+    /// What the Handhelds list says about a handheld.
+    func handheldStatus(_ status: HandheldStatus, lastActive: Date?, searching: Bool) -> String {
+        switch status {
+        case .onNetwork(let address):
+            return self("On This Network · \(address)", "在这个网络上 · \(address)", "このネットワーク上 · \(address)", "在這個網路上 · \(address)")
+        case .notOnNetwork:
+            if searching { return self("Looking on this network…", "正在这个网络上查找…", "このネットワークで探しています…", "正在這個網路上查找…") }
+            guard let lastActive else { return self("Not on This Network", "不在这个网络上", "このネットワーク上にありません", "不在這個網路上") }
+            let when = ago(lastActive)
+            return self("Not on This Network · online \(when)", "不在这个网络上 · \(when)在线", "このネットワーク上にありません · \(when)にオンライン", "不在這個網路上 · \(when)在線")
+        case .accessOff:
+            return self("Wi-Fi Access Is Off", "Wi-Fi 访问已关闭", "Wi-Fi アクセスはオフです", "Wi-Fi 存取已關閉")
+        case .needsUpdate:
+            return self("Update Gizlet OS", "需要更新质子 OS", "Gizlet OS のアップデートが必要です", "需要更新質子 OS")
+        case .unconfirmed:
+            return self("Can't Confirm This Is Your Handheld", "无法确认这是你的掌机", "あなたの携帯機であることを確認できません", "無法確認這是你的掌機")
+        }
+    }
+
+    /// The line under a handheld that cannot be opened, saying what to do.
+    func handheldHint(_ status: HandheldStatus) -> String? {
+        switch status {
+        case .accessOff:
+            return self("Turn on Wi-Fi Access in the handheld's Settings → Remote Connection.", "在掌机的 设置 → 远程连接 里打开 Wi-Fi 访问",
+                        "携帯機の 設定 → リモート接続 で Wi-Fi アクセスをオンにしてください。", "在掌機的 設定 → 遠端連線 裡打開 Wi-Fi 存取")
+        case .needsUpdate:
+            return self("Update to a Gizlet OS with Wi-Fi Access to connect; you can update it offline on the TF Card page first.",
+                        "更新到支持 Wi-Fi 访问的质子 OS 后才能连接；可以先在「TF 卡」页离线更新",
+                        "Wi-Fi アクセスに対応した Gizlet OS に更新すると接続できます。先に「TF カード」ページでオフライン更新できます。",
+                        "更新到支援 Wi-Fi 存取的質子 OS 後才能連線；可以先在「TF 卡」頁離線更新")
+        case .unconfirmed:
+            return self("Something on this network answers for it with another certificate.", "这个网络里有设备冒用它的名字，出示的证书不对。",
+                        "このネットワーク上の別の機器が、異なる証明書でこの携帯機を名乗っています。", "這個網路裡有設備冒用它的名字，出示的憑證不對。")
+        default:
+            return nil
+        }
+    }
+
+    var handheldsTitle: String { self("Handhelds", "掌机", "携帯機", "掌機") }
+    var allHandhelds: String { self("All Handhelds", "所有掌机", "すべての携帯機", "所有掌機") }
+    var findHandhelds: String { self("Find Handhelds", "查找掌机", "携帯機を探す", "查找掌機") }
+    var installOnHandheld: String { self("Install on Handheld", "装到掌机", "携帯機にインストール", "裝到掌機") }
+}
+
+extension HandheldStatus {
+    var color: Color {
+        switch self {
+        case .onNetwork: .green
+        case .notOnNetwork: Color(nsColor: .tertiaryLabelColor)
+        case .accessOff, .needsUpdate: .orange
+        case .unconfirmed: .red
+        }
+    }
+}
+
+/// The colored dot of a handheld's status.
+struct StatusDot: View {
+    let color: Color
+    var size: CGFloat = 8
+
+    var body: some View {
+        Circle().fill(color).frame(width: size, height: size)
+            .overlay(Circle().strokeBorder(color.opacity(0.25), lineWidth: color == .green ? 3 : 0).padding(-3))
+            .accessibilityHidden(true)
+    }
+}
+
+/// A handheld's picture: a symbol on a soft square.
+private struct HandheldGlyph: View {
+    var size: CGFloat = 40
+
+    var body: some View {
+        Image(systemName: "gamecontroller")
+            .font(.system(size: size * 0.42, weight: .regular))
+            .foregroundStyle(.secondary)
+            .frame(width: size, height: size)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: size * 0.26, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+// MARK: The page
+
+/// The Handhelds page: signing in, the account's handhelds and each one's page.
+struct HandheldsView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        let remote = model.remoteModel!
+        let publish = model.publishModel!
+        content(remote, publish)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle(remote.selected.flatMap(remote.device)?.displayName ?? l.handheldsTitle)
+            .toolbar {
+                if case .signedIn(let account) = publish.account {
+                    ToolbarItem {
+                        Button { remote.refresh() } label: { Label(l("Find Again", "重新查找", "もう一度探す", "重新查找"), systemImage: "arrow.clockwise") }
+                            .help(l("Find Again", "重新查找", "もう一度探す", "重新查找"))
+                    }
+                    ToolbarItem { AccountMenu(account: account) }
+                }
+            }
+            .task {
+                publish.start()
+                remote.pageAppeared()
+            }
+    }
+
+    @ViewBuilder private func content(_ remote: RemoteModel, _ publish: PublishModel) -> some View {
+        switch publish.account {
+        case .unknown:
+            ProgressView()
+        case .signedOut:
+            HandheldsSignIn()
+        case .authorizing(let code):
+            HandheldsCode(code: code)
+        case .signedIn:
+            if let id = remote.selected, let device = remote.device(id) {
+                HandheldPage(device: device)
+            } else if !remote.loaded {
+                if let problem = remote.listProblem {
+                    EmptyState(symbol: "wifi.exclamationmark", title: l("Can't load your handhelds", "读不到你的掌机", "携帯機を読み込めません", "讀不到你的掌機"), message: problem) {
+                        Button(l("Try Again", "重试", "再試行", "重試")) { remote.refresh() }
+                    }
+                } else {
+                    ProgressView()
+                }
+            } else if remote.devices.isEmpty {
+                NoHandhelds()
+            } else {
+                HandheldList()
+            }
+        }
+    }
+}
+
+private struct HandheldsSignIn: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        let publish = model.publishModel!
+        CenteredPanel {
+            HandheldGlyph(size: 74)
+            Text(l("Sign in to Gizlet to find your handhelds", "登录 Gizlet，查找你的掌机", "Gizlet にサインインして携帯機を探す", "登入 Gizlet，查找你的掌機"))
+                .font(.title2.bold()).multilineTextAlignment(.center)
+            Text(l("Once you sign in, your account's handhelds are listed here and found on this network.",
+                   "登录后，这里会列出你账号下的掌机，并在这个网络上找到它们。",
+                   "サインインすると、アカウントの携帯機がここに表示され、このネットワーク上で見つかります。",
+                   "登入後，這裡會列出你帳號下的掌機，並在這個網路上找到它們。"))
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            if let problem = publish.signInProblem { NoticeBox(text: problem) }
+            Button { publish.signIn() } label: { Text(l("Sign In…", "登录…", "サインイン…", "登入…")) }
+                .buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 4)
+        }
+    }
+}
+
+private struct HandheldsCode: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let code: DeviceCode
+
+    var body: some View {
+        let publish = model.publishModel!
+        CenteredPanel {
+            HeroSymbol(symbol: "key.fill")
+            Text(l("Confirm this code in your browser", "在浏览器里确认这个代码", "ブラウザでこのコードを確認してください", "在瀏覽器裡確認這個代碼"))
+                .font(.title2.bold()).multilineTextAlignment(.center)
+            Text(code.userCode)
+                .font(.system(size: 30, weight: .bold, design: .monospaced)).tracking(4).textSelection(.enabled)
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(l("Waiting for confirmation…", "等待确认…", "確認を待っています…", "等待確認…")).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button(l("Open Browser Again", "重新打开浏览器", "ブラウザをもう一度開く", "重新打開瀏覽器")) { publish.reopenBrowser() }
+                Button(l("Cancel", "取消", "キャンセル", "取消")) { publish.cancelSignIn() }
+            }
+        }
+    }
+}
+
+private struct NoHandhelds: View {
+    @Environment(\.l) private var l
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HandheldGlyph(size: 74)
+            Text(l("Your account doesn't have any handhelds yet", "你的账号下还没有掌机", "アカウントにはまだ携帯機がありません", "你的帳號下還沒有掌機")).font(.title3.bold())
+            Text(l("A handheld shows up here once it signs in to the same Gizlet account.", "掌机登录同一个 Gizlet 账号后会自动出现在这里。",
+                   "携帯機が同じ Gizlet アカウントにサインインすると、ここに表示されます。", "掌機登入同一個 Gizlet 帳號後會自動出現在這裡。"))
+                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+            VStack(alignment: .leading, spacing: 8) {
+                step(1, l("On the handheld, open Settings → Remote Connection", "在掌机上打开 设置 → 远程连接", "携帯機で 設定 → リモート接続 を開きます", "在掌機上打開 設定 → 遠端連線"))
+                step(2, l("Choose Sign In to gizlet.io, open gizlet.io/device on a phone or this Mac, and enter the code the handheld shows",
+                          "选「登录 gizlet.io」，用手机或这台 Mac 打开 gizlet.io/device，输入掌机上的登录码",
+                          "「gizlet.io にサインイン」を選び、スマートフォンかこの Mac で gizlet.io/device を開いて、携帯機に表示されたコードを入力します",
+                          "選「登入 gizlet.io」，用手機或這台 Mac 打開 gizlet.io/device，輸入掌機上的登入碼"))
+                step(3, l("Come back here: the handheld will be in the list", "回到这里，掌机会出现在列表里", "ここに戻ると、携帯機が一覧に表示されます", "回到這裡，掌機會出現在列表裡"))
+            }
+            .frame(maxWidth: 420, alignment: .leading)
+            .padding(.top, 6)
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func step(_ n: Int, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("\(n).").monospacedDigit().foregroundStyle(.secondary)
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+// MARK: The list
+
+private struct HandheldList: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    @State private var askingAddress = false
+
+    var body: some View {
+        let remote = model.remoteModel!
+        let account = model.publishModel.accountInfo?.displayName ?? ""
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(l.handheldsTitle).font(.largeTitle.bold())
+                    Spacer()
+                    Button(l("Enter Address…", "手动输入地址…", "アドレスを入力…", "手動輸入位址…")) { askingAddress = true }
+                    Button { remote.refresh() } label: {
+                        Label(l("Find Again", "重新查找", "もう一度探す", "重新查找"), systemImage: "arrow.clockwise").labelStyle(.titleAndIcon)
+                    }
+                    .disabled(remote.searching)
+                }
+                HStack(spacing: 8) {
+                    if remote.searching { ProgressView().controlSize(.small) }
+                    Text(subtitle(remote, account: account)).foregroundStyle(.secondary)
+                }
+                if remote.localNetworkDenied { LocalNetworkBanner() }
+                if let problem = remote.listProblem { NoticeBox(text: problem) }
+                Card(padding: 0, spacing: 0) {
+                    ForEach(Array(remote.devices.enumerated()), id: \.element.id) { index, device in
+                        if index > 0 { Divider().padding(.leading, 70) }
+                        HandheldRow(device: device)
+                    }
+                }
+                if remote.others > 0 {
+                    Label(l("\(remote.others) more handhelds on this network aren't signed in to your account and aren't shown.",
+                            "这个网络上还有 \(remote.others) 台掌机没有登录你的账号，不会显示。",
+                            "このネットワーク上にはほかに \(remote.others) 台の携帯機がありますが、あなたのアカウントにサインインしていないため表示されません。",
+                            "這個網路上還有 \(remote.others) 台掌機沒有登入你的帳號，不會顯示。"), systemImage: "info.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(28)
+            .frame(maxWidth: 900, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .sheet(isPresented: $askingAddress) { AddressSheet().environment(model).environment(\.l, l) }
+    }
+
+    private func subtitle(_ remote: RemoteModel, account: String) -> String {
+        let count = remote.devices.count
+        let base = account.isEmpty
+            ? l("\(count) handhelds on your account", "你的账号下有 \(count) 台掌机", "アカウントに \(count) 台の携帯機があります", "你的帳號下有 \(count) 台掌機")
+            : l("\(count) handhelds on \(account)'s account", "\(account) 的账号下有 \(count) 台掌机", "\(account) のアカウントに \(count) 台の携帯機があります", "\(account) 的帳號下有 \(count) 台掌機")
+        guard remote.searching else { return base }
+        return base + l(" · looking on this network", " · 正在这个网络上查找", " · このネットワークで探しています", " · 正在這個網路上查找")
+    }
+}
+
+private struct HandheldRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let device: AccountDevice
+
+    var body: some View {
+        let remote = model.remoteModel!
+        let status = remote.status(of: device)
+        HStack(alignment: .center, spacing: 14) {
+            HandheldGlyph(size: 40)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(device.displayName).font(.headline)
+                Text(meta).font(.caption).foregroundStyle(.secondary)
+                if let hint = l.handheldHint(status) {
+                    Text(hint).font(.caption).foregroundStyle(status == .needsUpdate || status == .accessOff ? Color.orange : Color.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 12)
+            HStack(spacing: 7) {
+                StatusDot(color: status.color)
+                Text(l.handheldStatus(status, lastActive: device.lastActive, searching: remote.searching))
+                    .font(.callout).foregroundStyle(status.isOnNetwork ? Color.green : status == .notOnNetwork ? Color.secondary : status.color)
+                    .lineLimit(1)
+            }
+            Button(l("Open", "打开", "開く", "打開")) { remote.open(device.id) }
+                .buttonStyle(.borderedProminent)
+                .disabled(!status.isOnNetwork && !isUnconfirmed(status))
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { if status.isOnNetwork { remote.open(device.id) } }
+    }
+
+    private func isUnconfirmed(_ status: HandheldStatus) -> Bool { if case .unconfirmed = status { true } else { false } }
+
+    private var meta: String {
+        var parts: [String] = []
+        if let model = device.model { parts.append(model) }
+        if let version = device.osVersion { parts.append(l("Gizlet OS \(version)", "质子 OS \(version)", "Gizlet OS \(version)", "質子 OS \(version)")) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct LocalNetworkBanner: View {
+    @Environment(\.l) private var l
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "info.circle.fill").foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(l("Gizlet doesn't have Local Network access and can't find handhelds on this network.", "Gizlet 没有「本地网络」权限，找不到这个网络上的掌机。",
+                       "Gizlet に「ローカルネットワーク」へのアクセス権がないため、このネットワーク上の携帯機を見つけられません。", "Gizlet 沒有「區域網路」權限，找不到這個網路上的掌機。")).bold()
+                Text(l("Turn on Gizlet in System Settings → Privacy & Security → Local Network.", "在 系统设置 → 隐私与安全性 → 本地网络 里打开 Gizlet。",
+                       "システム設定 → プライバシーとセキュリティ → ローカルネットワーク で Gizlet をオンにしてください。", "在 系統設定 → 隱私權與安全性 → 區域網路 裡打開 Gizlet。"))
+            }
+            .font(.callout)
+            Spacer(minLength: 8)
+            Button(l("Open System Settings", "打开系统设置", "システム設定を開く", "打開系統設定")) {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") { NSWorkspace.shared.open(url) }
+            }
+        }
+        .padding(12)
+        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.orange.opacity(0.3)))
+    }
+}
+
+private struct AddressSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    @Environment(\.dismiss) private var dismiss
+    @State private var address = ""
+    @State private var trying = false
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(l("Enter the Handheld's Address", "输入掌机地址", "携帯機のアドレスを入力", "輸入掌機位址")).font(.title3.bold())
+            Text(l("The address shown in the handheld's Settings → Remote Connection, such as 10.0.8.23.", "掌机 设置 → 远程连接 里显示的地址，例如 10.0.8.23。",
+                   "携帯機の 設定 → リモート接続 に表示されるアドレス（例：10.0.8.23）。", "掌機 設定 → 遠端連線 裡顯示的位址，例如 10.0.8.23。"))
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            TextField("10.0.8.23", text: $address).textFieldStyle(.roundedBorder).onSubmit(go)
+            if let problem { NoticeBox(text: problem) }
+            HStack {
+                Spacer()
+                Button(l("Cancel", "取消", "キャンセル", "取消")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(l("Connect", "连接", "接続", "連線"), action: go).keyboardShortcut(.defaultAction)
+                    .disabled(trying || address.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    private func go() {
+        trying = true
+        problem = nil
+        Task {
+            let ok = await model.remoteModel.tryAddress(address)
+            trying = false
+            if ok {
+                dismiss()
+            } else {
+                problem = l("None of your handhelds answers at this address with Wi-Fi Access on.", "这个地址上没有你账号下、开着 Wi-Fi 访问的掌机。",
+                            "このアドレスには、Wi-Fi アクセスがオンになっているあなたの携帯機がありません。", "這個位址上沒有你帳號下、開著 Wi-Fi 存取的掌機。")
+            }
+        }
+    }
+}
+
+// MARK: One handheld
+
+private struct HandheldPage: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let device: AccountDevice
+
+    var body: some View {
+        let remote = model.remoteModel!
+        let status = remote.status(of: device)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                header(remote)
+                if let note = remote.notes[device.id] {
+                    NoteBar(note: note) { remote.notes[device.id] = nil }
+                }
+                switch remote.connections[device.id] {
+                case .connecting(let step)?:
+                    ConnectingSteps(device: device, step: step, address: remote.found[device.id] ?? "")
+                case .connected?:
+                    HandheldTabs(device: device)
+                case .failed(let message)?:
+                    NoticeBox(text: message, symbol: "xmark.octagon.fill", tint: .red)
+                    Button(l("Try Again", "重试", "再試行", "重試")) { remote.refresh(); remote.connect(device.id) }
+                        .disabled(!status.isOnNetwork)
+                case .mismatch(let expected, let presented)?:
+                    MismatchAlarm(device: device, expected: expected, presented: presented)
+                case nil:
+                    unavailable(status, remote)
+                }
+            }
+            .padding(28)
+            .frame(maxWidth: 900, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .task(id: device.id) {
+            if remote.connections[device.id] == nil, status.isOnNetwork { remote.connect(device.id) }
+        }
+    }
+
+    private func header(_ remote: RemoteModel) -> some View {
+        let connected = remote.connections[device.id] == .connected
+        let info = remote.infos[device.id]
+        return HStack(alignment: .center, spacing: 16) {
+            HandheldGlyph(size: 62)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(device.displayName).font(.title.bold())
+                Text(meta(remote)).font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
+                if connected {
+                    HStack(spacing: 6) {
+                        Chip(text: l("Connected · Encrypted", "已连接 · 加密", "接続済み · 暗号化", "已連線 · 加密"), tint: .green, dot: true)
+                        ForEach(info?.system?.storage ?? []) { storage in
+                            Chip(text: storage.id == "tf2"
+                                 ? l("TF2 \(l.bytes(storage.free)) free", "TF2 剩余 \(l.bytes(storage.free))", "TF2 空き \(l.bytes(storage.free))", "TF2 剩餘 \(l.bytes(storage.free))")
+                                 : l("\(l.bytes(storage.free)) free", "剩余 \(l.bytes(storage.free))", "空き \(l.bytes(storage.free))", "剩餘 \(l.bytes(storage.free))"))
+                        }
+                    }
+                }
+            }
+            Spacer()
+            if connected || remote.isConnecting(device.id) {
+                Button(l("Disconnect", "断开", "切断", "中斷連線")) { remote.disconnect(device.id) }
+            } else {
+                Button(l("All Handhelds", "所有掌机", "すべての携帯機", "所有掌機")) { remote.selected = nil }
+            }
+        }
+    }
+
+    private func meta(_ remote: RemoteModel) -> String {
+        var parts: [String] = []
+        if let model = device.model { parts.append(model) }
+        if let version = device.osVersion { parts.append(l("Gizlet OS \(version)", "质子 OS \(version)", "Gizlet OS \(version)", "質子 OS \(version)")) }
+        if let address = remote.found[device.id] { parts.append(address) }
+        return parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder private func unavailable(_ status: HandheldStatus, _ remote: RemoteModel) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                StatusDot(color: status.color)
+                Text(l.handheldStatus(status, lastActive: device.lastActive, searching: remote.searching)).font(.headline)
+            }
+            if let hint = l.handheldHint(status) { Text(hint).foregroundStyle(.secondary) }
+            if status == .notOnNetwork && !remote.searching {
+                Text(l("Make sure the handheld is on, on the same Wi-Fi as this Mac, with Wi-Fi Access on.", "确认掌机开着机、和这台 Mac 连着同一个 Wi-Fi，并且打开了 Wi-Fi 访问。",
+                       "携帯機の電源が入っていて、この Mac と同じ Wi-Fi に接続され、Wi-Fi アクセスがオンになっていることを確認してください。",
+                       "確認掌機開著機、和這台 Mac 連著同一個 Wi-Fi，並且打開了 Wi-Fi 存取。")).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button(l("Find Again", "重新查找", "もう一度探す", "重新查找")) { remote.refresh() }.disabled(remote.searching)
+                if status.isOnNetwork { Button(l("Connect", "连接", "接続", "連線")) { remote.connect(device.id) }.buttonStyle(.borderedProminent) }
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(CardSurface())
+    }
+}
+
+private struct Chip: View {
+    let text: String
+    var tint: Color = .secondary
+    var dot = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if dot { Circle().fill(tint).frame(width: 6, height: 6) }
+            Text(text)
+        }
+        .font(.caption.weight(.medium))
+        .padding(.horizontal, 8).padding(.vertical, 2.5)
+        .background((tint == .secondary ? Color.primary.opacity(0.07) : tint.opacity(0.14)), in: Capsule())
+        .foregroundStyle(tint == .secondary ? Color.secondary : tint)
+    }
+}
+
+private struct NoteBar: View {
+    let note: RemoteModel.Note
+    let close: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: note.kind == .success ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                .foregroundStyle(note.kind == .success ? Color.green : Color.red)
+            Text(note.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: close) { Image(systemName: "xmark").font(.caption.weight(.bold)) }.buttonStyle(.plain).foregroundStyle(.secondary)
+        }
+        .font(.callout)
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background((note.kind == .success ? Color.green : Color.red).opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+private struct ConnectingSteps: View {
+    @Environment(\.l) private var l
+    let device: AccountDevice
+    let step: HandheldLink.Step
+    let address: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            row(0, l("Found \(device.displayName) on this network", "在这个网络上找到 \(device.displayName)", "このネットワーク上で \(device.displayName) を見つけました", "在這個網路上找到 \(device.displayName)"),
+                detail: "mDNS · \(address)")
+            Divider()
+            row(1, l("Confirming your account with gizlet.io…", "向 gizlet.io 确认身份…", "gizlet.io でアカウントを確認しています…", "向 gizlet.io 確認身分…"), detail: "lan-ticket")
+            Divider()
+            row(2, l("Setting up an encrypted connection", "建立加密连接", "暗号化された接続を確立", "建立加密連線"),
+                detail: l("TLS · pinned key", "TLS · 固定指纹", "TLS · 固定された鍵", "TLS · 固定指紋"))
+        }
+        .frame(maxWidth: 560)
+    }
+
+    private func row(_ index: Int, _ text: String, detail: String) -> some View {
+        let done = index < step.rawValue
+        let now = index == step.rawValue
+        return HStack(spacing: 12) {
+            Group {
+                if done {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                } else if now {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "circle").foregroundStyle(.tertiary)
+                }
+            }
+            .frame(width: 20)
+            Text(text).foregroundStyle(index > step.rawValue ? .secondary : .primary)
+            Spacer()
+            Text(detail).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 12)
+    }
+}
+
+private struct MismatchAlarm: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let device: AccountDevice
+    let expected: String
+    let presented: String
+
+    var body: some View {
+        let remote = model.remoteModel!
+        let address = remote.found[device.id] ?? device.lan?.addresses.first ?? ""
+        VStack(alignment: .leading, spacing: 12) {
+            Label(l("Can't Confirm This Is Your Handheld", "无法确认这是你的掌机", "あなたの携帯機であることを確認できません", "無法確認這是你的掌機"), systemImage: "exclamationmark.shield")
+                .font(.title3.bold()).foregroundStyle(.red)
+            Text(l("\(address) says it is \(device.displayName), but the certificate it presents isn't the one gizlet.io recorded. Gizlet stopped connecting and sent it nothing about who you are.",
+                   "\(address) 自称 \(device.displayName)，但它出示的证书和 gizlet.io 记录的不一致。Gizlet 已停止连接，没有向它发送任何身份信息。",
+                   "\(address) は \(device.displayName) を名乗っていますが、提示された証明書が gizlet.io の記録と一致しません。Gizlet は接続を中止し、あなたの身元に関する情報を何も送っていません。",
+                   "\(address) 自稱 \(device.displayName)，但它出示的憑證和 gizlet.io 記錄的不一致。Gizlet 已停止連線，沒有向它傳送任何身分資訊。"))
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(l("gizlet.io recorded", "gizlet.io 记录", "gizlet.io の記録", "gizlet.io 記錄") + "  sha256/\(short(expected))")
+                Text(l("It presented", "对方出示", "提示された鍵", "對方出示") + "  sha256/\(short(presented))").foregroundStyle(.red)
+            }
+            .font(.system(.caption, design: .monospaced))
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            Text(l("Something on the network may be pretending to be this handheld. If the handheld signed in again just now, wait for it to report to gizlet.io and try again.",
+                   "可能是网络里有设备在冒充这台掌机。如果掌机刚刚重新登录过，稍等它向 gizlet.io 上报后再试。",
+                   "ネットワーク上の機器がこの携帯機になりすましている可能性があります。携帯機がたった今サインインし直した場合は、gizlet.io への報告を待ってからもう一度お試しください。",
+                   "可能是網路裡有設備在冒充這台掌機。如果掌機剛剛重新登入過，稍等它向 gizlet.io 回報後再試。"))
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+            Button(l("Try Again", "重试", "再試行", "重試")) { remote.disconnect(device.id); remote.selected = device.id; remote.refresh() }
+        }
+        .padding(22)
+        .frame(maxWidth: 560, alignment: .leading)
+        .background(Color.red.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.red.opacity(0.3)))
+    }
+
+    private func short(_ key: String) -> String { "\(key.prefix(4))…\(key.suffix(4))" }
+}
+
+// MARK: Apps, files and system
+
+private struct HandheldTabs: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let device: AccountDevice
+
+    var body: some View {
+        @Bindable var remote = model.remoteModel!
+        let tab = Binding(get: { remote.tab(of: device.id) }, set: { remote.tabs[device.id] = $0 })
+        VStack(alignment: .leading, spacing: 14) {
+            Picker("", selection: tab) {
+                Text(l("Apps", "应用", "アプリ", "應用")).tag(RemoteModel.Tab.apps)
+                Text(l("Files", "文件", "ファイル", "檔案")).tag(RemoteModel.Tab.files)
+                Text(l("System", "系统", "システム", "系統")).tag(RemoteModel.Tab.system)
+            }
+            .pickerStyle(.segmented).labelsHidden().frame(width: 300)
+            if let transfer = remote.transfers[device.id] {
+                HStack(spacing: 10) {
+                    Text(transfer.title).lineLimit(1).truncationMode(.middle)
+                    if let fraction = transfer.fraction { ProgressView(value: fraction).frame(maxWidth: 240) } else { ProgressView().controlSize(.small) }
+                }
+                .font(.callout)
+            }
+            switch tab.wrappedValue {
+            case .apps: HandheldApps(device: device)
+            case .files: HandheldFiles(device: device)
+            case .system: HandheldSystem(device: device)
+            }
+        }
+    }
+}
+
+private struct HandheldApps: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let device: AccountDevice
+    @State private var picking = false
+    @State private var removing: HandheldProgram?
+
+    var body: some View {
+        let remote = model.remoteModel!
+        let installing = remote.isBusy(device.id, "install")
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Spacer()
+                Menu(l("Install from Favorites…", "从收藏安装…", "お気に入りからインストール…", "從收藏安裝…")) {
+                    let favorites = remote.favoritePackages
+                    if favorites.isEmpty {
+                        Text(l("Star a gizlet in the Store to keep its handheld package here", "在商店里收藏 gizlet，它的掌机包会保存在这里",
+                               "ストアで gizlet をお気に入りにすると、携帯機用パッケージがここに保存されます", "在商店裡收藏 gizlet，它的掌機套件會保存在這裡"))
+                    }
+                    ForEach(favorites, id: \.id) { favorite in
+                        Button(favorite.name) { Task { await remote.installFavorite(favorite.id, on: device.id) } }
+                    }
+                }
+                .fixedSize()
+                .disabled(installing)
+                Button(l("Install .gzl…", "安装 .gzl…", ".gzl をインストール…", "安裝 .gzl…")) { picking = true }.disabled(installing)
+            }
+            Card(padding: 0, spacing: 0) {
+                let list = remote.programs[device.id] ?? []
+                if list.isEmpty {
+                    Text(l("Nothing is installed yet.", "还没有安装任何应用。", "まだ何もインストールされていません。", "還沒有安裝任何應用。"))
+                        .foregroundStyle(.secondary).padding(16)
+                }
+                ForEach(Array(list.enumerated()), id: \.element.id) { index, program in
+                    if index > 0 { Divider().padding(.leading, 62) }
+                    HStack(spacing: 12) {
+                        AppIcon(name: program.name, color: program.color, size: 34)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(program.name).font(.body.weight(.semibold))
+                            Text("\(program.id) · \(program.version)").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if remote.isBusy(device.id, "program:\(program.id)") {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Button(l("Uninstall", "卸载", "アンインストール", "解除安裝")) { removing = program }
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                }
+            }
+        }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.gizletPackage, .zip], allowsMultipleSelection: false) { result in
+            guard case .success(let urls) = result, let url = urls.first else { return }
+            Task {
+                let accessing = url.startAccessingSecurityScopedResource()
+                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                await remote.install(url, on: device.id)
+            }
+        }
+        .confirmationDialog(removing.map { l("Uninstall \($0.name) from the handheld?", "从掌机上卸载\($0.name)？", "携帯機から\($0.name)をアンインストールしますか？", "從掌機上解除安裝\($0.name)？") } ?? "",
+                            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { program in
+            Button(l("Uninstall", "卸载", "アンインストール", "解除安裝"), role: .destructive) { Task { await remote.uninstall(program, on: device.id) } }
+        } message: { _ in
+            Text(l("Its saves on the handheld stay.", "掌机上的存档会保留。", "携帯機のセーブデータは残ります。", "掌機上的存檔會保留。"))
+        }
+    }
+}
+
+private struct HandheldFiles: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let device: AccountDevice
+    @State private var uploading = false
+    @State private var naming = false
+    @State private var newName = ""
+    @State private var deleting: HandheldListing.Entry?
+
+    var body: some View {
+        let remote = model.remoteModel!
+        let folder = remote.folder(of: device.id)
+        let listing = remote.listings[device.id]
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(remote.infos[device.id]?.places ?? []) { place in
+                        Button(placeName(place)) { Task { await remote.list(device.id, path: place.path) } }
+                    }
+                } label: { Label(l("Places", "位置", "場所", "位置"), systemImage: "folder") }
+                .fixedSize()
+                Button { Task { await remote.list(device.id, path: HandheldPath.parent(folder)) } } label: { Image(systemName: "chevron.up") }
+                    .disabled(folder == "/")
+                    .help(l("Enclosing Folder", "上一级", "親フォルダ", "上一層"))
+                Text(folder).font(.system(.callout, design: .monospaced)).lineLimit(1).truncationMode(.head).textSelection(.enabled)
+                Spacer()
+                if remote.isBusy(device.id, "list") { ProgressView().controlSize(.small) }
+                Button(l("New Folder", "新建文件夹", "新規フォルダ", "新增檔案夾")) { newName = ""; naming = true }
+                    .disabled(listing?.readonly ?? true)
+                Button(l("Upload…", "上传…", "アップロード…", "上傳…")) { uploading = true }
+                    .disabled((listing?.readonly ?? true) || remote.isBusy(device.id, "upload"))
+            }
+            Card(padding: 0, spacing: 0) {
+                let entries = listing?.sorted ?? []
+                if listing != nil && entries.isEmpty {
+                    Text(l("This folder is empty.", "这个文件夹是空的。", "このフォルダは空です。", "這個檔案夾是空的。")).foregroundStyle(.secondary).padding(16)
+                }
+                ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                    if index > 0 { Divider().padding(.leading, 44) }
+                    row(entry, remote: remote, folder: folder)
+                }
+            }
+            if let free = listing?.free {
+                Text(l("\(l.bytes(free)) free", "剩余 \(l.bytes(free))", "空き \(l.bytes(free))", "剩餘 \(l.bytes(free))")).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .task(id: device.id) { if remote.listings[device.id] == nil { await remote.list(device.id) } }
+        .fileImporter(isPresented: $uploading, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result else { return }
+            Task {
+                let accessing = urls.map { $0.startAccessingSecurityScopedResource() }
+                defer { for (url, on) in zip(urls, accessing) where on { url.stopAccessingSecurityScopedResource() } }
+                await remote.upload(urls, on: device.id)
+            }
+        }
+        .alert(l("New Folder", "新建文件夹", "新規フォルダ", "新增檔案夾"), isPresented: $naming) {
+            TextField(l("Name", "名称", "名前", "名稱"), text: $newName)
+            Button(l("Create", "创建", "作成", "建立")) {
+                let name = newName.trimmingCharacters(in: .whitespaces)
+                if !name.isEmpty { Task { await remote.makeFolder(name, on: device.id) } }
+            }
+            Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) {}
+        }
+        .confirmationDialog(deleting.map { l("Delete \($0.name)?", "删除\($0.name)？", "\($0.name)を削除しますか？", "刪除\($0.name)？") } ?? "",
+                            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { entry in
+            Button(l("Delete", "删除", "削除", "刪除"), role: .destructive) { Task { await remote.delete([entry.name], on: device.id) } }
+        } message: { _ in
+            Text(l("It is deleted on the handheld and can't be undone.", "在掌机上删除，无法撤销。", "携帯機上で削除され、元に戻せません。", "在掌機上刪除，無法復原。"))
+        }
+    }
+
+    private func row(_ entry: HandheldListing.Entry, remote: RemoteModel, folder: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: entry.dir ? "folder.fill" : "doc").foregroundStyle(entry.dir ? Color.accentColor : .secondary).frame(width: 20)
+            Text(entry.name).lineLimit(1).truncationMode(.middle)
+            Spacer()
+            if let size = entry.size, !entry.dir { Text(l.bytes(size)).font(.caption).foregroundStyle(.secondary).monospacedDigit() }
+            if let date = entry.modifiedDate {
+                Text(date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(l.locale))).font(.caption).foregroundStyle(.secondary)
+            }
+            Menu {
+                if entry.dir {
+                    Button(l("Open", "打开", "開く", "打開")) { Task { await remote.list(device.id, path: HandheldPath.join(folder, entry.name)) } }
+                } else {
+                    Button(l("Download…", "下载…", "ダウンロード…", "下載…")) { save(entry, remote: remote) }
+                }
+                Button(l("Delete…", "删除…", "削除…", "刪除…"), role: .destructive) { deleting = entry }
+                    .disabled(remote.listings[device.id]?.readonly ?? true)
+            } label: { Image(systemName: "ellipsis.circle") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            if entry.dir { Task { await remote.list(device.id, path: HandheldPath.join(folder, entry.name)) } } else { save(entry, remote: remote) }
+        }
+    }
+
+    private func save(_ entry: HandheldListing.Entry, remote: RemoteModel) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = entry.name
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task { await remote.download(entry.name, on: device.id, to: url) }
+    }
+
+    private func placeName(_ place: HandheldInfo.Place) -> String {
+        switch place.id {
+        case "home": l("Home", "主目录", "ホーム", "主目錄")
+        case "tf2": l("TF2 Card", "TF2 卡", "TF2 カード", "TF2 卡")
+        case "profile": l("Profile", "Profile", "プロフィール", "Profile")
+        case "device": l("Device", "设备", "デバイス", "裝置")
+        case "root": l("Whole System (/)", "整个系统（/）", "システム全体（/）", "整個系統（/）")
+        default: place.path
+        }
+    }
+}
+
+private struct HandheldSystem: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let device: AccountDevice
+    @State private var pickingUpdate = false
+    @State private var confirmingReboot = false
+
+    var body: some View {
+        let remote = model.remoteModel!
+        let system = remote.infos[device.id]?.system
+        let working = remote.isBusy(device.id, "system")
+        VStack(alignment: .leading, spacing: 14) {
+            Card(padding: 0, spacing: 0) {
+                infoRow(l("Model", "型号", "モデル", "型號"), system?.model ?? device.model)
+                Divider().padding(.leading, 16)
+                infoRow(l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS"), system?.launcher)
+                Divider().padding(.leading, 16)
+                infoRow("Runtime", system?.runtime)
+                Divider().padding(.leading, 16)
+                infoRow(l("Base system", "基础系统", "ベースシステム", "基礎系統"), system?.base)
+                Divider().padding(.leading, 16)
+                infoRow(l("Update channel", "更新通道", "アップデートチャンネル", "更新通道"), system?.channel)
+                Divider().padding(.leading, 16)
+                infoRow(l("Kernel", "内核", "カーネル", "核心"), system?.kernel)
+                ForEach(system?.storage ?? []) { storage in
+                    Divider().padding(.leading, 16)
+                    infoRow(storage.id == "tf2" ? l("TF2 card", "TF2 卡", "TF2 カード", "TF2 卡") : l("Storage", "存储空间", "ストレージ", "儲存空間"),
+                            l("\(l.bytes(storage.free)) free of \(l.bytes(storage.total))", "共 \(l.bytes(storage.total))，剩余 \(l.bytes(storage.free))",
+                              "\(l.bytes(storage.total)) 中 \(l.bytes(storage.free)) 空き", "共 \(l.bytes(storage.total))，剩餘 \(l.bytes(storage.free))"))
+                }
+            }
+            Card {
+                Text(l("Update Gizlet OS", "更新质子 OS", "Gizlet OS をアップデート", "更新質子 OS")).font(.headline)
+                if let update = remote.systemUpdate(for: device.id) {
+                    Text(l("Gizlet OS \(update.tag) is available. Its Runtime and Launcher go to the handheld over Wi-Fi; restart the handheld to use it.",
+                           "质子 OS \(update.tag) 已推出。Runtime 和 Launcher 会通过 Wi-Fi 装到掌机上，重启掌机后使用。",
+                           "Gizlet OS \(update.tag) が利用できます。Runtime と Launcher を Wi-Fi で携帯機に送ります。携帯機を再起動すると使えます。",
+                           "質子 OS \(update.tag) 已推出。Runtime 和 Launcher 會透過 Wi-Fi 裝到掌機上，重新啟動掌機後使用。"))
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Button(l("Update to \(update.tag)", "更新到 \(update.tag)", "\(update.tag) にアップデート", "更新到 \(update.tag)")) { Task { await remote.updateSystem(device.id) } }
+                        .buttonStyle(.borderedProminent).disabled(working)
+                } else if remote.latestSystem != nil {
+                    Text(l("Gizlet OS is up to date.", "质子 OS 已是最新版本。", "Gizlet OS は最新です。", "質子 OS 已是最新版本。")).foregroundStyle(.secondary)
+                } else {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(l("Checking for updates…", "正在检查更新…", "アップデートを確認しています…", "正在檢查更新…")).foregroundStyle(.secondary)
+                    }
+                }
+                Button(l("Install Update File…", "安装更新文件…", "アップデートファイルをインストール…", "安裝更新檔案…")) { pickingUpdate = true }
+                    .disabled(working)
+                    .help(l("A Runtime image (.sqfs) or a signed Launcher (.gizlet)", "Runtime 镜像（.sqfs）或签名的 Launcher（.gizlet）",
+                            "Runtime イメージ（.sqfs）または署名済み Launcher（.gizlet）", "Runtime 映像（.sqfs）或簽名的 Launcher（.gizlet）"))
+            }
+            Card {
+                Text(l("Restart and Logs", "重启与日志", "再起動とログ", "重新啟動與日誌")).font(.headline)
+                HStack {
+                    Button(l("Restart Launcher", "重启 Launcher", "Launcher を再起動", "重新啟動 Launcher")) { Task { await remote.power(.restartLauncher, on: device.id) } }
+                    Button(l("Restart Handheld…", "重启掌机…", "携帯機を再起動…", "重新啟動掌機…")) { confirmingReboot = true }
+                    Spacer()
+                    Button(l("Save Log…", "保存日志…", "ログを保存…", "儲存日誌…")) { saveLog(remote) }.disabled(remote.isBusy(device.id, "log"))
+                }
+                .disabled(remote.isBusy(device.id, "power"))
+            }
+        }
+        .task(id: device.id) { await remote.loadLatestSystem() }
+        .fileImporter(isPresented: $pickingUpdate, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
+            guard case .success(let urls) = result, let url = urls.first else { return }
+            Task {
+                let accessing = url.startAccessingSecurityScopedResource()
+                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                await remote.updateSystem(from: url, on: device.id)
+            }
+        }
+        .confirmationDialog(l("Restart \(device.displayName)?", "重启\(device.displayName)？", "\(device.displayName)を再起動しますか？", "重新啟動\(device.displayName)？"),
+                            isPresented: $confirmingReboot) {
+            Button(l("Restart", "重启", "再起動", "重新啟動")) { Task { await remote.power(.reboot, on: device.id) } }
+        } message: {
+            Text(l("Apps open on it close. It reconnects when it's back on Wi-Fi.", "掌机上打开的应用会关闭，回到 Wi-Fi 后再连接。",
+                   "開いているアプリは閉じます。Wi-Fi に戻ったら再接続します。", "掌機上打開的應用會關閉，回到 Wi-Fi 後再連線。"))
+        }
+    }
+
+    private func infoRow(_ label: String, _ value: String?) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            Text(value ?? "—").foregroundStyle(.secondary).textSelection(.enabled)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 9)
+    }
+
+    private func saveLog(_ remote: RemoteModel) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(device.displayName)-journal.txt"
+        panel.allowedContentTypes = [.plainText]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task { await remote.saveLog(on: device.id, to: url) }
+    }
+}
+
+// MARK: From the Publish page
+
+/// "Install on Handheld" on a build: the account's handhelds, those on this
+/// network to choose, the others with why they can't be.
+struct InstallOnHandheldMenu: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let repo: String
+    let channel: StoreChannel
+    let hasPackage: Bool
+
+    var body: some View {
+        let remote = model.remoteModel!
+        let busy = remote.devices.contains { remote.isBusy($0.id, "install") }
+        Menu {
+            if remote.devices.isEmpty {
+                Text(remote.loaded ? l("No handhelds on your account", "你的账号下还没有掌机", "アカウントに携帯機がありません", "你的帳號下還沒有掌機")
+                                   : l("Looking for your handhelds…", "正在查找你的掌机…", "携帯機を探しています…", "正在查找你的掌機…"))
+            }
+            ForEach(remote.devices) { device in
+                let status = remote.status(of: device)
+                Button {
+                    Task { await install(on: device) }
+                } label: {
+                    Text("\(device.displayName) — \(l.handheldStatus(status, lastActive: nil, searching: remote.searching))")
+                }
+                .disabled(!status.isOnNetwork)
+            }
+            Divider()
+            Button(l("Manage Handhelds…", "管理掌机…", "携帯機を管理…", "管理掌機…")) {
+                remote.selected = nil
+                model.section = .handhelds
+            }
+        } label: {
+            if busy { ProgressView().controlSize(.small) } else { Label(l.installOnHandheld, systemImage: "gamecontroller").labelStyle(.titleAndIcon) }
+        }
+        .fixedSize()
+        .disabled(!hasPackage || busy)
+        .help(hasPackage ? "" : l("This build has no Gizlet OS package", "这个 build 没有质子 OS 包", "このビルドには Gizlet OS パッケージがありません", "這個 build 沒有質子 OS 套件"))
+        .task { remote.pageAppeared() }
+    }
+
+    private func install(on device: AccountDevice) async {
+        let remote = model.remoteModel!
+        let publish = model.publishModel!
+        if await remote.installStore(repo, channel: channel, on: device.id) {
+            publish.say(.success, l("Installed on \(device.displayName).", "已装到\(device.displayName)。", "\(device.displayName)にインストールしました。", "已裝到\(device.displayName)。"))
+        } else {
+            let reason = remote.notes[device.id]?.text ?? {
+                if case .failed(let message)? = remote.connections[device.id] { return message }
+                return l.handheldStatus(remote.status(of: device), lastActive: nil, searching: false)
+            }()
+            publish.say(.failure, l("Couldn't install on \(device.displayName): \(reason)", "没能装到\(device.displayName)：\(reason)",
+                                    "\(device.displayName)にインストールできませんでした：\(reason)", "沒能裝到\(device.displayName)：\(reason)"))
+        }
+    }
+}
