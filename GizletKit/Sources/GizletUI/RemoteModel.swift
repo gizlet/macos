@@ -81,6 +81,8 @@ public final class RemoteModel {
     private var connectTasks: [String: Task<Void, Never>] = [:]
     /// Goes up for a handheld whenever its link goes, so what the old link brings back is dropped.
     private var epochs: [String: Int] = [:]
+    /// The operations running on each handheld's link, by what they do.
+    private var operations: [String: [String: Task<Void, Error>]] = [:]
     /// Bonjour found something while a search ran: it searches once more when done.
     private var searchAgain = false
     private var browser: HandheldBrowser?
@@ -425,9 +427,11 @@ public final class RemoteModel {
         epochs[id, default: 0] += 1
         connectTasks[id]?.cancel()
         connectTasks[id] = nil
+        cancelOperations(id)
         if let link = links[id] { Task { await link.disconnect() } }
         links[id] = nil
         connections[id] = nil
+        folders[id] = nil
         infos[id] = nil
         programs[id] = nil
         listings[id] = nil
@@ -467,25 +471,50 @@ public final class RemoteModel {
     /// Closes a handheld's link after a failure, keeping what its page shows.
     private func forget(_ id: String) {
         epochs[id, default: 0] += 1
+        cancelOperations(id)
         if let link = links[id] { Task { await link.disconnect() } }
         links[id] = nil
     }
 
-    /// Runs `body` on a connected handheld with `what` marked busy; a failure becomes a note or the connection's state.
-    private func run(_ id: String, _ what: String, _ body: @escaping (HandheldLink) async throws -> Void) async {
+    /// One operation on a handheld's link: what it brings back counts only while that link is
+    /// still the handheld's and the account is the same.
+    struct Turn {
+        let id: String
+        let epoch: Int
+        let generation: Int
+    }
+
+    func isCurrent(_ turn: Turn) -> Bool {
+        turn.generation == generation && epochs[turn.id, default: 0] == turn.epoch && links[turn.id] != nil
+    }
+
+    /// Runs `body` on a connected handheld with `what` marked busy, as a task of its own that
+    /// is cancelled when the link goes. A failure becomes a note or the connection's state; a
+    /// body checks `isCurrent` before changing anything with what it got.
+    private func run(_ id: String, _ what: String, _ body: @escaping @MainActor (HandheldLink, Turn) async throws -> Void) async {
         guard let link = links[id] else { return }
         let key = "\(id):\(what)"
         guard !busy.contains(key) else { return }
         busy.insert(key)
-        defer { busy.remove(key) }
-        let generation = generation
-        let epoch = epochs[id, default: 0]
+        let turn = Turn(id: id, epoch: epochs[id, default: 0], generation: generation)
+        let task = Task { @MainActor in try await body(link, turn) }
+        operations[id, default: [:]][key] = task
+        defer {
+            busy.remove(key)
+            if operations[id]?[key] == task { operations[id]?[key] = nil }
+        }
         do {
-            try await body(link)
+            try await task.value
         } catch {
-            guard generation == self.generation, epochs[id, default: 0] == epoch else { return }
+            guard isCurrent(turn) else { return }
             failed(id, error)
         }
+    }
+
+    /// Stops what a handheld's link is doing.
+    private func cancelOperations(_ id: String) {
+        for task in operations[id]?.values ?? [:].values { task.cancel() }
+        operations[id] = nil
     }
 
     public func isBusy(_ id: String, _ what: String) -> Bool { busy.contains("\(id):\(what)") }
@@ -494,35 +523,45 @@ public final class RemoteModel {
         notes[id] = Note(kind: kind, text: text)
     }
 
+    /// Shows a transfer, while the operation is current.
+    private func show(_ turn: Turn, _ transfer: Transfer?) {
+        guard isCurrent(turn) else { return }
+        transfers[turn.id] = transfer
+    }
+
     // MARK: Apps
 
     public func reloadPrograms(_ id: String) async {
-        await run(id, "programs") { link in
+        await run(id, "programs") { link, turn in
             let list = try await link.programs()
+            guard self.isCurrent(turn) else { return }
             self.programs[id] = list
         }
     }
 
     public func uninstall(_ program: HandheldProgram, on id: String) async {
-        await run(id, "program:\(program.id)") { link in
+        await run(id, "program:\(program.id)") { link, turn in
             try await link.uninstall(program.id)
+            let list = try? await link.programs()
+            guard self.isCurrent(turn) else { return }
             self.say(id, .success, self.l("Uninstalled \(program.name).", "已卸载\(program.name)。", "\(program.name)をアンインストールしました。", "已解除安裝\(program.name)。"))
-            self.programs[id] = try await link.programs()
+            if let list { self.programs[id] = list }
         }
     }
 
     /// Sends a `.gzl` to the handheld and installs it there.
-    public func install(_ file: URL, on id: String, removeAfter: Bool = false) async {
-        await run(id, "install") { link in
-            defer { if removeAfter { try? FileManager.default.removeItem(at: file) } }
-            let uploads = try await self.uploadsFolder(id, link)
-            self.transfers[id] = Transfer(title: file.lastPathComponent, fraction: 0)
-            defer { self.transfers[id] = nil }
+    public func install(_ file: URL, on id: String) async {
+        await run(id, "install") { link, turn in
+            let uploads = try await self.uploadsFolder(link, turn)
+            self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
+            defer { self.show(turn, nil) }
             let installed = try await link.install(file, uploads: uploads, progress: self.reporter(id))
+            let list = try? await link.programs()
+            guard self.isCurrent(turn) else { return }
             self.say(id, .success, installed.updated
                 ? self.l("Updated \(installed.name) to \(installed.version).", "已把\(installed.name)更新到 \(installed.version)。", "\(installed.name)を \(installed.version) に更新しました。", "已把\(installed.name)更新到 \(installed.version)。")
                 : self.l("Installed \(installed.name) \(installed.version).", "已安装\(installed.name) \(installed.version)。", "\(installed.name) \(installed.version) をインストールしました。", "已安裝\(installed.name) \(installed.version)。"))
-            self.programs[id] = try await link.programs()
+            if let list { self.programs[id] = list }
         }
     }
 
@@ -539,10 +578,10 @@ public final class RemoteModel {
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    private func uploadsFolder(_ id: String, _ link: HandheldLink) async throws -> String {
-        if let info = infos[id] { return info.uploads }
+    private func uploadsFolder(_ link: HandheldLink, _ turn: Turn) async throws -> String {
+        if let info = infos[turn.id] { return info.uploads }
         let info = try await link.info()
-        infos[id] = info
+        if isCurrent(turn) { infos[turn.id] = info }
         return info.uploads
     }
 
@@ -557,63 +596,77 @@ public final class RemoteModel {
 
     // MARK: Files
 
+    /// The folder the Files tab shows, or is about to.
     public func folder(of id: String) -> String {
         folders[id] ?? infos[id]?.places.first?.path ?? "/"
     }
 
+    /// Shows a folder: it becomes the one shown at once, and its listing replaces the
+    /// one shown only if no other folder was asked for meanwhile.
     public func list(_ id: String, path: String? = nil) async {
         let path = path ?? folder(of: id)
-        await run(id, "list") { link in
+        guard links[id] != nil else { return }
+        folders[id] = path
+        await run(id, "list:\(path)") { link, turn in
             let listing = try await link.list(path)
-            self.folders[id] = listing.path
-            self.listings[id] = listing
+            self.showListing(listing, asked: path, turn)
         }
     }
 
-    public func download(_ name: String, on id: String, to destination: URL) async {
-        let path = HandheldPath.join(folder(of: id), name)
-        await run(id, "download") { link in
-            self.transfers[id] = Transfer(title: name, fraction: nil)
-            defer { self.transfers[id] = nil }
+    /// A listing of `asked`, shown if that folder is still the one shown.
+    private func showListing(_ listing: HandheldListing, asked: String, _ turn: Turn) {
+        guard isCurrent(turn), folders[turn.id] == asked || folders[turn.id] == listing.path else { return }
+        folders[turn.id] = listing.path
+        listings[turn.id] = listing
+    }
+
+    /// Downloads `name` from `folder`, the folder of the listing it was chosen in.
+    public func download(_ name: String, in folder: String, on id: String, to destination: URL) async {
+        let path = HandheldPath.join(folder, name)
+        await run(id, "download") { link, turn in
+            self.show(turn, Transfer(title: name, fraction: nil))
+            defer { self.show(turn, nil) }
             try await link.download(path, to: destination)
+            guard self.isCurrent(turn) else { return }
             self.say(id, .success, self.l("Saved \(name).", "已保存\(name)。", "\(name)を保存しました。", "已儲存\(name)。"))
         }
     }
 
-    /// Sends files into the folder shown.
-    public func upload(_ files: [URL], on id: String) async {
-        let folder = folder(of: id)
-        await run(id, "upload") { link in
+    /// Sends files into `folder`, the folder of the listing shown when they were chosen.
+    public func upload(_ files: [URL], into folder: String, on id: String) async {
+        await run(id, "upload") { link, turn in
+            defer { self.show(turn, nil) }
             for file in files where !file.hasDirectoryPath {
-                self.transfers[id] = Transfer(title: file.lastPathComponent, fraction: 0)
+                self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
                 _ = try await link.upload(file, to: HandheldPath.join(folder, file.lastPathComponent), progress: self.reporter(id))
             }
-            self.transfers[id] = nil
-            self.listings[id] = try await link.list(folder)
+            self.show(turn, nil)
+            self.showListing(try await link.list(folder), asked: folder, turn)
         }
-        transfers[id] = nil
     }
 
-    public func makeFolder(_ name: String, on id: String) async {
-        let folder = folder(of: id)
-        await run(id, "mkdir") { link in
+    public func makeFolder(_ name: String, in folder: String, on id: String) async {
+        await run(id, "mkdir") { link, turn in
             try await link.makeFolder(HandheldPath.join(folder, name))
-            self.listings[id] = try await link.list(folder)
+            self.showListing(try await link.list(folder), asked: folder, turn)
         }
     }
 
-    public func delete(_ names: [String], on id: String) async {
-        let folder = folder(of: id)
-        await run(id, "delete") { link in
+    /// Deletes `names` in `folder`, the folder of the listing they were chosen in.
+    public func delete(_ names: [String], in folder: String, on id: String) async {
+        await run(id, "delete") { link, turn in
             try await link.delete(names.map { HandheldPath.join(folder, $0) })
-            self.listings[id] = try await link.list(folder)
+            self.showListing(try await link.list(folder), asked: folder, turn)
         }
     }
 
     // MARK: System
 
     public func reloadInfo(_ id: String) async {
-        await run(id, "info") { link in self.infos[id] = try await link.info() }
+        await run(id, "info") { link, turn in
+            let info = try await link.info()
+            if self.isCurrent(turn) { self.infos[id] = info }
+        }
     }
 
     /// The newest Gizlet OS release with a system update, read once a run.
@@ -638,17 +691,18 @@ public final class RemoteModel {
     public func updateSystem(_ id: String) async {
         guard let bundle = systemUpdate(for: id) else { return }
         let runningRuntime = infos[id]?.system?.runtime
-        await run(id, "system") { link in
-            self.transfers[id] = Transfer(title: self.l("Downloading Gizlet OS \(bundle.tag)", "正在下载质子 OS \(bundle.tag)", "Gizlet OS \(bundle.tag) をダウンロード中", "正在下載質子 OS \(bundle.tag)"), fraction: nil)
-            defer { self.transfers[id] = nil }
+        await run(id, "system") { link, turn in
+            self.show(turn, Transfer(title: self.l("Downloading Gizlet OS \(bundle.tag)", "正在下载质子 OS \(bundle.tag)", "Gizlet OS \(bundle.tag) をダウンロード中", "正在下載質子 OS \(bundle.tag)"), fraction: nil))
+            defer { self.show(turn, nil) }
             let folder = try await self.verifiedSystemBundle(bundle.tag)
-            let uploads = try await self.uploadsFolder(id, link)
+            let uploads = try await self.uploadsFolder(link, turn)
             if runningRuntime != bundle.tag {
-                self.transfers[id] = Transfer(title: "Runtime \(bundle.tag)", fraction: 0)
+                self.show(turn, Transfer(title: "Runtime \(bundle.tag)", fraction: 0))
                 _ = try await link.updateSystem(.runtime, file: folder.appendingPathComponent(bundle.runtime.path), uploads: uploads, progress: self.reporter(id))
             }
-            self.transfers[id] = Transfer(title: "Launcher \(bundle.tag)", fraction: 0)
+            self.show(turn, Transfer(title: "Launcher \(bundle.tag)", fraction: 0))
             _ = try await link.updateSystem(.launcher, file: folder.appendingPathComponent(bundle.launcher.path), uploads: uploads, progress: self.reporter(id))
+            guard self.isCurrent(turn) else { return }
             self.say(id, .success, self.l("Gizlet OS \(bundle.tag) is installed; restart the handheld to use it.", "质子 OS \(bundle.tag) 已装好，重启掌机后使用。",
                                           "Gizlet OS \(bundle.tag) をインストールしました。携帯機を再起動すると使えます。", "質子 OS \(bundle.tag) 已裝好，重新啟動掌機後使用。"))
         }
@@ -673,20 +727,23 @@ public final class RemoteModel {
     /// Applies a Runtime image (`.sqfs`) or a signed Launcher (`.gizlet`) chosen on this Mac.
     public func updateSystem(from file: URL, on id: String) async {
         let part: HandheldLink.SystemPart = file.pathExtension.lowercased() == "sqfs" ? .runtime : .launcher
-        await run(id, "system") { link in
-            let uploads = try await self.uploadsFolder(id, link)
-            self.transfers[id] = Transfer(title: file.lastPathComponent, fraction: 0)
-            defer { self.transfers[id] = nil }
+        await run(id, "system") { link, turn in
+            let uploads = try await self.uploadsFolder(link, turn)
+            self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
+            defer { self.show(turn, nil) }
             let output = try await link.updateSystem(part, file: file, uploads: uploads, progress: self.reporter(id))
+            let info = try? await link.info()
+            guard self.isCurrent(turn) else { return }
             let last = output.split(separator: "\n").last.map(String.init) ?? ""
             self.say(id, .success, last.isEmpty ? self.l("Done.", "完成。", "完了しました。", "完成。") : last)
-            self.infos[id] = try? await link.info()
+            if let info { self.infos[id] = info }
         }
     }
 
     public func power(_ what: HandheldLink.Power, on id: String) async {
-        await run(id, "power") { link in
+        await run(id, "power") { link, turn in
             try await link.power(what)
+            guard self.isCurrent(turn) else { return }
             self.say(id, .success, what == .reboot
                 ? self.l("The handheld is restarting.", "掌机正在重启。", "携帯機を再起動しています。", "掌機正在重新啟動。")
                 : self.l("The Launcher is restarting.", "Launcher 正在重启。", "Launcher を再起動しています。", "Launcher 正在重新啟動。"))
@@ -695,8 +752,9 @@ public final class RemoteModel {
     }
 
     public func saveLog(on id: String, to destination: URL) async {
-        await run(id, "log") { link in
+        await run(id, "log") { link, turn in
             try await link.saveLog(to: destination)
+            guard self.isCurrent(turn) else { return }
             self.say(id, .success, self.l("Saved the log.", "已保存日志。", "ログを保存しました。", "已儲存日誌。"))
         }
     }
@@ -718,21 +776,23 @@ public final class RemoteModel {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-handheld-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: temp) }
         var installed = false
-        await run(id, "install") { link in
-            self.transfers[id] = Transfer(title: repo, fraction: nil)
-            defer { self.transfers[id] = nil }
+        await run(id, "install") { link, turn in
+            self.show(turn, Transfer(title: repo, fraction: nil))
+            defer { self.show(turn, nil) }
             await self.app.ensureSiteReady()
             let report = self.reporter(id)
             let package = try await HandheldCache(directory: temp).update(repo: repo, channel: channel, site: self.app.site) { done, total in
                 report(done, total ?? 0)
             }
             guard let file = package.url else { throw HandheldCacheError.noHandheldPackage }
-            let uploads = try await self.uploadsFolder(id, link)
-            self.transfers[id] = Transfer(title: file.lastPathComponent, fraction: 0)
+            let uploads = try await self.uploadsFolder(link, turn)
+            self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
             let result = try await link.install(file, uploads: uploads, progress: self.reporter(id))
             installed = true
+            let list = try? await link.programs()
+            guard self.isCurrent(turn) else { return }
             self.say(id, .success, self.l("Installed \(result.name) \(result.version).", "已安装\(result.name) \(result.version)。", "\(result.name) \(result.version) をインストールしました。", "已安裝\(result.name) \(result.version)。"))
-            self.programs[id] = try? await link.programs()
+            if let list { self.programs[id] = list }
         }
         return installed
     }

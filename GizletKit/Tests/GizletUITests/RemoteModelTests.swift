@@ -200,6 +200,72 @@ final class FakeLAN: @unchecked Sendable {
         #expect(tickets["count"] == "1")
     }
 
+    /// A connected handheld whose first folder listing waits for `gate`; the listings say they are of /a, then /b.
+    func connectedWithASlowListing(_ gate: DispatchSemaphore, _ seen: FakePublishServer) async throws -> (AppModel, RemoteModel) {
+        let network = FakeLAN()
+        network["10.0.8.23"] = keyA
+        let (model, _) = try model(network) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/lan/v1/challenge"): return (200, #"{"nonce": "nonce-abcdefghijklmnop"}"#)
+            case ("POST", "/lan/v1/session"): return (200, #"{"token": "lan-token", "expires_in": 43200}"#)
+            case ("DELETE", "/lan/v1/session"): return (204, "")
+            case ("GET", "/api/info"): return (200, #"{"device": "gizlet-a1b2", "places": [{"id": "home", "path": "/home"}], "uploads": "/u"}"#)
+            case ("GET", "/api/apps"): return (200, #"{"programs": []}"#)
+            case ("GET", "/api/list"):
+                let n = Int(seen["lists"] ?? "0")!
+                seen["lists"] = String(n + 1)
+                if n == 0 {
+                    gate.wait()
+                    return (200, #"{"path": "/a", "entries": [{"name": "same.txt", "dir": false, "size": 1, "modified": "2026-12-10T00:00:00Z"}]}"#)
+                }
+                return (200, #"{"path": "/b", "entries": [{"name": "same.txt", "dir": false, "size": 2, "modified": "2026-12-10T00:00:00Z"}]}"#)
+            case ("POST", "/api/delete"):
+                seen["deleted"] = String(decoding: request.body, as: UTF8.self)
+                return (200, #"{"deleted": 1}"#)
+            default: return (404, #"{"code": "not_found", "message": "no"}"#)
+            }
+        }
+        let remote = model.remoteModel!
+        try await eventually(10, "the list") { remote.loaded && remote.found["sa"] != nil }
+        remote.open("sa")
+        try await eventually(10, "connected") { remote.connections["sa"] == .connected }
+        return (model, remote)
+    }
+
+    @Test func aSlowListingDoesNotReplaceTheFolderShown() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let seen = FakePublishServer()
+        let (_, remote) = try await connectedWithASlowListing(gate, seen)
+        let first = Task { await remote.list("sa", path: "/a") }
+        try await eventually(5, "the first listing asked for") { seen["lists"] == "1" }
+        await remote.list("sa", path: "/b")
+        #expect(remote.listings["sa"]?.path == "/b")
+        gate.signal()
+        await first.value
+        #expect(remote.listings["sa"]?.path == "/b")
+        #expect(remote.folder(of: "sa") == "/b")
+        // An entry acts in the folder of the listing it was chosen in, whatever is shown since.
+        await remote.delete(["same.txt"], in: "/a", on: "sa")
+        let deleted = try JSONSerialization.jsonObject(with: Data(try #require(seen["deleted"]).utf8)) as? [String: [String]]
+        #expect(deleted?["paths"] == ["/a/same.txt"])
+        #expect(remote.listings["sa"]?.path == "/b")
+    }
+
+    @Test func aListingThatArrivesAfterDisconnectingIsDropped() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let seen = FakePublishServer()
+        let (_, remote) = try await connectedWithASlowListing(gate, seen)
+        let first = Task { await remote.list("sa", path: "/a") }
+        try await eventually(5, "the listing asked for") { seen["lists"] == "1" }
+        remote.disconnect("sa")
+        gate.signal()
+        await first.value
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(remote.listings["sa"] == nil)
+        #expect(remote.folders["sa"] == nil)
+        #expect(remote.connections["sa"] == nil)
+    }
+
     @Test func noLocalNetworkPermissionShowsTheBanner() async throws {
         let (model, browse) = try model(FakeLAN())
         let remote = model.remoteModel!

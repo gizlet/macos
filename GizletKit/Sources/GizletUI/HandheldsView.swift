@@ -753,6 +753,8 @@ private struct HandheldFiles: View {
     @Environment(\.l) private var l
     let device: AccountDevice
     @State private var uploading = false
+    /// The folder of the listing shown when an action was chosen: where it acts.
+    @State private var target = "/"
     @State private var naming = false
     @State private var newName = ""
     @State private var deleting: HandheldListing.Entry?
@@ -761,6 +763,8 @@ private struct HandheldFiles: View {
         let remote = model.remoteModel!
         let folder = remote.folder(of: device.id)
         let listing = remote.listings[device.id]
+        // Entries and their actions belong to the listing they came from, even while another folder loads.
+        let shown = listing?.path ?? folder
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Menu {
@@ -774,10 +778,10 @@ private struct HandheldFiles: View {
                     .help(l("Enclosing Folder", "上一级", "親フォルダ", "上一層"))
                 Text(folder).font(.system(.callout, design: .monospaced)).lineLimit(1).truncationMode(.head).textSelection(.enabled)
                 Spacer()
-                if remote.isBusy(device.id, "list") { ProgressView().controlSize(.small) }
-                Button(l("New Folder", "新建文件夹", "新規フォルダ", "新增檔案夾")) { newName = ""; naming = true }
+                if listing?.path != folder { ProgressView().controlSize(.small) }
+                Button(l("New Folder", "新建文件夹", "新規フォルダ", "新增檔案夾")) { target = shown; newName = ""; naming = true }
                     .disabled(listing?.readonly ?? true)
-                Button(l("Upload…", "上传…", "アップロード…", "上傳…")) { uploading = true }
+                Button(l("Upload…", "上传…", "アップロード…", "上傳…")) { target = shown; uploading = true }
                     .disabled((listing?.readonly ?? true) || remote.isBusy(device.id, "upload"))
             }
             Card(padding: 0, spacing: 0) {
@@ -787,7 +791,7 @@ private struct HandheldFiles: View {
                 }
                 ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                     if index > 0 { Divider().padding(.leading, 44) }
-                    row(entry, remote: remote, folder: folder)
+                    row(entry, remote: remote, folder: shown)
                 }
             }
             if let free = listing?.free {
@@ -800,20 +804,20 @@ private struct HandheldFiles: View {
             Task {
                 let accessing = urls.map { $0.startAccessingSecurityScopedResource() }
                 defer { for (url, on) in zip(urls, accessing) where on { url.stopAccessingSecurityScopedResource() } }
-                await remote.upload(urls, on: device.id)
+                await remote.upload(urls, into: target, on: device.id)
             }
         }
         .alert(l("New Folder", "新建文件夹", "新規フォルダ", "新增檔案夾"), isPresented: $naming) {
             TextField(l("Name", "名称", "名前", "名稱"), text: $newName)
             Button(l("Create", "创建", "作成", "建立")) {
                 let name = newName.trimmingCharacters(in: .whitespaces)
-                if !name.isEmpty { Task { await remote.makeFolder(name, on: device.id) } }
+                if !name.isEmpty { Task { await remote.makeFolder(name, in: target, on: device.id) } }
             }
             Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) {}
         }
         .confirmationDialog(deleting.map { l("Delete \($0.name)?", "删除\($0.name)？", "\($0.name)を削除しますか？", "刪除\($0.name)？") } ?? "",
                             isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { entry in
-            Button(l("Delete", "删除", "削除", "刪除"), role: .destructive) { Task { await remote.delete([entry.name], on: device.id) } }
+            Button(l("Delete", "删除", "削除", "刪除"), role: .destructive) { Task { await remote.delete([entry.name], in: target, on: device.id) } }
         } message: { _ in
             Text(l("It is deleted on the handheld and can't be undone.", "在掌机上删除，无法撤销。", "携帯機上で削除され、元に戻せません。", "在掌機上刪除，無法復原。"))
         }
@@ -832,9 +836,9 @@ private struct HandheldFiles: View {
                 if entry.dir {
                     Button(l("Open", "打开", "開く", "打開")) { Task { await remote.list(device.id, path: HandheldPath.join(folder, entry.name)) } }
                 } else {
-                    Button(l("Download…", "下载…", "ダウンロード…", "下載…")) { save(entry, remote: remote) }
+                    Button(l("Download…", "下载…", "ダウンロード…", "下載…")) { save(entry, in: folder, remote: remote) }
                 }
-                Button(l("Delete…", "删除…", "削除…", "刪除…"), role: .destructive) { deleting = entry }
+                Button(l("Delete…", "删除…", "削除…", "刪除…"), role: .destructive) { target = folder; deleting = entry }
                     .disabled(remote.listings[device.id]?.readonly ?? true)
             } label: { Image(systemName: "ellipsis.circle") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -842,16 +846,16 @@ private struct HandheldFiles: View {
         .padding(.horizontal, 14).padding(.vertical, 8)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
-            if entry.dir { Task { await remote.list(device.id, path: HandheldPath.join(folder, entry.name)) } } else { save(entry, remote: remote) }
+            if entry.dir { Task { await remote.list(device.id, path: HandheldPath.join(folder, entry.name)) } } else { save(entry, in: folder, remote: remote) }
         }
     }
 
-    private func save(_ entry: HandheldListing.Entry, remote: RemoteModel) {
+    private func save(_ entry: HandheldListing.Entry, in folder: String, remote: RemoteModel) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = entry.name
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task { await remote.download(entry.name, on: device.id, to: url) }
+        Task { await remote.download(entry.name, in: folder, on: device.id, to: url) }
     }
 
     private func placeName(_ place: HandheldInfo.Place) -> String {
