@@ -30,6 +30,14 @@ import Testing
         }
     }
 
+    /// A service's capabilities (gizlet.toml `capabilities`), read for the confirmation.
+    @Test func readsCapabilities() throws {
+        let service = manifestJSON(extra: #", "kind": "service", "schema": 2, "capabilities": ["CAP_NET_ADMIN"]"#)
+            .replacingOccurrences(of: #""schema": 1, "#, with: "")
+        #expect(try Manifest.parse(Data(service.utf8)).capabilities == ["CAP_NET_ADMIN"])
+        #expect(try Manifest.parse(Data(manifestJSON().utf8)).capabilities == nil)
+    }
+
     @Test func localizesNamesByPrimarySubtag() throws {
         let manifest = try Manifest.parse(Data(manifestJSON(extra: #", "names": {"zh-CN": "你好"}"#).utf8))
         #expect(manifest.name(for: "zh-CN") == "你好")

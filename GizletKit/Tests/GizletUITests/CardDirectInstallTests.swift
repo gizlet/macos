@@ -33,6 +33,8 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
     var failing: [String: String] = [:]
     /// What `check` finds; false gives a problem.
     var checkOK = true
+    /// `device/info.json` as `info` returns it.
+    var deviceInfo: [String: Any] = ["schema": 1, "targets": ["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"], "tier": "lite", "base": "v0.5.1", "inbox": 1]
 
     /// Where the next `stage` fails, as `gizlet-card stage` can once it changed the
     /// inbox: after copying its new files, with the plan as it was; or after
@@ -89,7 +91,7 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
                     ["kind": package.kind, "id": id, "manifest": ["id": id, "name": package.name, "version": package.version], "bytes": package.bytes] as [String: Any]
                 },
                 "origins": origins,
-                "info": ["schema": 1, "targets": ["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"], "tier": "lite", "base": "v0.5.1", "inbox": 1],
+                "info": deviceInfo,
                 "plan": plan ?? NSNull(), "results": NSNull(),
                 "inbox": inbox.sorted { $0.key < $1.key }.map { ["name": $0.key, "bytes": $0.value] },
                 "profiles": profiles,
@@ -150,8 +152,9 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
 }
 
 /// A `.gzl` as the Store builds one, stored: `manifest.json`, an executable, `CHECKSUMS`.
-func handheldGZL(id: String, name: String, version: String, kind: String? = nil, in directory: URL) throws -> URL {
-    let declared = kind.map { #", "kind": "\#($0)""# } ?? ""
+func handheldGZL(id: String, name: String, version: String, kind: String? = nil, capabilities: [String]? = nil, in directory: URL) throws -> URL {
+    let declared = (kind.map { #", "kind": "\#($0)""# } ?? "")
+        + (capabilities.map { #", "capabilities": [\#($0.map { "\"\($0)\"" }.joined(separator: ", "))]"# } ?? "")
     let manifest = #"{"schema": \#(kind == nil ? 1 : 2), "id": "\#(id)", "name": "\#(name)", "version": "\#(version)", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/app"\#(declared)}"#
     let entry = Data(repeating: 7, count: 5000)
     let sums = [("manifest.json", Data(manifest.utf8)), ("bin/app", entry)]
@@ -558,6 +561,62 @@ func handheldGZL(id: String, name: String, version: String, kind: String? = nil,
         #expect(last.allSatisfy { $0["src"] == nil })
         #expect(((fake.plan?["changes"] as? [[String: Any]])?.map { $0["id"] as? String }) == ["io.gizlet.relay"])
         #expect(!FileManager.default.fileExists(atPath: source.path))
+    }
+
+    /// The service confirmation: a card whose system still runs services as root says
+    /// so; one whose `device/info.json` says `unprivileged` lists what the service
+    /// declares it needs, or that it needs nothing special.
+    @Test func aServiceConfirmationSaysRootOnlyWhereTheSystemStillUsesIt() async throws {
+        let root = try scratchRoot()
+        let directory = root.url.appendingPathComponent("packages", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let split = try handheldGZL(id: "io.example.split", name: "Split", version: "1.0.0", kind: "service",
+                                    capabilities: ["CAP_NET_ADMIN", "CAP_NET_RAW"], in: directory)
+        let plain = try handheldGZL(id: "io.example.plain", name: "Plain", version: "1.0.0", kind: "service", in: directory)
+
+        // An older system: today's text, whatever the service declares.
+        let older = try await open(FakeCard(), root: root)
+        await older.cardModel.addPackage(split)
+        let asRoot = try #require(older.cardModel.serviceRequest)
+        #expect(!asRoot.unprivileged)
+        #expect(asRoot.capabilities == ["CAP_NET_ADMIN", "CAP_NET_RAW"])
+        #expect(asRoot.message(Localizer(language: .english)).hasPrefix("A service runs in the background on the handheld as root"))
+        #expect(asRoot.message(Localizer(language: .chinese)).hasPrefix("服务会在掌机后台以 root 身份运行"))
+
+        // A system without root: the capabilities, one per line.
+        let fake = FakeCard()
+        fake.deviceInfo["unprivileged"] = true
+        let model = try await open(fake, root: try scratchRoot(#function + "-new"))
+        let card = model.cardModel!
+        #expect(card.session?.contents.info?.unprivileged == true)
+        await card.addPackage(split)
+        let listed = try #require(card.serviceRequest)
+        #expect(listed.unprivileged)
+        let english = listed.message(Localizer(language: .english))
+        #expect(english == """
+            A service runs in the background on the handheld as its own user, not as root, and may start at boot. It asks for these permissions:
+            • Change network settings: interfaces, routes and firewall (CAP_NET_ADMIN)
+            • Use raw network sockets, as ping does (CAP_NET_RAW)
+
+            As when installing a service from the Store, it needs your confirmation.
+
+            Once confirmed, the handheld does not ask again when it installs it.
+            """)
+        for language in [ProfileSettings.Language.chinese, .japanese, .traditionalChinese] {
+            let text = listed.message(Localizer(language: language))
+            #expect(text.contains("CAP_NET_ADMIN") && text.contains("CAP_NET_RAW"), "\(language)")
+            #expect(!text.contains("root として") && !text.contains("root 身份") && !text.contains("root 身分"), "\(language)")
+        }
+        #expect(CardModel.ServiceRequest.describe("CAP_SYS_ADMIN", Localizer(language: .english)) == "CAP_SYS_ADMIN")
+        card.confirmService(listed)
+        #expect(card.changes.map(\.key) == ["io.example.split"])
+
+        // One that declares nothing.
+        await card.addPackage(plain)
+        let none = try #require(card.serviceRequest)
+        #expect(none.capabilities.isEmpty)
+        #expect(none.message(Localizer(language: .english)).contains("It needs no special permissions."))
+        #expect(none.message(Localizer(language: .traditionalChinese)).contains("它不需要特殊權限。"))
     }
 
     // MARK: Erase and Write

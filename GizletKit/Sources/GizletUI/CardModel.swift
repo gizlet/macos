@@ -111,13 +111,60 @@ public final class CardModel {
         }
     }
 
-    /// A service waiting for the user to confirm it may run as root on the handheld.
+    /// A service waiting for the user to confirm it may run on the handheld.
     public struct ServiceRequest: Identifiable, Equatable {
         public let id = UUID()
         public var name: String
         /// The change to add once confirmed; nil for a favorite chosen for a new card.
         var change: CardChange?
         var favorite: String?
+        /// What its manifest declares it needs (`capabilities`).
+        var capabilities: [String] = []
+        /// The card's system runs services without root (`unprivileged` in
+        /// `device/info.json`); false when the card does not say, or is new.
+        var unprivileged = false
+
+        /// What the confirmation says: on a system that runs services as root,
+        /// that this one will; on one that does not, what the service asks for.
+        public func message(_ l: Localizer) -> String {
+            guard unprivileged else {
+                return l("A service runs in the background on the handheld as root and may start at boot. As when installing a service from the Store, it needs your confirmation.\n\nOnce confirmed, the handheld does not ask again when it installs it.",
+                         "服务会在掌机后台以 root 身份运行，可能开机自启。和在商店里安装服务一样，需要你确认。\n\n确认后，掌机安装它时不会再问。",
+                         "サービスは携帯機のバックグラウンドで root として動作し、起動時に自動で始まることがあります。ストアでサービスをインストールするときと同じく、確認が必要です。\n\n確認すると、携帯機はインストール時にもう一度は尋ねません。",
+                         "服務會在掌機背景以 root 身分運行，可能開機自啟。和在商店裡安裝服務一樣，需要你確認。\n\n確認後，掌機安裝它時不會再問。")
+            }
+            guard !capabilities.isEmpty else {
+                return l("A service runs in the background on the handheld as its own user, not as root, and may start at boot. It needs no special permissions. As when installing a service from the Store, it needs your confirmation.\n\nOnce confirmed, the handheld does not ask again when it installs it.",
+                         "服务会在掌机后台以自己的用户身份运行（不是 root），可能开机自启。它不需要特殊权限。和在商店里安装服务一样，需要你确认。\n\n确认后，掌机安装它时不会再问。",
+                         "サービスは携帯機のバックグラウンドで root ではなく専用のユーザーとして動作し、起動時に自動で始まることがあります。特別な権限は必要ありません。ストアでサービスをインストールするときと同じく、確認が必要です。\n\n確認すると、携帯機はインストール時にもう一度は尋ねません。",
+                         "服務會在掌機背景以自己的使用者身分運行（不是 root），可能開機自啟。它不需要特殊權限。和在商店裡安裝服務一樣，需要你確認。\n\n確認後，掌機安裝它時不會再問。")
+            }
+            let head = l("A service runs in the background on the handheld as its own user, not as root, and may start at boot. It asks for these permissions:",
+                         "服务会在掌机后台以自己的用户身份运行（不是 root），可能开机自启。它需要以下权限：",
+                         "サービスは携帯機のバックグラウンドで root ではなく専用のユーザーとして動作し、起動時に自動で始まることがあります。次の権限を求めています：",
+                         "服務會在掌機背景以自己的使用者身分運行（不是 root），可能開機自啟。它需要以下權限：")
+            let tail = l("As when installing a service from the Store, it needs your confirmation.\n\nOnce confirmed, the handheld does not ask again when it installs it.",
+                         "和在商店里安装服务一样，需要你确认。\n\n确认后，掌机安装它时不会再问。",
+                         "ストアでサービスをインストールするときと同じく、確認が必要です。\n\n確認すると、携帯機はインストール時にもう一度は尋ねません。",
+                         "和在商店裡安裝服務一樣，需要你確認。\n\n確認後，掌機安裝它時不會再問。")
+            let list = capabilities.map { "• " + Self.describe($0, l) }.joined(separator: "\n")
+            return head + "\n" + list + "\n\n" + tail
+        }
+
+        /// A capability as the user reads it, with its name.
+        static func describe(_ capability: String, _ l: Localizer) -> String {
+            let what: String? = switch capability {
+            case "CAP_NET_ADMIN": l("Change network settings: interfaces, routes and firewall", "修改网络设置：网卡、路由和防火墙",
+                                    "ネットワーク設定の変更：インターフェース、ルート、ファイアウォール", "修改網路設定：網卡、路由和防火牆")
+            case "CAP_NET_BIND_SERVICE": l("Listen on network ports below 1024", "监听 1024 以下的网络端口",
+                                           "1024 未満のネットワークポートで待ち受け", "監聽 1024 以下的網路埠")
+            case "CAP_NET_RAW": l("Use raw network sockets, as ping does", "使用原始网络套接字（如 ping）",
+                                  "raw ネットワークソケットの使用（ping など）", "使用原始網路通訊端（如 ping）")
+            default: nil
+            }
+            guard let what else { return capability }
+            return what + l(" (\(capability))", "（\(capability)）", "（\(capability)）", "（\(capability)）")
+        }
     }
 
     public struct FileProgress: Equatable {
@@ -630,10 +677,11 @@ public final class CardModel {
         handheld.collectGarbage()
     }
 
-    /// Adds an install, asking first when it puts a root service on the card that is not there already.
+    /// Adds an install, asking first when it puts a service on the card that is not there already.
     private func add(_ staged: StagedPackage, name: String) {
         if session?.contents.needsServiceConfirmation(id: staged.id, kind: staged.kind) ?? (staged.kind == .service) {
-            serviceRequest = ServiceRequest(name: name, change: .install(staged))
+            serviceRequest = ServiceRequest(name: name, change: .install(staged), capabilities: staged.capabilities ?? [],
+                                            unprivileged: session?.contents.info?.unprivileged == true)
         } else {
             set(.install(staged))
         }
@@ -716,7 +764,7 @@ public final class CardModel {
         guard let url = cached.url, let checked = handheld.inspected[cached.sha256] else { return nil }
         return StagedPackage(id: cached.id, version: cached.version, kind: cached.packageKind, file: url.lastPathComponent, size: cached.size,
                              sha256: cached.sha256, unpackedBytes: checked.unpackedBytes, source: url, store: cached.store, favorite: favorite,
-                             name: handheld.name(of: cached.id))
+                             name: handheld.name(of: cached.id), capabilities: checked.manifest.capabilities)
     }
 
     /// Pending installs with no row of their own, listed by themselves with
@@ -772,7 +820,7 @@ public final class CardModel {
             }
             let staged = StagedPackage(id: manifest.id, version: manifest.version, kind: manifest.kind, file: package.inboxName, size: package.size,
                                        sha256: package.sha256, unpackedBytes: package.unpackedBytes, source: url, store: nil, favorite: false,
-                                       name: manifest.name(for: l.tag))
+                                       name: manifest.name(for: l.tag), capabilities: manifest.capabilities)
             add(staged, name: manifest.name(for: l.tag))
         } catch {
             notice = Notice(title: l("\(url.lastPathComponent) cannot go on this card", "不能把 \(url.lastPathComponent) 装进这张卡", "\(url.lastPathComponent) はこのカードに入れられません", "不能把 \(url.lastPathComponent) 裝進這張卡"),
@@ -1541,7 +1589,9 @@ public final class CardModel {
         guard let cached = handheld.packages[id] else { return }
         if cached.packageKind == .service {
             if chosen {
-                serviceRequest = ServiceRequest(name: handheld.name(of: id), change: nil, favorite: id)
+                // The new card's system says whether it runs services as root only once it has started.
+                serviceRequest = ServiceRequest(name: handheld.name(of: id), change: nil, favorite: id,
+                                                capabilities: handheld.inspected[cached.sha256]?.manifest.capabilities ?? [])
             } else {
                 checkedServices.remove(id)
             }

@@ -106,7 +106,8 @@ struct CardConfirmationAlert: View {
     }
 }
 
-/// Asks to confirm a service, which runs as root on the handheld.
+/// Asks to confirm a service: on an older system it runs as root; on a newer one,
+/// as its own user with the capabilities it declares.
 struct CardServiceAlert: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
@@ -118,11 +119,8 @@ struct CardServiceAlert: View {
                    isPresented: Binding(get: { card.serviceRequest != nil }, set: { if !$0 { card.serviceRequest = nil } }), presenting: card.serviceRequest) { request in
                 Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) { card.serviceRequest = nil }
                 Button(l("Add to Changes", "加入更改", "変更に追加", "加入更改")) { card.confirmService(request) }
-            } message: { _ in
-                Text(l("A service runs in the background on the handheld as root and may start at boot. As when installing a service from the Store, it needs your confirmation.\n\nOnce confirmed, the handheld does not ask again when it installs it.",
-                       "服务会在掌机后台以 root 身份运行，可能开机自启。和在商店里安装服务一样，需要你确认。\n\n确认后，掌机安装它时不会再问。",
-                       "サービスは携帯機のバックグラウンドで root として動作し、起動時に自動で始まることがあります。ストアでサービスをインストールするときと同じく、確認が必要です。\n\n確認すると、携帯機はインストール時にもう一度は尋ねません。",
-                       "服務會在掌機背景以 root 身分運行，可能開機自啟。和在商店裡安裝服務一樣，需要你確認。\n\n確認後，掌機安裝它時不會再問。"))
+            } message: { request in
+                Text(request.message(l))
             }
     }
 }
