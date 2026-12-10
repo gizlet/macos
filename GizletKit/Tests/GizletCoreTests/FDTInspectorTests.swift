@@ -191,7 +191,8 @@ func makeSampleG80CDTB() -> Data {
                 ("regulator-name", .stringProp("vcc18_lcd0")),
                 ("regulator-min-microvolt", .u32Prop([1_800_000])),
                 ("regulator-max-microvolt", .u32Prop([1_800_000])),
-                ("gpio", .u32Prop([phGPIO3, 3, 0])), // GPIO3_PA3 ACTIVE_HIGH
+                ("enable-active-high", .emptyProp()),
+                ("gpio", .u32Prop([phGPIO3, 3, 0])), // GPIO3_PA3, active-high via enable-active-high
                 ("phandle", .u32Prop([phVcc18Lcd0])),
             ]),
             TestFDTNode(name: "dsi@ff450000", children: [
@@ -343,7 +344,9 @@ func makeSampleG80CDTB() -> Data {
                     TestFDTNode(name: "gpio@ff270000", properties: [("gpio-controller", .emptyProp()), ("phandle", .u32Prop([phGPIO3]))]),
                 ]),
                 TestFDTNode(name: "vcc18-lcd0", properties: [
+                    ("compatible", .stringProp("regulator-fixed")),
                     ("regulator-name", .stringProp("vcc18_lcd0")),
+                    ("enable-active-high", .emptyProp()),
                     ("gpio", .u32Prop([phGPIO3, 3, 0])),
                     ("phandle", .u32Prop([phVcc])),
                 ]),
@@ -426,6 +429,66 @@ func makeSampleG80CDTB() -> Data {
             ]
         )
         #expect((try FDTInspector.inspect(data: buildFDT(root: withEnabledFlag))).speakerAmp.hasExternalAmplifier)
+    }
+
+    @Test func fixedRegulatorPolarityFollowsEnableActiveHighBinding() throws {
+        let phGPIO3: UInt32 = 13
+        let phReg: UInt32 = 20
+
+        func inspectSupply(gpioCells: [UInt32], enableActiveHigh: Bool) throws -> FDTPowerSupply {
+            var regProps: [(String, Data)] = [
+                ("compatible", .stringProp("regulator-fixed")),
+                ("regulator-name", .stringProp("vcc18_lcd0")),
+                ("gpio", .u32Prop(gpioCells)),
+                ("phandle", .u32Prop([phReg])),
+            ]
+            if enableActiveHigh {
+                regProps.append(("enable-active-high", .emptyProp()))
+            }
+            let root = TestFDTNode(
+                name: "",
+                children: [
+                    TestFDTNode(name: "pinctrl", children: [
+                        TestFDTNode(name: "gpio@ff270000", properties: [
+                            ("gpio-controller", .emptyProp()),
+                            ("phandle", .u32Prop([phGPIO3])),
+                        ]),
+                    ]),
+                    TestFDTNode(name: "vcc18-lcd0", properties: regProps),
+                    TestFDTNode(name: "dsi@ff450000", children: [
+                        TestFDTNode(name: "panel@0", properties: [
+                            ("power-supply", .u32Prop([phReg])),
+                        ]),
+                    ]),
+                ]
+            )
+            let info = try FDTInspector.inspect(data: buildFDT(root: root))
+            return try #require(info.panelPowerSupply)
+        }
+
+        // 3-cell gpio = <&gpio3 3 0> WITHOUT enable-active-high defaults to active-LOW per regulator-fixed binding.
+        let lowWithZeroFlag = try inspectSupply(gpioCells: [phGPIO3, 3, 0], enableActiveHigh: false)
+        #expect(lowWithZeroFlag.gpio == FDTGPIOSpec(bank: "GPIO3", pin: 3, activeLow: true))
+        #expect(lowWithZeroFlag.summary == "&vcc18_lcd0(GPIO3_PA3 LOW)")
+
+        // 3-cell gpio = <&gpio3 3 1> WITHOUT enable-active-high is also active-LOW.
+        let lowWithOneFlag = try inspectSupply(gpioCells: [phGPIO3, 3, 1], enableActiveHigh: false)
+        #expect(lowWithOneFlag.gpio == FDTGPIOSpec(bank: "GPIO3", pin: 3, activeLow: true))
+
+        // 3-cell gpio = <&gpio3 3 0> WITH enable-active-high is active-HIGH.
+        let highWithZeroFlag = try inspectSupply(gpioCells: [phGPIO3, 3, 0], enableActiveHigh: true)
+        #expect(highWithZeroFlag.gpio == FDTGPIOSpec(bank: "GPIO3", pin: 3, activeLow: false))
+        #expect(highWithZeroFlag.summary == "&vcc18_lcd0(GPIO3_PA3 HIGH)")
+
+        // 3-cell gpio = <&gpio3 3 1> WITH enable-active-high is still active-HIGH (binding ignores 3rd cell).
+        let highWithOneFlag = try inspectSupply(gpioCells: [phGPIO3, 3, 1], enableActiveHigh: true)
+        #expect(highWithOneFlag.gpio == FDTGPIOSpec(bank: "GPIO3", pin: 3, activeLow: false))
+
+        // Legacy 2-cell gpio = <&gpio3 3> also follows enable-active-high.
+        let twoCellLow = try inspectSupply(gpioCells: [phGPIO3, 3], enableActiveHigh: false)
+        #expect(twoCellLow.gpio == FDTGPIOSpec(bank: "GPIO3", pin: 3, activeLow: true))
+        let twoCellHigh = try inspectSupply(gpioCells: [phGPIO3, 3], enableActiveHigh: true)
+        #expect(twoCellHigh.gpio == FDTGPIOSpec(bank: "GPIO3", pin: 3, activeLow: false))
     }
 
     @Test func rejectsMalformedTruncatedAndOversizedDTBsWithoutCrashing() {

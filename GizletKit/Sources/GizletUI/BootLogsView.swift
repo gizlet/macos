@@ -231,12 +231,18 @@ struct BootLogsSheet: View {
 
     // MARK: - Diagnostic Boot Options (GIZLETBOOT Only)
 
+    private var isWriteProtectedCard: Bool {
+        !(currentDisk ?? disk).isWritable
+    }
+
     private var writableGizletVolume: BootLogVolume? {
         guard !cardRemoved,
               let liveDisk = currentDisk,
+              liveDisk.isWritable,
               model.flashModel.problem(liveDisk) == nil,
               let volume = report?.primaryVolume,
               volume.isGizletBoot,
+              volume.isWritable,
               liveDisk.volumes.contains(where: { $0.mountPoint == volume.mountPoint }) else {
             return nil
         }
@@ -249,6 +255,15 @@ struct BootLogsSheet: View {
             isExpanded: $showDiagnostics,
             content: {
                 VStack(alignment: .leading, spacing: 10) {
+                    if isWriteProtectedCard {
+                        Label(l("This card is write-protected; diagnostic boot options cannot be changed.",
+                                "这张卡已写保护，无法修改诊断启动选项。",
+                                "このカードは書き込み禁止のため、診断起動オプションは変更できません。",
+                                "這張卡已寫入保護，無法修改診斷開機選項。"),
+                              systemImage: "lock.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Toggle(isOn: Binding(
                         get: { report.diagnosticOptions.diagSafe },
                         set: { enabled in Task { await setDiagSafe(enabled) } }

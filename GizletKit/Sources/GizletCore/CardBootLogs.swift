@@ -32,11 +32,14 @@ public struct BootLogVolume: Equatable, Hashable, Sendable {
     public var name: String
     public var kind: String?
     public var mountPoint: URL
+    /// Whether the underlying disk medium is writable (false for write-protected SD cards).
+    public var isWritable: Bool
 
-    public init(name: String, kind: String? = nil, mountPoint: URL) {
+    public init(name: String, kind: String? = nil, mountPoint: URL, isWritable: Bool = true) {
         self.name = name
         self.kind = kind
         self.mountPoint = mountPoint
+        self.isWritable = isWritable
     }
 
     public var isGizletBoot: Bool {
@@ -236,7 +239,7 @@ public enum BootLogRedactor {
         pattern: #"(?i)(ssh-password)(?:=|\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#
     )
     private static let secretKVRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(psk|wpa_passphrase|passphrase|password|passwd|wifi_pass|secret|token)(\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"#
+        pattern: #"(?i)\b([A-Za-z0-9_.-]*(?:psk|wpa_passphrase|passphrase|password|passwd|wifi_pass|secret|token))(\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"#
     )
     private static let ssidKVRegex = try! NSRegularExpression(
         pattern: #"(?i)\b(e?ssid)(\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"#
@@ -358,6 +361,21 @@ public enum CardBootLogs {
         return "Gizlet macOS \(appVersion) (macOS \(osVer) \(arch))"
     }
 
+    /// Why a disk may not be inspected for boot logs; nil when read-only inspection is allowed.
+    ///
+    /// Keeps every safety boundary of `diskProblem` (never system/protected disks, APFS
+    /// containers, internal non-removable disks, or disk images unless allowed), while
+    /// permitting write-protected and smaller removable cards for read-only diagnostics.
+    public static func inspectProblem(_ disk: DiskInfo, protected: Set<String>, allowDiskImages: Bool = false) -> String? {
+        guard disk.bsdName.range(of: #"^disk[0-9]+$"#, options: .regularExpression) != nil else { return "not a whole disk" }
+        if protected.contains(disk.bsdName) { return "the system disk or the disk Gizlet runs from" }
+        if disk.isSynthesized { return "an APFS container" }
+        if disk.isVirtual && !allowDiskImages { return "a disk image" }
+        if disk.isInternal && !disk.isRemovable { return "an internal disk" }
+        if !disk.isRemovable && !disk.isEjectable { return "not removable" }
+        return nil
+    }
+
     /// Returns mounted FAT/exFAT volumes belonging to `disk`.
     public static func volumes(of disk: DiskInfo) -> [BootLogVolume] {
         disk.volumes.compactMap { vol in
@@ -371,7 +389,7 @@ public enum CardBootLogs {
                 kindAllowed = true
             }
             guard kindAllowed else { return nil }
-            return BootLogVolume(name: name, kind: vol.kind, mountPoint: mountPoint)
+            return BootLogVolume(name: name, kind: vol.kind, mountPoint: mountPoint, isWritable: disk.isWritable)
         }
     }
 
@@ -627,9 +645,9 @@ public enum CardBootLogs {
         return DiagnosticOptions(diagSafe: diagSafe, forceBoard: knownForce, otherForceFlags: otherForce.sorted())
     }
 
-    /// Creates or removes the empty `diag-safe` flag file on a `GIZLETBOOT` volume.
+    /// Creates or removes the empty `diag-safe` flag file on a writable `GIZLETBOOT` volume.
     public static func setDiagSafe(_ enabled: Bool, on volume: BootLogVolume) throws {
-        guard volume.isGizletBoot else { throw BootLogsError.readOnlyVolume(volume.name) }
+        guard volume.isGizletBoot, volume.isWritable else { throw BootLogsError.readOnlyVolume(volume.name) }
         let fs = SafeVolumeFS(volume: volume)
         if enabled {
             try fs.createEmptyRootFile(named: diagSafeFileName)
@@ -638,9 +656,9 @@ public enum CardBootLogs {
         }
     }
 
-    /// Sets a single `force-<dtb>` flag (or clears all known `force-*` flags when `nil`) on `GIZLETBOOT`.
+    /// Sets a single `force-<dtb>` flag (or clears all known `force-*` flags when `nil`) on a writable `GIZLETBOOT`.
     public static func setForceBoard(_ board: DiagnosticForceBoard?, on volume: BootLogVolume) throws {
-        guard volume.isGizletBoot else { throw BootLogsError.readOnlyVolume(volume.name) }
+        guard volume.isGizletBoot, volume.isWritable else { throw BootLogsError.readOnlyVolume(volume.name) }
         let fs = SafeVolumeFS(volume: volume)
         for option in DiagnosticForceBoard.allCases {
             try fs.deleteRootFileIfPresent(named: option.rawValue)
@@ -650,10 +668,10 @@ public enum CardBootLogs {
         }
     }
 
-    /// Deletes only the old diagnostic log/dump files from `GIZLETBOOT` and returns the removed filenames.
+    /// Deletes only the old diagnostic log/dump files from a writable `GIZLETBOOT` and returns the removed filenames.
     @discardableResult
     public static func clearOldLogs(on volume: BootLogVolume) throws -> [String] {
-        guard volume.isGizletBoot else { throw BootLogsError.readOnlyVolume(volume.name) }
+        guard volume.isGizletBoot, volume.isWritable else { throw BootLogsError.readOnlyVolume(volume.name) }
         let fs = SafeVolumeFS(volume: volume)
         var removed: [String] = []
         for name in clearableLogNames {
@@ -696,10 +714,10 @@ public enum CardBootLogs {
             }
             let payload: Data
             switch file.kind {
-            case .linuxBootLog, .linuxLateLog, .emmcBootConfig, .stockBootConfig:
+            case .ubootLog, .linuxBootLog, .linuxLateLog, .emmcBootConfig, .stockBootConfig:
                 let redacted = BootLogRedactor.redact(decodeText(rawData))
                 payload = Data(redacted.utf8)
-            case .ubootLog, .emmcDTB, .stockDTB:
+            case .emmcDTB, .stockDTB:
                 payload = rawData
             }
 
@@ -1522,6 +1540,11 @@ private struct SafeVolumeFS {
         }
         defer { close(dirFD) }
 
+        var fsStat = statfs()
+        if fstatfs(dirFD, &fsStat) == 0, (fsStat.f_flags & UInt32(MNT_RDONLY)) != 0 {
+            throw BootLogsError.readOnlyVolume(volume.name)
+        }
+
         var st = stat()
         if fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
             guard (st.st_mode & S_IFMT) == S_IFREG else {
@@ -1531,6 +1554,7 @@ private struct SafeVolumeFS {
         let fd = openat(dirFD, name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
         guard fd >= 0 else {
             if errno == ELOOP { throw BootLogsError.unsafePath(name) }
+            if errno == EROFS { throw BootLogsError.readOnlyVolume(volume.name) }
             throw BootLogsError.io("Cannot write \(name): \(String(cString: strerror(errno)))")
         }
         close(fd)
@@ -1549,12 +1573,18 @@ private struct SafeVolumeFS {
         }
         defer { close(dirFD) }
 
+        var fsStat = statfs()
+        if fstatfs(dirFD, &fsStat) == 0, (fsStat.f_flags & UInt32(MNT_RDONLY)) != 0 {
+            throw BootLogsError.readOnlyVolume(volume.name)
+        }
+
         var st = stat()
         guard fstatat(dirFD, matched, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return nil }
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             throw BootLogsError.unsafePath(matched)
         }
         guard unlinkat(dirFD, matched, 0) == 0 else {
+            if errno == EROFS { throw BootLogsError.readOnlyVolume(volume.name) }
             throw BootLogsError.io("Cannot remove \(matched): \(String(cString: strerror(errno)))")
         }
         return matched

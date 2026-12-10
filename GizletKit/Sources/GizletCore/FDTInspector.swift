@@ -672,18 +672,27 @@ public enum FDTInspector {
         return map
     }
 
-    private static func parseGPIO(_ data: Data?, gpioBankMap: [UInt32: String], defaultActiveLow: Bool = false) -> FDTGPIOSpec? {
+    private static func parseGPIO(_ data: Data?, gpioBankMap: [UInt32: String]) -> FDTGPIOSpec? {
         guard let data, data.count >= 8 else { return nil }
         let phandle = data.u32BE(0)
         let pin = data.u32BE(4)
-        let activeLow: Bool
-        if data.count >= 12 {
-            activeLow = (data.u32BE(8) & 1) != 0
-        } else {
-            activeLow = defaultActiveLow
-        }
+        let activeLow = data.count >= 12 ? (data.u32BE(8) & 1) != 0 : false
         let bank = gpioBankMap[phandle] ?? String(format: "phandle(0x%x)", phandle)
         return FDTGPIOSpec(bank: bank, pin: pin, activeLow: activeLow)
+    }
+
+    /// Decodes a `regulator-fixed` GPIO specifier per the Linux DT binding:
+    /// `enable-active-high` controls polarity (defaulting to active-low); the
+    /// third GPIO specifier cell does not override it.
+    private static func parseFixedRegulatorGPIO(_ node: Node, gpioBankMap: [UInt32: String]) -> FDTGPIOSpec? {
+        guard let data = node.properties["gpio"] ?? node.properties["gpios"], data.count >= 8 else {
+            return nil
+        }
+        let phandle = data.u32BE(0)
+        let pin = data.u32BE(4)
+        let enableActiveHigh = node.properties["enable-active-high"] != nil
+        let bank = gpioBankMap[phandle] ?? String(format: "phandle(0x%x)", phandle)
+        return FDTGPIOSpec(bank: bank, pin: pin, activeLow: !enableActiveHigh)
     }
 
     private static func findPanelNode(nodes: [Node]) -> Int? {
@@ -718,10 +727,7 @@ public enum FDTInspector {
         for propName in supplyProps {
             guard let phandle = panel.u32BE(propName), let targetIndex = phandleMap[phandle] else { continue }
             let target = nodes[targetIndex]
-            let enableActiveHigh = target.properties["enable-active-high"] != nil
-            let gpio = parseGPIO(target.properties["gpio"] ?? target.properties["gpios"],
-                                 gpioBankMap: gpioBankMap,
-                                 defaultActiveLow: !enableActiveHigh)
+            let gpio = parseFixedRegulatorGPIO(target, gpioBankMap: gpioBankMap)
             let minMV = target.u32BE("regulator-min-microvolt").map { $0 / 1000 }
             let maxMV = target.u32BE("regulator-max-microvolt").map { $0 / 1000 }
             result.append(FDTPowerSupply(

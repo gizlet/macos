@@ -397,6 +397,12 @@ public final class FlashModel {
         diskProblem(disk, protected: protected, allowDiskImages: allowDiskImages)
     }
 
+    /// Whether a disk may be opened for read-only boot log inspection (including
+    /// write-protected removable cards), never protected/system/internal disks.
+    public func canInspectBootLogs(_ disk: DiskInfo) -> Bool {
+        CardBootLogs.inspectProblem(disk, protected: protected, allowDiskImages: allowDiskImages) == nil
+    }
+
     /// Cards that may be written first, then the rest of the external disks, each smallest first.
     public var listedDisks: [DiskInfo] {
         disks.filter { !$0.isInternal || $0.isRemovable || problem($0) == nil }

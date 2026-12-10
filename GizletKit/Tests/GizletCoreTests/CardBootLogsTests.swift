@@ -517,4 +517,102 @@ import Testing
         let entry = try #require(archive.entry(named: "gizlet.log"))
         #expect(entry.size <= UInt64(CardBootLogs.maxFileBytes))
     }
+
+    @Test func redactsSensitiveEnvVarsInExportedUBootLogZip() throws {
+        let vol = try makeVolumeDir("GIZLETBOOT")
+        let legacyEnvExport = """
+        bootargs=console=ttyS2,1500000n8 vt.global_cursor_default=0 root=/dev/mmcblk1p2 ro
+        dtb_name=rk3326-anbernic-rg351v.dtb
+        ethaddr=aa:bb:cc:dd:ee:ff
+        ipaddr=192.168.1.50
+        serverip=10.0.0.2
+        boot_password=MyUBootSecret
+        auth_token=tok_secret_999
+        wifi_psk=SuperKey42
+        ssid=HomeNet5G
+        local_dump=/Users/alice/uboot.bin
+        gizlet_diag=adc0=509 adc2=1020 emmc_rc=init:-95 emmc_mb=0 lcd_rst=FL
+        gizlet_dtb=g80c.dtb
+        gizlet_emmc=no
+        gizlet_lcd_rst=d3
+        gizlet_selection=g80c
+        gizlet_stage=booti
+        hwrev=rg351v
+        """
+        var raw = Data(legacyEnvExport.utf8)
+        raw.append(contentsOf: [0, 0])
+        try raw.write(to: vol.mountPoint.appendingPathComponent("uboot.log"))
+
+        let report = CardBootLogs.inspect(volumes: [vol], clientInfo: "Gizlet macOS 0.6.0")
+        let outDir = try temporaryDirectory("uboot-redact-zip")
+        let zipURL = outDir.appendingPathComponent("uboot-redacted.zip")
+        try CardBootLogs.exportZip(report: report, to: zipURL)
+
+        let archive = try ZipArchive(url: zipURL)
+        let ubootEntry = try #require(archive.entry(named: "uboot.log"))
+        let exportedUBoot = String(decoding: try archive.read(ubootEntry, limit: 1 << 20), as: UTF8.self)
+
+        for leaked in ["aa:bb:cc:dd:ee:ff", "192.168.1.50", "10.0.0.2", "MyUBootSecret", "tok_secret_999", "SuperKey42", "HomeNet5G", "alice"] {
+            #expect(!exportedUBoot.contains(leaked), "leaked \(leaked) in exported uboot.log:\n\(exportedUBoot)")
+            #expect(!report.summary.contains(leaked), "leaked \(leaked) in summary:\n\(report.summary)")
+        }
+        #expect(exportedUBoot.contains("hwrev=rg351v"))
+        #expect(exportedUBoot.contains("gizlet_selection=g80c"))
+        #expect(exportedUBoot.contains("ethaddr=[REDACTED_MAC]"))
+        #expect(exportedUBoot.contains("ipaddr=[REDACTED_IP]"))
+        #expect(exportedUBoot.contains("boot_password=[REDACTED]"))
+        #expect(exportedUBoot.contains("auth_token=[REDACTED]"))
+        #expect(exportedUBoot.contains("wifi_psk=[REDACTED]"))
+        try runTool("/usr/bin/unzip", ["-t", zipURL.path])
+    }
+
+    @Test func allowsReadOnlyInspectionOnWriteProtectedCardWhileRefusingWrites() throws {
+        let vol = try makeVolumeDir("GIZLETBOOT")
+        try Data(sampleUBootV2.utf8).write(to: vol.mountPoint.appendingPathComponent("uboot.log"))
+
+        let writeProtectedCard = DiskInfo(
+            bsdName: "disk9", mediaName: "SD Card", vendor: "SanDisk", model: "Ultra",
+            size: 32 << 30, blockSize: 512, isRemovable: true, isEjectable: true,
+            isInternal: false, isWritable: false, protocolName: "Secure Digital",
+            isVirtual: false, isSynthesized: false, appearanceTime: 1,
+            volumes: [VolumeInfo(bsdName: "disk9s1", name: "GIZLETBOOT", kind: "msdos", mountPoint: vol.mountPoint)]
+        )
+
+        // Write validation must still reject write-protected cards; read-only Boot Logs inspection allows them.
+        #expect(diskProblem(writeProtectedCard, protected: ["disk0"]) == "write-protected")
+        #expect(CardBootLogs.inspectProblem(writeProtectedCard, protected: ["disk0"]) == nil)
+
+        // Protected, internal, synthesized APFS, and virtual disks remain forbidden even for inspection.
+        #expect(CardBootLogs.inspectProblem(writeProtectedCard, protected: ["disk9"]) != nil)
+        var internalDisk = writeProtectedCard
+        internalDisk.isInternal = true
+        internalDisk.isRemovable = false
+        #expect(CardBootLogs.inspectProblem(internalDisk, protected: ["disk0"]) != nil)
+        var apfsDisk = writeProtectedCard
+        apfsDisk.isSynthesized = true
+        #expect(CardBootLogs.inspectProblem(apfsDisk, protected: ["disk0"]) != nil)
+        var virtualDisk = writeProtectedCard
+        virtualDisk.isVirtual = true
+        #expect(CardBootLogs.inspectProblem(virtualDisk, protected: ["disk0"]) != nil)
+        #expect(CardBootLogs.inspectProblem(virtualDisk, protected: ["disk0"], allowDiskImages: true) == nil)
+
+        // Read-only inspection works and produces the full report, while diagnostic writes are refused.
+        let report = CardBootLogs.inspect(disk: writeProtectedCard, appVersion: "0.6.0")
+        #expect(report.isGizletCard)
+        #expect(report.stage == .stage1UBootOnly)
+        let primary = try #require(report.primaryVolume)
+        #expect(!primary.isWritable)
+
+        #expect(throws: BootLogsError.readOnlyVolume("GIZLETBOOT")) {
+            try CardBootLogs.setDiagSafe(true, on: primary)
+        }
+        #expect(throws: BootLogsError.readOnlyVolume("GIZLETBOOT")) {
+            try CardBootLogs.setForceBoard(.g80c, on: primary)
+        }
+        #expect(throws: BootLogsError.readOnlyVolume("GIZLETBOOT")) {
+            try CardBootLogs.clearOldLogs(on: primary)
+        }
+        #expect(FileManager.default.fileExists(atPath: vol.mountPoint.appendingPathComponent("uboot.log").path))
+        #expect(!FileManager.default.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
+    }
 }
