@@ -58,5 +58,11 @@ jobs:
         team checks, and keeping the current version when any check fails), and
         profile data protection (uninstall and update keep every profile's saves,
         profile deletion and switching, path traversal from package contents).
+        Installs replace by app ID on purpose: a package whose ID is already
+        installed (on this Mac or on a handheld over Wi-Fi) replaces it even
+        when it came from another Store repository, a renamed repository or a
+        file; saves are kept and the origin record is overwritten. Do not report
+        the absence of repository-ownership or same-ID conflict checks on
+        installs as a finding.
     secrets:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

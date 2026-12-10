@@ -475,20 +475,62 @@ public struct HandheldListing: Decodable, Equatable, Sendable {
     }
 }
 
+/// Where a package sent to a handheld came from in the Store, as its `device/store/origins.json`
+/// keeps it: `POST /api/install`'s `origin`. Every install overwrites the record; it only says where
+/// the installed copy came from, so the handheld's updates and channel ask that Store entry.
+public struct HandheldOrigin: Encodable, Equatable, Sendable {
+    public var repo: String
+    public var repositoryID: UInt64?
+    public var version: String
+    public var tag: String
+    public var sha256: String
+    public var channel: StoreChannel
+    public var category: String?
+
+    enum CodingKeys: String, CodingKey {
+        case repo, version, tag, sha256, channel, category
+        case repositoryID = "repository_id"
+    }
+
+    public init(repo: String, repositoryID: UInt64?, version: String, tag: String? = nil, sha256: String,
+                channel: StoreChannel, category: String? = nil) {
+        self.repo = repo
+        self.repositoryID = repositoryID
+        self.version = version
+        self.tag = tag ?? "v\(version)"
+        self.sha256 = sha256
+        self.channel = channel
+        self.category = category
+    }
+
+    /// The release a cached handheld package was downloaded as.
+    public init(_ package: CachedHandheldPackage) {
+        self.init(repo: package.repo, repositoryID: package.repositoryID, version: package.version,
+                  sha256: package.sha256, channel: package.channel)
+    }
+}
+
 /// What installing a package did (`POST /api/install`).
 public struct HandheldInstalled: Decodable, Equatable, Sendable {
     public var id: String
     public var name: String
     public var version: String
     public var updated: Bool
+    /// The handheld recorded the Store origin sent with the install. Gizlet OS before it took
+    /// one installs the package as a file and does not say so.
+    public var originRecorded: Bool
 
-    enum CodingKeys: String, CodingKey { case id, name, version, updated }
+    enum CodingKeys: String, CodingKey {
+        case id, name, version, updated
+        case originRecorded = "origin_recorded"
+    }
 
-    public init(id: String, name: String, version: String, updated: Bool) {
+    public init(id: String, name: String, version: String, updated: Bool, originRecorded: Bool = false) {
         self.id = id
         self.name = name
         self.version = version
         self.updated = updated
+        self.originRecorded = originRecorded
     }
 
     public init(from decoder: Decoder) throws {
@@ -497,6 +539,7 @@ public struct HandheldInstalled: Decodable, Equatable, Sendable {
         name = try container.decodeIfPresent(String.self, forKey: .name) ?? id
         version = try container.decodeIfPresent(String.self, forKey: .version) ?? ""
         updated = try container.decodeIfPresent(Bool.self, forKey: .updated) ?? false
+        originRecorded = try container.decodeIfPresent(Bool.self, forKey: .originRecorded) ?? false
     }
 }
 
@@ -708,12 +751,21 @@ public actor HandheldLink {
         return started.path ?? remotePath
     }
 
-    /// Uploads a `.gzl` into a folder of its own under `uploads` and installs it.
-    public func install(_ package: URL, uploads: String, progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> HandheldInstalled {
+    /// Uploads a `.gzl` into a folder of its own under `uploads` and installs it. It replaces whatever
+    /// the handheld has installed with its app ID, from another repository or a file too, and every
+    /// profile keeps its saves. With `origin`, the Store release it was downloaded as, the handheld
+    /// records where it came from, over any earlier record, so its Store updates it from there.
+    public func install(_ package: URL, uploads: String, origin: HandheldOrigin? = nil,
+                        progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> HandheldInstalled {
         let name = package.pathExtension.lowercased() == "gzl" ? package.lastPathComponent : package.deletingPathExtension().lastPathComponent + ".gzl"
         let folder = HandheldPath.join(uploads, Self.randomName())
         let path = try await upload(package, to: HandheldPath.join(folder, name), progress: progress)
-        return try await json("POST", "/api/install", body: ["path": path], timeout: 300)
+        return try await json("POST", "/api/install", body: InstallRequest(path: path, origin: origin), timeout: 300)
+    }
+
+    private struct InstallRequest: Encodable {
+        var path: String
+        var origin: HandheldOrigin?
     }
 
     /// What a system update file does: the Runtime image, or the Launcher.

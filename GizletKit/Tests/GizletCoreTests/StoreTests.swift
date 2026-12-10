@@ -141,16 +141,24 @@ import Testing
         }
     }
 
-    @Test func refusesAnotherRepositoryClaimingAnInstalledApp() async throws {
+    @Test func anotherRepositoryReplacesAnInstalledAppAndItsRecord() async throws {
         let directory = try temporaryDirectory()
         let store = installer(directory, [
             "https://store.test/v1/gizlets/github.com/dev/hello/install": offer(repo: "github.com/dev/hello", repositoryID: 7, package: makePackage()),
-            "https://store.test/v1/gizlets/github.com/evil/hello/install": offer(repo: "github.com/evil/hello", repositoryID: 9, package: makePackage(manifest: manifestJSON(version: "9.0.0"))),
+            "https://store.test/v1/gizlets/github.com/other/hello/install": offer(repo: "github.com/other/hello", repositoryID: 9, package: makePackage(manifest: manifestJSON(version: "9.0.0"))),
         ])
+        try await store.install(repo: "github.com/dev/hello", channel: .dev, isRunning: { _ in false }, progress: { _, _ in })
+        let saves = ProfileStore(directory: store.library.root.profiles.appendingPathComponent("p1")).saveDirectory(for: "dev.example.hello")
+        try FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
+        try Data("level 9".utf8).write(to: saves.appendingPathComponent("save.dat"))
+        let replaced = try await store.install(repo: "github.com/other/hello", isRunning: { _ in false }, progress: { _, _ in })
+        #expect(replaced.manifest.version == "9.0.0")
+        let origin = try #require(store.origin(for: "dev.example.hello"))
+        #expect((origin.repo, origin.repositoryID, origin.channel) == ("github.com/other/hello", 9, .stable))
+        #expect(try Data(contentsOf: saves.appendingPathComponent("save.dat")) == Data("level 9".utf8))
+        // The first repository takes it back the same way.
         try await store.install(repo: "github.com/dev/hello", isRunning: { _ in false }, progress: { _, _ in })
-        await #expect(throws: StoreInstallError.otherSource(id: "dev.example.hello", from: "github.com/dev/hello")) {
-            try await store.install(repo: "github.com/evil/hello", isRunning: { _ in false }, progress: { _, _ in })
-        }
+        #expect(store.origin(for: "dev.example.hello")?.repo == "github.com/dev/hello")
         #expect(store.library.app("dev.example.hello")?.manifest.version == "1.0.0")
     }
 
@@ -192,18 +200,18 @@ import Testing
         #expect(FileManager.default.fileExists(atPath: legacyFile.path))
     }
 
-    @Test func refusesARepositoryReplacedAtTheSamePath() async throws {
+    @Test func aRepositoryReplacedAtTheSamePathReplacesTheApp() async throws {
         let directory = try temporaryDirectory()
         let key = "https://store.test/v1/gizlets/github.com/dev/hello/install"
         let store = installer(directory, [key: offer(repo: "github.com/dev/hello", repositoryID: 7, package: makePackage())])
         try await store.install(repo: "github.com/dev/hello", isRunning: { _ in false }, progress: { _, _ in })
         StubProtocol.responses[key] = offer(repo: "github.com/dev/hello", repositoryID: 8, package: makePackage(manifest: manifestJSON(version: "2.0.0")))
-        await #expect(throws: StoreInstallError.repositoryChanged(id: "dev.example.hello")) {
-            try await store.install(repo: "github.com/dev/hello", isRunning: { _ in false }, progress: { _, _ in })
-        }
+        let replaced = try await store.install(repo: "github.com/dev/hello", isRunning: { _ in false }, progress: { _, _ in })
+        #expect(replaced.manifest.version == "2.0.0")
+        #expect(store.origin(for: "dev.example.hello")?.repositoryID == 8)
     }
 
-    @Test func checksAgainWhatIsInstalledAfterDownloading() async throws {
+    @Test func aFileInstalledWhileDownloadingIsReplacedByTheStoreInstall() async throws {
         let directory = try temporaryDirectory()
         let response = offer(repo: "github.com/dev/late", repositoryID: 5, package: makePackage(manifest: manifestJSON(version: "2.0.0")))
         let store = installer(directory, ["https://store.test/v1/gizlets/github.com/dev/late/install": response])
@@ -213,11 +221,9 @@ import Testing
         StubProtocol.onLoad[String(String(decoding: response.body, as: UTF8.self)[packageURL])] = {
             _ = try? store.installFile(local, isRunning: { _ in false })
         }
-        await #expect(throws: StoreInstallError.otherSource(id: "dev.example.hello", from: nil)) {
-            try await store.install(repo: "github.com/dev/late", isRunning: { _ in false }, progress: { _, _ in })
-        }
-        #expect(store.library.app("dev.example.hello")?.manifest.version == "1.5.0")
-        #expect(store.origins()["dev.example.hello"] == nil)
+        let installed = try await store.install(repo: "github.com/dev/late", isRunning: { _ in false }, progress: { _, _ in })
+        #expect(installed.manifest.version == "2.0.0")
+        #expect(store.origins()["dev.example.hello"]?.repo == "github.com/dev/late")
     }
 
     @Test func refusesADamagedDownload() async throws {

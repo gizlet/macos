@@ -269,6 +269,22 @@ private func query(_ request: URLRequest?) -> [String: String] {
         #expect(store.library.app(app.id)?.manifest.version == "1.0.0")
     }
 
+    /// An update found for one repository's copy never undoes an install from elsewhere made since,
+    /// even one with the same version and channel.
+    @Test func refusesAnUpdateForACopySinceReplacedFromElsewhere() async throws {
+        let directory = try temporaryDirectory()
+        let store = installer(directory, offer("github.com/dev/hello", version: "1.0.0").merging(offer("github.com/other/hello", version: "1.0.0")) { $1 })
+        let app = try await store.install(repo: "github.com/dev/hello", isRunning: { _ in false }, progress: { _, _ in })
+        StubProtocol.responses.merge(update(installed: "1.0.0", version: "1.0.1", channel: .stable)) { $1 }
+        let offered = try #require(try await store.updates().first)
+        try await store.install(repo: "github.com/other/hello", isRunning: { _ in false }, progress: { _, _ in })
+        await #expect(throws: StoreInstallError.changedWhileWaiting(app.id)) {
+            try await store.upgrade(offered, isRunning: { _ in false }, progress: { _, _ in })
+        }
+        #expect(store.library.app(app.id)?.manifest.version == "1.0.0")
+        #expect(store.origin(for: app.id)?.repo == "github.com/other/hello")
+    }
+
     @Test func refusesAStaleUpdateEvenWhenTheStoreDidNotEchoTheChannel() async throws {
         let directory = try temporaryDirectory()
         let store = installer(directory, offer("github.com/dev/hello", version: "1.0.0"))
@@ -394,7 +410,7 @@ private func query(_ request: URLRequest?) -> [String: String] {
         let directory = try temporaryDirectory()
         let store = installer(directory, [:])
         let app = try store.installFile(write(makePackage(), to: directory), isRunning: { _ in false })
-        #expect(throws: StoreInstallError.otherSource(id: app.id, from: nil)) { try store.setChannel(.dev, for: app.id) }
+        #expect(throws: StoreInstallError.notFromStore(id: app.id)) { try store.setChannel(.dev, for: app.id) }
         #expect(throws: PackageError.notInstalled("dev.example.missing")) { try store.setChannel(.dev, for: "dev.example.missing") }
     }
 }

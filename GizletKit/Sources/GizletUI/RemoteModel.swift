@@ -549,13 +549,14 @@ public final class RemoteModel {
         }
     }
 
-    /// Sends a `.gzl` to the handheld and installs it there.
-    public func install(_ file: URL, on id: String) async {
+    /// Sends a `.gzl` to the handheld and installs it there, replacing what has its app ID. With
+    /// `origin`, the Store release it is, the handheld records it so it is updated from there.
+    public func install(_ file: URL, origin: HandheldOrigin? = nil, on id: String) async {
         await run(id, "install") { link, turn in
             let uploads = try await self.uploadsFolder(link, turn)
             self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
             defer { self.show(turn, nil) }
-            let installed = try await link.install(file, uploads: uploads, progress: self.reporter(id))
+            let installed = try await link.install(file, uploads: uploads, origin: origin, progress: self.reporter(id))
             let list = try? await link.programs()
             guard self.isCurrent(turn) else { return }
             self.say(id, .success, installed.updated
@@ -565,10 +566,10 @@ public final class RemoteModel {
         }
     }
 
-    /// Installs a starred gizlet's handheld package kept on this Mac.
+    /// Installs a starred gizlet's handheld package kept on this Mac, as the Store release it is.
     public func installFavorite(_ gizlet: String, on id: String) async {
-        guard let url = app.handheldModel.packages[gizlet]?.url else { return }
-        await install(url, on: id)
+        guard let package = app.handheldModel.packages[gizlet], let url = package.url else { return }
+        await install(url, origin: HandheldOrigin(package), on: id)
     }
 
     /// Starred gizlets whose handheld package is on this Mac, by name.
@@ -787,7 +788,7 @@ public final class RemoteModel {
             guard let file = package.url else { throw HandheldCacheError.noHandheldPackage }
             let uploads = try await self.uploadsFolder(link, turn)
             self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
-            let result = try await link.install(file, uploads: uploads, progress: self.reporter(id))
+            let result = try await link.install(file, uploads: uploads, origin: HandheldOrigin(package), progress: self.reporter(id))
             installed = true
             let list = try? await link.programs()
             guard self.isCurrent(turn) else { return }
