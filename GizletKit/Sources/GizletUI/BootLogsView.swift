@@ -243,10 +243,20 @@ struct BootLogsSheet: View {
               let volume = report?.primaryVolume,
               volume.isGizletBoot,
               volume.isWritable,
-              liveDisk.volumes.contains(where: { $0.mountPoint == volume.mountPoint }) else {
+              let liveVolume = liveDisk.volumes.first(where: {
+                  $0.mountPoint == volume.mountPoint
+                      && (volume.partitionBSDName == nil || $0.bsdName == volume.partitionBSDName)
+              }) else {
             return nil
         }
-        return volume
+        return BootLogVolume(
+            name: liveVolume.name ?? volume.name,
+            kind: liveVolume.kind ?? volume.kind,
+            mountPoint: volume.mountPoint,
+            isWritable: liveDisk.isWritable,
+            partitionBSDName: liveVolume.bsdName,
+            diskIdentity: liveDisk.identity
+        )
     }
 
     private func diagnosticsSection(_ report: BootLogReport) -> some View {

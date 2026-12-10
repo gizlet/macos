@@ -188,6 +188,11 @@ extension Localizer {
                             "卷「\(name)」为只读；诊断选项只能写入 GIZLETBOOT。",
                             "ボリューム「\(name)」は読み取り専用です。診断オプションは GIZLETBOOT にのみ書き込めます。",
                             "卷「\(name)」為唯讀；診斷選項只能寫入 GIZLETBOOT。")
+            case .cardChanged(let name):
+                return self("The card behind “\(name)” changed or was unmounted; nothing was written.",
+                            "卷「\(name)」对应的卡片已变更或已卸载，没有写入任何内容。",
+                            "ボリューム「\(name)」のカードが変更またはアンマウントされたため、何も書き込みませんでした。",
+                            "卷「\(name)」對應的卡片已變更或已卸載，沒有寫入任何內容。")
             case .unsafePath(let name):
                 return self("Refused to access an unsafe path or symbolic link (\(name)).",
                             "已拒绝访问不安全的路径或符号链接（\(name)）。",

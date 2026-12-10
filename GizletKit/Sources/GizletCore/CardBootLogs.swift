@@ -1,11 +1,14 @@
 import Darwin
+import DiskArbitration
 import Foundation
 import zlib
 
 /// Errors raised while reading, exporting, or toggling boot logs on a TF card's FAT volume.
 public enum BootLogsError: Error, Equatable, LocalizedError, Sendable {
-    /// Refused a write/delete on a non-`GIZLETBOOT` volume (stock cards are strictly read-only).
+    /// Refused a write/delete on a non-`GIZLETBOOT` or write-protected volume.
     case readOnlyVolume(String)
+    /// The mounted device or card identity changed before the write began.
+    case cardChanged(String)
     /// A candidate file or directory is a symlink or escapes the volume root.
     case unsafePath(String)
     /// A file exceeded the safety size limit.
@@ -16,7 +19,9 @@ public enum BootLogsError: Error, Equatable, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .readOnlyVolume(let name):
-            "Volume “\(name)” is read-only; diagnostic options can only be written to GIZLETBOOT"
+            "Volume “\(name)” is read-only; diagnostic options can only be written to a writable GIZLETBOOT"
+        case .cardChanged(let name):
+            "The card behind “\(name)” changed or was unmounted; nothing was written"
         case .unsafePath(let name):
             "Refused unsafe path or symlink “\(name)”"
         case .fileTooLarge(let name, let limit):
@@ -34,12 +39,19 @@ public struct BootLogVolume: Equatable, Hashable, Sendable {
     public var mountPoint: URL
     /// Whether the underlying disk medium is writable (false for write-protected SD cards).
     public var isWritable: Bool
+    /// Partition BSD name from Disk Arbitration (e.g. `"disk4s1"`), verified via `fstatfs` before any mutation.
+    public var partitionBSDName: String?
+    /// Whole-disk identity captured at inspection time, re-verified via Disk Arbitration after opening the root `dirfd`.
+    public var diskIdentity: DiskIdentity?
 
-    public init(name: String, kind: String? = nil, mountPoint: URL, isWritable: Bool = true) {
+    public init(name: String, kind: String? = nil, mountPoint: URL, isWritable: Bool = true,
+                partitionBSDName: String? = nil, diskIdentity: DiskIdentity? = nil) {
         self.name = name
         self.kind = kind
         self.mountPoint = mountPoint
         self.isWritable = isWritable
+        self.partitionBSDName = partitionBSDName
+        self.diskIdentity = diskIdentity
     }
 
     public var isGizletBoot: Bool {
@@ -230,25 +242,36 @@ public struct BootLogReport: Equatable, Sendable {
     }
 }
 
-/// Privacy redactor applied to clipboard summaries and exported Linux logs.
+/// Privacy redactor applied to clipboard summaries and exported text logs.
 public enum BootLogRedactor {
+    // Process listings (`ps`) join argv with spaces and drop shell quotes, so any
+    // credential/connect span is redacted conservatively through the end of the line.
     private static let passphraseRegex = try! NSRegularExpression(
-        pattern: #"(?i)(--passphrase)(?:=|\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#
+        pattern: #"(?i)(--passphrase)(?:=|\s+)[^\r\n]*"#
     )
     private static let sshPasswordRegex = try! NSRegularExpression(
-        pattern: #"(?i)(ssh-password)(?:=|\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#
+        pattern: #"(?i)(ssh-password)(?:=|\s+)[^\r\n]*"#
     )
-    private static let secretKVRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b([A-Za-z0-9_.-]*(?:psk|wpa_passphrase|passphrase|password|passwd|wifi_pass|secret|token))(\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"#
+    private static let passwordArgRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?<!\S)(--password)(?:=|\s+)[^\r\n]*"#
     )
-    private static let ssidKVRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(e?ssid)(\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"#
+    private static let wpaPassphraseCmdRegex = try! NSRegularExpression(
+        pattern: #"(?i)(\bwpa_passphrase\s+)[^\r\n]*"#
     )
-    private static let connectedNetworkRegex = try! NSRegularExpression(
-        pattern: #"(?i)(Connected network\s*:\s*)([^\r\n]+)"#
+    private static let iwctlConnectRegex = try! NSRegularExpression(
+        pattern: #"(?i)(\biwctl\b[^\r\n]*?\bconnect(?:-\S+)?\s+)[^\r\n]*"#
     )
     private static let stationConnectRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(station\s+)\S+(\s+connect\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#
+        pattern: #"(?i)\b(station\s+)\S+(\s+connect(?:-\S+)?\s+)[^\r\n]*"#
+    )
+    private static let secretKVRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b([A-Za-z0-9_.-]*(?:psk|wpa_passphrase|passphrase|password|passwd|wifi_pass|secret|token))(\s*=\s*)[^\r\n]*"#
+    )
+    private static let ssidKVRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b(e?ssid)(\s*[:=]\s*)[^\r\n]*"#
+    )
+    private static let connectedNetworkRegex = try! NSRegularExpression(
+        pattern: #"(?i)(Connected network\s*:\s*)[^\r\n]*"#
     )
     private static let macUserPathRegex = try! NSRegularExpression(
         pattern: #"/Users/[^/\s"'`,;:\)\]]+"#
@@ -272,10 +295,13 @@ public enum BootLogRedactor {
         var result = text
         result = replace(result, regex: passphraseRegex, template: "$1 [REDACTED]")
         result = replace(result, regex: sshPasswordRegex, template: "$1 [REDACTED]")
+        result = replace(result, regex: passwordArgRegex, template: "$1 [REDACTED]")
+        result = replace(result, regex: wpaPassphraseCmdRegex, template: "$1[REDACTED]")
+        result = replace(result, regex: stationConnectRegex, template: "$1[REDACTED]$2[REDACTED]")
+        result = replace(result, regex: iwctlConnectRegex, template: "$1[REDACTED]")
         result = replace(result, regex: secretKVRegex, template: "$1$2[REDACTED]")
         result = replace(result, regex: ssidKVRegex, template: "$1$2[REDACTED]")
         result = replace(result, regex: connectedNetworkRegex, template: "$1[REDACTED]")
-        result = replace(result, regex: stationConnectRegex, template: "$1[REDACTED]$2[REDACTED]")
         result = replace(result, regex: macUserPathRegex, template: "/Users/[REDACTED]")
         result = replace(result, regex: winUserPathRegex, template: #"C:\\Users\\[REDACTED]"#)
         result = replace(result, regex: macAddressRegex, template: "[REDACTED_MAC]")
@@ -389,7 +415,9 @@ public enum CardBootLogs {
                 kindAllowed = true
             }
             guard kindAllowed else { return nil }
-            return BootLogVolume(name: name, kind: vol.kind, mountPoint: mountPoint, isWritable: disk.isWritable)
+            return BootLogVolume(name: name, kind: vol.kind, mountPoint: mountPoint,
+                                 isWritable: disk.isWritable, partitionBSDName: vol.bsdName,
+                                 diskIdentity: disk.identity)
         }
     }
 
@@ -647,39 +675,60 @@ public enum CardBootLogs {
 
     /// Creates or removes the empty `diag-safe` flag file on a writable `GIZLETBOOT` volume.
     public static func setDiagSafe(_ enabled: Bool, on volume: BootLogVolume) throws {
+        try setDiagSafe(enabled, on: volume, verifyIdentity: nil)
+    }
+
+    static func setDiagSafe(_ enabled: Bool, on volume: BootLogVolume, verifyIdentity: (() -> Bool)?) throws {
         guard volume.isGizletBoot, volume.isWritable else { throw BootLogsError.readOnlyVolume(volume.name) }
         let fs = SafeVolumeFS(volume: volume)
-        if enabled {
-            try fs.createEmptyRootFile(named: diagSafeFileName)
-        } else {
-            try fs.deleteRootFileIfPresent(named: diagSafeFileName)
+        try fs.withValidatedWritableRoot(verifyIdentity: verifyIdentity) { dirFD in
+            if enabled {
+                try fs.createEmptyRootFile(named: diagSafeFileName, in: dirFD)
+            } else {
+                try fs.deleteRootFileIfPresent(named: diagSafeFileName, in: dirFD)
+            }
         }
     }
 
     /// Sets a single `force-<dtb>` flag (or clears all known `force-*` flags when `nil`) on a writable `GIZLETBOOT`.
     public static func setForceBoard(_ board: DiagnosticForceBoard?, on volume: BootLogVolume) throws {
+        try setForceBoard(board, on: volume, verifyIdentity: nil)
+    }
+
+    static func setForceBoard(_ board: DiagnosticForceBoard?, on volume: BootLogVolume, verifyIdentity: (() -> Bool)?) throws {
         guard volume.isGizletBoot, volume.isWritable else { throw BootLogsError.readOnlyVolume(volume.name) }
         let fs = SafeVolumeFS(volume: volume)
-        for option in DiagnosticForceBoard.allCases {
-            try fs.deleteRootFileIfPresent(named: option.rawValue)
-        }
-        if let board {
-            try fs.createEmptyRootFile(named: board.rawValue)
+        try fs.withValidatedWritableRoot(verifyIdentity: verifyIdentity) { dirFD in
+            let entries = try fs.listRootEntryNames(in: dirFD)
+            for option in DiagnosticForceBoard.allCases {
+                try fs.deleteRootFileIfPresent(named: option.rawValue, in: dirFD, rootEntries: entries)
+            }
+            if let board {
+                try fs.createEmptyRootFile(named: board.rawValue, in: dirFD)
+            }
         }
     }
 
     /// Deletes only the old diagnostic log/dump files from a writable `GIZLETBOOT` and returns the removed filenames.
     @discardableResult
     public static func clearOldLogs(on volume: BootLogVolume) throws -> [String] {
+        try clearOldLogs(on: volume, verifyIdentity: nil)
+    }
+
+    @discardableResult
+    static func clearOldLogs(on volume: BootLogVolume, verifyIdentity: (() -> Bool)?) throws -> [String] {
         guard volume.isGizletBoot, volume.isWritable else { throw BootLogsError.readOnlyVolume(volume.name) }
         let fs = SafeVolumeFS(volume: volume)
-        var removed: [String] = []
-        for name in clearableLogNames {
-            if let deleted = try fs.deleteRootFileIfPresent(named: name) {
-                removed.append(deleted)
+        return try fs.withValidatedWritableRoot(verifyIdentity: verifyIdentity) { dirFD in
+            let entries = try fs.listRootEntryNames(in: dirFD)
+            var removed: [String] = []
+            for name in clearableLogNames {
+                if let deleted = try fs.deleteRootFileIfPresent(named: name, in: dirFD, rootEntries: entries) {
+                    removed.append(deleted)
+                }
             }
+            return removed
         }
-        return removed
     }
 
     // MARK: - .zip Bundle Export
@@ -1532,19 +1581,81 @@ private struct SafeVolumeFS {
         return data
     }
 
-    func createEmptyRootFile(named name: String) throws {
-        guard isSafeRootFileName(name) else { throw BootLogsError.unsafePath(name) }
-        let dirFD = open(canonicalRoot.path, O_RDONLY | O_DIRECTORY)
+    /// Opens the volume root directory once, validates the mounted filesystem (`fstatfs`
+    /// writability, expected partition device, and mount point) and live medium identity,
+    /// then retains that exact `dirFD` for the entire mutation.
+    func withValidatedWritableRoot<T>(verifyIdentity: (() -> Bool)? = nil, _ body: (Int32) throws -> T) throws -> T {
+        guard volume.isGizletBoot, volume.isWritable else {
+            throw BootLogsError.readOnlyVolume(volume.name)
+        }
+        let dirFD = open(canonicalRoot.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard dirFD >= 0 else {
+            if errno == ELOOP { throw BootLogsError.unsafePath(volume.name) }
             throw BootLogsError.io("Cannot open volume \(volume.name): \(String(cString: strerror(errno)))")
         }
         defer { close(dirFD) }
 
         var fsStat = statfs()
-        if fstatfs(dirFD, &fsStat) == 0, (fsStat.f_flags & UInt32(MNT_RDONLY)) != 0 {
+        guard fstatfs(dirFD, &fsStat) == 0 else {
+            throw BootLogsError.io("Cannot inspect filesystem for \(volume.name): \(String(cString: strerror(errno)))")
+        }
+        if (fsStat.f_flags & UInt32(MNT_RDONLY)) != 0 {
             throw BootLogsError.readOnlyVolume(volume.name)
         }
 
+        if let expectedPartition = volume.partitionBSDName {
+            let mountedFrom = withUnsafePointer(to: &fsStat.f_mntfromname) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+            }
+            let mountedOn = withUnsafePointer(to: &fsStat.f_mntonname) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+            }
+            let expectedDevice = expectedPartition.hasPrefix("/dev/") ? expectedPartition : "/dev/\(expectedPartition)"
+            let resolvedMountOn = URL(fileURLWithPath: mountedOn).resolvingSymlinksInPath().standardizedFileURL.path
+            guard mountedFrom == expectedDevice, resolvedMountOn == canonicalRoot.path else {
+                throw BootLogsError.cardChanged(volume.name)
+            }
+        }
+
+        if let verifyIdentity {
+            guard verifyIdentity() else {
+                throw BootLogsError.cardChanged(volume.name)
+            }
+        } else if let expectedIdentity = volume.diskIdentity {
+            guard Self.verifyLiveDiskIdentity(expectedIdentity, expectedPartition: volume.partitionBSDName, expectedRoot: canonicalRoot) else {
+                throw BootLogsError.cardChanged(volume.name)
+            }
+        }
+
+        return try body(dirFD)
+    }
+
+    func listRootEntryNames(in dirFD: Int32) throws -> [String] {
+        let dupFD = dup(dirFD)
+        guard dupFD >= 0 else {
+            throw BootLogsError.io("Cannot read directory \(volume.name): \(String(cString: strerror(errno)))")
+        }
+        guard let dir = fdopendir(dupFD) else {
+            let err = errno
+            close(dupFD)
+            throw BootLogsError.io("Cannot read directory \(volume.name): \(String(cString: strerror(err)))")
+        }
+        defer { closedir(dir) }
+        rewinddir(dir)
+
+        var names: [String] = []
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+            }
+            if name == "." || name == ".." { continue }
+            names.append(name)
+        }
+        return names
+    }
+
+    func createEmptyRootFile(named name: String, in dirFD: Int32) throws {
+        guard isSafeRootFileName(name) else { throw BootLogsError.unsafePath(name) }
         var st = stat()
         if fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
             guard (st.st_mode & S_IFMT) == S_IFREG else {
@@ -1561,23 +1672,12 @@ private struct SafeVolumeFS {
     }
 
     @discardableResult
-    func deleteRootFileIfPresent(named name: String) throws -> String? {
+    func deleteRootFileIfPresent(named name: String, in dirFD: Int32, rootEntries: [String]? = nil) throws -> String? {
         guard isSafeRootFileName(name) else { throw BootLogsError.unsafePath(name) }
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: canonicalRoot.path),
-              let matched = entries.first(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) else {
+        let entries = try rootEntries ?? listRootEntryNames(in: dirFD)
+        guard let matched = entries.first(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) else {
             return nil
         }
-        let dirFD = open(canonicalRoot.path, O_RDONLY | O_DIRECTORY)
-        guard dirFD >= 0 else {
-            throw BootLogsError.io("Cannot open volume \(volume.name): \(String(cString: strerror(errno)))")
-        }
-        defer { close(dirFD) }
-
-        var fsStat = statfs()
-        if fstatfs(dirFD, &fsStat) == 0, (fsStat.f_flags & UInt32(MNT_RDONLY)) != 0 {
-            throw BootLogsError.readOnlyVolume(volume.name)
-        }
-
         var st = stat()
         guard fstatat(dirFD, matched, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return nil }
         guard (st.st_mode & S_IFMT) == S_IFREG else {
@@ -1588,6 +1688,34 @@ private struct SafeVolumeFS {
             throw BootLogsError.io("Cannot remove \(matched): \(String(cString: strerror(errno)))")
         }
         return matched
+    }
+
+    private static func verifyLiveDiskIdentity(_ expected: DiskIdentity, expectedPartition: String?, expectedRoot: URL) -> Bool {
+        guard let session = DASessionCreate(kCFAllocatorDefault),
+              let wholeDisk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, expected.bsdName),
+              let desc = DADiskCopyDescription(wholeDisk) as? [CFString: Any] else {
+            return false
+        }
+        let appearance = (desc["DAAppearanceTime" as CFString] as? NSNumber)?.doubleValue ?? 0
+        let size = (desc[kDADiskDescriptionMediaSizeKey] as? NSNumber)?.uint64Value ?? 0
+        let mediaName = desc[kDADiskDescriptionMediaNameKey] as? String
+        let writable = desc[kDADiskDescriptionMediaWritableKey] as? Bool ?? false
+        let liveIdentity = DiskIdentity(bsdName: expected.bsdName, appearanceTime: appearance, size: size, mediaName: mediaName)
+        guard liveIdentity == expected, writable else { return false }
+
+        if let expectedPartition {
+            let barePartition = expectedPartition.hasPrefix("/dev/") ? String(expectedPartition.dropFirst(5)) : expectedPartition
+            guard barePartition.hasPrefix(expected.bsdName + "s"),
+                  let partDisk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, barePartition),
+                  let partDesc = DADiskCopyDescription(partDisk) as? [CFString: Any],
+                  let volName = partDesc[kDADiskDescriptionVolumeNameKey] as? String,
+                  volName.caseInsensitiveCompare(CardBootLogs.gizletBootVolumeName) == .orderedSame,
+                  let mountURL = partDesc[kDADiskDescriptionVolumePathKey] as? URL,
+                  mountURL.resolvingSymlinksInPath().standardizedFileURL.path == expectedRoot.path else {
+                return false
+            }
+        }
+        return true
     }
 
     private func isSafeRootFileName(_ name: String) -> Bool {

@@ -615,4 +615,111 @@ import Testing
         #expect(FileManager.default.fileExists(atPath: vol.mountPoint.appendingPathComponent("uboot.log").path))
         #expect(!FileManager.default.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
     }
+
+    @Test func redactsMultiwordUnquotedCredentialsInProcessListingsAndLogs() throws {
+        let processLog = """
+        == processes
+        123 S 00:01 iwctl --passphrase Correct Horse Battery Staple station wlan0 connect My Home Network
+        124 S 00:01 iwctl station wlan0 connect Coffee Shop Guest 5G
+        125 S 00:01 /usr/bin/gizlet-ssh ssh-password My Multi Word SSH Pass --port 22
+        126 S 00:01 wpa_passphrase Family WiFi Network Another Multiword Secret
+        127 S 00:01 /usr/bin/helper --password Alpha Beta Gamma
+        == config
+        Passphrase=Four Words With Spaces
+        psk=Wifi Key With Spaces
+        boot_password=Two Words Secret
+        SSID: Living Room 5G
+        """
+
+        let redacted = BootLogRedactor.redact(processLog)
+        for leaked in [
+            "Correct", "Horse", "Battery", "Staple",
+            "My Home Network", "Home", "Network",
+            "Coffee", "Shop", "Guest",
+            "Multi", "Word", "SSH Pass",
+            "Family", "Another", "Multiword",
+            "Alpha", "Beta", "Gamma",
+            "Four", "Words", "Spaces",
+            "Wifi Key", "Two", "Living", "Room",
+        ] {
+            #expect(!redacted.contains(leaked), "leaked \(leaked) in:\n\(redacted)")
+        }
+
+        // Also verify end-to-end inside an exported gizlet-late.log in a .zip bundle
+        let vol = try makeVolumeDir("GIZLETBOOT")
+        try Data(sampleUBootV2.utf8).write(to: vol.mountPoint.appendingPathComponent("uboot.log"))
+        try Data(sampleGizletLog.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet.log"))
+        try Data(processLog.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet-late.log"))
+
+        let report = CardBootLogs.inspect(volumes: [vol])
+        let outDir = try temporaryDirectory("multiword-zip")
+        let zipURL = outDir.appendingPathComponent("multiword-redacted.zip")
+        try CardBootLogs.exportZip(report: report, to: zipURL)
+
+        let archive = try ZipArchive(url: zipURL)
+        let lateText = String(decoding: try archive.read(try #require(archive.entry(named: "gizlet-late.log")), limit: 1 << 20), as: UTF8.self)
+        for leaked in ["Correct", "Horse", "Battery", "Staple", "Home", "Network", "Coffee", "Multi", "Alpha", "Four", "Living"] {
+            #expect(!lateText.contains(leaked), "leaked \(leaked) in exported zip:\n\(lateText)")
+        }
+    }
+
+    @Test func bindsMutationsToValidatedFilesystemAndRejectsMismatchedDeviceOrIdentity() throws {
+        let vol = try makeVolumeDir("GIZLETBOOT")
+        let fm = FileManager.default
+        try Data("u".utf8).write(to: vol.mountPoint.appendingPathComponent("uboot.log"))
+        try Data("g".utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet.log"))
+        try Data("f".utf8).write(to: vol.mountPoint.appendingPathComponent("force-g80c"))
+
+        // Mismatched expected partition BSD device must be rejected via fstatfs(dirfd) without touching any file.
+        let wrongDeviceVol = BootLogVolume(
+            name: "GIZLETBOOT",
+            kind: "msdos",
+            mountPoint: vol.mountPoint,
+            isWritable: true,
+            partitionBSDName: "disk99s1",
+            diskIdentity: nil
+        )
+        #expect(throws: BootLogsError.cardChanged("GIZLETBOOT")) {
+            try CardBootLogs.setDiagSafe(true, on: wrongDeviceVol)
+        }
+        #expect(throws: BootLogsError.cardChanged("GIZLETBOOT")) {
+            try CardBootLogs.setForceBoard(.r36sV20, on: wrongDeviceVol)
+        }
+        #expect(throws: BootLogsError.cardChanged("GIZLETBOOT")) {
+            try CardBootLogs.clearOldLogs(on: wrongDeviceVol)
+        }
+        #expect(!fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
+        #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("force-g80c").path))
+        #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("uboot.log").path))
+
+        // Failed live identity check after opening dirfd must also reject without modifying files.
+        let fakeIdentity = DiskIdentity(bsdName: "disk99", appearanceTime: 12345, size: 32 << 30, mediaName: "Swapped")
+        let swappedVol = BootLogVolume(
+            name: "GIZLETBOOT",
+            kind: "msdos",
+            mountPoint: vol.mountPoint,
+            isWritable: true,
+            partitionBSDName: nil,
+            diskIdentity: fakeIdentity
+        )
+        #expect(throws: BootLogsError.cardChanged("GIZLETBOOT")) {
+            try CardBootLogs.setDiagSafe(true, on: swappedVol)
+        }
+        #expect(throws: BootLogsError.cardChanged("GIZLETBOOT")) {
+            try CardBootLogs.clearOldLogs(on: vol, verifyIdentity: { false })
+        }
+        #expect(!fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
+        #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("uboot.log").path))
+
+        // Validated single-dirfd path succeeds when identity check passes (checking verifyIdentity invoked once per mutation).
+        var checks = 0
+        try CardBootLogs.setDiagSafe(true, on: vol, verifyIdentity: { checks += 1; return true })
+        try CardBootLogs.setForceBoard(.r36sV20, on: vol, verifyIdentity: { checks += 1; return true })
+        let removed = try CardBootLogs.clearOldLogs(on: vol, verifyIdentity: { checks += 1; return true })
+        #expect(checks == 3)
+        #expect(Set(removed) == ["uboot.log", "gizlet.log"])
+        #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
+        #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("force-r36s-v20").path))
+        #expect(!fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("force-g80c").path))
+    }
 }
