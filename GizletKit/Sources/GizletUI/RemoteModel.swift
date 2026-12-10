@@ -77,6 +77,12 @@ public final class RemoteModel {
     public private(set) var latestSystem: OSSystemBundle?
 
     private var links: [String: HandheldLink] = [:]
+    /// The task connecting to each handheld, cancelled when its link goes.
+    private var connectTasks: [String: Task<Void, Never>] = [:]
+    /// Goes up for a handheld whenever its link goes, so what the old link brings back is dropped.
+    private var epochs: [String: Int] = [:]
+    /// Bonjour found something while a search ran: it searches once more when done.
+    private var searchAgain = false
     private var browser: HandheldBrowser?
     private var services: [HandheldBrowser.Service] = []
     /// The address of each Bonjour service, by instance name and key prefix.
@@ -128,7 +134,7 @@ public final class RemoteModel {
         generation += 1
         refreshTask?.cancel()
         probeTask?.cancel()
-        for link in links.values { Task { await link.disconnect() } }
+        for id in Array(links.keys) + Array(connectTasks.keys) { drop(id) }
         links = [:]
         devices = []
         loaded = false
@@ -150,6 +156,12 @@ public final class RemoteModel {
         } else {
             stopBrowsing()
         }
+    }
+
+    /// The account was read again for the same sign-in: the list is read if it could not be before.
+    func accountConfirmed() {
+        guard started, isSignedIn, !loaded else { return }
+        refresh()
     }
 
     /// The page appeared: reads the list again unless it was read in the last 15 seconds.
@@ -233,12 +245,16 @@ public final class RemoteModel {
         services = next
         resolved = resolved.filter { next.contains($0.key) }
         countOthers()
-        // A newly found handheld, or permission given at last, is looked for at once.
-        if (!added.isEmpty || wasDenied) && loaded && !searching {
-            probeTask?.cancel()
-            let generation = generation
-            probeTask = Task { [weak self] in await self?.search(generation: generation) }
+        // A newly found handheld, or permission given at last, is looked for at once, or
+        // once more after the search under way, which resolved the services it knew then.
+        guard !added.isEmpty || wasDenied, loaded else { return }
+        if searching {
+            searchAgain = true
+            return
         }
+        probeTask?.cancel()
+        let generation = generation
+        probeTask = Task { [weak self] in await self?.search(generation: generation) }
     }
 
     private func countOthers() {
@@ -252,6 +268,13 @@ public final class RemoteModel {
     private func search(generation: Int) async {
         searching = true
         defer { if generation == self.generation { searching = false } }
+        repeat {
+            searchAgain = false
+            await searchOnce(generation: generation)
+        } while searchAgain && generation == self.generation && !Task.isCancelled
+    }
+
+    private func searchOnce(generation: Int) async {
         countOthers()
         let candidates = devices.filter { $0.lan?.access == true }
         // Bonjour services by key prefix, each resolved once.
@@ -362,24 +385,29 @@ public final class RemoteModel {
             links[id] = link
         }
         connections[id] = .connecting(.found)
-        Task { [weak self] in
+        let owner = WeakModel(self)
+        let epoch = epochs[id, default: 0]
+        connectTasks[id]?.cancel()
+        connectTasks[id] = Task { [weak self] in
             do {
                 try await link.connect { step in
-                    Task { @MainActor [weak self] in
-                        guard let self, generation == self.generation, self.isConnecting(id) else { return }
-                        self.connections[id] = .connecting(step)
+                    Task { @MainActor in
+                        guard let model = owner.model, generation == model.generation, model.epochs[id, default: 0] == epoch, model.isConnecting(id) else { return }
+                        model.connections[id] = .connecting(step)
                     }
                 }
                 async let info = link.info()
                 async let list = link.programs()
                 let (loadedInfo, loadedPrograms) = try await (info, list)
-                guard let self, generation == self.generation else { return }
+                guard let self, generation == self.generation, epochs[id, default: 0] == epoch, links[id] === link else { return }
+                connectTasks[id] = nil
                 infos[id] = loadedInfo
                 programs[id] = loadedPrograms
                 connections[id] = .connected
                 app.log.record("Connected to handheld \(device.displayName) at \(address).")
             } catch {
-                guard let self, generation == self.generation else { return }
+                guard let self, generation == self.generation, epochs[id, default: 0] == epoch else { return }
+                connectTasks[id] = nil
                 failed(id, error)
             }
         }
@@ -387,12 +415,17 @@ public final class RemoteModel {
 
     /// Disconnects this Mac from a handheld; its page goes back to the list.
     public func disconnect(_ id: String) {
-        if let link = links[id] { Task { await link.disconnect() } }
         drop(id)
         selected = nil
     }
 
+    /// Ends a handheld's link: the connection under way stops, the link asks nothing more of
+    /// gizlet.io or the handheld, and whatever it still brings back is dropped.
     private func drop(_ id: String) {
+        epochs[id, default: 0] += 1
+        connectTasks[id]?.cancel()
+        connectTasks[id] = nil
+        if let link = links[id] { Task { await link.disconnect() } }
         links[id] = nil
         connections[id] = nil
         infos[id] = nil
@@ -407,28 +440,35 @@ public final class RemoteModel {
         app.log.record("Handheld \(device(id)?.displayName ?? id)", error: error)
         switch error {
         case HandheldError.mismatch(let expected, let presented):
-            links[id] = nil
+            forget(id)
             connections[id] = .mismatch(expected: expected, presented: presented)
             found[id] = nil
         case HandheldError.unreachable:
-            links[id] = nil
+            forget(id)
             found[id] = nil
             connections[id] = .failed(l.handheldError(error))
             refresh()
         case let error as PublishAPIError where error.status == 401:
             publish.refusedByServer()
         case let error as PublishAPIError where error.status == 404:
-            links[id] = nil
+            forget(id)
             connections[id] = .failed(l.handheldError(error))
             refresh()
         default:
             if connections[id] == .connected {
                 notes[id] = Note(kind: .failure, text: l.handheldError(error))
             } else {
-                links[id] = nil
+                forget(id)
                 connections[id] = .failed(l.handheldError(error))
             }
         }
+    }
+
+    /// Closes a handheld's link after a failure, keeping what its page shows.
+    private func forget(_ id: String) {
+        epochs[id, default: 0] += 1
+        if let link = links[id] { Task { await link.disconnect() } }
+        links[id] = nil
     }
 
     /// Runs `body` on a connected handheld with `what` marked busy; a failure becomes a note or the connection's state.
@@ -439,10 +479,11 @@ public final class RemoteModel {
         busy.insert(key)
         defer { busy.remove(key) }
         let generation = generation
+        let epoch = epochs[id, default: 0]
         do {
             try await body(link)
         } catch {
-            guard generation == self.generation else { return }
+            guard generation == self.generation, epochs[id, default: 0] == epoch else { return }
             failed(id, error)
         }
     }
@@ -600,7 +641,7 @@ public final class RemoteModel {
         await run(id, "system") { link in
             self.transfers[id] = Transfer(title: self.l("Downloading Gizlet OS \(bundle.tag)", "正在下载质子 OS \(bundle.tag)", "Gizlet OS \(bundle.tag) をダウンロード中", "正在下載質子 OS \(bundle.tag)"), fraction: nil)
             defer { self.transfers[id] = nil }
-            let folder = try await self.app.flashModel.systemBundle(bundle.tag).folder
+            let folder = try await self.verifiedSystemBundle(bundle.tag)
             let uploads = try await self.uploadsFolder(id, link)
             if runningRuntime != bundle.tag {
                 self.transfers[id] = Transfer(title: "Runtime \(bundle.tag)", fraction: 0)
@@ -611,6 +652,22 @@ public final class RemoteModel {
             self.say(id, .success, self.l("Gizlet OS \(bundle.tag) is installed; restart the handheld to use it.", "质子 OS \(bundle.tag) 已装好，重启掌机后使用。",
                                           "Gizlet OS \(bundle.tag) をインストールしました。携帯機を再起動すると使えます。", "質子 OS \(bundle.tag) 已裝好，重新啟動掌機後使用。"))
         }
+    }
+
+    /// The release's system update on this Mac, checked file by file against its signed
+    /// manifest; one found damaged is downloaded again and checked again.
+    private func verifiedSystemBundle(_ tag: String) async throws -> URL {
+        _ = try await app.flashModel.systemBundle(tag)
+        do {
+            try await app.flashModel.verifyBundle(tag)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            app.log.record("The system update of \(tag) on this Mac did not check out; downloading it again", error: error)
+            _ = try await app.flashModel.systemBundle(tag)
+            try await app.flashModel.verifyBundle(tag)
+        }
+        return try await app.flashModel.systemBundle(tag).folder
     }
 
     /// Applies a Runtime image (`.sqfs`) or a signed Launcher (`.gizlet`) chosen on this Mac.
@@ -679,4 +736,11 @@ public final class RemoteModel {
         }
         return installed
     }
+}
+
+/// The model, held weakly, for callbacks from other threads.
+private final class WeakModel: @unchecked Sendable {
+    weak var model: RemoteModel?
+
+    init(_ model: RemoteModel) { self.model = model }
 }

@@ -283,6 +283,42 @@ final class FakeLANHandheld: @unchecked Sendable {
         #expect(handheld.log.last == "POST /api/install")
     }
 
+    @Test func aDisconnectedLinkAsksNothingMore() async throws {
+        let handheld = FakeLANHandheld()
+        let tickets = Tickets()
+        let (link, host) = link(handheld, tickets: tickets)
+        _ = try await link.info()
+        await link.disconnect()
+        #expect(RouteProtocol.requests(to: host).last?.method == "DELETE")
+        #expect(RouteProtocol.requests(to: host).last?.path == "/lan/v1/session")
+        let sent = RouteProtocol.requests(to: host).count
+        await #expect(throws: CancellationError.self) { try await link.info() }
+        await #expect(throws: CancellationError.self) { try await link.connect() }
+        #expect(RouteProtocol.requests(to: host).count == sent)
+        #expect(tickets.all.count == 1)
+    }
+
+    @Test func aDownloadReplacesAFileOnlyOnceItIsWhole() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("replace-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let destination = folder.appendingPathComponent("save.txt")
+        try Data("old".utf8).write(to: destination)
+        let downloaded = folder.appendingPathComponent("download.tmp")
+        try Data("new".utf8).write(to: downloaded)
+        try HandheldLink.replace(destination, with: downloaded)
+        #expect(try Data(contentsOf: destination) == Data("new".utf8))
+        // A download that cannot be put beside it leaves the file there as it was.
+        #expect(throws: (any Error).self) { try HandheldLink.replace(destination, with: folder.appendingPathComponent("missing.tmp")) }
+        #expect(try Data(contentsOf: destination) == Data("new".utf8))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["save.txt"])
+        // A new file goes in as it is.
+        let fresh = folder.appendingPathComponent("fresh.tmp")
+        try Data("fresh".utf8).write(to: fresh)
+        try HandheldLink.replace(folder.appendingPathComponent("other.txt"), with: fresh)
+        #expect(try Data(contentsOf: folder.appendingPathComponent("other.txt")) == Data("fresh".utf8))
+    }
+
     @Test func addressesBecomeHTTPSURLs() {
         #expect(HandheldLink.baseURL("10.0.8.23")?.absoluteString == "https://10.0.8.23")
         #expect(HandheldLink.baseURL("2001:db8::23")?.absoluteString == "https://[2001:db8::23]")

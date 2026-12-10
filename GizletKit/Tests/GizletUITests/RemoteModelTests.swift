@@ -28,6 +28,15 @@ final class FakeLAN: @unchecked Sendable {
     private let lock = NSLock()
     private var keys: [String: String] = [:]
     private var probes: [String] = []
+    private var held: Set<String> = []
+
+    /// Probes of `address` wait until it is let go.
+    func hold(_ address: String) { lock.withLock { _ = held.insert(address) } }
+    func letGo(_ address: String) { lock.withLock { _ = held.remove(address) } }
+    func isHeld(_ address: String) -> Bool { lock.withLock { held.contains(address) } }
+    private var waiting: Set<String> = []
+    func wait(_ address: String) { lock.withLock { _ = waiting.insert(address) } }
+    var waited: Set<String> { lock.withLock { waiting } }
 
     subscript(address: String) -> String? {
         get { lock.withLock { keys[address] } }
@@ -48,7 +57,7 @@ final class FakeLAN: @unchecked Sendable {
 @Suite(.serialized) @MainActor struct RemoteModelTests {
     /// A signed-in model whose gizlet.io answers with `devicesAnswer` and signs tickets, whose
     /// network is `network`, and whose Bonjour results come from the callback it returns.
-    func model(_ network: FakeLAN, handheld: PublishSiteProtocol.Handler? = nil) throws
+    func model(_ network: FakeLAN, tickets: FakePublishServer = FakePublishServer(), handheld: PublishSiteProtocol.Handler? = nil) throws
         -> (AppModel, @Sendable ([HandheldBrowser.Service], HandheldBrowser.State) -> Void) {
         let root = try scratchRoot()
         let host = "p\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(12)).test"
@@ -58,6 +67,7 @@ final class FakeLAN: @unchecked Sendable {
         model.update { $0.language = .english }
         let publish = model.publishModel!
         publish.session = PublishSiteProtocol.serve(host) { request in
+            if request.path.hasSuffix("/lan-ticket") { tickets["count"] = String(Int(tickets["count"] ?? "0")! + 1) }
             switch (request.method, request.path) {
             case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Yan", "handle": "yan"}}"#)
             case ("GET", "/api/v1/hosted"): return (200, #"{"gizlets": []}"#)
@@ -76,7 +86,11 @@ final class FakeLAN: @unchecked Sendable {
             callback.set(onChange)
             return nil
         }
-        remote.probe = { network.probe($0, $1) }
+        remote.probe = { address, expected in
+            if network.isHeld(address) { network.wait(address) }
+            while network.isHeld(address) { try? await Task.sleep(nanoseconds: 10_000_000) }
+            return network.probe(address, expected)
+        }
         remote.resolve = { service in service.name == "kid-r36s" ? "10.0.8.99" : service.name == "stranger" ? "10.0.8.77" : nil }
         // Handhelds answer in memory; with none given, every request is refused at once.
         let lanHost = "h\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(12)).test"
@@ -137,6 +151,53 @@ final class FakeLAN: @unchecked Sendable {
         try await eventually(10, "the impostor") { remote.presented["sc"] != nil }
         #expect(remote.found["sc"] == nil)
         #expect(remote.status(of: try #require(remote.device("sc"))) == .unconfirmed(presented: keyC.prefix(16) + String(repeating: "0", count: 48)))
+    }
+
+    @Test func bonjourResultsDuringASearchAreLookedForAfterIt() async throws {
+        let network = FakeLAN()
+        network["10.0.8.99"] = keyC
+        network.hold("192.168.1.40")
+        let (model, browse) = try model(network)
+        let remote = model.remoteModel!
+        try await eventually(10, "the probe of yan-max2") { network.waited.contains("192.168.1.40") }
+        #expect(remote.searching)
+        browse([service("kid-r36s", key: keyC)], .browsing)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        network.letGo("192.168.1.40")
+        try await eventually(10, "kid-r36s") { remote.found["sc"] == "10.0.8.99" }
+        try await eventually(5, "the search to end") { !remote.searching }
+    }
+
+    @Test func disconnectingWhileConnectingStopsIt() async throws {
+        let network = FakeLAN()
+        network["10.0.8.23"] = keyA
+        let tickets = FakePublishServer()
+        let gate = DispatchSemaphore(value: 0)
+        let (model, _) = try model(network, tickets: tickets) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/lan/v1/challenge"):
+                gate.wait()
+                return (200, #"{"nonce": "nonce-abcdefghijklmnop"}"#)
+            case ("POST", "/lan/v1/session"): return (200, #"{"token": "lan-token", "expires_in": 43200}"#)
+            case ("DELETE", "/lan/v1/session"): return (204, "")
+            default: return (200, #"{"device": "gizlet-a1b2", "places": [], "programs": []}"#)
+            }
+        }
+        let remote = model.remoteModel!
+        try await eventually(10, "the list") { remote.loaded && remote.found["sa"] != nil }
+        remote.open("sa")
+        #expect(remote.isConnecting("sa"))
+        remote.disconnect("sa")
+        gate.signal()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(remote.connections["sa"] == nil)
+        #expect(tickets["count"] == nil)
+
+        // Opening it again connects afresh.
+        remote.open("sa")
+        gate.signal()
+        try await eventually(10, "connected") { remote.connections["sa"] == .connected }
+        #expect(tickets["count"] == "1")
     }
 
     @Test func noLocalNetworkPermissionShowsTheBanner() async throws {

@@ -538,6 +538,8 @@ public actor HandheldLink {
     private let clientTag = String(UInt64.random(in: 1...UInt64.max), radix: 16)
     private var token: String?
     private var connecting: Task<Void, Error>?
+    /// Set by `disconnect()`: nothing is asked of gizlet.io or the handheld any more.
+    private var closed = false
 
     /// The size of each part of an upload; the handheld takes at most 8 MiB.
     public static let chunk: UInt64 = 8 << 20
@@ -574,6 +576,7 @@ public actor HandheldLink {
 
     /// Connects now, reporting each step: a nonce, a ticket for it, and the session.
     public func connect(progress: (@Sendable (Step) -> Void)? = nil) async throws {
+        guard !closed else { throw CancellationError() }
         if let connecting {
             try await connecting.value
             return
@@ -588,11 +591,20 @@ public actor HandheldLink {
         token = nil
         let nonce = try await challenge()
         progress?(.ticket)
+        guard !closed else { throw CancellationError() }
         let signed = try await ticket(nonce)
+        guard !closed else { throw CancellationError() }
         progress?(.session)
         struct Answer: Decodable { var token: String }
         let answer: Answer = try await json("POST", "/lan/v1/session", body: ["ticket": signed], authorized: false)
         guard !answer.token.isEmpty else { throw HandheldError.badAnswer }
+        guard !closed else {
+            // Closed while the session was being made: it is ended at once.
+            token = answer.token
+            _ = try? await perform("DELETE", "/lan/v1/session", retry: false, ending: true)
+            token = nil
+            throw CancellationError()
+        }
         token = answer.token
     }
 
@@ -604,12 +616,18 @@ public actor HandheldLink {
         return answer.nonce
     }
 
-    /// Ends this Mac's session on the handheld.
+    /// Ends this Mac's session on the handheld and closes the link: a connection
+    /// under way stops, and every later request fails without asking gizlet.io
+    /// for a ticket or the handheld for anything.
     public func disconnect() async {
+        closed = true
+        connecting?.cancel()
         guard token != nil else { return }
-        _ = try? await perform("DELETE", "/lan/v1/session", retry: false)
+        _ = try? await perform("DELETE", "/lan/v1/session", retry: false, ending: true)
         token = nil
     }
+
+    public var isClosed: Bool { closed }
 
     // MARK: The remote API
 
@@ -745,6 +763,7 @@ public actor HandheldLink {
 
     private func sessionToken() async throws -> String {
         if let token { return token }
+        guard !closed else { throw CancellationError() }
         try await connect()
         guard let token else { throw HandheldError.refused(status: 401, code: "unauthorized", message: "The handheld did not start a session") }
         return token
@@ -782,7 +801,8 @@ public actor HandheldLink {
     @discardableResult
     private func perform(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil, contentType: String? = nil,
                          headers: [String: String] = [:], authorized: Bool = true, accepting: Set<Int> = [], timeout: TimeInterval = 30,
-                         retry: Bool = true) async throws -> (Data, HTTPURLResponse) {
+                         retry: Bool = true, ending: Bool = false) async throws -> (Data, HTTPURLResponse) {
+        guard !closed || ending else { throw CancellationError() }
         let request = try await request(method, path, query: query, contentType: contentType ?? (body == nil ? nil : "application/json"),
                                         headers: headers, authorized: authorized, timeout: timeout)
         let data: Data
@@ -797,7 +817,7 @@ public actor HandheldLink {
             throw failure(error)
         }
         guard let http = response as? HTTPURLResponse else { throw HandheldError.badAnswer }
-        if http.statusCode == 401, authorized, retry {
+        if http.statusCode == 401, authorized, retry, !closed {
             token = nil
             return try await perform(method, path, query: query, body: body, contentType: contentType, headers: headers, authorized: true,
                                      accepting: accepting, timeout: timeout, retry: false)
@@ -822,6 +842,7 @@ public actor HandheldLink {
     }
 
     private func save(_ path: String, query: [URLQueryItem], to destination: URL, timeout: TimeInterval = 60, retry: Bool = true) async throws {
+        guard !closed else { throw CancellationError() }
         let request = try await request("GET", path, query: query, contentType: nil, headers: [:], authorized: true, timeout: timeout)
         let file: URL
         let response: URLResponse
@@ -832,15 +853,32 @@ public actor HandheldLink {
         }
         defer { try? FileManager.default.removeItem(at: file) }
         guard let http = response as? HTTPURLResponse else { throw HandheldError.badAnswer }
-        if http.statusCode == 401, retry {
+        if http.statusCode == 401, retry, !closed {
             token = nil
             return try await save(path, query: query, to: destination, timeout: timeout, retry: false)
         }
         guard (200..<300).contains(http.statusCode) else {
             throw refusal((try? Data(contentsOf: file)) ?? Data(), status: http.statusCode)
         }
-        try? FileManager.default.removeItem(at: destination)
-        try FileManager.default.moveItem(at: file, to: destination)
+        try Self.replace(destination, with: file)
+    }
+
+    /// Puts `file` at `destination`: first beside it, then in its place, so a
+    /// file already there stays whole until the new one is ready to take it.
+    static func replace(_ destination: URL, with file: URL) throws {
+        let fm = FileManager.default
+        let staged = destination.deletingLastPathComponent().appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).download")
+        try fm.moveItem(at: file, to: staged)
+        do {
+            if fm.fileExists(atPath: destination.path) {
+                _ = try fm.replaceItemAt(destination, withItemAt: staged)
+            } else {
+                try fm.moveItem(at: staged, to: destination)
+            }
+        } catch {
+            try? fm.removeItem(at: staged)
+            throw error
+        }
     }
 }
 

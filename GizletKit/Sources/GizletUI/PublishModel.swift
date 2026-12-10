@@ -203,8 +203,10 @@ public final class PublishModel {
         do {
             let info = try await caller.client.me()
             guard isCurrent(caller) else { return }
+            let wasSignedIn = isSignedIn
             account = .signedIn(info)
-            app.remoteModel?.accountChanged()
+            // The same sign-in read again (after being offline) keeps the handhelds' connections.
+            if wasSignedIn { app.remoteModel?.accountConfirmed() } else { app.remoteModel?.accountChanged() }
             await loadGizlets()
         } catch let error as PublishAPIError where error.status == 401 {
             guard isCurrent(caller) else { return }
