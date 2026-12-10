@@ -6,9 +6,10 @@ import SwiftUI
 
 /// The launcher's pages: the Store's Discover, Games and Apps, what is installed,
 /// updates, the TF card page that writes and manages cards, the publish console
-/// of hosted gizlets, and Settings (from the profile button or ⌘,).
+/// of hosted gizlets, the account's handhelds over Wi-Fi, and Settings (from the
+/// profile button or ⌘,).
 public enum Page: String, CaseIterable, Identifiable, Hashable {
-    case discover, games, apps, library, updates, card, publish, logs, settings
+    case discover, games, apps, library, updates, card, publish, logs, handhelds, settings
     public var id: String { rawValue }
 
     /// The pages in the sidebar, in its two groups.
@@ -92,6 +93,7 @@ public final class AppModel {
     public var handheldModel: HandheldModel!
     public var updateModel: UpdateModel!
     public var publishModel: PublishModel!
+    public var remoteModel: RemoteModel!
 
     public var l: Localizer { Localizer.resolve(settings.language) }
 
@@ -139,6 +141,7 @@ public final class AppModel {
         cardModel = CardModel(app: self)
         updateModel = UpdateModel(app: self)
         publishModel = PublishModel(app: self, tokens: tokens)
+        remoteModel = RemoteModel(app: self)
         log.record("Gizlet Launcher \(updateModel.currentVersion) on \(ProcessInfo.processInfo.operatingSystemVersionString) (\(platform.targets.joined(separator: ", "))).")
     }
 
@@ -490,6 +493,7 @@ public final class AppModel {
         runningWatch = RepeatingMainTimer(interval: 2) { [weak self] in self?.refreshRunning() }
         handheldModel.start()
         flashModel.start()
+        remoteModel.start()
         publishModel.start()
         startNetworkMonitoring()
         if let existing = initialSiteTask {
@@ -628,11 +632,14 @@ public final class AppModel {
             return
         }
         if satisfied { publishModel?.networkReturned() }
-        guard satisfied, !site.isOverride else { return }
+        guard satisfied else { return }
         pathDebounceTask?.cancel()
         pathDebounceTask = Task {
             try? await Task.sleep(nanoseconds: 500_000_000)
             guard !Task.isCancelled else { return }
+            // Handhelds are looked for again on the network the Mac is on now.
+            remoteModel?.networkChanged()
+            guard !site.isOverride else { return }
             let key = GizletSite.currentNetworkKey()
             guard key != lastNetworkKey || siteResolver.needsRefresh() else { return }
             lastNetworkKey = key

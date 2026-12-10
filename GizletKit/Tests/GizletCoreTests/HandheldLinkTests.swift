@@ -1,0 +1,403 @@
+import Foundation
+@testable import GizletCore
+import Network
+import Testing
+
+/// Two self-signed P-256 certificates of the same key, v1 and v3 (with a subjectAltName),
+/// and one of another key; their keys as `openssl x509 -pubkey | openssl pkey -pubin -outform DER | shasum -a 256` gives them.
+private let certificateV1 = "MIIBHDCBwgIJALgRm2of45wQMAoGCCqGSM49BAMCMBYxFDASBgNVBAMMC2dpemxldC1hMWIyMB4XDTI2MTIxMDA2MTQyMloXDTM2MTIwNzA2MTQyMlowFjEUMBIGA1UEAwwLZ2l6bGV0LWExYjIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASKCHwukz9dEN5QTYH23Moaui/XsoQOCxAX2YP8X1/ncxksUnozrd5SsrQRXlp4Jh2Mk3l/58S2lgn1q5atUVhVMAoGCCqGSM49BAMCA0kAMEYCIQCeiqygH1On+khrQ/RyqCGkIJufc90dOdlp3f7JNaJwagIhAK3ZOe7gycnZ/uPRxCCgQMd7F4LUG8QL5K7eAgOXK244"
+private let certificateV3 = "MIIBfzCCASSgAwIBAgIUDLi6a+Lu9Lyv8rNWLEmkhgrhPoAwCgYIKoZIzj0EAwIwFjEUMBIGA1UEAwwLZ2l6bGV0LWExYjIwHhcNMjYxMjEwMDYzNjU0WhcNMzYxMjA3MDYzNjU0WjAWMRQwEgYDVQQDDAtnaXpsZXQtYTFiMjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABIoIfC6TP10Q3lBNgfbcyhq6L9eyhA4LEBfZg/xfX+dzGSxSejOt3lKytBFeWngmHYyTeX/nxLaWCfWrlq1RWFWjUDBOMB0GA1UdDgQWBBS/Rdg86HXRE9+8mgeISpZJUSDBUDAPBgNVHRMBAf8EBTADAQH/MBwGA1UdEQQVMBOCEWdpemxldC1hMWIyLmxvY2FsMAoGCCqGSM49BAMCA0kAMEYCIQD3jd48KS9RRPUpQg1/hfN2kbN8YPNsrhzs37WsIFsAcAIhALymiHwHZTeaht3fpZGiPctEfMLRjO9vpEEIgIpO7HUO"
+private let certificateOther = "MIIBDzCBtgIJANlqKmvySmPIMAoGCCqGSM49BAMCMBAxDjAMBgNVBAMMBW90aGVyMB4XDTI2MTIxMDA2MTQyMloXDTM2MTIwNzA2MTQyMlowEDEOMAwGA1UEAwwFb3RoZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATJAhZuGb9r9gWoss8OOhkOfbGnpmpVU2B4X3rRYvMzNOZltFs4hwbTawDAwNLH3FJlGo0JlOOcmb8A3thjkudXMAoGCCqGSM49BAMCA0gAMEUCIELBDcOkQyRXlT6Yai0S4WzrU7qw1cYojNBwiFRiJ1GPAiEA4s0mF1ClDICz7i/0i+tbFd/nMmRcN/I/v7+qubX/W/g="
+private let keyA = "90a7836c2862e0f4ac8e7a9c39e9b1315d8bbcc5792da172b95b6dd394cc4c93"
+private let keyOther = "41957f3c07e9db6957dda684a00ec9076f1d4f2a6c9dadbb9c74d9768b031be1"
+
+@Suite struct LANKeyTests {
+    @Test func theKeyIsTheHashOfTheSubjectPublicKeyInfo() throws {
+        #expect(LANKey.fingerprint(ofCertificate: try #require(Data(base64Encoded: certificateV1))) == keyA)
+        #expect(LANKey.fingerprint(ofCertificate: try #require(Data(base64Encoded: certificateV3))) == keyA)
+        #expect(LANKey.fingerprint(ofCertificate: try #require(Data(base64Encoded: certificateOther))) == keyOther)
+    }
+
+    @Test func aDamagedCertificateHasNoKey() throws {
+        let der = try #require(Data(base64Encoded: certificateV3))
+        #expect(LANKey.fingerprint(ofCertificate: der.prefix(40)) == nil)
+        #expect(LANKey.fingerprint(ofCertificate: Data()) == nil)
+        #expect(LANKey.fingerprint(ofCertificate: Data([0x30, 0x84, 0xFF, 0xFF, 0xFF, 0xFF])) == nil)
+    }
+
+    @Test func theSystemReadsTheSameKeyFromATrust() throws {
+        let der = try #require(Data(base64Encoded: certificateV3))
+        let certificate = try #require(SecCertificateCreateWithData(nil, der as CFData))
+        var trust: SecTrust?
+        #expect(SecTrustCreateWithCertificates(certificate, SecPolicyCreateSSL(true, "gizlet-a1b2.local" as CFString), &trust) == errSecSuccess)
+        #expect(LANKey.fingerprint(of: try #require(trust)) == keyA)
+    }
+
+    @Test func onlyTheRecordedKeyIsAccepted() {
+        #expect(LANPinning.accepts(keyA, expected: keyA))
+        #expect(!LANPinning.accepts(keyOther, expected: keyA))
+        #expect(!LANPinning.accepts(nil, expected: keyA))
+        #expect(!LANPinning.accepts(keyA, expected: nil))
+    }
+
+    @Test func keysAreSixtyFourLowercaseHex() {
+        #expect(LANKey.isValid(keyA))
+        #expect(!LANKey.isValid(keyA.uppercased()))
+        #expect(!LANKey.isValid(String(keyA.dropLast())))
+        #expect(!LANKey.isValid(String(keyA.dropLast()) + "g"))
+        #expect(LANKey.prefix(keyA) == "90a7836c2862e0f4")
+    }
+}
+
+@Suite struct AccountDeviceTests {
+    let list = """
+        {"devices": [
+          {"id": "s1", "client_id": "gizlet-os", "name": "gizlet-a1b2", "model": "R36S", "os_version": "0.6.0", "last_active_at": "2026-12-10T02:00:00Z",
+           "lan": {"key": "\(keyA)", "host": "gizlet-a1b2", "addresses": ["10.0.8.23"], "access": true}},
+          {"id": "s2", "client_id": "gizlet-os", "name": "yan-max2", "model": "R36MAX2", "os_version": "0.6.0",
+           "lan": {"key": "\(keyOther)", "host": "yan-max2", "addresses": [], "access": false}},
+          {"id": "s3", "client_id": "gizlet-os", "name": "gizlet-77c0", "model": "R36S", "os_version": "0.5.12", "lan": null},
+          {"id": "s4", "client_id": "gizlet-os", "name": "odd", "lan": {"key": "NOT-A-KEY", "host": "odd", "access": true}},
+          {"id": "s5", "client_id": "gizlet-desktop", "name": "Yan's MacBook Pro"}
+        ]}
+        """
+
+    @Test func readsTheDevicesAndTheirWiFiAccess() throws {
+        struct Answer: Decodable { var devices: [AccountDevice] }
+        let devices = try JSONDecoder().decode(Answer.self, from: Data(list.utf8)).devices
+        #expect(devices.filter(\.isHandheld).map(\.id) == ["s1", "s2", "s3", "s4"])
+        #expect(devices[0].lan == AccountDevice.LAN(key: keyA, host: "gizlet-a1b2", addresses: ["10.0.8.23"], access: true))
+        #expect(devices[0].lastActive == parseServerDate("2026-12-10T02:00:00Z"))
+        #expect(devices[2].lan == nil)
+        // A key this version cannot use counts as no Wi-Fi access reported.
+        #expect(devices[3].lan == nil)
+        #expect(devices[4].displayName == "Yan's MacBook Pro")
+    }
+
+    @Test func theFourStatesAndAnImpostor() {
+        let lan = AccountDevice.LAN(key: keyA, host: "gizlet-a1b2", addresses: ["10.0.8.23"])
+        let on = AccountDevice(id: "a", lan: lan)
+        #expect(HandheldStatus.of(on, found: "10.0.8.23") == .onNetwork("10.0.8.23"))
+        #expect(HandheldStatus.of(on, found: nil) == .notOnNetwork)
+        #expect(HandheldStatus.of(on, found: nil, presented: keyOther) == .unconfirmed(presented: keyOther))
+        #expect(HandheldStatus.of(on, found: nil, presented: keyA) == .notOnNetwork)
+        var off = lan
+        off.access = false
+        #expect(HandheldStatus.of(AccountDevice(id: "b", lan: off), found: "10.0.8.23") == .accessOff)
+        #expect(HandheldStatus.of(AccountDevice(id: "c", lan: nil), found: "10.0.8.23") == .needsUpdate)
+    }
+
+    @Test func listsDevicesAndAsksForATicket() async throws {
+        let host = testHost()
+        let client = publishClient(host) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me/devices"): return .json(200, list)
+            case ("POST", "/api/v1/me/devices/s1/lan-ticket"): return .json(200, #"{"ticket": "eyJ.t.s", "expires_in": 120}"#)
+            default: return .error(404, "not_found")
+            }
+        }
+        #expect(try await client.devices().count == 5)
+        #expect(try await client.lanTicket(device: "s1", nonce: "nonce-1234567890abcdef", name: "Yan's MacBook Pro") == "eyJ.t.s")
+        let ticket = try #require(RouteProtocol.requests(to: host).last)
+        #expect(ticket.headers["Authorization"] == "Bearer t0ken")
+        #expect(ticket.json["nonce"] as? String == "nonce-1234567890abcdef")
+        #expect(ticket.json["name"] as? String == "Yan's MacBook Pro")
+        await #expect(throws: PublishAPIError.self) { try await client.lanTicket(device: "../me", nonce: "n", name: nil) }
+    }
+}
+
+/// A handheld answering the LAN protocol and the parts of the remote API the tests use.
+final class FakeLANHandheld: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nonces: Set<String> = []
+    private var sessions: Set<String> = []
+    private var counter = 0
+    var uploads: [String: Data] = [:]
+    var offsets: [String: UInt64] = [:]
+    /// Moves the next part's offset back once, as when an answer was lost.
+    var conflictOnce = false
+    var log: [String] = []
+
+    func expireSessions() { lock.withLock { sessions = [] } }
+    var challenges: Int { lock.withLock { log.filter { $0 == "challenge" }.count } }
+
+    func handle(_ request: RouteProtocol.Seen) -> RouteProtocol.Answer {
+        lock.withLock {
+            switch (request.method, request.path) {
+            case ("GET", "/lan/v1/challenge"):
+                counter += 1
+                let nonce = "nonce-\(counter)-abcdefghijkl"
+                nonces.insert(nonce)
+                log.append("challenge")
+                return .json(200, #"{"nonce": "\#(nonce)"}"#)
+            case ("POST", "/lan/v1/session"):
+                // The fake gizlet.io below signs "ticket(<nonce>)".
+                guard let ticket = request.json["ticket"] as? String, ticket.hasPrefix("ticket("), ticket.hasSuffix(")") else { return .json(401, #"{"code": "ticket", "message": "bad ticket"}"#) }
+                let nonce = String(ticket.dropFirst(7).dropLast())
+                guard nonces.remove(nonce) != nil else { return .json(401, #"{"code": "nonce", "message": "nonce spent"}"#) }
+                counter += 1
+                let token = "tok\(counter)"
+                sessions.insert(token)
+                log.append("session")
+                return .json(200, #"{"token": "\#(token)", "expires_in": 43200}"#)
+            case ("DELETE", "/lan/v1/session"):
+                if let token = bearer(request) { sessions.remove(token) }
+                return RouteProtocol.Answer(status: 204)
+            default:
+                break
+            }
+            guard let token = bearer(request), sessions.contains(token) else { return .json(401, #"{"code": "unauthorized", "message": "sign in"}"#) }
+            log.append("\(request.method) \(request.path)")
+            switch (request.method, request.path) {
+            case ("GET", "/api/info"):
+                return .json(200, #"{"device": "gizlet-a1b2", "places": [{"id": "home", "path": "/home"}], "uploads": "/data/device/remote-uploads", "system": {"launcher": "v0.6.0", "runtime": "v0.6.0", "model": "R36S", "gizlet_os": true, "storage": [{"id": "data", "path": "/data", "fs": "ext4", "free": 1000, "total": 2000}]}}"#)
+            case ("GET", "/api/apps"):
+                return .json(200, ##"{"programs": [{"id": "io.gizlet.lights-on", "name": "Lights On", "version": "0.3.2", "kind": "game", "color": "#3b82f6", "size": 10, "source": "github.com/gizlet/lights-on"}]}"##)
+            case ("POST", "/api/uploads"):
+                let path = request.json["path"] as? String ?? ""
+                uploads[path] = Data()
+                offsets[path] = 0
+                return .json(201, #"{"id": "u1", "path": "\#(path)", "offset": 0}"#)
+            case ("PUT", "/api/uploads/u1"):
+                guard let path = uploads.keys.first, let range = request.headers["Content-Range"] else { return .json(400, #"{"code": "invalid", "message": "no range"}"#) }
+                let numbers = range.dropFirst("bytes ".count).split(whereSeparator: { $0 == "-" || $0 == "/" }).compactMap { UInt64($0) }
+                let (start, total) = (numbers[0], numbers[2])
+                if conflictOnce {
+                    conflictOnce = false
+                    return .json(409, #"{"code": "offset", "message": "elsewhere", "offset": \#(offsets[path]!)}"#)
+                }
+                guard start == offsets[path] else { return .json(409, #"{"code": "offset", "message": "elsewhere", "offset": \#(offsets[path]!)}"#) }
+                uploads[path]!.append(request.body)
+                offsets[path]! += UInt64(request.body.count)
+                return offsets[path] == total ? .json(200, #"{"offset": \#(total), "done": true}"#) : .json(200, #"{"offset": \#(offsets[path]!)}"#)
+            case ("POST", "/api/install"):
+                return .json(200, #"{"id": "io.gizlet.lights-on", "name": "Lights On", "version": "0.3.3", "kind": "game", "updated": true}"#)
+            default:
+                return .json(404, #"{"code": "not_found", "message": "no such request"}"#)
+            }
+        }
+    }
+
+    private func bearer(_ request: RouteProtocol.Seen) -> String? {
+        guard let value = request.headers["Authorization"], value.hasPrefix("Bearer ") else { return nil }
+        return String(value.dropFirst(7))
+    }
+}
+
+@Suite struct HandheldLinkTests {
+    func link(_ handheld: FakeLANHandheld, tickets: Tickets = Tickets()) -> (HandheldLink, String) {
+        let host = testHost()
+        let session = RouteProtocol.session(host: host, handheld.handle)
+        let link = HandheldLink(deviceID: "s1", key: keyA, base: URL(string: "https://\(host)")!, session: session) { nonce in
+            tickets.add(nonce)
+            return "ticket(\(nonce))"
+        }
+        return (link, host)
+    }
+
+    final class Tickets: @unchecked Sendable {
+        private let lock = NSLock()
+        private var nonces: [String] = []
+        func add(_ nonce: String) { lock.withLock { nonces.append(nonce) } }
+        var all: [String] { lock.withLock { nonces } }
+    }
+
+    @Test func tradesATicketForTheNonceForASession() async throws {
+        let handheld = FakeLANHandheld()
+        let tickets = Tickets()
+        let (link, host) = link(handheld, tickets: tickets)
+        var steps: [HandheldLink.Step] = []
+        let lock = NSLock()
+        try await link.connect { step in lock.withLock { steps.append(step) } }
+        #expect(lock.withLock { steps } == [.ticket, .session])
+        #expect(tickets.all == ["nonce-1-abcdefghijkl"])
+        let info = try await link.info()
+        #expect(info.device == "gizlet-a1b2")
+        #expect(info.system?.launcher == "v0.6.0")
+        #expect(info.system?.storage.first?.free == 1000)
+        let requests = RouteProtocol.requests(to: host)
+        // Asking for the nonce and trading the ticket carry no session; everything after carries the one it got.
+        #expect(requests[0].headers["Authorization"] == nil)
+        #expect(requests[1].headers["Authorization"] == nil)
+        #expect(requests[2].headers["Authorization"] == "Bearer tok2")
+        #expect(Set(requests.compactMap { $0.headers["X-Gizlet-Client"] }).count == 1)
+    }
+
+    @Test func connectsOnTheFirstRequestAndAgainOnceTheSessionIsGone() async throws {
+        let handheld = FakeLANHandheld()
+        let (link, _) = link(handheld)
+        #expect(try await link.programs().map(\.id) == ["io.gizlet.lights-on"])
+        #expect(handheld.challenges == 1)
+        handheld.expireSessions()
+        #expect(try await link.programs().first?.source == "github.com/gizlet/lights-on")
+        #expect(handheld.challenges == 2)
+    }
+
+    @Test func aRefusedTicketIsTheHandheldsAnswer() async throws {
+        let handheld = FakeLANHandheld()
+        let host = testHost()
+        let link = HandheldLink(deviceID: "s1", key: keyA, base: URL(string: "https://\(host)")!, session: RouteProtocol.session(host: host, handheld.handle)) { _ in "forged" }
+        await #expect(throws: HandheldError.refused(status: 401, code: "ticket", message: "bad ticket")) { try await link.info() }
+    }
+
+    @Test func gizletIoRefusingATicketStopsTheConnection() async throws {
+        let handheld = FakeLANHandheld()
+        let host = testHost()
+        let link = HandheldLink(deviceID: "s1", key: keyA, base: URL(string: "https://\(host)")!, session: RouteProtocol.session(host: host, handheld.handle)) { _ in
+            throw PublishAPIError(status: 404, code: "not_found", message: "no such device")
+        }
+        await #expect(throws: PublishAPIError.self) { try await link.connect() }
+        #expect(await !link.isConnected)
+    }
+
+    @Test func nothingAnsweringIsUnreachable() async throws {
+        let host = testHost()
+        let link = HandheldLink(deviceID: "s1", key: keyA, base: URL(string: "https://\(host)")!,
+                                session: RouteProtocol.session(host: host) { _ in throw URLError(.cannotConnectToHost) }) { _ in "t" }
+        await #expect(throws: HandheldError.unreachable) { try await link.connect() }
+    }
+
+    @Test func installsAPackageSentInPartsIntoAFolderOfItsOwn() async throws {
+        let handheld = FakeLANHandheld()
+        handheld.conflictOnce = true
+        let (link, _) = link(handheld)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("handheld-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("lights-on.gzl")
+        let size = Int(HandheldLink.chunk) + 4321
+        let content = Data((0..<size).map { UInt8($0 % 251) })
+        try content.write(to: file)
+        let seen = Tickets()
+        let installed = try await link.install(file, uploads: "/data/device/remote-uploads") { done, total in seen.add("\(done)/\(total)") }
+        #expect(installed == HandheldInstalled(id: "io.gizlet.lights-on", name: "Lights On", version: "0.3.3", updated: true))
+        let (path, data) = try #require(handheld.uploads.first)
+        #expect(path.hasPrefix("/data/device/remote-uploads/"))
+        #expect(path.hasSuffix("/lights-on.gzl"))
+        #expect(HandheldPath.components(path).count == 5)
+        #expect(data == content)
+        #expect(seen.all.last == "\(size)/\(size)")
+        let puts = handheld.log.filter { $0 == "PUT /api/uploads/u1" }
+        // Two parts, and the first once more after the handheld said it was elsewhere.
+        #expect(puts.count == 3)
+        #expect(handheld.log.last == "POST /api/install")
+    }
+
+    @Test func aDisconnectedLinkAsksNothingMore() async throws {
+        let handheld = FakeLANHandheld()
+        let tickets = Tickets()
+        let (link, host) = link(handheld, tickets: tickets)
+        _ = try await link.info()
+        await link.disconnect()
+        #expect(RouteProtocol.requests(to: host).last?.method == "DELETE")
+        #expect(RouteProtocol.requests(to: host).last?.path == "/lan/v1/session")
+        let sent = RouteProtocol.requests(to: host).count
+        await #expect(throws: CancellationError.self) { try await link.info() }
+        await #expect(throws: CancellationError.self) { try await link.connect() }
+        #expect(RouteProtocol.requests(to: host).count == sent)
+        #expect(tickets.all.count == 1)
+    }
+
+    @Test func aDownloadReplacesAFileOnlyOnceItIsWhole() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("replace-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let destination = folder.appendingPathComponent("save.txt")
+        try Data("old".utf8).write(to: destination)
+        let downloaded = folder.appendingPathComponent("download.tmp")
+        try Data("new".utf8).write(to: downloaded)
+        try HandheldLink.replace(destination, with: downloaded)
+        #expect(try Data(contentsOf: destination) == Data("new".utf8))
+        // A download that cannot be put beside it leaves the file there as it was.
+        #expect(throws: (any Error).self) { try HandheldLink.replace(destination, with: folder.appendingPathComponent("missing.tmp")) }
+        #expect(try Data(contentsOf: destination) == Data("new".utf8))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["save.txt"])
+        // A new file goes in as it is.
+        let fresh = folder.appendingPathComponent("fresh.tmp")
+        try Data("fresh".utf8).write(to: fresh)
+        try HandheldLink.replace(folder.appendingPathComponent("other.txt"), with: fresh)
+        #expect(try Data(contentsOf: folder.appendingPathComponent("other.txt")) == Data("fresh".utf8))
+    }
+
+    @Test func addressesBecomeHTTPSURLs() {
+        #expect(HandheldLink.baseURL("10.0.8.23")?.absoluteString == "https://10.0.8.23")
+        #expect(HandheldLink.baseURL("2001:db8::23")?.absoluteString == "https://[2001:db8::23]")
+        #expect(HandheldLink.baseURL("gizlet-a1b2.local")?.absoluteString == "https://gizlet-a1b2.local")
+    }
+
+    @Test func pathsOnTheHandheld() {
+        #expect(HandheldPath.join("/", "home") == "/home")
+        #expect(HandheldPath.join("/home", "a b") == "/home/a b")
+        #expect(HandheldPath.parent("/home/a b") == "/home")
+        #expect(HandheldPath.parent("/home") == "/")
+        #expect(HandheldPath.parent("/") == "/")
+    }
+
+    @Test func bonjourAddressesAsText() throws {
+        let v4 = NWEndpoint.hostPort(host: .ipv4(try #require(IPv4Address("10.0.8.23"))), port: 443)
+        #expect(HandheldBrowser.address(of: v4) == "10.0.8.23")
+        let global = NWEndpoint.hostPort(host: .ipv6(try #require(IPv6Address("2001:db8::23"))), port: 443)
+        #expect(HandheldBrowser.address(of: global) == "2001:db8::23")
+        let linkLocal = NWEndpoint.hostPort(host: .ipv6(try #require(IPv6Address("fe80::1"))), port: 443)
+        #expect(HandheldBrowser.address(of: linkLocal) == nil)
+        #expect(HandheldBrowser.address(of: nil) == nil)
+    }
+}
+
+/// The test-only key of `certificateV3`, for a TLS server of its own.
+private let keyPEM = """
+    -----BEGIN EC PRIVATE KEY-----
+    MHcCAQEEILPivwhilBZcqKXrDGYzu8lWv3xjOEhtVFpysxpCpW3xoAoGCCqGSM49
+    AwEHoUQDQgAEigh8LpM/XRDeUE2B9tzKGrov17KEDgsQF9mD/F9f53MZLFJ6M63e
+    UrK0EV5aeCYdjJN5f+fEtpYJ9auWrVFYVQ==
+    -----END EC PRIVATE KEY-----
+
+    """
+
+/// A real TLS handshake with `openssl s_server` presenting `certificateV3`: the
+/// recorded key is accepted, any other refused with nothing sent.
+@Suite(.serialized) struct LANPinningTLSTests {
+    func server() throws -> (Process, Int, URL)? {
+        let openssl = URL(fileURLWithPath: "/usr/bin/openssl")
+        guard FileManager.default.isExecutableFile(atPath: openssl.path) else { return nil }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lan-tls-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let der = try #require(Data(base64Encoded: certificateV3))
+        let pem = "-----BEGIN CERTIFICATE-----\n" + der.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed]) + "\n-----END CERTIFICATE-----\n"
+        try Data(pem.utf8).write(to: folder.appendingPathComponent("cert.pem"))
+        try Data(keyPEM.utf8).write(to: folder.appendingPathComponent("key.pem"))
+        let port = Int.random(in: 40_000..<60_000)
+        let process = Process()
+        process.executableURL = openssl
+        process.arguments = ["s_server", "-accept", "\(port)", "-cert", folder.appendingPathComponent("cert.pem").path,
+                             "-key", folder.appendingPathComponent("key.pem").path, "-www", "-quiet"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        return (process, port, folder)
+    }
+
+    @Test func onlyTheRecordedKeyGetsARequest() async throws {
+        guard let (process, port, folder) = try server() else { return }
+        defer {
+            process.terminate()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        var answer = HandheldProbe.Answer.none
+        for _ in 0..<50 {
+            answer = await HandheldProbe.check("127.0.0.1:\(port)", expected: keyA, timeout: 2)
+            if answer != .none { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        #expect(answer == .confirmed)
+        #expect(await HandheldProbe.check("127.0.0.1:\(port)", expected: keyOther, timeout: 2) == .other(keyA))
+        #expect(await HandheldProbe.check("127.0.0.1:\(port)", expected: nil, timeout: 2) == .other(keyA))
+
+        // A connection pinned to another key fails as a mismatch, before any request reaches the server.
+        let link = HandheldLink(deviceID: "s1", key: keyOther, base: try #require(URL(string: "https://127.0.0.1:\(port)"))) { _ in
+            Issue.record("asked gizlet.io for a ticket for an impostor")
+            return "t"
+        }
+        await #expect(throws: HandheldError.mismatch(expected: keyOther, presented: keyA)) { try await link.connect() }
+    }
+}

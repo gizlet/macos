@@ -203,7 +203,10 @@ public final class PublishModel {
         do {
             let info = try await caller.client.me()
             guard isCurrent(caller) else { return }
+            let wasSignedIn = isSignedIn
             account = .signedIn(info)
+            // The same sign-in read again (after being offline) keeps the handhelds' connections.
+            if wasSignedIn { app.remoteModel?.accountConfirmed() } else { app.remoteModel?.accountChanged() }
             await loadGizlets()
         } catch let error as PublishAPIError where error.status == 401 {
             guard isCurrent(caller) else { return }
@@ -211,7 +214,10 @@ public final class PublishModel {
         } catch {
             guard isCurrent(caller) else { return }
             // Offline: keep the token and show what can be shown; the page, or the network coming back, tries again.
-            if case .unknown = account { account = .signedIn(GizletAccount(name: nil, handle: nil)) }
+            if case .unknown = account {
+                account = .signedIn(GizletAccount(name: nil, handle: nil))
+                app.remoteModel?.accountChanged()
+            }
             listProblem = l.publishError(error)
         }
     }
@@ -240,6 +246,7 @@ public final class PublishModel {
                 try tokens.write(token)
                 self.token = token
                 account = .signedIn(info)
+                app.remoteModel?.accountChanged()
                 app.log.record("Signed in to gizlet.io as \(info.handle ?? "?").")
                 banner = Banner(kind: .success, text: l("Signed in as \(info.displayName).", "已登录 \(info.displayName)。", "\(info.displayName) としてサインインしました。", "已登入 \(info.displayName)。"))
                 // Its gizlets, and an upload of one of them kept from before, which goes on.
@@ -287,7 +294,14 @@ public final class PublishModel {
         selected = nil
         draft = nil
         banner = nil
+        app.remoteModel?.accountChanged()
         app.log.record("Signed out of gizlet.io.")
+    }
+
+    /// gizlet.io refused the token in a request made elsewhere (the Handhelds page): signs out as here.
+    func refusedByServer() {
+        guard isSignedIn else { return }
+        signedOutByServer()
     }
 
     /// The server no longer takes the token: it was revoked or expired.
@@ -504,7 +518,7 @@ public final class PublishModel {
         }
     }
 
-    private func say(_ kind: Banner.Kind, _ text: String, notify: Bool = false, page: URL? = nil, installLink: String? = nil) {
+    func say(_ kind: Banner.Kind, _ text: String, notify: Bool = false, page: URL? = nil, installLink: String? = nil) {
         banner = Banner(kind: kind, text: text, page: page, installLink: installLink)
         if notify { self.notify("Gizlet", text) }
     }

@@ -46,6 +46,8 @@ cat > "${app}/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Gizlet finds your handhelds on this network and connects to them, so you can manage them over Wi-Fi.</string>
+  <key>NSBonjourServices</key><array><string>_gizlet._tcp</string></array>
 </dict>
 </plist>
 PLIST
