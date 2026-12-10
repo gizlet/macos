@@ -22,12 +22,8 @@ extension Localizer {
             }
         case let error as StoreInstallError:
             switch error {
-            case .otherSource(let id, let from?):
-                return self("\(id) was installed from \(from); uninstall it first to install this one", "\(id) 是从 \(from) 安装的，请先卸载再安装这一个", "\(id)は\(from)からインストールされています。先にアンインストールしてください", "\(id) 是從 \(from) 安裝的，請先解除安裝再安裝這一個")
-            case .otherSource(let id, nil):
-                return self("\(id) was installed from a file; uninstall it first to install it from the Store", "\(id) 是从文件安装的，请先卸载再从商店安装", "\(id)はファイルからインストールされています。ストアから入手するには、先にアンインストールしてください", "\(id) 是從檔案安裝的，請先解除安裝再從商店安裝")
-            case .repositoryChanged(let id):
-                return self("The repository \(id) came from was replaced by another; uninstall it first", "\(id) 的来源仓库已被另一个仓库取代，请先卸载", "\(id)の配布元リポジトリが変わりました。先にアンインストールしてください", "\(id) 的來來源儲存庫已被另一個儲存庫取代，請先解除安裝")
+            case .notFromStore(let id):
+                return self("\(id) was installed from a file, so it has no update channel; install it from the Store first", "\(id) 是从文件安装的，没有更新渠道；请先从商店安装", "\(id)はファイルからインストールされているため、更新チャンネルがありません。先にストアからインストールしてください", "\(id) 是從檔案安裝的，沒有更新頻道；請先從商店安裝")
             case .changedWhileWaiting(let id):
                 return self("\(id) changed while waiting to update; check for updates again", "\(id) 在等待更新时发生了变化，请重新检查更新", "更新待ちの間に\(id)が変更されました。もう一度更新を確認してください", "\(id) 在等待更新時發生了變化，請重新檢查更新")
             case .notReady: return self("The package is still being checked; try again in a minute", "软件包仍在检查中，请稍后再试", "パッケージを確認中です。しばらくしてからお試しください", "軟體套件仍在檢查中，請稍後再試")

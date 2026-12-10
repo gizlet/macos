@@ -37,17 +37,15 @@ public struct StoreOrigin: Codable, Equatable, Sendable {
 }
 
 public enum StoreInstallError: Error, LocalizedError, Equatable {
-    case otherSource(id: String, from: String?)
-    case repositoryChanged(id: String)
+    /// The app was installed from a file, so the Store follows no channel for it.
+    case notFromStore(id: String)
     case changedWhileWaiting(String)
     case notReady
     case badPackage
 
     public var errorDescription: String? {
         switch self {
-        case .otherSource(let id, let from?): "\(id) was installed from \(from); uninstall it first to install this one"
-        case .otherSource(let id, nil): "\(id) was installed from a file; uninstall it first to install it from the Store"
-        case .repositoryChanged(let id): "The repository \(id) came from was replaced by another; uninstall it first"
+        case .notFromStore(let id): "\(id) was installed from a file, so it has no update channel; install it from the Store first"
         case .changedWhileWaiting(let id): "\(id) changed while waiting to update; check for updates again"
         case .notReady: "The package is still being checked; try again in a minute"
         case .badPackage: "The Gizlet Store sent an invalid package"
@@ -55,9 +53,12 @@ public enum StoreInstallError: Error, LocalizedError, Equatable {
     }
 }
 
-/// Installs and updates apps from the Store into the shared library. Only the
-/// repository an app came from, with GitHub's same id for it, replaces it: a
-/// package declaring the same ID from elsewhere never reaches its saves.
+/// Installs and updates apps from the Store into the shared library. Installing
+/// an app whose ID is installed replaces it, wherever the installed copy came
+/// from: the same repository, another one, a renamed one or a file. Every
+/// profile keeps its saves, and the install overwrites the app's origin record,
+/// which only says where the installed copy came from. An update replaces only
+/// the copy it was found for.
 public final class StoreInstaller: @unchecked Sendable {
     public static let packageLimit: UInt64 = 1 << 30
 
@@ -146,7 +147,7 @@ public final class StoreInstaller: @unchecked Sendable {
     public func setChannel(_ channel: StoreChannel, for id: String) throws -> StoreOrigin {
         try commitLock.withLock {
             guard let app = library.app(id) else { throw PackageError.notInstalled(id) }
-            guard var origin = origin(for: app) else { throw StoreInstallError.otherSource(id: id, from: nil) }
+            guard var origin = origin(for: app) else { throw StoreInstallError.notFromStore(id: id) }
             guard origin.channel != channel else { return origin }
             origin.channel = channel
             try library.setOrigin(origin, for: id, keeping: originFields(for: app))
@@ -195,27 +196,27 @@ public final class StoreInstaller: @unchecked Sendable {
         if replaces != nil, let current, self.origin(for: current)?.channel != origin.channel {
             throw StoreInstallError.changedWhileWaiting(id)
         }
-        // Replacing the same gizlet keeps the fields of its record this version does not know.
-        return try library.install(file, expectedID: id, origin: origin, keeping: current.flatMap { originFields(for: $0) }, isRunning: isRunning)
+        // Replacing the same gizlet keeps the fields of its record this version does not know; a copy
+        // from elsewhere is replaced with its record.
+        let kept = current.flatMap { app in sameRepository(self.origin(for: app)?.repo, origin.repo) ? originFields(for: app) : nil }
+        return try library.install(file, expectedID: id, origin: origin, keeping: kept, isRunning: isRunning)
     }
 
-    /// Fails unless the repository may install `id` now: an installed app is only
-    /// replaced by the repository it came from, with the same GitHub repository id,
-    /// and an update only replaces the version it was offered for.
+    /// Fails when an update no longer fits what is installed. An install replaces
+    /// whatever has the ID, wherever it came from. An update replaces only the copy
+    /// it was found for: that version, installed from its repository (with the same
+    /// GitHub id when both are known), so it never undoes an install from elsewhere
+    /// made while it waited.
     private func checkSource(repo: String, repositoryID: UInt64?, id: String, replaces: String?) throws {
-        let current = library.app(id)
-        if let replaces, current?.manifest.version != replaces { throw StoreInstallError.changedWhileWaiting(id) }
-        guard let current else { return }
-        switch origin(for: current) {
-        case .some(let origin) where origin.repo != repo:
-            throw StoreInstallError.otherSource(id: id, from: origin.repo)
-        case .some(let origin) where origin.repositoryID != nil && origin.repositoryID != repositoryID:
-            throw StoreInstallError.repositoryChanged(id: id)
-        case .none:
-            throw StoreInstallError.otherSource(id: id, from: nil)
-        default:
-            break
-        }
+        guard let replaces else { return }
+        guard let current = library.app(id), current.manifest.version == replaces,
+              let origin = origin(for: current), sameRepository(origin.repo, repo),
+              origin.repositoryID == nil || repositoryID == nil || origin.repositoryID == repositoryID
+        else { throw StoreInstallError.changedWhileWaiting(id) }
+    }
+
+    private func sameRepository(_ a: String?, _ b: String) -> Bool {
+        a?.lowercased() == b.lowercased()
     }
 
     /// Installs a local `.gzl`; it is no longer updated from the Store.

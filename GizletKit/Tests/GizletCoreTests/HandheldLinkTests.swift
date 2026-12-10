@@ -117,6 +117,8 @@ final class FakeLANHandheld: @unchecked Sendable {
     /// Moves the next part's offset back once, as when an answer was lost.
     var conflictOnce = false
     var log: [String] = []
+    /// What each `POST /api/install` asked, as JSON.
+    var installs: [[String: Any]] = []
 
     func expireSessions() { lock.withLock { sessions = [] } }
     var challenges: Int { lock.withLock { log.filter { $0 == "challenge" }.count } }
@@ -171,7 +173,11 @@ final class FakeLANHandheld: @unchecked Sendable {
                 offsets[path]! += UInt64(request.body.count)
                 return offsets[path] == total ? .json(200, #"{"offset": \#(total), "done": true}"#) : .json(200, #"{"offset": \#(offsets[path]!)}"#)
             case ("POST", "/api/install"):
-                return .json(200, #"{"id": "io.gizlet.lights-on", "name": "Lights On", "version": "0.3.3", "kind": "game", "updated": true}"#)
+                let asked = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
+                installs.append(asked)
+                // As Gizlet OS does since it takes one: the origin sent is recorded with the install.
+                let recorded = asked["origin"] is [String: Any] ? #", "origin_recorded": true"# : ""
+                return .json(200, #"{"id": "io.gizlet.lights-on", "name": "Lights On", "version": "0.3.3", "kind": "game", "updated": true\#(recorded)}"#)
             default:
                 return .json(404, #"{"code": "not_found", "message": "no such request"}"#)
             }
@@ -281,6 +287,29 @@ final class FakeLANHandheld: @unchecked Sendable {
         // Two parts, and the first once more after the handheld said it was elsewhere.
         #expect(puts.count == 3)
         #expect(handheld.log.last == "POST /api/install")
+        // A file goes in as a file: no origin is sent.
+        #expect(handheld.installs.last?.keys.sorted() == ["path"])
+    }
+
+    @Test func aStorePackageIsSentWithItsOrigin() async throws {
+        let handheld = FakeLANHandheld()
+        let (link, _) = link(handheld)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("handheld-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("lights-on.gzl")
+        try Data("package".utf8).write(to: file)
+        let package = CachedHandheldPackage(id: "io.gizlet.lights-on", version: "0.3.3", kind: "app", size: 7, sha256: String(repeating: "c", count: 64),
+                                            repo: "gizlet.io/idy/lights-on", repositoryID: 1_000_000_000_042, channel: .dev)
+        let installed = try await link.install(file, uploads: "/data/device/remote-uploads", origin: HandheldOrigin(package))
+        #expect(installed.originRecorded)
+        let origin = try #require(handheld.installs.last?["origin"] as? [String: Any])
+        #expect(origin["repo"] as? String == "gizlet.io/idy/lights-on")
+        #expect((origin["repository_id"] as? NSNumber)?.uint64Value == 1_000_000_000_042)
+        #expect(origin["version"] as? String == "0.3.3")
+        #expect(origin["tag"] as? String == "v0.3.3")
+        #expect(origin["sha256"] as? String == String(repeating: "c", count: 64))
+        #expect(origin["channel"] as? String == "dev")
     }
 
     @Test func aDisconnectedLinkAsksNothingMore() async throws {
