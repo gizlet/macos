@@ -267,6 +267,8 @@ func undoHelp(_ state: CardChangeTag.State, _ l: Localizer) -> String {
 struct CardList: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
+    /// Optional read-only Boot Logs callback for removable cards that cannot be written (e.g. write-protected).
+    var onInspectBootLogs: ((DiskInfo) -> Void)? = nil
 
     var body: some View {
         let flash = model.flashModel!
@@ -277,7 +279,7 @@ struct CardList: View {
             } else {
                 ForEach(flash.listedDisks) { disk in
                     let select = { if flash.problem(disk) == nil && !model.cardModel.isBusy { flash.selection = disk.bsdName } }
-                    DiskRow(disk: disk, selected: flash.selection == disk.bsdName)
+                    DiskRow(disk: disk, selected: flash.selection == disk.bsdName, onInspectBootLogs: onInspectBootLogs)
                         .contentShape(Rectangle())
                         .onTapGesture(perform: select)
                         // The row is a button to VoiceOver and other assistive apps, so pressing it selects too.
@@ -297,32 +299,44 @@ struct DiskRow: View {
     @Environment(\.l) private var l
     let disk: DiskInfo
     let selected: Bool
+    var onInspectBootLogs: ((DiskInfo) -> Void)? = nil
 
     var body: some View {
         let flash = model.flashModel!
         let problem = flash.problem(disk)
+        let showReadOnlyLogs = onInspectBootLogs != nil && problem != nil && flash.canInspectBootLogs(disk)
         HStack(spacing: 12) {
-            Image(systemName: selected ? "largecircle.fill.circle" : "circle")
-                .foregroundStyle(problem == nil ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary))
-                .accessibilityHidden(true)
-            Image(systemName: disk.protocolName == "Secure Digital" ? "sdcard.fill" : "externaldrive.fill").font(.title2).foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(disk.displayName) · \(l.bytes(disk.size))").font(.headline)
-                Text(details(problem)).font(.callout).foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(problem == nil ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary))
+                    .accessibilityHidden(true)
+                Image(systemName: disk.protocolName == "Secure Digital" ? "sdcard.fill" : "externaldrive.fill").font(.title2).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(disk.displayName) · \(l.bytes(disk.size))").font(.headline)
+                    Text(details(problem)).font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if disk.isUnusuallyLarge, problem == nil {
+                    Label(l("Over 256 GB", "超过 256 GB", "256 GB超", "超過 256 GB"), systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.caption)
+                }
+                if model.cardModel.isGizletCard(disk) {
+                    CardTag(text: l("Gizlet OS card", "质子 OS 卡", "Gizlet OS カード", "質子 OS 卡"), color: .accentColor)
+                } else {
+                    CardTag(text: l("Other card", "其他卡", "その他のカード", "其他卡"))
+                }
             }
-            Spacer()
-            if disk.isUnusuallyLarge, problem == nil {
-                Label(l("Over 256 GB", "超过 256 GB", "256 GB超", "超過 256 GB"), systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.caption)
-            }
-            if model.cardModel.isGizletCard(disk) {
-                CardTag(text: l("Gizlet OS card", "质子 OS 卡", "Gizlet OS カード", "質子 OS 卡"), color: .accentColor)
-            } else {
-                CardTag(text: l("Other card", "其他卡", "その他のカード", "其他卡"))
+            .opacity(problem == nil ? 1 : 0.55)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+
+            if showReadOnlyLogs, let onInspectBootLogs {
+                Button(l("Boot Logs…", "启动日志…", "起動ログ…", "啟動日誌…")) {
+                    onInspectBootLogs(disk)
+                }
+                .controlSize(.small)
+                .disabled(model.cardModel.isBusy)
             }
         }
-        .opacity(problem == nil ? 1 : 0.55)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
     }
 
     private func details(_ problem: String?) -> String {
@@ -352,13 +366,19 @@ struct GizletIcon: View {
 struct CardPickView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
+    @State private var bootLogsDisk: DiskInfo?
 
     var body: some View {
         let card = model.cardModel!
         let flash = model.flashModel!
         let disk = flash.selectedDisk.flatMap { flash.problem($0) == nil ? $0 : nil }
+        // Read-only Boot Logs inspection also works when a single write-protected removable card is inserted.
+        let bootLogsTarget: DiskInfo? = disk ?? {
+            let candidates = flash.listedDisks.filter { flash.canInspectBootLogs($0) }
+            return candidates.count == 1 ? candidates[0] : nil
+        }()
         Form {
-            CardList()
+            CardList(onInspectBootLogs: { bootLogsDisk = $0 })
             if let disk, card.isGizletCard(disk) {
                 SwiftUI.Section(l("This Card", "这张卡", "このカード", "這張卡")) {
                     let preview = card.preview(disk)
@@ -388,6 +408,10 @@ struct CardPickView: View {
                     }
                 }
                 HStack {
+                    Button(l("Boot Logs…", "启动日志…", "起動ログ…", "啟動日誌…")) {
+                        bootLogsDisk = bootLogsTarget
+                    }
+                    .disabled(card.isBusy || bootLogsTarget == nil)
                     Spacer()
                     if let disk, card.isGizletCard(disk) {
                         Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(disk) }
@@ -406,6 +430,11 @@ struct CardPickView: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(item: $bootLogsDisk) { selected in
+            BootLogsSheet(disk: selected)
+                .environment(model)
+                .environment(\.l, l)
+        }
         // A selected card gets the newest image, so its Update System… and Erase and Write use it.
         .task(id: disk?.identity) {
             if let disk { await flash.refreshCardImage(reason: "\(disk.bsdName) selected") }
