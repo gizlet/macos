@@ -326,4 +326,40 @@ import Testing
         #expect(detail.package(for: Platform(targets: ["aarch64-apple-darwin"]))?.file == "a.gzl")
         #expect(detail.controls.first?.action(for: "zh-CN") == "跳跃")
     }
+
+    @Test func rewritesAndDecodesRuntimeDependenciesOnOffersAndUpdates() async throws {
+        let mirrors = try #require(SiteMirrorTable.parse("cn: gizlet.cc"))
+        let site = GizletSite.resolve(mirrors: mirrors, preferences: SitePreferences(region: "cn"), location: nil, environment: [:])
+        let sha = String(repeating: "a", count: 64)
+        let rtSha = String(repeating: "b", count: 64)
+        let session = StubProtocol.session([
+            "https://gizlet.cc/api/v1/gizlets/gizlet.io/idy/game/install": .init(status: 200, body: Data("""
+                {"repo":"gizlet.io/idy/game","repository_id":null,"id":"io.gizlet.game","name":"Game","kind":"app",
+                 "version":"1.0.0","tag":"v1.0.0",
+                 "package":{"file":"g.gzl","target":"\(hostTarget)","tier":"lite","size":10,"sha256":"\(sha)","url":"https://gizlet.io/assets/g.gzl"},
+                 "runtimes":[{"repo":"github.com/gizlet/rt","repository_id":12,"id":"io.gizlet.rt","version":"2.0.0","tag":"v2.0.0",
+                              "url":"https://gizlet.io/assets/rt.gzl","sha256":"\(rtSha)","size":20,"channel":"stable"}]}
+                """.utf8)),
+            "https://gizlet.cc/api/v1/updates": .init(status: 200, body: Data("""
+                {"gizlets":[{"repo":"gizlet.io/idy/game","repository_id":null,"id":"io.gizlet.game","installed":"0.9.0",
+                             "status":"update","version":"1.0.0","tag":"v1.0.0","platform":"r36s",
+                             "package":{"file":"g.gzl","target":"\(hostTarget)","tier":"lite","size":10,"sha256":"\(sha)","url":"https://gizlet.io/assets/g.gzl"},
+                             "runtimes":[{"repo":"gizlet.io/idy/rt2","repository_id":null,"id":"io.gizlet.rt2","version":"1.1.0",
+                                          "url":"https://gizlet.io/assets/rt2.gzl","sha256":"\(rtSha)","size":30,"channel":"dev"}]}]}
+                """.utf8)),
+        ])
+        let client = StoreClient(site: site, platform: Platform(targets: [hostTarget]), session: session)
+        let offer = try await client.offer("gizlet.io/idy/game")
+        #expect(offer.repositoryID == nil)
+        #expect(offer.runtimes.count == 1)
+        #expect(offer.runtimes[0].url?.absoluteString == "https://gizlet.cc/assets/rt.gzl")
+
+        let statuses = try await client.updates([StoreClient.InstalledItem(repo: "gizlet.io/idy/game", repositoryID: nil, id: "io.gizlet.game", version: "0.9.0")])
+        #expect(statuses.count == 1)
+        #expect(statuses[0].platform == "r36s")
+        #expect(statuses[0].runtimes.count == 1)
+        #expect(statuses[0].runtimes[0].repositoryID == nil)
+        #expect(statuses[0].runtimes[0].channel == .dev)
+        #expect(statuses[0].runtimes[0].url?.absoluteString == "https://gizlet.cc/assets/rt2.gzl")
+    }
 }

@@ -506,4 +506,62 @@ struct CardToolEndToEndTests {
         _ = try await client.close()
         #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
     }
+
+    @Test("End to end: installs Schema 3 runtime and dependent app and GC cleans up on uninstall")
+    func installsSchemaThreeRuntimeAndGCsOnUninstall() async throws {
+        let directory = try temporaryDirectory()
+        let disk = try CardToolEndToEnd.makeCard(in: directory)
+        let tool = try #require(CardToolEndToEnd.tool)
+        let client = CardToolClient(transport: try CardToolProcess(tool: tool, device: .path(disk.path), offset: CardToolEndToEnd.dataStart))
+        _ = try await client.open()
+
+        let rtManifest = """
+            {"schema": 3, "kind": "runtime", "id": "io.gizlet.rt.love2d", "name": "Love2D", "version": "11.5.0",
+             "target": "aarch64-unknown-linux-gnu", "tier": "lite", "rootfs": "runtime.sqfs"}
+            """
+        let rtURL = try write(makePackage(manifest: rtManifest, files: [ZipFile(name: "runtime.sqfs", data: Data("hsqs".utf8))]),
+                              to: directory, name: "rt.gzl")
+        let rtPkg = try HandheldPackage.inspect(rtURL, for: .r36)
+        let rtOrigin = StoreReference(repo: "gizlet.io/idy/love2d", repositoryID: nil, channel: .stable)
+        let rtInstalled = try await client.install(CardInstallRequest(
+            source: .host(rtPkg.url), size: rtPkg.size, sha256: rtPkg.sha256,
+            id: rtPkg.manifest.id, origin: rtOrigin, favorite: false
+        ))
+        #expect(rtInstalled.id == "io.gizlet.rt.love2d")
+
+        let appManifest = """
+            {"schema": 3, "kind": "app", "id": "io.gizlet.loveapp", "name": "Love App", "version": "1.0.0",
+             "target": "aarch64-unknown-linux-gnu", "tier": "lite", "runner": "io.gizlet.rt.love2d",
+             "payload": "package.sqfs", "mount_names": ["assets"]}
+            """
+        let appURL = try write(makePackage(manifest: appManifest, files: [ZipFile(name: "package.sqfs", data: Data("hsqs".utf8))]),
+                               to: directory, name: "loveapp.gzl")
+        let appPkg = try HandheldPackage.inspect(appURL, for: .r36)
+        _ = try await client.install(CardInstallRequest(
+            source: .host(appPkg.url), size: appPkg.size, sha256: appPkg.sha256,
+            id: appPkg.manifest.id, origin: StoreReference(repo: "gizlet.io/idy/loveapp", repositoryID: nil, channel: .dev), favorite: true
+        ))
+
+        var contents = try await client.info()
+        #expect(contents.userPackages.map(\.id).contains("io.gizlet.loveapp"))
+        #expect(!contents.userPackages.map(\.id).contains("io.gizlet.rt.love2d"))
+        let rtInfo = try #require(contents.runtimePackages.first { $0.id == "io.gizlet.rt.love2d" })
+        #expect(rtInfo.dependents == ["io.gizlet.loveapp"])
+        #expect(contents.origin(for: "io.gizlet.rt.love2d")?.repo == "gizlet.io/idy/love2d")
+        #expect(contents.origin(for: "io.gizlet.rt.love2d")?.repositoryID == nil)
+
+        // While referenced by the app, manual uninstall of runtime is refused.
+        await #expect(throws: CardToolError.self) {
+            _ = try await client.uninstall("io.gizlet.rt.love2d", kind: .runtime)
+        }
+
+        // Uninstalling the dependent app automatically collects the unused runtime.
+        let uninstalled = try await client.uninstall("io.gizlet.loveapp", kind: .app)
+        #expect(uninstalled.removed)
+        #expect(uninstalled.gcRuntimes == ["io.gizlet.rt.love2d"])
+        contents = try await client.info()
+        #expect(contents.runtimePackages.isEmpty)
+        _ = try await client.close()
+        #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
+    }
 }

@@ -611,7 +611,9 @@ struct CardFavoritesForErase: View {
             }
             HStack {
                 let chosen = card.eraseCandidates.filter(card.isChosenForErase)
-                let bytes = chosen.compactMap { handheld.packages[$0]?.size }.reduce(0, +)
+                let chosenIDs = Set(chosen)
+                let extraRuntimes = card.erasePackages.filter { $0.kind == .runtime && !chosenIDs.contains($0.id) }
+                let bytes = chosen.compactMap { handheld.packages[$0]?.size }.reduce(0, +) + extraRuntimes.map(\.size).reduce(0, +)
                 Text(card.includeFavorites && card.eraseCanIncludeApps
                      ? l("\(chosen.count) chosen · \(l.bytes(bytes))", "已选 \(chosen.count) 个 · \(l.bytes(bytes))", "\(chosen.count) 個を選択 · \(l.bytes(bytes))", "已選 \(chosen.count) 個 · \(l.bytes(bytes))")
                      : l("No apps written", "不写入应用", "アプリは書き込みません", "不寫入應用"))
@@ -769,7 +771,7 @@ struct CardAppsView: View {
                     Divider().frame(height: 32)
                     fact(l("System", "系统", "システム", "系統"), card.cardSystem ?? (card.supportsInbox ? "—" : l("before 0.5.0", "早于 v0.5.0", "v0.5.0 より前", "早於 v0.5.0")))
                     Divider().frame(height: 32)
-                    fact(l("Installed", "已装", "インストール済み", "已裝"), l("\(session.contents.packages.count)", "\(session.contents.packages.count) 个", "\(session.contents.packages.count) 個", "\(session.contents.packages.count) 個"))
+                    fact(l("Installed", "已装", "インストール済み", "已裝"), l("\(session.contents.userPackages.count)", "\(session.contents.userPackages.count) 个", "\(session.contents.userPackages.count) 個", "\(session.contents.userPackages.count) 個"))
                     Divider().frame(height: 32)
                     fact(l("Free space", "剩余空间", "空き容量", "剩餘空間"), l.bytes(session.contents.freeBytes))
                 }
@@ -899,6 +901,14 @@ struct CardAppsView: View {
                 CardPackageRow(package: package)
             }
             .opacity(card.supportsInbox ? 1 : 0.55)
+        }
+        if !card.cardRuntimes.isEmpty {
+            SwiftUI.Section(l("Shared Runtimes", "共享运行时", "共有ランタイム", "共有執行時期")) {
+                ForEach(card.cardRuntimes) { runtime in
+                    CardPackageRow(package: runtime)
+                }
+                .opacity(card.supportsInbox ? 1 : 0.55)
+            }
         }
     }
 
@@ -1063,7 +1073,7 @@ struct CardPackageRow: View {
 
     var body: some View {
         let card = model.cardModel!
-        let origin = card.session?.contents.origins[package.id]
+        let origin = card.session?.contents.origin(for: package.id)
         let pending = card.change(for: package.id)
         let update = card.update(for: package)
         let name = package.name(for: l.tag)
@@ -1087,7 +1097,8 @@ struct CardPackageRow: View {
                     } else if update != nil {
                         Button(l("Update", "更新", "アップデート", "更新")) { card.update(package) }.disabled(!card.appsEditable || card.isBusy)
                     }
-                    Button(l("Uninstall", "卸载", "アンインストール", "解除安裝")) { card.uninstall(package) }.disabled(!card.appsEditable || card.isBusy)
+                    Button(l("Uninstall", "卸载", "アンインストール", "解除安裝")) { card.uninstall(package) }
+                        .disabled(!card.appsEditable || card.isBusy || (package.kind == .runtime && package.dependents?.isEmpty == false))
                 }
             }
         }
@@ -1097,10 +1108,16 @@ struct CardPackageRow: View {
         var parts = [package.version]
         if package.kind == .service {
             parts.append(l("Service", "服务", "サービス", "服務"))
+        } else if package.kind == .runtime {
+            parts.append(l("Runtime", "运行时", "ランタイム", "執行時期"))
         } else {
             parts.append(origin?.category == "game" ? l("Game", "游戏", "ゲーム", "遊戲") : l("App", "应用", "アプリ", "應用"))
         }
         parts.append(origin?.shortRepo ?? l("installed from a file", "文件安装", "ファイルからインストール", "檔案安裝"))
+        if package.kind == .runtime, let dependents = package.dependents, !dependents.isEmpty {
+            parts.append(l(dependents.count == 1 ? "used by 1 app" : "used by \(dependents.count) apps",
+                           "被 \(dependents.count) 个应用使用", "\(dependents.count) 個のアプリで使用中", "被 \(dependents.count) 個應用使用"))
+        }
         if let update { parts.append(l("version \(update.version) available", "有新版本 \(update.version)", "新しいバージョン \(update.version)", "有新版本 \(update.version)")) }
         return parts.joined(separator: " · ")
     }
@@ -1129,7 +1146,11 @@ struct CardPendingInstallRow: View {
 
     private var subtitle: String {
         var parts = [package.version]
-        parts.append(package.kind == .service ? l("Service", "服务", "サービス", "服務") : l("App", "应用", "アプリ", "應用"))
+        switch package.kind {
+        case .service: parts.append(l("Service", "服务", "サービス", "服務"))
+        case .runtime: parts.append(l("Runtime", "运行时", "ランタイム", "執行時期"))
+        case .app: parts.append(l("App", "应用", "アプリ", "應用"))
+        }
         if let store = package.store {
             parts.append(StoreRepo.shortName(of: store.repo))
         } else {
@@ -1170,6 +1191,8 @@ struct CardFavoriteRow: View {
                 } else {
                     CardTag(text: l("Downloads when online", "联网后下载", "オンライン時にダウンロード", "連網後下載"))
                 }
+            } else if card.awaitingDependencies.contains(id) {
+                ProgressView().controlSize(.small)
             } else {
                 Button(l("Install", "安装", "インストール", "安裝")) { card.install(favorite: id) }
                     .disabled(!card.appsEditable || card.isBusy || cached.map { handheld.inspected[$0.sha256] == nil } ?? true)
@@ -1185,8 +1208,11 @@ struct CardFavoriteRow: View {
             if handheld.downloading[id] != nil { return l("Downloading the handheld version…", "正在下载掌机版…", "携帯機版をダウンロード中…", "正在下載掌機版…") }
             return handheld.errors[id] ?? l("Offline, not downloaded yet", "离线，还没下载", "オフラインのため未ダウンロード", "離線，還沒下載")
         }
-        let kind = cached.packageKind == .service ? l("Service", "服务", "サービス", "服務")
-            : handheld.records[id]?.category == "game" ? l("Game", "游戏", "ゲーム", "遊戲") : l("App", "应用", "アプリ", "應用")
+        let kind: String = switch cached.packageKind {
+        case .service: l("Service", "服务", "サービス", "服務")
+        case .runtime: l("Runtime", "运行时", "ランタイム", "執行時期")
+        case .app: handheld.records[id]?.category == "game" ? l("Game", "游戏", "ゲーム", "遊戲") : l("App", "应用", "アプリ", "應用")
+        }
         return "\(cached.version) · \(kind) · \(l.bytes(cached.size))"
     }
 }

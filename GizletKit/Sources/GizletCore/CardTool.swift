@@ -185,7 +185,9 @@ public struct CardInstallRequest: Equatable, Sendable {
         case .host(let url): object["src"] = url.path
         case .inbox(let name): object["inbox"] = name
         }
-        object["origin"] = origin.map { ["repo": $0.repo, "repository_id": $0.repositoryID, "channel": $0.channel.rawValue] as [String: Any] } ?? NSNull()
+        object["origin"] = origin.map {
+            ["repo": $0.repo, "repository_id": $0.repositoryID as Any? ?? NSNull(), "channel": $0.channel.rawValue] as [String: Any]
+        } ?? NSNull()
         return object
     }
 }
@@ -224,6 +226,17 @@ public struct CardInstallResult: Decodable, Equatable, Sendable {
 /// `uninstall`: whether the app was there to remove.
 public struct CardUninstallResult: Decodable, Equatable, Sendable {
     public var removed: Bool
+    public var gcRuntimes: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case removed
+        case gcRuntimes = "gc_runtimes"
+    }
+
+    public init(removed: Bool, gcRuntimes: [String]? = nil) {
+        self.removed = removed
+        self.gcRuntimes = gcRuntimes
+    }
 }
 
 /// A host file `stage` copies into `device/inbox/` under `name`; without
@@ -293,15 +306,17 @@ public final class CardToolClient: @unchecked Sendable {
         return try await call("stage", ["plan": planObject, "files": fileObjects, "dirs": dirObjects], as: CardStageResult.self, progress: progress)
     }
 
-    /// Installs an app on the card at once, as the handheld's installer would
-    /// (gizlet-card 0.2.0 and later). Services go through the inbox instead.
+    /// Installs a package on the card at once, as the handheld's installer would
+    /// (gizlet-card 0.2.0 and later; runtimes since 0.4.0). Services go through the inbox instead.
     public func install(_ request: CardInstallRequest, progress: (@Sendable (CardProgress) -> Void)? = nil) async throws -> CardInstallResult {
         try await call("install", request.arguments, as: CardInstallResult.self, progress: progress)
     }
 
-    /// Uninstalls an app on the card at once, keeping every profile's saves of it.
-    public func uninstall(_ id: String) async throws -> CardUninstallResult {
-        try await call("uninstall", [CardInstallRequest.appKey: id], as: CardUninstallResult.self)
+    /// Uninstalls a package on the card at once, keeping every profile's saves of it.
+    public func uninstall(_ id: String, kind: PackageKind? = nil) async throws -> CardUninstallResult {
+        var args: [String: Any] = [CardInstallRequest.appKey: id]
+        if let kind { args["kind"] = kind.rawValue }
+        return try await call("uninstall", args, as: CardUninstallResult.self)
     }
 
     public func list(_ path: String) async throws -> [CardFileEntry] {

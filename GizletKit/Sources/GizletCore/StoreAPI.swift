@@ -178,6 +178,50 @@ public struct StoreFeatured: Codable, Hashable, Sendable {
     }
 }
 
+/// A shared runtime dependency returned alongside a Store offer or update status.
+public struct StoreRuntimePackage: Codable, Hashable, Sendable {
+    public var repo: String
+    public var repositoryID: UInt64?
+    public var id: String
+    public var version: String
+    public var tag: String?
+    public var url: URL?
+    public var sha256: String?
+    public var size: UInt64?
+    public var channel: StoreChannel?
+
+    enum CodingKeys: String, CodingKey {
+        case repo, id, version, tag, url, sha256, size, channel
+        case repositoryID = "repository_id"
+    }
+
+    public init(repo: String, repositoryID: UInt64? = nil, id: String, version: String, tag: String? = nil,
+                url: URL? = nil, sha256: String? = nil, size: UInt64? = nil, channel: StoreChannel? = nil) {
+        self.repo = repo
+        self.repositoryID = repositoryID
+        self.id = id
+        self.version = version
+        self.tag = tag
+        self.url = url
+        self.sha256 = sha256
+        self.size = size
+        self.channel = channel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try container.decode(String.self, forKey: .repo)
+        repositoryID = try container.decodeIfPresent(UInt64.self, forKey: .repositoryID)
+        id = try container.decode(String.self, forKey: .id)
+        version = try container.decode(String.self, forKey: .version)
+        tag = try container.decodeIfPresent(String.self, forKey: .tag)
+        url = try container.decodeIfPresent(URL.self, forKey: .url)
+        sha256 = try container.decodeIfPresent(String.self, forKey: .sha256)
+        size = try container.decodeIfPresent(UInt64.self, forKey: .size)
+        channel = try container.decodeIfPresent(StoreChannel.self, forKey: .channel)
+    }
+}
+
 /// What `install` answers: the package to download, with GitHub's repository id.
 public struct StoreOffer: Codable, Hashable, Sendable {
     public var repo: String
@@ -188,11 +232,38 @@ public struct StoreOffer: Codable, Hashable, Sendable {
     public var version: String
     public var tag: String
     public var package: StorePackage
+    public var runtimes: [StoreRuntimePackage]
 
     enum CodingKeys: String, CodingKey {
-        case repo, name, kind, version, tag, package
+        case repo, name, kind, version, tag, package, runtimes
         case repositoryID = "repository_id"
         case appID = "id"
+    }
+
+    public init(repo: String, repositoryID: UInt64? = nil, appID: String, name: String, kind: String, version: String,
+                tag: String, package: StorePackage, runtimes: [StoreRuntimePackage] = []) {
+        self.repo = repo
+        self.repositoryID = repositoryID
+        self.appID = appID
+        self.name = name
+        self.kind = kind
+        self.version = version
+        self.tag = tag
+        self.package = package
+        self.runtimes = runtimes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try container.decode(String.self, forKey: .repo)
+        repositoryID = try container.decodeIfPresent(UInt64.self, forKey: .repositoryID)
+        appID = try container.decode(String.self, forKey: .appID)
+        name = try container.decode(String.self, forKey: .name)
+        kind = try container.decode(String.self, forKey: .kind)
+        version = try container.decode(String.self, forKey: .version)
+        tag = try container.decode(String.self, forKey: .tag)
+        package = try container.decode(StorePackage.self, forKey: .package)
+        runtimes = try container.decodeIfPresent([StoreRuntimePackage].self, forKey: .runtimes) ?? []
     }
 }
 
@@ -230,11 +301,49 @@ public struct StoreUpdateStatus: Codable, Hashable, Sendable {
     /// Set when the update is older than what is installed: a development release
     /// replaced by the stable one after switching back to `stable`.
     public var downgrade: Bool?
+    public var platform: String?
+    public var runtimes: [StoreRuntimePackage]
 
     enum CodingKeys: String, CodingKey {
-        case repo, installed, status, version, tag, kind, package, channel, downgrade
+        case repo, installed, status, version, tag, kind, package, channel, downgrade, platform, runtimes
         case repositoryID = "repository_id"
         case appID = "id"
+    }
+
+    public init(repo: String, repositoryID: UInt64? = nil, appID: String, installed: String, status: String,
+                version: String? = nil, tag: String? = nil, kind: String? = nil, package: StorePackage? = nil,
+                channel: StoreChannel? = nil, downgrade: Bool? = nil, platform: String? = nil,
+                runtimes: [StoreRuntimePackage] = []) {
+        self.repo = repo
+        self.repositoryID = repositoryID
+        self.appID = appID
+        self.installed = installed
+        self.status = status
+        self.version = version
+        self.tag = tag
+        self.kind = kind
+        self.package = package
+        self.channel = channel
+        self.downgrade = downgrade
+        self.platform = platform
+        self.runtimes = runtimes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try container.decode(String.self, forKey: .repo)
+        repositoryID = try container.decodeIfPresent(UInt64.self, forKey: .repositoryID)
+        appID = try container.decode(String.self, forKey: .appID)
+        installed = try container.decode(String.self, forKey: .installed)
+        status = try container.decode(String.self, forKey: .status)
+        version = try container.decodeIfPresent(String.self, forKey: .version)
+        tag = try container.decodeIfPresent(String.self, forKey: .tag)
+        kind = try container.decodeIfPresent(String.self, forKey: .kind)
+        package = try container.decodeIfPresent(StorePackage.self, forKey: .package)
+        channel = try container.decodeIfPresent(StoreChannel.self, forKey: .channel)
+        downgrade = try container.decodeIfPresent(Bool.self, forKey: .downgrade)
+        platform = try container.decodeIfPresent(String.self, forKey: .platform)
+        runtimes = try container.decodeIfPresent([StoreRuntimePackage].self, forKey: .runtimes) ?? []
     }
 
     public var hasUpdate: Bool { status == "update" && package != nil }
@@ -425,15 +534,23 @@ public struct StoreClient: Sendable {
         return copy
     }
 
+    private func rewrite(_ runtime: StoreRuntimePackage) -> StoreRuntimePackage {
+        var copy = runtime
+        copy.url = copy.url.map(site.assetURL(for:))
+        return copy
+    }
+
     private func rewrite(_ offer: StoreOffer) -> StoreOffer {
         var copy = offer
         copy.package = rewrite(copy.package)
+        copy.runtimes = copy.runtimes.map(rewrite)
         return copy
     }
 
     private func rewrite(_ status: StoreUpdateStatus) -> StoreUpdateStatus {
         var copy = status
         copy.package = copy.package.map(rewrite)
+        copy.runtimes = copy.runtimes.map(rewrite)
         return copy
     }
 

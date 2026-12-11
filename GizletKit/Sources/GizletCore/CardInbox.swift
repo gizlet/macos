@@ -13,11 +13,29 @@ public struct CardManifest: Decodable, Equatable, Sendable {
     public var kind: String?
     public var target: String?
     public var tier: String?
+    public var runner: String?
+    public var runtimes: [String]?
+    public var platform: String?
+    public var payload: String?
+    public var rootfs: String?
 
     public func name(for language: String) -> String? { localized(names ?? [:], language) ?? name }
+
+    /// Runtime dependencies declared on the manifest, runner first, deduplicated.
+    public var runtimeDependencies: [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for raw in ([runner].compactMap { $0 } + (runtimes ?? [])) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
 }
 
-/// An installed app or service, from `device/packages/<kind>s/<id>/manifest.json`.
+/// An installed app, service or runtime, from `device/packages/<kind>s/<id>/manifest.json`.
 public struct CardPackage: Decodable, Equatable, Sendable, Identifiable {
     public var kind: PackageKind
     public var id: String
@@ -25,23 +43,32 @@ public struct CardPackage: Decodable, Equatable, Sendable, Identifiable {
     /// What its folder takes on the card, as gizlet-card 0.2.0 and later say;
     /// what uninstalling it, or replacing it with another version, frees.
     public var bytes: UInt64?
+    /// Origin returned inline by gizlet-card 0.4.0+ for runtimes.
+    public var origin: CardOrigin?
+    /// App IDs that depend on this runtime, returned by gizlet-card 0.4.0+.
+    public var dependents: [String]?
 
-    public init(kind: PackageKind, id: String, manifest: CardManifest?, bytes: UInt64? = nil) {
+    public init(kind: PackageKind, id: String, manifest: CardManifest?, bytes: UInt64? = nil,
+                origin: CardOrigin? = nil, dependents: [String]? = nil) {
         self.kind = kind
         self.id = id
         self.manifest = manifest
         self.bytes = bytes
+        self.origin = origin
+        self.dependents = dependents
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        kind = (try? container.decode(String.self, forKey: .kind)) == "service" ? .service : .app
+        kind = PackageKind(rawValue: (try? container.decode(String.self, forKey: .kind)) ?? "") ?? .app
         id = try container.decode(String.self, forKey: .id)
         manifest = try? container.decodeIfPresent(CardManifest.self, forKey: .manifest)
         bytes = try? container.decodeIfPresent(UInt64.self, forKey: .bytes)
+        origin = try? container.decodeIfPresent(CardOrigin.self, forKey: .origin)
+        dependents = try? container.decodeIfPresent([String].self, forKey: .dependents)
     }
 
-    enum CodingKeys: String, CodingKey { case kind, id, manifest, bytes }
+    enum CodingKeys: String, CodingKey { case kind, id, manifest, bytes, origin, dependents }
 
     public var version: String { manifest?.version ?? "" }
     public func name(for language: String) -> String { manifest?.name(for: language) ?? id }
@@ -233,8 +260,17 @@ public struct CardContents: Decodable, Equatable, Sendable {
         Dictionary(packages.compactMap { package in package.bytes.map { (package.id, $0) } }, uniquingKeysWith: { first, _ in first })
     }
 
-    /// The installed package with this ID, app or service.
+    /// The installed package with this ID, app, service or runtime.
     public func package(_ id: String) -> CardPackage? { packages.first { $0.id == id } }
+
+    /// Apps and services intended for the user (excludes shared runtimes).
+    public var userPackages: [CardPackage] { packages.filter { $0.kind != .runtime } }
+
+    /// Shared runtimes installed on the card.
+    public var runtimePackages: [CardPackage] { packages.filter { $0.kind == .runtime } }
+
+    /// Origin recorded for `id`, whether in `origins.json` or inline on a runtime package.
+    public func origin(for id: String) -> CardOrigin? { origins[id] ?? package(id)?.origin }
 
     /// Whether putting a package of `kind` with `id` on the card needs the user
     /// to confirm a root service: every service does, unless that very service
@@ -430,9 +466,12 @@ public struct StagedPackage: Equatable, Sendable {
     public var name: String?
     /// The capabilities its manifest declares, when this Mac read it; not part of the plan.
     public var capabilities: [String]?
+    /// Shared runtime specs this package depends on, when this Mac read it; not part of the plan.
+    public var runtimeDependencies: [String]
 
     public init(id: String, version: String, kind: PackageKind, file: String, size: UInt64, sha256: String, unpackedBytes: UInt64,
-                source: URL?, store: StoreReference?, favorite: Bool, name: String? = nil, capabilities: [String]? = nil) {
+                source: URL?, store: StoreReference?, favorite: Bool, name: String? = nil, capabilities: [String]? = nil,
+                runtimeDependencies: [String] = []) {
         self.id = id
         self.version = version
         self.kind = kind
@@ -445,6 +484,7 @@ public struct StagedPackage: Equatable, Sendable {
         self.favorite = favorite
         self.name = name
         self.capabilities = capabilities
+        self.runtimeDependencies = runtimeDependencies
     }
 
     public var change: PlanChange {
@@ -456,10 +496,10 @@ public struct StagedPackage: Equatable, Sendable {
 /// The Store repository a package comes from; a local file has none.
 public struct StoreReference: Equatable, Hashable, Sendable {
     public var repo: String
-    public var repositoryID: UInt64
+    public var repositoryID: UInt64?
     public var channel: StoreChannel
 
-    public init(repo: String, repositoryID: UInt64, channel: StoreChannel) {
+    public init(repo: String, repositoryID: UInt64? = nil, channel: StoreChannel) {
         self.repo = repo
         self.repositoryID = repositoryID
         self.channel = channel
@@ -520,12 +560,28 @@ public enum CardChange: Equatable, Sendable {
         }
     }
 
-    /// Whether this Mac carries it out itself, as it writes the card: an app
-    /// change, on a card whose apps it installs (`CardWrite.appsDirect`).
+    /// A shared runtime's install, update or uninstall.
+    public var isRuntime: Bool {
+        switch self {
+        case .uninstall(_, let kind): kind == .runtime
+        case .install(let package): package.kind == .runtime
+        case .system: false
+        }
+    }
+
+    /// Whether this Mac carries it out itself, as it writes the card: an app or
+    /// runtime change, on a card whose packages it installs (`CardWrite.appsDirect`).
     /// Services and the system go through the inbox, for the handheld (they
     /// need systemd, the service confirmation and the system update's trial
-    /// and rollback), and so do apps on any other card.
-    public func isDirect(appsDirect: Bool) -> Bool { appsDirect && isApp }
+    /// and rollback), and so do apps and runtimes on any other card.
+    public func isDirect(appsDirect: Bool) -> Bool {
+        guard appsDirect else { return false }
+        switch self {
+        case .uninstall(_, let kind): return kind != .service
+        case .install(let package): return package.kind != .service
+        case .system: return false
+        }
+    }
 }
 
 /// What `stage` needs: the plan, and every file and folder it names, each
@@ -564,15 +620,24 @@ public enum CardPlan {
         for change in changes where !seen.insert(change.key).inserted {
             throw change.key == CardChange.systemKey ? CardPlanError.twoSystemUpdates : CardPlanError.duplicate(change.key)
         }
-        var uninstalls: [PlanChange] = [], installs: [PlanChange] = [], systems: [PlanChange] = []
+        var uninstalls: [PlanChange] = [], runtimeUninstalls: [PlanChange] = []
+        var runtimeInstalls: [PlanChange] = [], otherInstalls: [PlanChange] = [], systems: [PlanChange] = []
         var files: [CardStageFile] = [], dirs: [CardStageDirectory] = []
         for change in changes {
             switch change {
-            case .uninstall:
-                uninstalls.append(change.planChange)
+            case .uninstall(_, let kind):
+                if kind == .runtime {
+                    runtimeUninstalls.append(change.planChange)
+                } else {
+                    uninstalls.append(change.planChange)
+                }
             case .install(let package):
                 guard isInboxName(package.file) else { throw CardPlanError.badName(package.file) }
-                installs.append(change.planChange)
+                if package.kind == .runtime {
+                    runtimeInstalls.append(change.planChange)
+                } else {
+                    otherInstalls.append(change.planChange)
+                }
                 files.append(CardStageFile(name: package.file, src: package.source?.path, size: package.size, sha256: package.sha256))
             case .system(let system):
                 guard isInboxName(system.directory) else { throw CardPlanError.badName(system.directory) }
@@ -580,7 +645,7 @@ public enum CardPlan {
                 dirs.append(CardStageDirectory(name: system.directory, src: system.source?.path))
             }
         }
-        let ordered = uninstalls + installs + systems
+        let ordered = uninstalls + runtimeUninstalls + runtimeInstalls + otherInstalls + systems
         let plan = ordered.isEmpty ? nil : InboxPlan(id: id, from: from, created: InboxPlan.timestamp(created), changes: ordered)
         return StagePlan(plan: plan, files: files, dirs: dirs)
     }
@@ -654,15 +719,15 @@ public enum CardPlan {
             switch change.op {
             case "uninstall":
                 guard let id = change.id else { return nil }
-                return .uninstall(id: id, kind: change.kind == "service" ? .service : .app)
+                return .uninstall(id: id, kind: PackageKind(rawValue: change.kind ?? "") ?? .app)
             case "install":
                 guard let id = change.id, let file = change.file, let size = change.size, let sha256 = change.sha256,
                       let version = change.version, present[file] == size else { return nil }
                 var store: StoreReference?
-                if let repo = change.repo, let repositoryID = change.repositoryID {
-                    store = StoreReference(repo: repo, repositoryID: repositoryID, channel: StoreChannel(rawValue: change.channel ?? "") ?? .stable)
+                if let repo = change.repo {
+                    store = StoreReference(repo: repo, repositoryID: change.repositoryID, channel: StoreChannel(rawValue: change.channel ?? "") ?? .stable)
                 }
-                return .install(StagedPackage(id: id, version: version, kind: change.kind == "service" ? .service : .app, file: file,
+                return .install(StagedPackage(id: id, version: version, kind: PackageKind(rawValue: change.kind ?? "") ?? .app, file: file,
                                               size: size, sha256: sha256,
                                               unpackedBytes: unpackedSizes[sha256] ?? entries[file]?.unpackedEstimate ?? roundUpToBlock(size), source: nil,
                                               store: store, favorite: change.favorite ?? false))
@@ -698,7 +763,8 @@ public struct CardWrite: Equatable, Sendable {
     public var carried: [CardChange]
     /// The apps to uninstall, by ID.
     public var uninstalls: [String]
-    /// The apps to install or update, in order: from this Mac, or from the inbox (`source` nil).
+    /// The packages to install or update, in order: shared runtimes first,
+    /// then apps, from this Mac or from the inbox (`source` nil).
     public var installs: [StagedPackage]
     /// The changes the card's plan holds now.
     public var cardPlan: [PlanChange]?
@@ -721,10 +787,22 @@ public struct CardWrite: Equatable, Sendable {
     public static func make(_ changes: [CardChange], onCard: [CardChange], cardPlan: InboxPlan?, appsDirect: Bool = true) -> CardWrite {
         let direct = changes.filter { $0.isDirect(appsDirect: appsDirect) }
         let carried = direct.filter { onCard.contains($0) }
+        var nonRuntimeUninstalls: [String] = [], runtimeUninstalls: [String] = []
+        var runtimeInstalls: [StagedPackage] = [], otherInstalls: [StagedPackage] = []
+        for change in direct {
+            switch change {
+            case .uninstall(let id, let kind):
+                if kind == .runtime { runtimeUninstalls.append(id) } else { nonRuntimeUninstalls.append(id) }
+            case .install(let package):
+                if package.kind == .runtime { runtimeInstalls.append(package) } else { otherInstalls.append(package) }
+            case .system:
+                break
+            }
+        }
         return CardWrite(inbox: changes.filter { !$0.isDirect(appsDirect: appsDirect) },
                          carried: carried,
-                         uninstalls: direct.compactMap { change -> String? in if case .uninstall(let id, _) = change { id } else { nil } },
-                         installs: direct.compactMap { change -> StagedPackage? in if case .install(let package) = change { package } else { nil } },
+                         uninstalls: nonRuntimeUninstalls + runtimeUninstalls,
+                         installs: runtimeInstalls + otherInstalls,
                          cardPlan: cardPlan?.changes,
                          planned: changes.filter { !$0.isDirect(appsDirect: appsDirect) || carried.contains($0) })
     }
@@ -815,7 +893,7 @@ public struct CardSpace: Equatable, Sendable {
             }
         }
         // The margin covers what writing adds besides the files; nothing from this Mac, none is needed.
-        let copiesApps = changes.contains { if case .install(let package) = $0 { package.kind == .app && package.source != nil } else { false } }
+        let copiesApps = changes.contains { if case .install(let package) = $0 { package.kind != .service && package.source != nil } else { false } }
         let margin = stage > 0 || copiesApps ? reserve : 0
         var shortfall = Int64(stage + (stage > 0 ? reserve : 0)) - Int64(free)
         // The stage writes its files and the plan, then deletes what the plan no longer names.

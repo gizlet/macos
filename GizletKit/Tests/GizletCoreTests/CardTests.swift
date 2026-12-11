@@ -936,6 +936,33 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(contents.plan == nil)
         #expect(contents.planUnreadable)
     }
+
+    @Test func readsRuntimesWithInlineOriginAndDependentsSeparately() throws {
+        let json = """
+            {"free_bytes": 1000,
+             "packages": [{"kind": "app", "id": "io.gizlet.game", "manifest": {"schema": 3, "kind": "app", "id": "io.gizlet.game", "name": "Game", "version": "1.0.0", "runner": "github.com/gizlet/love2d", "payload": "package.sqfs"}, "bytes": 4096},
+                          {"kind": "runtime", "id": "io.gizlet.rt", "manifest": {"schema": 3, "kind": "runtime", "id": "io.gizlet.rt", "name": "Love2D", "version": "11.5.0"},
+                           "bytes": 8192, "origin": {"repo": "gizlet.io/idy/rt", "repository_id": null, "channel": "dev", "version": "11.5.0"},
+                           "dependents": ["io.gizlet.game"]}],
+             "origins": {}, "inbox": [], "profiles": []}
+            """
+        let contents = try JSONDecoder().decode(CardContents.self, from: Data(json.utf8))
+        #expect(contents.userPackages.map(\.id) == ["io.gizlet.game"])
+        #expect(contents.runtimePackages.map(\.id) == ["io.gizlet.rt"])
+        #expect(contents.runtimePackages.first?.dependents == ["io.gizlet.game"])
+        #expect(contents.origin(for: "io.gizlet.rt")?.repo == "gizlet.io/idy/rt")
+        #expect(contents.origin(for: "io.gizlet.rt")?.channel == .dev)
+        #expect(contents.origin(for: "io.gizlet.rt")?.repositoryID == nil)
+
+        let plan = try CardPlan.build([
+            .install(StagedPackage(id: "io.gizlet.game", version: "1.0.0", kind: .app, file: "io.gizlet.game-1.0.0-aarch64-unknown-linux-gnu-lite.gzl",
+                                   size: 10, sha256: String(repeating: "a", count: 64), unpackedBytes: 4096, source: nil, store: nil, favorite: false)),
+            .install(StagedPackage(id: "io.gizlet.rt", version: "11.5.0", kind: .runtime, file: "io.gizlet.rt-11.5.0-aarch64-unknown-linux-gnu-lite.gzl",
+                                   size: 20, sha256: String(repeating: "b", count: 64), unpackedBytes: 4096, source: nil,
+                                   store: StoreReference(repo: "gizlet.io/idy/rt", repositoryID: nil, channel: .stable), favorite: false)),
+        ], id: "p1", from: "t", created: Date())
+        #expect(plan.plan?.changes.map(\.kind) == ["runtime", "app"])
+    }
 }
 
 @Suite struct BootPartitionTests {

@@ -25,6 +25,35 @@ public func relativePathProblem(_ name: String) -> String? {
     return nil
 }
 
+/// Why `name` is not a plain file name directly inside a package root; nil when it is.
+public func singleFilenameProblem(_ name: String) -> String? {
+    if name.isEmpty { return "is empty" }
+    if name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\0")
+        || name.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }) {
+        return "is not a file name"
+    }
+    return nil
+}
+
+/// Why `spec` is not a valid runtime dependency identifier or Store repo slug; nil when valid.
+public func runtimeSpecProblem(_ spec: String) -> String? {
+    let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return "is empty" }
+    if isValidAppID(trimmed) || StoreRepo(trimmed) != nil { return nil }
+    if trimmed.utf8.count > 512 ||
+       trimmed.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }) ||
+       trimmed.contains("\\") ||
+       trimmed.contains("?") ||
+       trimmed.contains("#") ||
+       trimmed.hasPrefix("/") {
+        return "is invalid"
+    }
+    if trimmed.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) {
+        return "has an empty, . or .. part"
+    }
+    return nil
+}
+
 /// Lowercase hexadecimal SHA-256.
 public func isSHA256Hex(_ value: String) -> Bool {
     value.utf8.count == 64 && value.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
