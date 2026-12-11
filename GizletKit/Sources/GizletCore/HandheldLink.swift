@@ -844,11 +844,23 @@ public actor HandheldLink {
     /// the handheld has installed with its app ID, from another repository or a file too, and every
     /// profile keeps its saves. With `origin`, the Store release it was downloaded as, the handheld
     /// records where it came from, over any earlier record, so its Store updates it from there.
-    public func install(_ package: URL, uploads: String, origin: HandheldOrigin? = nil,
+    ///
+    /// `check` runs once the package is on the handheld, right before it is installed: when it
+    /// throws, the package is deleted and nothing is installed, as an update does whose app changed
+    /// on the handheld while it was uploading.
+    public func install(_ package: URL, uploads: String, origin: HandheldOrigin? = nil, check: (@Sendable () async throws -> Void)? = nil,
                         progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> HandheldInstalled {
         let name = package.pathExtension.lowercased() == "gzl" ? package.lastPathComponent : package.deletingPathExtension().lastPathComponent + ".gzl"
         let folder = HandheldPath.join(uploads, Self.randomName())
         let path = try await upload(package, to: HandheldPath.join(folder, name), progress: progress)
+        if let check {
+            do {
+                try await check()
+            } catch {
+                try? await delete([folder])
+                throw error
+            }
+        }
         return try await json("POST", "/api/install", body: InstallRequest(path: path, origin: origin), timeout: 300)
     }
 

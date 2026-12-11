@@ -56,10 +56,10 @@ final class FakeLAN: @unchecked Sendable {
 
 @Suite(.serialized) @MainActor struct RemoteModelTests {
     /// A signed-in model whose gizlet.io answers with `devicesAnswer` and signs tickets, whose
-    /// network is `network`, and whose Bonjour results come from the callback it returns. `store`
-    /// answers what else gizlet.io is asked, such as the Store's updates.
-    func model(_ network: FakeLAN, tickets: FakePublishServer = FakePublishServer(), handheld: PublishSiteProtocol.Handler? = nil,
-               store: PublishSiteProtocol.Handler? = nil) throws
+    /// network is `network`, and whose Bonjour results come from the callback it returns.
+    /// `updates` is what the Store answers `POST /api/v1/updates` with, whose body goes into `tickets["updates"]`.
+    func model(_ network: FakeLAN, tickets: FakePublishServer = FakePublishServer(), updates: String? = nil,
+               handheld: PublishSiteProtocol.Handler? = nil) throws
         -> (AppModel, @Sendable ([HandheldBrowser.Service], HandheldBrowser.State) -> Void) {
         let root = try scratchRoot()
         let host = "p\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(12)).test"
@@ -77,7 +77,10 @@ final class FakeLAN: @unchecked Sendable {
             case ("POST", "/api/v1/me/devices/sa/lan-ticket"):
                 let nonce = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any])?["nonce"] as? String ?? ""
                 return (200, #"{"ticket": "ticket(\#(nonce))", "expires_in": 120}"#)
-            default: return store?(request) ?? (404, #"{"error": {"code": "not_found", "message": "no"}}"#)
+            case ("POST", "/api/v1/updates") where updates != nil:
+                tickets["updates"] = String(decoding: request.body, as: UTF8.self)
+                return (200, updates!)
+            default: return (404, #"{"error": {"code": "not_found", "message": "no"}}"#)
             }
         }
         publish.openInBrowser = { _ in }
@@ -335,7 +338,8 @@ final class FakeLAN: @unchecked Sendable {
         let network = FakeLAN()
         network["10.0.8.23"] = keyA
         let asked = FakePublishServer()
-        let (model, _) = try model(network, handheld: { request in
+        let updates = #"{"gizlets": [{"repo": "gizlet.io/idy/recettear-rust", "id": "gizlet.io.idy.recettear", "installed": "0.1.1-dev.5", "status": "update", "version": "0.1.1-dev.6", "tag": "v0.1.1-dev.6", "channel": "dev", "package": {"file": "r.gzl", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": 10, "sha256": "aa"}}]}"#
+        let (model, _) = try model(network, tickets: asked, updates: updates) { request in
             switch (request.method, request.path) {
             case ("GET", "/lan/v1/challenge"): return (200, #"{"nonce": "nonce-abcdefghijklmnop"}"#)
             case ("POST", "/lan/v1/session"): return (200, #"{"token": "lan-token", "expires_in": 43200}"#)
@@ -343,14 +347,11 @@ final class FakeLAN: @unchecked Sendable {
                 return (200, #"{"device": "gizlet-a1b2", "places": [{"id": "device", "path": "/data/device"}], "uploads": "/u", "system": {"gizlet_os": true, "storage": [], "battery": {"percent": 82, "charging": false}}}"#)
             case ("GET", "/api/apps"):
                 return (200, #"{"programs": [{"id": "gizlet.io.idy.recettear", "name": "Recettear", "version": "0.1.1-dev.5", "kind": "game", "source": "gizlet.io/idy/recettear-rust"}, {"id": "io.example.local", "name": "Local", "version": "1.0.0", "kind": "app"}]}"#)
-            case ("GET", "/api/file"): return (200, #"{"gizlet.io.idy.recettear": {"repo": "gizlet.io/idy/recettear-rust", "channel": "dev"}}"#)
+            case ("GET", "/api/file"):
+                return (200, #"{"gizlet.io.idy.recettear": {"repo": "gizlet.io/idy/recettear-rust", "repository_id": 1000000000042, "channel": "dev"}}"#)
             default: return (404, #"{"code": "not_found", "message": "no"}"#)
             }
-        }, store: { request in
-            guard request.method == "POST", request.path == "/api/v1/updates" else { return (404, #"{"error": {"code": "not_found", "message": "no"}}"#) }
-            asked["body"] = String(decoding: request.body, as: UTF8.self)
-            return (200, #"{"gizlets": [{"repo": "gizlet.io/idy/recettear-rust", "id": "gizlet.io.idy.recettear", "installed": "0.1.1-dev.5", "status": "update", "version": "0.1.1-dev.6", "tag": "v0.1.1-dev.6", "channel": "dev", "package": {"file": "r.gzl", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": 10, "sha256": "aa"}}]}"#)
-        })
+        }
         let remote = model.remoteModel!
         try await eventually(10, "the list") { remote.loaded && remote.found["sa"] != nil }
         remote.open("sa")
@@ -361,9 +362,10 @@ final class FakeLAN: @unchecked Sendable {
         let program = try #require(remote.programs["sa"]?.first { $0.id == "gizlet.io.idy.recettear" })
         #expect(remote.channel(of: program, on: "sa") == .dev)
         #expect(remote.infos["sa"]?.system?.battery == HandheldInfo.Battery(percent: 82, charging: false))
-        // Only the Store install is asked about, on the channel the handheld recorded.
-        let body = try #require(asked["body"])
+        // Only the Store install is asked about, on the channel and with the repository id the handheld recorded.
+        let body = try #require(asked["updates"])
         #expect(body.contains(#""channel":"dev""#))
+        #expect(body.contains(#""repository_id":1000000000042"#))
         #expect(!body.contains("io.example.local"))
     }
 

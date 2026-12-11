@@ -702,6 +702,35 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(try Data(contentsOf: try #require(pinned.url)) == older)
     }
 
+    /// A development-only gizlet whose newest build is only for macOS and whose spare is only for
+    /// handhelds: the spare's targets share none with what the Store installs now, so the app's
+    /// repository and ID come from the targets of the release its page shows.
+    @Test func downloadsASpareWhoseTargetsTheNewestBuildDoesNotHave() async throws {
+        let directory = try temporaryDirectory()
+        let cache = HandheldCache(directory: directory)
+        let spare = handheldPackage(version: "0.7.0", target: gnu)
+        let spareURL = "https://dl.test/live-0.7.0-handheld-only.gzl"
+        let release = """
+            {"repo": "github.com/gizlet/live", "tag": "v0.7.0", "version": "0.7.0", "status": "ready", "packages": [
+              {"file": "live.gzl", "target": "\(gnu)", "tier": "lite", "size": \(spare.count), "sha256": "\(sha256(of: spare))", "url": "\(spareURL)"}]}
+            """
+        let detail = #"{"repo": "github.com/gizlet/live", "id": "io.gizlet.live", "name": "Live", "kind": "app", "targets": ["aarch64-apple-darwin"], "tiers": ["full"]}"#
+        let notFound = StubProtocol.Response(status: 404, body: Data(#"{"error": {"code": "not_found", "message": "no stable release"}}"#.utf8))
+        let session = StubProtocol.session([
+            "\(installURL)?target=\(gnu)&tier=lite&channel=dev": noGNU,
+            "\(installURL)?target=\(CardTarget.musl)&tier=lite&channel=dev": noGNU,
+            "https://store.test/api/v1/gizlets/github.com/gizlet/live/releases/v0.7.0": .init(status: 200, body: Data(release.utf8)),
+            "https://store.test/api/v1/gizlets/github.com/gizlet/live": .init(status: 200, body: Data(detail.utf8)),
+            "\(installURL)?target=\(gnu)&tier=full&channel=stable": notFound,
+            "\(installURL)?target=\(gnu)&tier=full&channel=dev": noGNU,
+            "\(installURL)?target=aarch64-apple-darwin&tier=full&channel=dev": offer(Data("mac".utf8), version: "0.7.1", target: "aarch64-apple-darwin"),
+            spareURL: .init(status: 200, body: spare),
+        ])
+        let pinned = try await cache.download(repo: "github.com/gizlet/live", tag: "v0.7.0", channel: .dev, site: site, session: session)
+        #expect(pinned.id == "io.gizlet.live" && pinned.version == "0.7.0" && pinned.channel == .dev && pinned.repositoryID == 901234567)
+        #expect(try Data(contentsOf: try #require(pinned.url)) == spare)
+    }
+
     /// A file a pending card change copies outlives a newer version, an unstar and a prune.
     @Test func keepsFilesPendingChangesCopy() async throws {
         let directory = try temporaryDirectory()

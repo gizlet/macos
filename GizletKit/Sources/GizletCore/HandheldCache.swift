@@ -170,7 +170,11 @@ public struct HandheldCache: Sendable {
         // The app's ID, kind and repository come from what the Store installs, even when the
         // channel's newest release has no handheld package and only this one does.
         var base = current
-        if base == nil { base = try await Self.anyOffer(repo, for: release, site: site, session: session) }
+        if base == nil {
+            // The targets the shown release has too, when the row's release shares none with the newest.
+            let shown = (try? await client.detail(repo))?.summary.targets ?? []
+            base = try await Self.anyOffer(repo, targets: release.packages.map(\.target) + shown, site: site, session: session)
+        }
         guard let base, let pinned = Self.offer(base, as: release, for: .r36) else { throw HandheldCacheError.noHandheldPackage }
         return try await download(pinned, channel: channel, site: site, session: session, progress: progress)
     }
@@ -184,11 +188,11 @@ public struct HandheldCache: Sendable {
         }
     }
 
-    /// What the Store installs of the gizlet, on either channel, for any target `release` has a
-    /// package for. Only its ID, kind and repository are used.
-    private static func anyOffer(_ repo: String, for release: StoreRelease, site: GizletSite, session: URLSession) async throws -> StoreOffer? {
+    /// What the Store installs of the gizlet, on either channel, for any of `targets`. Only its ID,
+    /// kind and repository are used.
+    private static func anyOffer(_ repo: String, targets all: [String], site: GizletSite, session: URLSession) async throws -> StoreOffer? {
         var targets: [String] = []
-        for package in release.packages where !targets.contains(package.target) { targets.append(package.target) }
+        for target in all where !target.isEmpty && !targets.contains(target) { targets.append(target) }
         guard !targets.isEmpty else { return nil }
         let client = StoreClient(site: site, platform: Platform(targets: targets, tier: "full"), session: session)
         for channel in StoreChannel.allCases {

@@ -613,7 +613,9 @@ public final class RemoteModel {
             self.origins[id] = records
             let items = list.compactMap { program -> StoreClient.InstalledItem? in
                 guard let repo = program.source, let channel = HandheldOrigins.channel(of: program, in: records) else { return nil }
-                return StoreClient.InstalledItem(repo: repo, repositoryID: nil, id: program.id, version: program.version, channel: channel)
+                // The recorded repository id lets the Store follow a renamed or moved repository.
+                return StoreClient.InstalledItem(repo: repo, repositoryID: records[program.id]?.repositoryID, id: program.id, version: program.version,
+                                                 channel: channel)
             }
             guard !items.isEmpty else {
                 self.updates[id] = [:]
@@ -640,7 +642,9 @@ public final class RemoteModel {
 
     /// Installs the update the Store has for a program, from the channel it is on.
     public func update(_ program: HandheldProgram, on id: String) async {
-        guard let repo = program.source, let status = updates[id]?[program.id] else { return }
+        guard let source = program.source, let status = updates[id]?[program.id] else { return }
+        // Where the Store says the app is now, which a renamed repository changes.
+        let repo = status.repo.isEmpty ? source : status.repo
         updating[id] = program.id
         defer { if updating[id] == program.id { updating[id] = nil } }
         if await installStore(repo, channel: status.channel ?? .stable, tag: status.tag, replacing: program, on: id) {
@@ -877,23 +881,33 @@ public final class RemoteModel {
                 try await cache.update(repo: repo, channel: channel, site: self.app.site, session: self.storeSession, progress: progress)
             }
             guard let file = package.url else { throw HandheldCacheError.noHandheldPackage }
-            if let expected {
-                let now = try await link.programs()
-                let records = await self.readOrigins(link, turn)
-                guard HandheldOrigins.isStill(expected, on: channel, in: now, records: records) else {
-                    guard self.isCurrent(turn) else { return }
-                    self.origins[id] = records
-                    self.say(id, .failure, self.l("\(expected.name) changed on the handheld, so the update wasn't installed. Its updates are checked again.",
-                                                  "\(expected.name)在掌机上变了，所以没有安装这个更新。已重新检查它的更新。",
-                                                  "携帯機の\(expected.name)が変わったため、アップデートはインストールしませんでした。アップデートを確認し直しています。",
-                                                  "\(expected.name)在掌機上變了，所以沒有安裝這個更新。已重新檢查它的更新。"))
-                    self.show(now, on: id)
-                    return
+            // An update goes only to the copy it was found for: checked before the upload, and
+            // again once the package is on the handheld, right before it is installed.
+            let check: (@Sendable () async throws -> Void)? = expected.map { expected in
+                { @MainActor in
+                    let now = try await link.programs()
+                    let records = await self.readOrigins(link, turn)
+                    guard HandheldOrigins.isStill(expected, on: channel, in: now, records: records) else {
+                        throw StaleUpdate(programs: now, records: records)
+                    }
                 }
             }
-            let uploads = try await self.uploadsFolder(link, turn)
-            self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
-            let result = try await link.install(file, uploads: uploads, origin: HandheldOrigin(package), progress: self.reporter(id))
+            let result: HandheldInstalled
+            do {
+                try await check?()
+                let uploads = try await self.uploadsFolder(link, turn)
+                self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
+                result = try await link.install(file, uploads: uploads, origin: HandheldOrigin(package), check: check, progress: self.reporter(id))
+            } catch let stale as StaleUpdate {
+                guard self.isCurrent(turn), let expected else { return }
+                self.origins[id] = stale.records
+                self.say(id, .failure, self.l("\(expected.name) changed on the handheld, so the update wasn't installed. Its updates are checked again.",
+                                              "\(expected.name)在掌机上变了，所以没有安装这个更新。已重新检查它的更新。",
+                                              "携帯機の\(expected.name)が変わったため、アップデートはインストールしませんでした。アップデートを確認し直しています。",
+                                              "\(expected.name)在掌機上變了，所以沒有安裝這個更新。已重新檢查它的更新。"))
+                self.show(stale.programs, on: id)
+                return
+            }
             installed = true
             let list = try? await link.programs()
             guard self.isCurrent(turn) else { return }
@@ -904,6 +918,12 @@ public final class RemoteModel {
         }
         return installed
     }
+}
+
+/// An update whose app changed on the handheld since it was found: what the handheld has now.
+private struct StaleUpdate: Error {
+    var programs: [HandheldProgram]
+    var records: [String: HandheldOrigins.Record]
 }
 
 /// The model, held weakly, for callbacks from other threads.
