@@ -106,6 +106,26 @@ import Testing
         #expect(HandheldOrigins.updates([try status("io.gizlet.overeaten", installed: "1.4.0", version: "1.5.0")], for: [updated]).isEmpty)
     }
 
+    /// An update found for one copy is never offered for, or installed over, another: replaced
+    /// from another repository, updated past it, or uninstalled while the Store was asked.
+    @Test func anUpdateStaysWithTheCopyItWasFoundFor() throws {
+        let found = HandheldOrigins.updates([try status("io.gizlet.overeaten", installed: "1.4.0", version: "1.5.0")], for: [overeaten])
+        #expect(found["io.gizlet.overeaten"]?.program == overeaten)
+        #expect(found["io.gizlet.overeaten"]?.channel == .stable)
+        // The same copy, now running: still offered.
+        var running = overeaten
+        running.running = true
+        #expect(HandheldOrigins.keep(found, for: [running]).count == 1)
+        let other = HandheldProgram(id: "io.gizlet.overeaten", name: "自助大胃王", version: "1.4.0", source: "github.com/someone/overeaten")
+        let newer = HandheldProgram(id: "io.gizlet.overeaten", name: "自助大胃王", version: "1.6.0", source: "github.com/gizlet/overeaten")
+        for now in [[other], [newer], []] {
+            #expect(HandheldOrigins.keep(found, for: now).isEmpty, "\(now)")
+        }
+        // An update found for the replaced copy is refused at install too.
+        #expect(!HandheldOrigins.isStill(overeaten, on: .stable, in: [other], records: [:]))
+        #expect(!HandheldOrigins.isStill(overeaten, on: .stable, in: [newer], records: [:]))
+    }
+
     @Test func anUpdateGoesOnlyToTheCopyItWasFoundFor() {
         let records = HandheldOrigins.read(file)
         #expect(HandheldOrigins.isStill(overeaten, on: .stable, in: [overeaten, local], records: records))

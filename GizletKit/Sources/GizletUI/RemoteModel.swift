@@ -72,7 +72,7 @@ public final class RemoteModel {
     /// Each handheld's Store installs as its `device/store/origins.json` says, by app ID.
     public private(set) var origins: [String: [String: HandheldOrigins.Record]] = [:]
     /// What the Store has newer for programs installed from it, by app ID.
-    public private(set) var updates: [String: [String: StoreUpdateStatus]] = [:]
+    public private(set) var updates: [String: [String: HandheldUpdate]] = [:]
     /// The program whose update is being installed on each handheld.
     public private(set) var updating: [String: String] = [:]
     public private(set) var listings: [String: HandheldListing] = [:]
@@ -586,10 +586,8 @@ public final class RemoteModel {
     /// A new list of programs, whose Store updates are asked for again.
     private func show(_ list: [HandheldProgram], on id: String) {
         programs[id] = list
-        // An update stays offered while the program is still older than it; the Store is asked again anyway.
-        updates[id] = updates[id]?.filter { entry in
-            list.contains { $0.id == entry.key && $0.source?.isEmpty == false && GizletVersion.compare(entry.value.version ?? "", $0.version) > 0 }
-        }
+        // An update stays offered while the copy it was found for is still installed; the Store is asked again anyway.
+        updates[id] = updates[id].map { HandheldOrigins.keep($0, for: list) }
         Task { await self.checkUpdates(id) }
     }
 
@@ -625,7 +623,8 @@ public final class RemoteModel {
             let client = StoreClient(site: self.app.site, platform: CardTarget.r36.platform, session: self.storeSession)
             // The Store out of reach offers nothing; the handheld still works.
             guard let statuses = try? await client.updates(items), self.isCurrent(turn) else { return }
-            self.updates[id] = HandheldOrigins.updates(statuses, for: list)
+            // Found for the copies listed when asked; those changed since get none (their check is queued).
+            self.updates[id] = HandheldOrigins.keep(HandheldOrigins.updates(statuses, for: list), for: self.programs[id] ?? [])
         }
         if checkAgain.remove(id) != nil { await checkUpdates(id) }
     }
@@ -642,12 +641,13 @@ public final class RemoteModel {
 
     /// Installs the update the Store has for a program, from the channel it is on.
     public func update(_ program: HandheldProgram, on id: String) async {
-        guard let source = program.source, let status = updates[id]?[program.id] else { return }
+        guard let update = updates[id]?[program.id], HandheldOrigins.sameCopy(update.program, program), let source = update.program.source else { return }
         // Where the Store says the app is now, which a renamed repository changes.
-        let repo = status.repo.isEmpty ? source : status.repo
+        let repo = update.status.repo.isEmpty ? source : update.status.repo
         updating[id] = program.id
         defer { if updating[id] == program.id { updating[id] = nil } }
-        if await installStore(repo, channel: status.channel ?? .stable, tag: status.tag, replacing: program, on: id) {
+        // It replaces only the copy it was found for.
+        if await installStore(repo, channel: update.channel, tag: update.status.tag, replacing: update.program, on: id) {
             updates[id]?[program.id] = nil
         }
     }

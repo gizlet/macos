@@ -580,23 +580,50 @@ public enum HandheldOrigins {
     /// install replaces whatever has the app ID.
     public static func isStill(_ program: HandheldProgram, on channel: StoreChannel, in programs: [HandheldProgram],
                                records: [String: Record]) -> Bool {
-        guard let current = programs.first(where: { $0.id == program.id }) else { return false }
-        return current.version == program.version && current.source == program.source && Self.channel(of: current, in: records) == channel
+        guard let current = programs.first(where: { sameCopy($0, program) }) else { return false }
+        return Self.channel(of: current, in: records) == channel
+    }
+
+    /// Whether two listings of a program are the same installed copy: the same version from the
+    /// same Store entry (whether it runs, or its size, do not matter).
+    public static func sameCopy(_ a: HandheldProgram, _ b: HandheldProgram) -> Bool {
+        a.id == b.id && a.version == b.version && a.source == b.source
+    }
+
+    /// The updates still for copies installed now: one whose copy was updated, replaced or
+    /// uninstalled since it was found goes, whatever the Store said.
+    public static func keep(_ updates: [String: HandheldUpdate], for programs: [HandheldProgram]) -> [String: HandheldUpdate] {
+        updates.filter { _, update in programs.contains { sameCopy($0, update.program) } }
     }
 
     /// What the Store answered that the Apps tab offers, by app ID: a newer version of a program
     /// installed from the Store, on the channel it was asked for. Going back to an older version
     /// (after a channel was switched) is not offered here.
-    public static func updates(_ statuses: [StoreUpdateStatus], for programs: [HandheldProgram]) -> [String: StoreUpdateStatus] {
-        var found: [String: StoreUpdateStatus] = [:]
+    public static func updates(_ statuses: [StoreUpdateStatus], for programs: [HandheldProgram]) -> [String: HandheldUpdate] {
+        var found: [String: HandheldUpdate] = [:]
         for status in statuses where status.hasUpdate && !status.isDowngrade {
             guard let version = status.version,
                   let program = programs.first(where: { $0.id == status.appID && $0.source?.isEmpty == false }),
                   GizletVersion.compare(version, program.version) > 0 else { continue }
-            found[program.id] = status
+            found[program.id] = HandheldUpdate(status: status, program: program)
         }
         return found
     }
+}
+
+/// An update the Store has for a program on a handheld, with the installed copy it was found for:
+/// it replaces only that copy.
+public struct HandheldUpdate: Equatable, Sendable {
+    public var status: StoreUpdateStatus
+    public var program: HandheldProgram
+
+    public init(status: StoreUpdateStatus, program: HandheldProgram) {
+        self.status = status
+        self.program = program
+    }
+
+    public var version: String { status.version ?? "" }
+    public var channel: StoreChannel { status.channel ?? .stable }
 }
 
 /// What installing a package did (`POST /api/install`).
