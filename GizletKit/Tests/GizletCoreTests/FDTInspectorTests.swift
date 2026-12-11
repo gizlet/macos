@@ -557,4 +557,108 @@ func makeSampleG80CDTB() -> Data {
             _ = try? FDTInspector.inspect(data: mutated, fileName: "fuzz.dtb")
         }
     }
+
+    @Test func extractsLdo9WifiRegulatorsAndUSBControllersForV30AndClones() throws {
+        let phGPIO0: UInt32 = 10
+        let phVbusWifi: UInt32 = 21
+        let phVccHost: UInt32 = 22
+        let phOtgPhy: UInt32 = 30
+
+        // V30-style DTB: LDO_REG9 = vcc_wifi(3300mV), usb@ff300000 dr_mode=host, ehci/ohci okay
+        let v30Root = TestFDTNode(
+            name: "",
+            properties: [("model", .stringProp("Game Console R36S V30"))],
+            children: [
+                TestFDTNode(name: "i2c@ff180000", children: [
+                    TestFDTNode(name: "pmic@20", properties: [("compatible", .stringProp("rockchip,rk817"))], children: [
+                        TestFDTNode(name: "regulators", children: [
+                            TestFDTNode(name: "LDO_REG9", properties: [
+                                ("regulator-name", .stringProp("vcc_wifi")),
+                                ("regulator-min-microvolt", .u32Prop([3_300_000])),
+                                ("regulator-max-microvolt", .u32Prop([3_300_000])),
+                            ]),
+                        ]),
+                    ]),
+                ]),
+                TestFDTNode(name: "usb@ff300000", properties: [
+                    ("status", .stringProp("okay")),
+                    ("dr_mode", .stringProp("host")),
+                ]),
+                TestFDTNode(name: "usb@ff340000", properties: [("status", .stringProp("okay"))]),
+                TestFDTNode(name: "usb@ff350000", properties: [("status", .stringProp("disabled"))]),
+            ]
+        )
+
+        let v30Info = try FDTInspector.inspect(data: buildFDT(root: v30Root), fileName: "r36s-v30.dtb")
+        #expect(v30Info.ldoReg9?.namedSummary == "vcc_wifi(3300mV)")
+        #expect(v30Info.usbControllers.map(\.summary) == ["usb20_otg(host)", "usb_ehci(okay)", "usb_ohci(disabled)"])
+        let v30Summary = v30Info.summaryLines(index: 0).joined(separator: "\n")
+        #expect(v30Summary.contains("ldo9=vcc_wifi(3300mV)"))
+        #expect(v30Summary.contains("usb=usb20_otg(host),usb_ehci(okay),usb_ohci(disabled)"))
+
+        // G80C / R36MAX2-style DTB: LDO_REG9 = vdd1v5_dvp(1500mV), vbus_wifi (GPIO0_PA1 LOW), vcc_host (GPIO0_PB7 HIGH)
+        let cloneRoot = TestFDTNode(
+            name: "",
+            properties: [("model", .stringProp("Game Console G80C"))],
+            children: [
+                TestFDTNode(name: "pinctrl", children: [
+                    TestFDTNode(name: "gpio@ff040000", properties: [
+                        ("gpio-controller", .emptyProp()),
+                        ("phandle", .u32Prop([phGPIO0])),
+                    ]),
+                ]),
+                TestFDTNode(name: "vbus-wifi", properties: [
+                    ("compatible", .stringProp("regulator-fixed")),
+                    ("regulator-name", .stringProp("vbus_wifi")),
+                    ("gpio", .u32Prop([phGPIO0, 1, 0])), // GPIO0_PA1 active-low (no enable-active-high)
+                    ("phandle", .u32Prop([phVbusWifi])),
+                ]),
+                TestFDTNode(name: "vcc5v0-host", properties: [
+                    ("compatible", .stringProp("regulator-fixed")),
+                    ("regulator-name", .stringProp("vcc_host")),
+                    ("enable-active-high", .emptyProp()),
+                    ("gpio", .u32Prop([phGPIO0, 15, 0])), // GPIO0_PB7 active-high
+                    ("phandle", .u32Prop([phVccHost])),
+                ]),
+                TestFDTNode(name: "disabled-wifi", properties: [
+                    ("compatible", .stringProp("regulator-fixed")),
+                    ("regulator-name", .stringProp("wifi_unused")),
+                    ("status", .stringProp("disabled")),
+                ]),
+                TestFDTNode(name: "i2c@ff180000", children: [
+                    TestFDTNode(name: "pmic@20", properties: [("compatible", .stringProp("rockchip,rk817"))], children: [
+                        TestFDTNode(name: "regulators", children: [
+                            TestFDTNode(name: "LDO_REG9", properties: [
+                                ("regulator-name", .stringProp("vdd1v5_dvp")),
+                                ("regulator-min-microvolt", .u32Prop([1_500_000])),
+                                ("regulator-max-microvolt", .u32Prop([1_500_000])),
+                            ]),
+                        ]),
+                    ]),
+                ]),
+                TestFDTNode(name: "syscon@ff2c0000", children: [
+                    TestFDTNode(name: "usb2phy@100", children: [
+                        TestFDTNode(name: "otg-port", properties: [
+                            ("phandle", .u32Prop([phOtgPhy])),
+                            ("vbus-supply", .u32Prop([phVccHost])),
+                        ]),
+                    ]),
+                ]),
+                TestFDTNode(name: "usb@ff300000", properties: [
+                    ("status", .stringProp("okay")),
+                    ("dr_mode", .stringProp("host")),
+                    ("phys", .u32Prop([phOtgPhy])),
+                ]),
+            ]
+        )
+
+        let cloneInfo = try FDTInspector.inspect(data: buildFDT(root: cloneRoot), fileName: "g80c.dtb")
+        #expect(cloneInfo.ldoReg9?.namedSummary == "vdd1v5_dvp(1500mV)")
+        #expect(cloneInfo.wifiRegulators.map(\.summary) == ["&vbus_wifi(GPIO0_PA1 LOW)", "&vcc_host(GPIO0_PB7 HIGH)"])
+        #expect(cloneInfo.usbControllers.map(\.summary) == ["usb20_otg(host,vbus=vcc_host)"])
+        let cloneSummary = cloneInfo.summaryLines(index: 0).joined(separator: "\n")
+        #expect(cloneSummary.contains("ldo9=vdd1v5_dvp(1500mV)"))
+        #expect(cloneSummary.contains("usb=usb20_otg(host,vbus=vcc_host)"))
+        #expect(cloneSummary.contains("wifi_reg=&vbus_wifi(GPIO0_PA1 LOW),&vcc_host(GPIO0_PB7 HIGH)"))
+    }
 }

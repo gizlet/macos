@@ -129,11 +129,20 @@ struct BootLogsSheet: View {
     // MARK: - File List
 
     private func filesSection(_ report: BootLogReport) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let totalSize = report.files.reduce(UInt64(0)) { $0 &+ $1.size }
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(l("Log & Hardware Files on Card", "卡上的日志与硬件文件", "カード上のログとハードウェアファイル", "卡上的日誌與硬體檔案"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
+                if !report.files.isEmpty {
+                    Text(l("(\(report.files.count) · \(l.bytes(totalSize)))",
+                           "（\(report.files.count) 项 · \(l.bytes(totalSize))）",
+                           "（\(report.files.count) 件 · \(l.bytes(totalSize))）",
+                           "（\(report.files.count) 項 · \(l.bytes(totalSize))）"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button {
                     revealInFinder(report)
@@ -310,6 +319,10 @@ struct BootLogsSheet: View {
                             Task { await clearOldLogs() }
                         }
                         .controlSize(.small)
+                        .help(l("Removes old root logs, eMMC dumps, and files in diagnostics/ while keeping setup.ini and boot flags.",
+                                "删除根目录旧日志、eMMC 提取文件与 diagnostics/ 中的诊断快照，保留 setup.ini 与启动标志。",
+                                "ルート上の古いログ・eMMC ダンプ・diagnostics/ 内のスナップショットを消去します（setup.ini や起動フラグは保持）。",
+                                "刪除根目錄舊日誌、eMMC 擷取檔案與 diagnostics/ 中的診斷快照，保留 setup.ini 與開機旗標。"))
                         .disabled(!writable || report.files.isEmpty)
                     }
                 }
@@ -487,10 +500,10 @@ struct BootLogsSheet: View {
             if removed.isEmpty {
                 feedback = l("No old log files to clear.", "没有可清空的旧日志文件。", "消去する古いログはありません。", "沒有可清除的舊日誌檔案。")
             } else {
-                feedback = l("Cleared old logs. Put the card back in the handheld, power it on for 15 seconds, then reopen Boot Logs.",
-                             "已清空旧日志。请将卡插回掌机通电 15 秒，再插回电脑重新打开「启动日志…」。",
-                             "古いログを消去しました。カードを携帯機に戻して15秒ほど起動してから、もう一度起動ログを開いてください。",
-                             "已清除舊日誌。請將卡插回掌機通電 15 秒，再插回電腦重新開啟「啟動日誌…」。")
+                feedback = l("Cleared old logs and diagnostics/ snapshots. Put the card back in the handheld, power it on for 15 seconds, then reopen Boot Logs.",
+                             "已清空旧日志与 diagnostics/ 诊断快照。请将卡插回掌机通电 15 秒，再插回电脑重新打开「启动日志…」。",
+                             "古いログと diagnostics/ スナップショットを消去しました。カードを携帯機に戻して15秒ほど起動してから、もう一度起動ログを開いてください。",
+                             "已清除舊日誌與 diagnostics/ 診斷快照。請將卡插回掌機通電 15 秒，再插回電腦重新開啟「啟動日誌…」。")
             }
         } catch {
             errorMessage = l.describe(error)
@@ -564,6 +577,10 @@ struct BootLogsSheet: View {
             l("Linux boot log", "Linux 启动日志", "Linux 起動ログ", "Linux 啟動日誌")
         case .linuxLateLog:
             l("15 s post-boot device/service log", "开机 15s 外设/服务日志", "起動15秒後のデバイス・サービスログ", "開機 15s 外設/服務日誌")
+        case .otherLog:
+            l("Additional diagnostic log", "扩展诊断日志", "追加の診断ログ", "擴充診斷日誌")
+        case .diagnosticSnapshot:
+            l("Diagnostic snapshot", "硬件诊断快照", "ハードウェア診断スナップショット", "硬體診斷快照")
         case .stockDTB:
             l("Stock device tree (read-only)", "原厂设备树（只读）", "純正デバイスツリー（読み取り専用）", "原廠裝置樹（唯讀）")
         case .stockBootConfig:
