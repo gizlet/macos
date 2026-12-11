@@ -659,6 +659,15 @@ public struct HandheldUpdate: Equatable, Sendable {
 
     public var version: String { status.version ?? "" }
     public var channel: StoreChannel { status.channel ?? .stable }
+
+    /// Whether a package downloaded for this update is the app it was found for, from the same
+    /// repository: a renamed repository's old name taken by another since the check downloads
+    /// that one's package, which an update does not install.
+    public func fits(_ package: CachedHandheldPackage) -> Bool {
+        guard package.id == program.id else { return false }
+        guard let repositoryID, package.repositoryID != 0 else { return true }
+        return package.repositoryID == repositoryID
+    }
 }
 
 /// What installing a package did (`POST /api/install`).

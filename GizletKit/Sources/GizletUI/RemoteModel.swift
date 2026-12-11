@@ -889,6 +889,19 @@ public final class RemoteModel {
                 try await cache.update(repo: repo, channel: channel, site: self.app.site, session: self.storeSession, progress: progress)
             }
             guard let file = package.url else { throw HandheldCacheError.noHandheldPackage }
+            // An update installs only the app it was found for, from that repository; an explicit
+            // install takes whatever the Store has under the name.
+            if let expected, !expected.fits(package) {
+                guard self.isCurrent(turn) else { return }
+                let name = expected.program.name
+                self.say(id, .failure, self.l("\(name)'s update now comes from another repository, so it wasn't installed. Its updates are checked again.",
+                                              "\(name)的更新现在来自另一个仓库，所以没有安装。已重新检查它的更新。",
+                                              "\(name)のアップデートが別のリポジトリのものになったため、インストールしませんでした。アップデートを確認し直しています。",
+                                              "\(name)的更新現在來自另一個倉庫，所以沒有安裝。已重新檢查它的更新。"))
+                self.updates[id]?[expected.program.id] = nil
+                Task { await self.checkUpdates(id) }
+                return
+            }
             // An update goes only to the copy it was found for: checked before the upload, and
             // again once the package is on the handheld, right before it is installed.
             let check: (@Sendable () async throws -> Void)? = expected.map { expected in

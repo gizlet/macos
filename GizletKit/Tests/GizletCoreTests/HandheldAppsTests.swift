@@ -179,4 +179,24 @@ import Testing
         replaced["io.gizlet.overeaten"]?.repositoryID = nil
         #expect(HandheldOrigins.isStill(update, in: [overeaten], records: replaced))
     }
+
+    /// The repository renamed after the check and its old name taken: downloading the update by
+    /// that name gets the other repository's package, which the update does not install.
+    @Test func anUpdateInstallsOnlyAPackageFromItsRepository() throws {
+        let records = HandheldOrigins.read(file)
+        let answer = try status("io.gizlet.overeaten", installed: "1.4.0", version: "1.5.0", repositoryID: 42)
+        let update = try #require(HandheldOrigins.updates([answer], for: [overeaten], records: records)["io.gizlet.overeaten"])
+        func package(_ id: String, repositoryID: UInt64) -> CachedHandheldPackage {
+            CachedHandheldPackage(id: id, version: "1.5.0", kind: "app", size: 10, sha256: "aa",
+                                  repo: "github.com/gizlet/overeaten", repositoryID: repositoryID, channel: .stable)
+        }
+        #expect(update.fits(package("io.gizlet.overeaten", repositoryID: 42)))
+        // Another repository under the name, with the same app or another one.
+        #expect(!update.fits(package("io.gizlet.overeaten", repositoryID: 43)))
+        #expect(!update.fits(package("io.someone.other", repositoryID: 42)))
+        // No repository known for the update: the app ID decides.
+        let unknown = HandheldUpdate(status: answer, program: overeaten)
+        #expect(unknown.fits(package("io.gizlet.overeaten", repositoryID: 43)))
+        #expect(!unknown.fits(package("io.someone.other", repositoryID: 43)))
+    }
 }
