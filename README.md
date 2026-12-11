@@ -69,7 +69,7 @@ open Gizlet.xcodeproj         # run the Gizlet scheme
 xcodegen generate             # after changing project.yml
 ```
 
-The app also bundles `gizlet-card`, the helper that reads and writes a card's data partition: `scripts/fetch-card-tool.sh` downloads the release it pins by URL and SHA-256 (now [v0.2.0](https://github.com/gizlet/card-tool/releases/tag/v0.2.0), universal) into `build/card-tool/`, and every build embeds it beside the app's executable and signs it with the app. `GIZLET_CARD_TOOL=/path/to/gizlet-card` makes that script use a local build instead, for development only; `ci.sh` and `release.sh` always use the pinned release.
+The app also bundles `gizlet-card`, the helper that reads and writes a card's data partition: `scripts/fetch-card-tool.sh` downloads the release it pins by URL and SHA-256 (now [v0.3.1](https://github.com/gizlet/card-tool/releases/tag/v0.3.1), universal) into `build/card-tool/`, and every build embeds it beside the app's executable and signs it with the app. `GIZLET_CARD_TOOL=/path/to/gizlet-card` makes that script use a local build instead, for development only; `ci.sh` and `release.sh` always use the pinned release.
 
 Without Xcode, the Command Line Tools build and test the package and a development app:
 
