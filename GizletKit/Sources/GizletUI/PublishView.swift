@@ -1025,7 +1025,10 @@ private struct DevBuilds: View {
                     .disabled(!build.platforms.contains("macos"))
                     .help(build.platforms.contains("macos") ? "" : l("This build has no macOS package", "这个 build 没有 macOS 包", "このビルドには macOS パッケージがありません", "這個 build 沒有 macOS 套件"))
                 }
-                InstallOnHandheldMenu(repo: key, channel: .dev, hasPackage: build.platforms.contains("gizlet-os"))
+            }
+            // Every ready build goes to a handheld as itself, the spare too; it is updated from the dev channel after.
+            if build.isReady {
+                InstallOnHandheldMenu(repo: key, channel: .dev, tag: build.tag, hasPackage: build.platforms.contains("gizlet-os"))
             }
         }
     }
@@ -1070,8 +1073,9 @@ private struct StableBuilds: View {
                         if build.isFailed {
                             Button(l("OK", "知道了", "OK", "知道了")) { publish.dismiss(build, of: key) }
                         }
-                        if build.isReady && build.role == "stable" {
-                            InstallOnHandheldMenu(repo: key, channel: .stable, hasPackage: build.platforms.contains("gizlet-os"))
+                        // The previous stable release too, as itself; it is updated from the stable channel after.
+                        if build.isReady {
+                            InstallOnHandheldMenu(repo: key, channel: .stable, tag: build.tag, hasPackage: build.platforms.contains("gizlet-os"))
                         }
                     }
                 }

@@ -86,6 +86,18 @@ extension Localizer {
     var allHandhelds: String { self("All Handhelds", "所有掌机", "すべての携帯機", "所有掌機") }
     var findHandhelds: String { self("Find Handhelds", "查找掌机", "携帯機を探す", "查找掌機") }
     var installOnHandheld: String { self("Install on Handheld", "装到掌机", "携帯機にインストール", "裝到掌機") }
+
+    /// A handheld's battery, as its page's header chip says it.
+    func battery(_ battery: HandheldInfo.Battery) -> String {
+        let n = battery.percent
+        return battery.charging
+            ? self("Battery \(n)% · Charging", "电量 \(n)% · 充电中", "バッテリー \(n)% · 充電中", "電量 \(n)% · 充電中")
+            : self("Battery \(n)%", "电量 \(n)%", "バッテリー \(n)%", "電量 \(n)%")
+    }
+
+    func updateTo(_ version: String) -> String {
+        self("Update to \(version)", "更新到 \(version)", "\(version) にアップデート", "更新到 \(version)")
+    }
 }
 
 extension HandheldStatus {
@@ -481,6 +493,9 @@ private struct HandheldPage: View {
                 if connected {
                     HStack(spacing: 6) {
                         Chip(text: l("Connected · Encrypted", "已连接 · 加密", "接続済み · 暗号化", "已連線 · 加密"), tint: .green, dot: true)
+                        if let battery = info?.system?.battery {
+                            Chip(text: l.battery(battery))
+                        }
                         ForEach(info?.system?.storage ?? []) { storage in
                             Chip(text: storage.id == "tf2"
                                  ? l("TF2 \(l.bytes(storage.free)) free", "TF2 剩余 \(l.bytes(storage.free))", "TF2 空き \(l.bytes(storage.free))", "TF2 剩餘 \(l.bytes(storage.free))")
@@ -717,13 +732,21 @@ private struct HandheldApps: View {
                     HStack(spacing: 12) {
                         AppIcon(name: program.name, color: program.color, size: 34)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(program.name).font(.body.weight(.semibold))
+                            HStack(spacing: 6) {
+                                Text(program.name).font(.body.weight(.semibold))
+                                if remote.channel(of: program, on: device.id) == .dev { DevBadge(compact: true) }
+                            }
                             Text("\(program.id) · \(program.version)").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if remote.isBusy(device.id, "program:\(program.id)") {
+                        if remote.isBusy(device.id, "program:\(program.id)") || remote.updating[device.id] == program.id {
                             ProgressView().controlSize(.small)
                         } else {
+                            if let version = remote.updates[device.id]?[program.id]?.version {
+                                Button(l.updateTo(version)) { Task { await remote.update(program, on: device.id) } }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(installing)
+                            }
                             Button(l("Uninstall", "卸载", "アンインストール", "解除安裝")) { removing = program }
                         }
                     }
@@ -980,6 +1003,8 @@ struct InstallOnHandheldMenu: View {
     @Environment(\.l) private var l
     let repo: String
     let channel: StoreChannel
+    /// The build's release, installed whatever the channel offers now; the handheld updates it from `channel`.
+    var tag: String?
     let hasPackage: Bool
 
     var body: some View {
@@ -1016,7 +1041,7 @@ struct InstallOnHandheldMenu: View {
     private func install(on device: AccountDevice) async {
         let remote = model.remoteModel!
         let publish = model.publishModel!
-        if await remote.installStore(repo, channel: channel, on: device.id) {
+        if await remote.installStore(repo, channel: channel, tag: tag, on: device.id) {
             publish.say(.success, l("Installed on \(device.displayName).", "已装到\(device.displayName)。", "\(device.displayName)にインストールしました。", "已裝到\(device.displayName)。"))
         } else {
             let reason = remote.notes[device.id]?.text ?? {

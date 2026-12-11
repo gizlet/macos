@@ -294,6 +294,26 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
         }
     }
 
+    /// The battery (`system.battery`) where Gizlet OS reports it; none on older systems and on computers.
+    public struct Battery: Decodable, Equatable, Sendable {
+        /// 0 to 100.
+        public var percent: Int
+        public var charging: Bool
+
+        public init(percent: Int, charging: Bool = false) {
+            self.percent = percent
+            self.charging = charging
+        }
+
+        enum CodingKeys: String, CodingKey { case percent, charging }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            percent = min(100, max(0, try container.decode(Int.self, forKey: .percent)))
+            charging = try container.decodeIfPresent(Bool.self, forKey: .charging) ?? false
+        }
+    }
+
     public struct System: Decodable, Equatable, Sendable {
         public var base: String?
         public var launcher: String?
@@ -304,14 +324,15 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
         public var kernel: String?
         public var gizletOS: Bool
         public var storage: [Storage]
+        public var battery: Battery?
 
         enum CodingKeys: String, CodingKey {
-            case base, launcher, runtime, channel, os, model, kernel, storage
+            case base, launcher, runtime, channel, os, model, kernel, storage, battery
             case gizletOS = "gizlet_os"
         }
 
         public init(base: String? = nil, launcher: String? = nil, runtime: String? = nil, channel: String? = nil, os: String? = nil,
-                    model: String? = nil, kernel: String? = nil, gizletOS: Bool = true, storage: [Storage] = []) {
+                    model: String? = nil, kernel: String? = nil, gizletOS: Bool = true, storage: [Storage] = [], battery: Battery? = nil) {
             self.base = base
             self.launcher = launcher
             self.runtime = runtime
@@ -321,6 +342,7 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
             self.kernel = kernel
             self.gizletOS = gizletOS
             self.storage = storage
+            self.battery = battery
         }
 
         public init(from decoder: Decoder) throws {
@@ -334,6 +356,8 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
             kernel = try container.decodeIfPresent(String.self, forKey: .kernel)
             gizletOS = try container.decodeIfPresent(Bool.self, forKey: .gizletOS) ?? false
             storage = try container.decodeIfPresent([Storage].self, forKey: .storage) ?? []
+            // A battery it cannot read is no battery, not a handheld it cannot show.
+            battery = (try? container.decodeIfPresent(Battery.self, forKey: .battery)) ?? nil
         }
     }
 
@@ -507,6 +531,142 @@ public struct HandheldOrigin: Encodable, Equatable, Sendable {
     public init(_ package: CachedHandheldPackage) {
         self.init(repo: package.repo, repositoryID: package.repositoryID, version: package.version,
                   sha256: package.sha256, channel: package.channel)
+    }
+}
+
+/// What a handheld's `device/store/origins.json` says of its Store installs: where each came
+/// from and the channel it is updated on. The Apps tab offers updates and marks development
+/// releases from it; a handheld with no Store installs has no file.
+public enum HandheldOrigins {
+    /// Its path under the handheld's `device` place.
+    public static let file = "store/origins.json"
+
+    public struct Record: Equatable, Sendable {
+        public var repo: String?
+        public var repositoryID: UInt64?
+        /// `dev` when the record says so; anything else, or none, is stable.
+        public var channel: StoreChannel
+
+        public init(repo: String? = nil, repositoryID: UInt64? = nil, channel: StoreChannel = .stable) {
+            self.repo = repo
+            self.repositoryID = repositoryID
+            self.channel = channel
+        }
+    }
+
+    /// The records by app ID; none when the file cannot be read.
+    public static func read(_ data: Data) -> [String: Record] { parse(data) ?? [:] }
+
+    /// The largest file read.
+    public static let limit = 4 << 20
+
+    /// The records from downloading the file. A handheld without one (404) has recorded no Store
+    /// install yet; a read that failed or a file it cannot understand is an error, so a check that
+    /// needs a program's channel does not guess it from its version.
+    public static func records(_ download: Result<Data, Error>) throws -> [String: Record] {
+        switch download {
+        case .success(let data):
+            guard data.count <= limit, let records = parse(data) else { throw HandheldError.badAnswer }
+            return records
+        case .failure(HandheldError.refused(status: 404, _, _)):
+            return [:]
+        case .failure(let error):
+            throw error
+        }
+    }
+
+    private static func parse(_ data: Data) -> [String: Record]? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        var records: [String: Record] = [:]
+        for (id, value) in root {
+            guard let record = value as? [String: Any] else { continue }
+            let repositoryID = (record["repository_id"] as? NSNumber).flatMap { $0.int64Value > 0 ? UInt64($0.int64Value) : nil }
+            records[id] = Record(repo: record["repo"] as? String, repositoryID: repositoryID,
+                                 channel: record["channel"] as? String == "dev" ? .dev : .stable)
+        }
+        return records
+    }
+
+    /// The channel a program installed from the Store is updated on: its record's, else dev for a
+    /// development version, else stable. None for a program installed from a file.
+    public static func channel(of program: HandheldProgram, in records: [String: Record]) -> StoreChannel? {
+        guard let repo = program.source, !repo.isEmpty else { return nil }
+        if let record = records[program.id] { return record.channel }
+        return GizletVersion.isPrerelease(program.version) ? .dev : .stable
+    }
+
+    /// Whether the copy an update was found for is still the one installed, from the same Store
+    /// entry and on the channel the update is for. An update replaces only that copy; an explicit
+    /// install replaces whatever has the app ID. `repositoryID` is the repository the update was
+    /// found in: a copy recorded from another one (a renamed repository whose old name was taken
+    /// again) is not that copy, though its name, version and channel match.
+    public static func isStill(_ program: HandheldProgram, on channel: StoreChannel, repositoryID: UInt64? = nil,
+                               in programs: [HandheldProgram], records: [String: Record]) -> Bool {
+        guard let current = programs.first(where: { sameCopy($0, program) }) else { return false }
+        if let repositoryID, let recorded = records[current.id]?.repositoryID, recorded != repositoryID { return false }
+        return Self.channel(of: current, in: records) == channel
+    }
+
+    /// Whether the copy `update` was found for is still the one installed (`isStill`).
+    public static func isStill(_ update: HandheldUpdate, in programs: [HandheldProgram], records: [String: Record]) -> Bool {
+        isStill(update.program, on: update.channel, repositoryID: update.repositoryID, in: programs, records: records)
+    }
+
+    /// Whether two listings of a program are the same installed copy: the same version from the
+    /// same Store entry (whether it runs, or its size, do not matter).
+    public static func sameCopy(_ a: HandheldProgram, _ b: HandheldProgram) -> Bool {
+        a.id == b.id && a.version == b.version && a.source == b.source
+    }
+
+    /// The updates still for copies installed now: one whose copy was updated, replaced or
+    /// uninstalled since it was found goes, whatever the Store said.
+    public static func keep(_ updates: [String: HandheldUpdate], for programs: [HandheldProgram]) -> [String: HandheldUpdate] {
+        updates.filter { _, update in programs.contains { sameCopy($0, update.program) } }
+    }
+
+    /// What the Store answered that the Apps tab offers, by app ID: a newer version of a program
+    /// installed from the Store, on the channel it was asked for. Going back to an older version
+    /// (after a channel was switched) is not offered here. `records` are the origins the Store was
+    /// asked with: each update keeps the repository its copy was recorded from.
+    public static func updates(_ statuses: [StoreUpdateStatus], for programs: [HandheldProgram],
+                               records: [String: Record] = [:]) -> [String: HandheldUpdate] {
+        var found: [String: HandheldUpdate] = [:]
+        for status in statuses where status.hasUpdate && !status.isDowngrade {
+            guard let version = status.version,
+                  let program = programs.first(where: { $0.id == status.appID && $0.source?.isEmpty == false }),
+                  GizletVersion.compare(version, program.version) > 0 else { continue }
+            found[program.id] = HandheldUpdate(status: status, program: program,
+                                               repositoryID: records[program.id]?.repositoryID ?? status.repositoryID)
+        }
+        return found
+    }
+}
+
+/// An update the Store has for a program on a handheld, with the installed copy it was found for:
+/// it replaces only that copy.
+public struct HandheldUpdate: Equatable, Sendable {
+    public var status: StoreUpdateStatus
+    public var program: HandheldProgram
+    /// The repository the copy was installed from, as recorded on the handheld, else the one the
+    /// Store answered for; nil when neither is known.
+    public var repositoryID: UInt64?
+
+    public init(status: StoreUpdateStatus, program: HandheldProgram, repositoryID: UInt64? = nil) {
+        self.status = status
+        self.program = program
+        self.repositoryID = repositoryID
+    }
+
+    public var version: String { status.version ?? "" }
+    public var channel: StoreChannel { status.channel ?? .stable }
+
+    /// Whether a package downloaded for this update is the app it was found for, from the same
+    /// repository: a renamed repository's old name taken by another since the check downloads
+    /// that one's package, which an update does not install.
+    public func fits(_ package: CachedHandheldPackage) -> Bool {
+        guard package.id == program.id else { return false }
+        guard let repositoryID, package.repositoryID != 0 else { return true }
+        return package.repositoryID == repositoryID
     }
 }
 
@@ -709,6 +869,13 @@ public actor HandheldLink {
         try await save("/api/file", query: [URLQueryItem(name: "path", value: path)], to: destination)
     }
 
+    /// Reads a small file from the handheld into memory. One longer than `limit` bytes is refused
+    /// (`HandheldError.badAnswer`) as soon as it says so or its bytes go past the limit, never
+    /// received or kept whole.
+    public func read(_ path: String, limit: Int) async throws -> Data {
+        try await read("/api/file", query: [URLQueryItem(name: "path", value: path)], limit: limit)
+    }
+
     /// Saves this boot's system journal, as text, into `destination`.
     public func saveLog(to destination: URL) async throws {
         try await save("/api/logs", query: [URLQueryItem(name: "unit", value: "*"), URLQueryItem(name: "download", value: "1")], to: destination, timeout: 120)
@@ -755,11 +922,23 @@ public actor HandheldLink {
     /// the handheld has installed with its app ID, from another repository or a file too, and every
     /// profile keeps its saves. With `origin`, the Store release it was downloaded as, the handheld
     /// records where it came from, over any earlier record, so its Store updates it from there.
-    public func install(_ package: URL, uploads: String, origin: HandheldOrigin? = nil,
+    ///
+    /// `check` runs once the package is on the handheld, right before it is installed: when it
+    /// throws, the package is deleted and nothing is installed, as an update does whose app changed
+    /// on the handheld while it was uploading.
+    public func install(_ package: URL, uploads: String, origin: HandheldOrigin? = nil, check: (@Sendable () async throws -> Void)? = nil,
                         progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> HandheldInstalled {
         let name = package.pathExtension.lowercased() == "gzl" ? package.lastPathComponent : package.deletingPathExtension().lastPathComponent + ".gzl"
         let folder = HandheldPath.join(uploads, Self.randomName())
         let path = try await upload(package, to: HandheldPath.join(folder, name), progress: progress)
+        if let check {
+            do {
+                try await check()
+            } catch {
+                try? await delete([folder])
+                throw error
+            }
+        }
         return try await json("POST", "/api/install", body: InstallRequest(path: path, origin: origin), timeout: 300)
     }
 
@@ -913,6 +1092,38 @@ public actor HandheldLink {
             throw refusal((try? Data(contentsOf: file)) ?? Data(), status: http.statusCode)
         }
         try Self.replace(destination, with: file)
+    }
+
+    private func read(_ path: String, query: [URLQueryItem], limit: Int, retry: Bool = true) async throws -> Data {
+        guard !closed else { throw CancellationError() }
+        let request = try await request("GET", path, query: query, contentType: nil, headers: [:], authorized: true, timeout: 30)
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: request)
+        } catch {
+            throw failure(error)
+        }
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse else { throw HandheldError.badAnswer }
+        if http.statusCode == 401, retry, !closed {
+            token = nil
+            return try await read(path, query: query, limit: limit, retry: false)
+        }
+        guard http.expectedContentLength <= Int64(limit) else { throw HandheldError.badAnswer }
+        var data = Data()
+        do {
+            for try await byte in bytes {
+                guard data.count < limit else { throw HandheldError.badAnswer }
+                data.append(byte)
+            }
+        } catch let error as HandheldError {
+            throw error
+        } catch {
+            throw failure(error)
+        }
+        guard (200..<300).contains(http.statusCode) else { throw refusal(data, status: http.statusCode) }
+        return data
     }
 
     /// Puts `file` at `destination`: first beside it, then in its place, so a

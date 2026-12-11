@@ -196,6 +196,24 @@ public struct StoreOffer: Codable, Hashable, Sendable {
     }
 }
 
+/// One release of a gizlet (`/v1/gizlets/{repo}/releases/{tag}`): its packages for every target.
+public struct StoreRelease: Codable, Hashable, Sendable {
+    public var repo: String
+    public var tag: String
+    public var version: String
+    /// `ready` once its checks passed.
+    public var status: String
+    public var packages: [StorePackage]
+
+    public init(repo: String, tag: String, version: String, status: String, packages: [StorePackage]) {
+        self.repo = repo
+        self.tag = tag
+        self.version = version
+        self.status = status
+        self.packages = packages
+    }
+}
+
 /// What `/v1/updates` says about one installed app.
 public struct StoreUpdateStatus: Codable, Hashable, Sendable {
     public var repo: String
@@ -308,6 +326,16 @@ public struct StoreClient: Sendable {
             }
         }
         throw lastError
+    }
+
+    /// One release of a gizlet by its tag, such as a hosted gizlet's spare development build.
+    public func release(_ repo: String, tag: String) async throws -> StoreRelease {
+        guard !tag.isEmpty, tag.count <= 64, !tag.contains("/"), tag != ".", tag != ".." else {
+            throw StoreAPIError(status: 400, code: "bad_tag", message: "\(tag) is not a release tag")
+        }
+        var release: StoreRelease = try await get("/v1/gizlets/\(try repoPath(repo))/releases/\(tag)", [])
+        release.packages = release.packages.map(rewrite)
+        return release
     }
 
     public struct InstalledItem: Encodable, Sendable {

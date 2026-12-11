@@ -1,0 +1,2 @@
+/* Asked the first time the Handhelds page looks for handhelds on the network. */
+"NSLocalNetworkUsageDescription" = "Gizlet finds your handhelds on this network and connects to them, so you can manage them over Wi-Fi.";
