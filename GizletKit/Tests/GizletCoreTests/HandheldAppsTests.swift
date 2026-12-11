@@ -1,0 +1,108 @@
+import Foundation
+@testable import GizletCore
+import Testing
+
+/// What the handheld page shows of `GET /api/info`'s battery.
+@Suite struct HandheldBatteryTests {
+    private func info(_ json: String) throws -> HandheldInfo {
+        try JSONDecoder().decode(HandheldInfo.self, from: Data(json.utf8))
+    }
+
+    @Test func readsTheBatteryWhereTheHandheldReportsIt() throws {
+        let charging = try info(#"{"device": "gizlet-a1b2", "system": {"gizlet_os": true, "battery": {"percent": 82, "charging": true}}}"#)
+        #expect(charging.system?.battery == HandheldInfo.Battery(percent: 82, charging: true))
+        let notSaid = try info(#"{"device": "gizlet-a1b2", "system": {"battery": {"percent": 40}}}"#)
+        #expect(notSaid.system?.battery == HandheldInfo.Battery(percent: 40, charging: false))
+    }
+
+    @Test func noBatteryOnOlderSystemsOrComputers() throws {
+        for json in [#"{"device": "a", "system": {"gizlet_os": true}}"#,
+                     #"{"device": "a", "system": {"battery": null}}"#,
+                     #"{"device": "a", "system": {"battery": {"charging": true}}}"#,
+                     #"{"device": "a", "system": {"battery": "82%"}}"#] {
+            let read = try info(json)
+            // A battery it cannot read is no chip, and the rest of the system still shows.
+            #expect(read.system != nil, "\(json)")
+            #expect(read.system?.battery == nil, "\(json)")
+        }
+    }
+
+    @Test func aPercentOutOfRangeIsClamped() throws {
+        #expect(try info(#"{"device": "a", "system": {"battery": {"percent": 104}}}"#).system?.battery?.percent == 100)
+        #expect(try info(#"{"device": "a", "system": {"battery": {"percent": -3}}}"#).system?.battery?.percent == 0)
+    }
+}
+
+/// The Apps tab's channels, development marks and updates, from the handheld's `device/store/origins.json`.
+@Suite struct HandheldOriginsTests {
+    let file = Data("""
+        {"io.gizlet.overeaten": {"repo": "github.com/gizlet/overeaten", "repository_id": 42, "channel": "stable", "version": "1.4.0"},
+         "gizlet.io.idy.recettear": {"repo": "gizlet.io/idy/recettear-rust", "repository_id": 1000000000042, "channel": "dev"},
+         "io.gizlet.live": {"repo": "github.com/gizlet/live"},
+         "io.gizlet.junk": 3}
+        """.utf8)
+
+    let overeaten = HandheldProgram(id: "io.gizlet.overeaten", name: "自助大胃王", version: "1.4.0", source: "github.com/gizlet/overeaten")
+    let recettear = HandheldProgram(id: "gizlet.io.idy.recettear", name: "Recettear", version: "0.1.1-dev.5", source: "gizlet.io/idy/recettear-rust")
+    let local = HandheldProgram(id: "io.example.local", name: "Local", version: "1.0.0")
+
+    @Test func readsEachRecordsRepositoryAndChannel() {
+        let records = HandheldOrigins.read(file)
+        #expect(records.count == 3)
+        #expect(records["io.gizlet.overeaten"] == HandheldOrigins.Record(repo: "github.com/gizlet/overeaten", repositoryID: 42, channel: .stable))
+        #expect(records["gizlet.io.idy.recettear"]?.channel == .dev)
+        // No channel recorded is stable.
+        #expect(records["io.gizlet.live"] == HandheldOrigins.Record(repo: "github.com/gizlet/live", repositoryID: nil, channel: .stable))
+        #expect(HandheldOrigins.read(Data("not json".utf8)).isEmpty)
+        #expect(HandheldOrigins.read(Data()).isEmpty)
+        #expect(HandheldOrigins.read(Data("[1, 2]".utf8)).isEmpty)
+    }
+
+    @Test func theChannelOfAProgramIsItsRecordsElseItsVersions() {
+        let records = HandheldOrigins.read(file)
+        #expect(HandheldOrigins.channel(of: recettear, in: records) == .dev)
+        #expect(HandheldOrigins.channel(of: overeaten, in: records) == .stable)
+        // From the Store with no record (an older handheld): a development version is on dev.
+        let unrecorded = HandheldProgram(id: "io.gizlet.hop-relay", name: "弹跳信使", version: "0.2.1-dev.3", source: "github.com/gizlet/hop-relay")
+        #expect(HandheldOrigins.channel(of: unrecorded, in: records) == .dev)
+        #expect(HandheldOrigins.channel(of: unrecorded, in: [:]) == .dev)
+        // A stable version recorded on dev stays on dev.
+        let switched = HandheldProgram(id: "gizlet.io.idy.recettear", name: "Recettear", version: "0.1.0", source: "gizlet.io/idy/recettear-rust")
+        #expect(HandheldOrigins.channel(of: switched, in: records) == .dev)
+        // Installed from a file: no channel, no mark, no updates.
+        #expect(HandheldOrigins.channel(of: local, in: records) == nil)
+    }
+
+    private func status(_ id: String, installed: String, version: String, status: String = "update", package: Bool = true,
+                        channel: StoreChannel = .stable, repo: String = "github.com/gizlet/x") throws -> StoreUpdateStatus {
+        let pkg = package ? #", "package": {"file": "x.gzl", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": 10, "sha256": "aa"}"# : ""
+        let json = #"{"repo": "\#(repo)", "id": "\#(id)", "installed": "\#(installed)", "status": "\#(status)", "version": "\#(version)", "channel": "\#(channel.rawValue)"\#(pkg)}"#
+        return try JSONDecoder().decode(StoreUpdateStatus.self, from: Data(json.utf8))
+    }
+
+    @Test func offersOnlyNewerVersionsOfStoreInstalls() throws {
+        let programs = [overeaten, recettear, local]
+        let statuses = [
+            // A newer version: offered, whatever case the Store gives the repository.
+            try status("io.gizlet.overeaten", installed: "1.4.0", version: "1.5.0", repo: "github.com/Gizlet/Overeaten"),
+            // Back to stable from a development release: not offered here.
+            try status("gizlet.io.idy.recettear", installed: "0.1.1-dev.5", version: "0.1.0"),
+            // Installed from a file.
+            try status("io.example.local", installed: "1.0.0", version: "2.0.0"),
+            // Not installed at all.
+            try status("io.gizlet.other", installed: "1.0.0", version: "2.0.0"),
+        ]
+        let offered = HandheldOrigins.updates(statuses, for: programs)
+        #expect(Set(offered.keys) == ["io.gizlet.overeaten"])
+        #expect(offered["io.gizlet.overeaten"]?.version == "1.5.0")
+
+        let devUpdate = try status("gizlet.io.idy.recettear", installed: "0.1.1-dev.5", version: "0.1.1-dev.6", channel: .dev)
+        #expect(HandheldOrigins.updates([devUpdate], for: programs)["gizlet.io.idy.recettear"]?.channel == .dev)
+        // Nothing to download, or nothing newer: no button.
+        #expect(HandheldOrigins.updates([try status("io.gizlet.overeaten", installed: "1.4.0", version: "1.5.0", package: false)], for: programs).isEmpty)
+        #expect(HandheldOrigins.updates([try status("io.gizlet.overeaten", installed: "1.4.0", version: "1.4.0", status: "current")], for: programs).isEmpty)
+        // The handheld already has it by the time the Store answers.
+        let updated = HandheldProgram(id: "io.gizlet.overeaten", name: "自助大胃王", version: "1.5.0", source: "github.com/gizlet/overeaten")
+        #expect(HandheldOrigins.updates([try status("io.gizlet.overeaten", installed: "1.4.0", version: "1.5.0")], for: [updated]).isEmpty)
+    }
+}

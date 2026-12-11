@@ -294,6 +294,26 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
         }
     }
 
+    /// The battery (`system.battery`) where Gizlet OS reports it; none on older systems and on computers.
+    public struct Battery: Decodable, Equatable, Sendable {
+        /// 0 to 100.
+        public var percent: Int
+        public var charging: Bool
+
+        public init(percent: Int, charging: Bool = false) {
+            self.percent = percent
+            self.charging = charging
+        }
+
+        enum CodingKeys: String, CodingKey { case percent, charging }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            percent = min(100, max(0, try container.decode(Int.self, forKey: .percent)))
+            charging = try container.decodeIfPresent(Bool.self, forKey: .charging) ?? false
+        }
+    }
+
     public struct System: Decodable, Equatable, Sendable {
         public var base: String?
         public var launcher: String?
@@ -304,14 +324,15 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
         public var kernel: String?
         public var gizletOS: Bool
         public var storage: [Storage]
+        public var battery: Battery?
 
         enum CodingKeys: String, CodingKey {
-            case base, launcher, runtime, channel, os, model, kernel, storage
+            case base, launcher, runtime, channel, os, model, kernel, storage, battery
             case gizletOS = "gizlet_os"
         }
 
         public init(base: String? = nil, launcher: String? = nil, runtime: String? = nil, channel: String? = nil, os: String? = nil,
-                    model: String? = nil, kernel: String? = nil, gizletOS: Bool = true, storage: [Storage] = []) {
+                    model: String? = nil, kernel: String? = nil, gizletOS: Bool = true, storage: [Storage] = [], battery: Battery? = nil) {
             self.base = base
             self.launcher = launcher
             self.runtime = runtime
@@ -321,6 +342,7 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
             self.kernel = kernel
             self.gizletOS = gizletOS
             self.storage = storage
+            self.battery = battery
         }
 
         public init(from decoder: Decoder) throws {
@@ -334,6 +356,8 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
             kernel = try container.decodeIfPresent(String.self, forKey: .kernel)
             gizletOS = try container.decodeIfPresent(Bool.self, forKey: .gizletOS) ?? false
             storage = try container.decodeIfPresent([Storage].self, forKey: .storage) ?? []
+            // A battery it cannot read is no battery, not a handheld it cannot show.
+            battery = (try? container.decodeIfPresent(Battery.self, forKey: .battery)) ?? nil
         }
     }
 
@@ -507,6 +531,62 @@ public struct HandheldOrigin: Encodable, Equatable, Sendable {
     public init(_ package: CachedHandheldPackage) {
         self.init(repo: package.repo, repositoryID: package.repositoryID, version: package.version,
                   sha256: package.sha256, channel: package.channel)
+    }
+}
+
+/// What a handheld's `device/store/origins.json` says of its Store installs: where each came
+/// from and the channel it is updated on. The Apps tab offers updates and marks development
+/// releases from it; a handheld with no Store installs has no file.
+public enum HandheldOrigins {
+    /// Its path under the handheld's `device` place.
+    public static let file = "store/origins.json"
+
+    public struct Record: Equatable, Sendable {
+        public var repo: String?
+        public var repositoryID: UInt64?
+        /// `dev` when the record says so; anything else, or none, is stable.
+        public var channel: StoreChannel
+
+        public init(repo: String? = nil, repositoryID: UInt64? = nil, channel: StoreChannel = .stable) {
+            self.repo = repo
+            self.repositoryID = repositoryID
+            self.channel = channel
+        }
+    }
+
+    /// The records by app ID; none when the file cannot be read.
+    public static func read(_ data: Data) -> [String: Record] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        var records: [String: Record] = [:]
+        for (id, value) in root {
+            guard let record = value as? [String: Any] else { continue }
+            let repositoryID = (record["repository_id"] as? NSNumber).flatMap { $0.int64Value > 0 ? UInt64($0.int64Value) : nil }
+            records[id] = Record(repo: record["repo"] as? String, repositoryID: repositoryID,
+                                 channel: record["channel"] as? String == "dev" ? .dev : .stable)
+        }
+        return records
+    }
+
+    /// The channel a program installed from the Store is updated on: its record's, else dev for a
+    /// development version, else stable. None for a program installed from a file.
+    public static func channel(of program: HandheldProgram, in records: [String: Record]) -> StoreChannel? {
+        guard let repo = program.source, !repo.isEmpty else { return nil }
+        if let record = records[program.id] { return record.channel }
+        return GizletVersion.isPrerelease(program.version) ? .dev : .stable
+    }
+
+    /// What the Store answered that the Apps tab offers, by app ID: a newer version of a program
+    /// installed from the Store, on the channel it was asked for. Going back to an older version
+    /// (after a channel was switched) is not offered here.
+    public static func updates(_ statuses: [StoreUpdateStatus], for programs: [HandheldProgram]) -> [String: StoreUpdateStatus] {
+        var found: [String: StoreUpdateStatus] = [:]
+        for status in statuses where status.hasUpdate && !status.isDowngrade {
+            guard let version = status.version,
+                  let program = programs.first(where: { $0.id == status.appID && $0.source?.isEmpty == false }),
+                  GizletVersion.compare(version, program.version) > 0 else { continue }
+            found[program.id] = status
+        }
+        return found
     }
 }
 

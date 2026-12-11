@@ -1,0 +1,2 @@
+/* 「掌機」頁第一次在網路上尋找掌機時詢問。 */
+"NSLocalNetworkUsageDescription" = "Gizlet 會在這個網路上找到你的掌機並連線，讓你透過 Wi-Fi 管理掌機。";

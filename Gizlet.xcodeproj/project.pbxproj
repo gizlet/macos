@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		13DDB24A2A430CEF1698790E /* GizletUI in Frameworks */ = {isa = PBXBuildFile; productRef = E2AAD02248647B41F25BC94B /* GizletUI */; };
 		3AF93CE7C3FAD4822C8FCC06 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 223A1422E7039CE8DF6FCF2F /* Assets.xcassets */; };
+		76F9AA5B5D6DA8B693330C78 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 97777C5D7FCB32A1E8CAD5DB /* InfoPlist.strings */; };
 		9037F78E61C3E2D575E74DAC /* SDL3.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 60AC3BBC04E1D73DD4508553 /* SDL3.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		BD4A17EDB02FE2967F43C300 /* GizletApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8161D6AF64D52DF0385B6C1 /* GizletApp.swift */; };
 /* End PBXBuildFile section */
@@ -30,8 +31,12 @@
 /* Begin PBXFileReference section */
 		00EF2766AF3D93E40E6B7D05 /* Gizlet.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Gizlet.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		223A1422E7039CE8DF6FCF2F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		2F7D085F7C7F4D9A246BCA59 /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		54C801A6099B4635282438D2 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		60AC3BBC04E1D73DD4508553 /* SDL3.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SDL3.framework; path = build/sdl/SDL3.framework; sourceTree = "<group>"; };
 		A1A3B1F8C4DBBD067393F770 /* GizletKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = GizletKit; path = GizletKit; sourceTree = SOURCE_ROOT; };
+		AA7AF4EED7F22B9C71613D5F /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		B2449CF34868D9BD614F5D63 /* ja */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ja; path = ja.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		C8161D6AF64D52DF0385B6C1 /* GizletApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GizletApp.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -86,6 +91,7 @@
 			isa = PBXGroup;
 			children = (
 				223A1422E7039CE8DF6FCF2F /* Assets.xcassets */,
+				97777C5D7FCB32A1E8CAD5DB /* InfoPlist.strings */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -153,6 +159,9 @@
 			knownRegions = (
 				Base,
 				en,
+				ja,
+				"zh-Hans",
+				"zh-Hant",
 			);
 			mainGroup = 3907C844E07665663775D309;
 			minimizedProjectReferenceProxies = 1;
@@ -175,6 +184,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				3AF93CE7C3FAD4822C8FCC06 /* Assets.xcassets in Resources */,
+				76F9AA5B5D6DA8B693330C78 /* InfoPlist.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -233,6 +243,20 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXVariantGroup section */
+		97777C5D7FCB32A1E8CAD5DB /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				54C801A6099B4635282438D2 /* en */,
+				B2449CF34868D9BD614F5D63 /* ja */,
+				AA7AF4EED7F22B9C71613D5F /* zh-Hans */,
+				2F7D085F7C7F4D9A246BCA59 /* zh-Hant */,
+			);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
 
 /* Begin XCBuildConfiguration section */
 		16BCF4B992F783400A81FCC4 /* Release */ = {

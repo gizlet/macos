@@ -67,6 +67,12 @@ public final class RemoteModel {
     public private(set) var connections: [String: Connection] = [:]
     public private(set) var infos: [String: HandheldInfo] = [:]
     public private(set) var programs: [String: [HandheldProgram]] = [:]
+    /// Each handheld's Store installs as its `device/store/origins.json` says, by app ID.
+    public private(set) var origins: [String: [String: HandheldOrigins.Record]] = [:]
+    /// What the Store has newer for programs installed from it, by app ID.
+    public private(set) var updates: [String: [String: StoreUpdateStatus]] = [:]
+    /// The program whose update is being installed on each handheld.
+    public private(set) var updating: [String: String] = [:]
     public private(set) var listings: [String: HandheldListing] = [:]
     public private(set) var folders: [String: String] = [:]
     public var tabs: [String: Tab] = [:]
@@ -77,6 +83,8 @@ public final class RemoteModel {
     public private(set) var latestSystem: OSSystemBundle?
 
     private var links: [String: HandheldLink] = [:]
+    /// Handhelds whose programs changed while their updates were being asked for.
+    private var checkAgain: Set<String> = []
     /// The task connecting to each handheld, cancelled when its link goes.
     private var connectTasks: [String: Task<Void, Never>] = [:]
     /// Goes up for a handheld whenever its link goes, so what the old link brings back is dropped.
@@ -146,6 +154,10 @@ public final class RemoteModel {
         connections = [:]
         infos = [:]
         programs = [:]
+        origins = [:]
+        updates = [:]
+        updating = [:]
+        checkAgain = []
         listings = [:]
         folders = [:]
         transfers = [:]
@@ -434,6 +446,9 @@ public final class RemoteModel {
         folders[id] = nil
         infos[id] = nil
         programs[id] = nil
+        origins[id] = nil
+        updates[id] = nil
+        updating[id] = nil
         listings[id] = nil
         transfers[id] = nil
     }
@@ -535,7 +550,7 @@ public final class RemoteModel {
         await run(id, "programs") { link, turn in
             let list = try await link.programs()
             guard self.isCurrent(turn) else { return }
-            self.programs[id] = list
+            self.show(list, on: id)
         }
     }
 
@@ -545,7 +560,7 @@ public final class RemoteModel {
             let list = try? await link.programs()
             guard self.isCurrent(turn) else { return }
             self.say(id, .success, self.l("Uninstalled \(program.name).", "已卸载\(program.name)。", "\(program.name)をアンインストールしました。", "已解除安裝\(program.name)。"))
-            if let list { self.programs[id] = list }
+            if let list { self.show(list, on: id) }
         }
     }
 
@@ -562,7 +577,72 @@ public final class RemoteModel {
             self.say(id, .success, installed.updated
                 ? self.l("Updated \(installed.name) to \(installed.version).", "已把\(installed.name)更新到 \(installed.version)。", "\(installed.name)を \(installed.version) に更新しました。", "已把\(installed.name)更新到 \(installed.version)。")
                 : self.l("Installed \(installed.name) \(installed.version).", "已安装\(installed.name) \(installed.version)。", "\(installed.name) \(installed.version) をインストールしました。", "已安裝\(installed.name) \(installed.version)。"))
-            if let list { self.programs[id] = list }
+            if let list { self.show(list, on: id) }
+        }
+    }
+
+    /// A new list of programs, whose Store updates are asked for again.
+    private func show(_ list: [HandheldProgram], on id: String) {
+        programs[id] = list
+        // An update stays offered while the program is still older than it; the Store is asked again anyway.
+        updates[id] = updates[id]?.filter { entry in
+            list.contains { $0.id == entry.key && $0.source?.isEmpty == false && GizletVersion.compare(entry.value.version ?? "", $0.version) > 0 }
+        }
+        Task { await self.checkUpdates(id) }
+    }
+
+    /// The channel a program is updated on, when it was installed from the Store.
+    public func channel(of program: HandheldProgram, on id: String) -> StoreChannel? {
+        HandheldOrigins.channel(of: program, in: origins[id] ?? [:])
+    }
+
+    /// Reads the channel of each Store install on the handheld and asks the Store what it has
+    /// newer for each, on that channel, as the Apps tab's Update buttons show.
+    public func checkUpdates(_ id: String) async {
+        guard links[id] != nil else { return }
+        if isBusy(id, "updates") {
+            checkAgain.insert(id)
+            return
+        }
+        await run(id, "updates") { link, turn in
+            let list = self.programs[id] ?? []
+            let records = await self.readOrigins(link, turn)
+            guard self.isCurrent(turn) else { return }
+            self.origins[id] = records
+            let items = list.compactMap { program -> StoreClient.InstalledItem? in
+                guard let repo = program.source, let channel = HandheldOrigins.channel(of: program, in: records) else { return nil }
+                return StoreClient.InstalledItem(repo: repo, repositoryID: nil, id: program.id, version: program.version, channel: channel)
+            }
+            guard !items.isEmpty else {
+                self.updates[id] = [:]
+                return
+            }
+            await self.app.ensureSiteReady()
+            let client = StoreClient(site: self.app.site, platform: CardTarget.r36.platform)
+            // The Store out of reach offers nothing; the handheld still works.
+            guard let statuses = try? await client.updates(items), self.isCurrent(turn) else { return }
+            self.updates[id] = HandheldOrigins.updates(statuses, for: list)
+        }
+        if checkAgain.remove(id) != nil { await checkUpdates(id) }
+    }
+
+    /// The handheld's `device/store/origins.json`; none when it has none or it cannot be read.
+    private func readOrigins(_ link: HandheldLink, _ turn: Turn) async -> [String: HandheldOrigins.Record] {
+        let device = infos[turn.id]?.places.first { $0.id == "device" }?.path ?? "/data/device"
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-origins-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        guard (try? await link.download(HandheldPath.join(device, HandheldOrigins.file), to: temp)) != nil,
+              let data = try? Data(contentsOf: temp), data.count <= 4 << 20 else { return [:] }
+        return HandheldOrigins.read(data)
+    }
+
+    /// Installs the update the Store has for a program, from the channel it is on.
+    public func update(_ program: HandheldProgram, on id: String) async {
+        guard let repo = program.source, let status = updates[id]?[program.id] else { return }
+        updating[id] = program.id
+        defer { if updating[id] == program.id { updating[id] = nil } }
+        if await installStore(repo, channel: status.channel ?? .stable, tag: status.tag, on: id) {
+            updates[id]?[program.id] = nil
         }
     }
 
@@ -765,9 +845,10 @@ public final class RemoteModel {
     /// The handhelds a package can go to now: on this network, newest first.
     public var reachable: [AccountDevice] { devices.filter { status(of: $0).isOnNetwork } }
 
-    /// Downloads a gizlet's newest handheld package on `channel` and installs it on a handheld,
-    /// connecting first; true once installed.
-    public func installStore(_ repo: String, channel: StoreChannel, on id: String) async -> Bool {
+    /// Downloads a gizlet's handheld package and installs it on a handheld, connecting first; true
+    /// once installed. `tag` is the release to install, such as a Publish page row's; without one,
+    /// the newest on `channel`. The handheld updates it from `channel` afterwards.
+    public func installStore(_ repo: String, channel: StoreChannel, tag: String? = nil, on id: String) async -> Bool {
         notes[id] = nil
         if connections[id] != .connected {
             connect(id)
@@ -782,8 +863,12 @@ public final class RemoteModel {
             defer { self.show(turn, nil) }
             await self.app.ensureSiteReady()
             let report = self.reporter(id)
-            let package = try await HandheldCache(directory: temp).update(repo: repo, channel: channel, site: self.app.site) { done, total in
-                report(done, total ?? 0)
+            let cache = HandheldCache(directory: temp)
+            let progress: @Sendable (UInt64, UInt64?) -> Void = { done, total in report(done, total ?? 0) }
+            let package = if let tag {
+                try await cache.download(repo: repo, tag: tag, channel: channel, site: self.app.site, progress: progress)
+            } else {
+                try await cache.update(repo: repo, channel: channel, site: self.app.site, progress: progress)
             }
             guard let file = package.url else { throw HandheldCacheError.noHandheldPackage }
             let uploads = try await self.uploadsFolder(link, turn)
@@ -792,8 +877,10 @@ public final class RemoteModel {
             installed = true
             let list = try? await link.programs()
             guard self.isCurrent(turn) else { return }
-            self.say(id, .success, self.l("Installed \(result.name) \(result.version).", "已安装\(result.name) \(result.version)。", "\(result.name) \(result.version) をインストールしました。", "已安裝\(result.name) \(result.version)。"))
-            if let list { self.programs[id] = list }
+            self.say(id, .success, result.updated
+                ? self.l("Updated \(result.name) to \(result.version).", "已把\(result.name)更新到 \(result.version)。", "\(result.name)を \(result.version) に更新しました。", "已把\(result.name)更新到 \(result.version)。")
+                : self.l("Installed \(result.name) \(result.version).", "已安装\(result.name) \(result.version)。", "\(result.name) \(result.version) をインストールしました。", "已安裝\(result.name) \(result.version)。"))
+            if let list { self.show(list, on: id) }
         }
         return installed
     }

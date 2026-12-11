@@ -155,6 +155,40 @@ public struct HandheldCache: Sendable {
         return try await download(offer, channel: channel, site: site, session: session, progress: progress)
     }
 
+    /// Downloads release `tag`'s handheld package, as `update` does for the newest on `channel`:
+    /// the row of a build the Publish page shows, which may be a spare or an earlier stable one.
+    /// `channel` is the one it is installed on, and its updates come from.
+    public func download(repo: String, tag: String, channel: StoreChannel, site: GizletSite, session: URLSession = .shared,
+                         progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }) async throws -> CachedHandheldPackage {
+        let client = StoreClient(site: site, platform: CardTarget.r36.platform, session: session)
+        var offer: StoreOffer
+        do {
+            offer = try await client.offer(repo, channel: channel)
+        } catch let error as StoreAPIError where ["no_compatible_package", "not_found"].contains(error.code) {
+            throw HandheldCacheError.noHandheldPackage
+        }
+        if offer.tag != tag {
+            let release = try await client.release(repo, tag: tag)
+            guard release.status == "ready" else { throw StoreInstallError.notReady }
+            guard let pinned = Self.offer(offer, as: release, for: .r36) else { throw HandheldCacheError.noHandheldPackage }
+            offer = pinned
+        }
+        return try await download(offer, channel: channel, site: site, session: session, progress: progress)
+    }
+
+    /// `offer` (what the Store installs on a channel: the app's ID, kind and repository) for
+    /// another of its releases: its version, tag and the `lite` package `target` runs. None when
+    /// the release has no such package.
+    static func offer(_ offer: StoreOffer, as release: StoreRelease, for target: CardTarget) -> StoreOffer? {
+        let runs = release.packages.filter { $0.tier == "lite" && target.runs(target: $0.target, tier: $0.tier) }
+        guard let package = runs.first(where: { $0.target == offer.package.target }) ?? runs.first else { return nil }
+        var pinned = offer
+        pinned.version = release.version
+        pinned.tag = release.tag
+        pinned.package = package
+        return pinned
+    }
+
     func download(_ offer: StoreOffer, channel: StoreChannel, site: GizletSite, session: URLSession,
                   progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> CachedHandheldPackage {
         let package = offer.package
