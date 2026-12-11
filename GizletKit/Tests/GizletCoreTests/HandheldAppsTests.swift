@@ -58,6 +58,17 @@ import Testing
         #expect(HandheldOrigins.read(Data("[1, 2]".utf8)).isEmpty)
     }
 
+    /// No file is no Store install recorded; a read that failed is not taken for that.
+    @Test func aChannelThatCannotBeReadIsNotGuessed() throws {
+        #expect(try HandheldOrigins.records(.success(file)).count == 3)
+        #expect(try HandheldOrigins.records(.failure(HandheldError.refused(status: 404, code: "not_found", message: "no such file"))).isEmpty)
+        #expect(throws: (any Error).self) { try HandheldOrigins.records(.failure(HandheldError.unreachable)) }
+        #expect(throws: (any Error).self) { try HandheldOrigins.records(.failure(HandheldError.refused(status: 500, code: "failed", message: "no"))) }
+        #expect(throws: (any Error).self) { try HandheldOrigins.records(.failure(CancellationError())) }
+        #expect(throws: (any Error).self) { try HandheldOrigins.records(.success(Data("not json".utf8))) }
+        #expect(throws: (any Error).self) { try HandheldOrigins.records(.success(Data(count: HandheldOrigins.limit + 1))) }
+    }
+
     @Test func theChannelOfAProgramIsItsRecordsElseItsVersions() {
         let records = HandheldOrigins.read(file)
         #expect(HandheldOrigins.channel(of: recettear, in: records) == .dev)

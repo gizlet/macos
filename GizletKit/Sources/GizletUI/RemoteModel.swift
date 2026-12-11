@@ -606,7 +606,9 @@ public final class RemoteModel {
         }
         await run(id, "updates") { link, turn in
             let list = self.programs[id] ?? []
-            let records = await self.readOrigins(link, turn)
+            // For the list, a file it cannot read is taken as none: channels follow the versions,
+            // and an update is checked again, strictly, before it is installed.
+            let records = (try? await self.readOrigins(link, turn)) ?? [:]
             guard self.isCurrent(turn) else { return }
             self.origins[id] = records
             let items = list.compactMap { program -> StoreClient.InstalledItem? in
@@ -629,14 +631,20 @@ public final class RemoteModel {
         if checkAgain.remove(id) != nil { await checkUpdates(id) }
     }
 
-    /// The handheld's `device/store/origins.json`; none when it has none or it cannot be read.
-    private func readOrigins(_ link: HandheldLink, _ turn: Turn) async -> [String: HandheldOrigins.Record] {
+    /// The handheld's `device/store/origins.json`: none when it has none, an error when it could
+    /// not be read (`HandheldOrigins.records`).
+    private func readOrigins(_ link: HandheldLink, _ turn: Turn) async throws -> [String: HandheldOrigins.Record] {
         let device = infos[turn.id]?.places.first { $0.id == "device" }?.path ?? "/data/device"
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-origins-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: temp) }
-        guard (try? await link.download(HandheldPath.join(device, HandheldOrigins.file), to: temp)) != nil,
-              let data = try? Data(contentsOf: temp), data.count <= 4 << 20 else { return [:] }
-        return HandheldOrigins.read(data)
+        let download: Result<Data, Error>
+        do {
+            try await link.download(HandheldPath.join(device, HandheldOrigins.file), to: temp)
+            download = .success(try Data(contentsOf: temp))
+        } catch {
+            download = .failure(error)
+        }
+        return try HandheldOrigins.records(download)
     }
 
     /// Installs the update the Store has for a program, from the channel it is on.
@@ -886,7 +894,8 @@ public final class RemoteModel {
             let check: (@Sendable () async throws -> Void)? = expected.map { expected in
                 { @MainActor in
                     let now = try await link.programs()
-                    let records = await self.readOrigins(link, turn)
+                    // A channel that cannot be read stops the update instead of being guessed.
+                    let records = try await self.readOrigins(link, turn)
                     guard HandheldOrigins.isStill(expected, on: channel, in: now, records: records) else {
                         throw StaleUpdate(programs: now, records: records)
                     }

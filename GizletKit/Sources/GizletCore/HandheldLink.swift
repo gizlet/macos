@@ -555,8 +555,28 @@ public enum HandheldOrigins {
     }
 
     /// The records by app ID; none when the file cannot be read.
-    public static func read(_ data: Data) -> [String: Record] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+    public static func read(_ data: Data) -> [String: Record] { parse(data) ?? [:] }
+
+    /// The largest file read.
+    public static let limit = 4 << 20
+
+    /// The records from downloading the file. A handheld without one (404) has recorded no Store
+    /// install yet; a read that failed or a file it cannot understand is an error, so a check that
+    /// needs a program's channel does not guess it from its version.
+    public static func records(_ download: Result<Data, Error>) throws -> [String: Record] {
+        switch download {
+        case .success(let data):
+            guard data.count <= limit, let records = parse(data) else { throw HandheldError.badAnswer }
+            return records
+        case .failure(HandheldError.refused(status: 404, _, _)):
+            return [:]
+        case .failure(let error):
+            throw error
+        }
+    }
+
+    private static func parse(_ data: Data) -> [String: Record]? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         var records: [String: Record] = [:]
         for (id, value) in root {
             guard let record = value as? [String: Any] else { continue }
