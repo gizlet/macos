@@ -272,10 +272,10 @@ public enum BootLogRedactor {
         pattern: #"(?i)\b(station\s+)\S+(\s+connect(?:-\S+)?\s+)[^\r\n]*"#
     )
     private static let jsonSecretKVRegex = try! NSRegularExpression(
-        pattern: #"(?i)("[A-Za-z0-9_.-]*(?:psk|wpa_passphrase|passphrase|password|passwd|wifi_pass|secret|token)"\s*:\s*")[^"\r\n]*""#
+        pattern: #"(?i)("[A-Za-z0-9_.-]*(?:psk|wpa_passphrase|passphrase|password|passwd|wifi_pass|secret|token)"\s*:\s*")(?:\\.|[^"\\\r\n])*""#
     )
     private static let jsonSsidKVRegex = try! NSRegularExpression(
-        pattern: #"(?i)("(?:e?ssid|network_name)"\s*:\s*")[^"\r\n]*""#
+        pattern: #"(?i)("(?:e?ssid|network_name)"\s*:\s*")(?:\\.|[^"\\\r\n])*""#
     )
     private static let secretKVRegex = try! NSRegularExpression(
         pattern: #"(?i)\b([A-Za-z0-9_.-]*(?:psk|wpa_passphrase|passphrase|password|passwd|wifi_pass|secret|token))(\s*=\s*)[^\r\n]*"#
