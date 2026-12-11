@@ -22,9 +22,13 @@ public struct Manifest: Codable, Equatable, Sendable {
     public var tier: String
     public var entry: String
     public var icon: String?
+    /// The kernel capabilities a service asks for (`CAP_NET_ADMIN`,
+    /// `CAP_NET_BIND_SERVICE`, `CAP_NET_RAW`), which a handheld that runs
+    /// services without root gives it; the handheld refuses any other.
+    public var capabilities: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case schema, id, name, names, version, description, descriptions, color, runtime, target, tier, entry, icon
+        case schema, id, name, names, version, description, descriptions, color, runtime, target, tier, entry, icon, capabilities
         case declaredKind = "kind"
     }
 

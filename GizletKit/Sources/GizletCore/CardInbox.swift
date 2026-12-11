@@ -97,18 +97,22 @@ public struct CardDeviceInfo: Decodable, Equatable, Sendable {
     public var runtime: String?
     public var systemChannel: String?
     public var inbox: Int?
+    /// True where apps and services no longer run as root; absent on older systems.
+    public var unprivileged: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case schema, updated, model, targets, tier, base, launcher, runtime, inbox
+        case schema, updated, model, targets, tier, base, launcher, runtime, inbox, unprivileged
         case systemChannel = "system_channel"
     }
 
-    public init(model: String? = nil, targets: [String]? = nil, tier: String? = nil, base: String? = nil, inbox: Int? = nil) {
+    public init(model: String? = nil, targets: [String]? = nil, tier: String? = nil, base: String? = nil, inbox: Int? = nil,
+                unprivileged: Bool? = nil) {
         self.model = model
         self.targets = targets
         self.tier = tier
         self.base = base
         self.inbox = inbox
+        self.unprivileged = unprivileged
     }
 }
 
@@ -424,9 +428,11 @@ public struct StagedPackage: Equatable, Sendable {
     public var favorite: Bool
     /// Its name from its manifest, when this Mac read it; not part of the plan.
     public var name: String?
+    /// The capabilities its manifest declares, when this Mac read it; not part of the plan.
+    public var capabilities: [String]?
 
     public init(id: String, version: String, kind: PackageKind, file: String, size: UInt64, sha256: String, unpackedBytes: UInt64,
-                source: URL?, store: StoreReference?, favorite: Bool, name: String? = nil) {
+                source: URL?, store: StoreReference?, favorite: Bool, name: String? = nil, capabilities: [String]? = nil) {
         self.id = id
         self.version = version
         self.kind = kind
@@ -438,6 +444,7 @@ public struct StagedPackage: Equatable, Sendable {
         self.store = store
         self.favorite = favorite
         self.name = name
+        self.capabilities = capabilities
     }
 
     public var change: PlanChange {

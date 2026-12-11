@@ -782,6 +782,8 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(results.date == ISO8601DateFormatter().date(from: "2026-12-07T09:42:31Z"))
         #expect(contents.profiles == [CardProfile(id: "0123456789abcdef", name: "小明")])
         #expect(contents.profiles[0].home == "profiles/0123456789abcdef/home")
+        // An older system does not say whether it runs services as root.
+        #expect(contents.info?.unprivileged == nil)
         // An older gizlet-card says neither what packages take nor which profile starts next.
         #expect(contents.installedBytes.isEmpty)
         #expect(contents.bootProfile == nil)
