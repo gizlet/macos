@@ -325,14 +325,15 @@ struct CardToolEndToEndTests {
         #expect(contents.package("io.gizlet.live")?.version == "0.9.2")
         #expect(contents.origins["io.gizlet.live"]?.version == "0.9.2")
 
-        // Refused before anything is written: another repository for the ID, another target.
+        // Another repository's package for the ID replaces it, and its origin the recorded one.
         let elsewhere = StoreReference(repo: "github.com/someone/live", repositoryID: 5, channel: .stable)
-        do {
-            _ = try await client.install(request(v2, origin: elsewhere, favorite: false))
-            Issue.record("installed over an app from another repository")
-        } catch let error as CardToolError {
-            #expect(error.code == "origin")
-        }
+        _ = try await client.install(request(v2, origin: elsewhere, favorite: false))
+        contents = try await client.info()
+        #expect(contents.origins["io.gizlet.live"]?.repo == "github.com/someone/live")
+        #expect(contents.origins["io.gizlet.live"]?.repositoryID == 5)
+        _ = try await client.install(request(v2, origin: store, favorite: false))
+        #expect(try await client.info().origins["io.gizlet.live"]?.repo == store.repo)
+        // Refused before anything is written: another target.
         let x86 = try write(handheldPackage(id: "io.gizlet.x86", target: "x86_64-unknown-linux-gnu"), to: directory, name: "x86.gzl")
         do {
             _ = try await client.install(CardInstallRequest(source: .host(x86), size: UInt64(try Data(contentsOf: x86).count), sha256: try GizletCore.sha256(of: x86),
