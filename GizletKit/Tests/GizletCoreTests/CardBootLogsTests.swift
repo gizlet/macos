@@ -165,10 +165,10 @@ import Testing
         #expect(report.isGizletCard)
         #expect(report.stage == .stage1UBootOnly)
         #expect(report.uboot?.formatVersion == 2)
-        #expect(report.files.map(\.displayName) == ["uboot.log", "emmc-0.dtb", "emmc-boot.txt"])
+        #expect(report.files.map(\.displayName) == ["uboot.log", "emmc-boot.txt", "emmc-0.dtb"])
         #expect(report.files[0].isOpenable)
-        #expect(!report.files[1].isOpenable)
-        #expect(report.files[2].isOpenable)
+        #expect(report.files[1].isOpenable)
+        #expect(!report.files[2].isOpenable)
         #expect(report.inspectedDTBs.count == 1)
         #expect(report.inspectedDTBs[0].panelPowerSupply?.gpio?.summary == "GPIO3_PA3(HIGH)")
         #expect(report.summary.contains("stage=STAGE_1_UBOOT_ONLY"))
@@ -721,5 +721,315 @@ import Testing
         #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
         #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("force-r36s-v20").path))
         #expect(!fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("force-g80c").path))
+    }
+
+    // MARK: - Rule-Based Discovery, Exclusions, Budget, Tail Truncation & Late Merge
+
+    @Test func discoversRulesAndDiagnosticsDirectoryWhileExcludingSensitiveAndBinaryFiles() throws {
+        let vol = try makeVolumeDir("GIZLETBOOT")
+        let fm = FileManager.default
+        let diagDir = vol.mountPoint.appendingPathComponent("diagnostics", isDirectory: true)
+        let nestedDir = diagDir.appendingPathComponent("nested", isDirectory: true)
+        try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+
+        // Included files across P0..P3
+        try Data(sampleUBootV2.utf8).write(to: vol.mountPoint.appendingPathComponent("uboot.log"))
+        try Data(sampleGizletLog.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet.log"))
+        try Data(sampleGizletLateLog.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet-late.log"))
+        try Data("setenv bootargs console=ttyS2\n".utf8).write(to: vol.mountPoint.appendingPathComponent("emmc-boot.txt"))
+        try makeSampleG80CDTB().write(to: vol.mountPoint.appendingPathComponent("emmc-0.dtb"))
+        try makeSampleG80CDTB().write(to: vol.mountPoint.appendingPathComponent("emmc-4.dtb"))
+        try Data("diag psk=DiagSecret99 inet 10.9.8.7\n".utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet-diag.log"))
+        try Data("notes ssid=MyRootSSID\n".utf8).write(to: vol.mountPoint.appendingPathComponent("extra-notes.txt"))
+        try Data("wifi --passphrase SnapWifiPass mac=11:22:33:44:55:66\n".utf8).write(to: diagDir.appendingPathComponent("wifi.log"))
+        try Data(#"{"passphrase": "Json\"WifiPass", "password": "prefix\"LeakedSecret99", "ssid": "Json\"HomeNet", "ip": "192.168.5.6", "channel": 6}"#.utf8)
+            .write(to: diagDir.appendingPathComponent("audio.json"))
+        try Data("k,v\nmac,aa:bb:cc:dd:ee:ff\n".utf8).write(to: diagDir.appendingPathComponent("metrics.csv"))
+        try Data("user_path=/Users/alice/test\n".utf8).write(to: diagDir.appendingPathComponent("probe.ini"))
+
+        // Excluded files in root and diagnostics/
+        try Data("wifi_passphrase=NeverExportMe\nssh_password=NeverExportSSH\n".utf8)
+            .write(to: vol.mountPoint.appendingPathComponent("setup.ini"))
+        try Data("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKey alice@host\n".utf8)
+            .write(to: vol.mountPoint.appendingPathComponent("authorized_keys"))
+        try Data("PRIVATE_KEY_DATA".utf8).write(to: vol.mountPoint.appendingPathComponent("secret.key"))
+        try Data("PEM_CERT_DATA".utf8).write(to: vol.mountPoint.appendingPathComponent("cert.pem"))
+        try Data("KERNEL_IMAGE".utf8).write(to: vol.mountPoint.appendingPathComponent("Image"))
+        try Data("BOOT_SCR".utf8).write(to: vol.mountPoint.appendingPathComponent("boot.scr"))
+        try makeSampleG80CDTB().write(to: vol.mountPoint.appendingPathComponent("r36s.dtb"))
+        try Data("appledouble".utf8).write(to: vol.mountPoint.appendingPathComponent("._gizlet.log"))
+        try Data("dsstore".utf8).write(to: vol.mountPoint.appendingPathComponent(".DS_Store"))
+        try Data("card-inbox\n".utf8).write(to: vol.mountPoint.appendingPathComponent("features"))
+        try Data("wifi_passphrase=NestedSetupSecret\n".utf8).write(to: diagDir.appendingPathComponent("setup.ini"))
+        try Data("KEY_IN_DIAG".utf8).write(to: diagDir.appendingPathComponent("private.key"))
+        try Data("DOT_IN_DIAG".utf8).write(to: diagDir.appendingPathComponent("._wifi.log"))
+        try Data("DEEP_FILE".utf8).write(to: nestedDir.appendingPathComponent("sub.log"))
+        try Data("BIN_IN_DIAG".utf8).write(to: diagDir.appendingPathComponent("dump.bin"))
+
+        let report = CardBootLogs.inspect(volumes: [vol])
+        let discovered = Set(report.files.map(\.displayName))
+
+        #expect(discovered == [
+            "uboot.log", "gizlet.log", "gizlet-late.log", "emmc-boot.txt",
+            "emmc-0.dtb", "emmc-4.dtb",
+            "gizlet-diag.log", "extra-notes.txt",
+            "diagnostics/wifi.log", "diagnostics/audio.json", "diagnostics/metrics.csv", "diagnostics/probe.ini",
+        ])
+        #expect(report.files.first(where: { $0.displayName == "gizlet-diag.log" })?.kind == .otherLog)
+        #expect(report.files.first(where: { $0.displayName == "diagnostics/wifi.log" })?.kind == .diagnosticSnapshot)
+
+        // Priority ordering: P0 before P1 before P2 before P3
+        let idxLate = try #require(report.files.firstIndex(where: { $0.displayName == "gizlet-late.log" }))
+        let idxDtb = try #require(report.files.firstIndex(where: { $0.displayName == "emmc-0.dtb" }))
+        let idxOther = try #require(report.files.firstIndex(where: { $0.displayName == "gizlet-diag.log" }))
+        let idxDiag = try #require(report.files.firstIndex(where: { $0.displayName == "diagnostics/wifi.log" }))
+        #expect(idxLate < idxDtb && idxDtb < idxOther && idxOther < idxDiag)
+
+        // Export and verify all newly included text files are redacted and excluded files never enter .zip
+        let outDir = try temporaryDirectory("rule-bundle-zip")
+        let zipURL = outDir.appendingPathComponent("rules.zip")
+        try CardBootLogs.exportZip(report: report, to: zipURL)
+        let archive = try ZipArchive(url: zipURL)
+        let zipNames = Set(archive.entries.map(\.name))
+
+        for banned in ["setup.ini", "authorized_keys", "secret.key", "cert.pem", "Image", "boot.scr", "r36s.dtb",
+                       "._gizlet.log", ".DS_Store", "features", "diagnostics/setup.ini", "diagnostics/private.key",
+                       "diagnostics/._wifi.log", "diagnostics/nested/sub.log", "diagnostics/dump.bin"] {
+            #expect(!zipNames.contains(banned), "excluded file \(banned) entered zip")
+        }
+
+        let diagText = String(decoding: try archive.read(try #require(archive.entry(named: "gizlet-diag.log")), limit: 1 << 20), as: UTF8.self)
+        #expect(!diagText.contains("DiagSecret99"))
+        #expect(!diagText.contains("10.9.8.7"))
+
+        let wifiText = String(decoding: try archive.read(try #require(archive.entry(named: "diagnostics/wifi.log")), limit: 1 << 20), as: UTF8.self)
+        #expect(!wifiText.contains("SnapWifiPass"))
+        #expect(!wifiText.contains("11:22:33:44:55:66"))
+
+        let jsonText = String(decoding: try archive.read(try #require(archive.entry(named: "diagnostics/audio.json")), limit: 1 << 20), as: UTF8.self)
+        #expect(!jsonText.contains("Json"))
+        #expect(!jsonText.contains("WifiPass"))
+        #expect(!jsonText.contains("LeakedSecret99"))
+        #expect(!jsonText.contains("HomeNet"))
+        #expect(!jsonText.contains("192.168.5.6"))
+        #expect(jsonText.contains(#""channel": 6"#))
+
+        let probeText = String(decoding: try archive.read(try #require(archive.entry(named: "diagnostics/probe.ini")), limit: 1 << 20), as: UTF8.self)
+        #expect(!probeText.contains("alice"))
+        try runTool("/usr/bin/unzip", ["-t", zipURL.path])
+    }
+
+    @Test func capsDiagnosticsDirectoryTo32NewestFiles() throws {
+        let vol = try makeVolumeDir("GIZLETBOOT")
+        let diagDir = vol.mountPoint.appendingPathComponent("diagnostics", isDirectory: true)
+        try FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
+
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        for i in 0..<40 {
+            let fileURL = diagDir.appendingPathComponent(String(format: "snap-%02d.log", i))
+            try Data("snap \(i)\n".utf8).write(to: fileURL)
+            try FileManager.default.setAttributes([.modificationDate: base.addingTimeInterval(Double(i * 60))], ofItemAtPath: fileURL.path)
+        }
+
+        let report = CardBootLogs.inspect(volumes: [vol])
+        let diagFiles = report.files.filter { $0.kind == .diagnosticSnapshot }
+        #expect(diagFiles.count == CardBootLogs.maxDiagnosticsFiles)
+        #expect(diagFiles.first?.displayName == "diagnostics/snap-39.log")
+        #expect(diagFiles.last?.displayName == "diagnostics/snap-08.log")
+    }
+
+    @Test func tailTruncatesOversizedTextSafelyAndEnforces10MiBTotalBundleBudget() throws {
+        let vol = try makeVolumeDir("GIZLETBOOT")
+        let diagDir = vol.mountPoint.appendingPathComponent("diagnostics", isDirectory: true)
+        try FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
+
+        // Core P0 log (small)
+        try Data(sampleUBootV2.utf8).write(to: vol.mountPoint.appendingPathComponent("uboot.log"))
+
+        // Oversized UTF-8 text file (> 2 MiB) with multi-byte characters and distinct head/tail markers
+        let headMarker = "HEAD_SHOULD_BE_DROPPED\n"
+        let tailMarker = "\nTAIL_MUST_SURVIVE_UTF8_中文\n"
+        let fillerUnit = "质子WiFi日志行0123456789\n" // multi-byte UTF-8
+        var oversized = headMarker
+        while oversized.utf8.count < CardBootLogs.maxFileBytes + 8192 {
+            oversized += fillerUnit
+        }
+        oversized += tailMarker
+        try Data(oversized.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet.log"))
+
+        // Six 1.9 MiB diagnostics snapshots -> combined payload exceeds 10 MiB total budget
+        let chunk = Data(repeating: UInt8(ascii: "A"), count: 1_900_000)
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        for i in 0..<6 {
+            let url = diagDir.appendingPathComponent("bulk-\(i).log")
+            try chunk.write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: base.addingTimeInterval(Double((10 - i) * 60))], ofItemAtPath: url.path)
+        }
+
+        let report = CardBootLogs.inspect(volumes: [vol])
+        let outDir = try temporaryDirectory("budget-zip")
+        let zipURL = outDir.appendingPathComponent("budget.zip")
+        try CardBootLogs.exportZip(report: report, to: zipURL)
+
+        let archive = try ZipArchive(url: zipURL)
+        let totalUncompressed = archive.entries.reduce(UInt64(0)) { $0 + $1.size }
+        #expect(totalUncompressed <= UInt64(CardBootLogs.maxBundleTotalBytes))
+
+        // P0 files must be kept; gizlet.log must contain the tail marker and valid UTF-8
+        #expect(archive.entry(named: "uboot.log") != nil)
+        let gizletEntry = try #require(archive.entry(named: "gizlet.log"))
+        #expect(gizletEntry.size <= UInt64(CardBootLogs.maxFileBytes))
+        let gizletData = try archive.read(gizletEntry, limit: UInt64(CardBootLogs.maxFileBytes))
+        let gizletStr = try #require(String(data: gizletData, encoding: .utf8))
+        #expect(!gizletStr.contains("HEAD_SHOULD_BE_DROPPED"))
+        #expect(gizletStr.contains("TAIL_MUST_SURVIVE_UTF8_中文"))
+
+        // Lower-priority snapshots past 10 MiB must be skipped and recorded in summary.txt
+        let summaryText = String(decoding: try archive.read(try #require(archive.entry(named: "summary.txt")), limit: 1 << 20), as: UTF8.self)
+        #expect(summaryText.contains("bundle_skipped="))
+        #expect(summaryText.contains("diagnostics/bulk-5.log"))
+        #expect(archive.entry(named: "diagnostics/bulk-5.log") == nil)
+        #expect(archive.entry(named: "diagnostics/bulk-0.log") != nil)
+        try runTool("/usr/bin/unzip", ["-t", zipURL.path])
+    }
+
+    @Test func mergesLateLogDmesgUsbWifiPowerAndIwdErrorsIntoSummary() throws {
+        let vol = try makeVolumeDir("GIZLETBOOT")
+        let earlyLog = """
+        == Gizlet OS diag summary
+        os_version=Gizlet OS v0.6.4
+        machine_model=Game Console R36S V30
+        usb=none
+        wifi=none(iwd:inactive)
+        failed_units=none
+        == dmesg
+        [    0.000000] Machine model: Game Console R36S V30
+        [    1.842100] panel-generic-dsi ff450000.dsi.0: display ID fe 52 02
+        """
+        let lateLog = """
+        == Gizlet OS state 15 s after boot
+        == usb devices
+        usb1: 1d6b:0002 speed=480 Linux Foundation 2.0 root hub
+        3-1: 0bda:0179 speed=480 Realtek 802.11n NIC
+        == regulators
+        vcc_sd: state=enabled uV=3300000 users=2
+        vcc_wifi: state=enabled uV=3300000 users=1
+        otg_switch: state=enabled uV=5000000 users=1
+        vcc_host: state=disabled uV=5000000 users=0
+        == failed units
+        iwd.service loaded failed failed Wireless service
+        == unit logs
+        [   16.100000] gizlet iwd[412]: Wireless daemon version 3.4
+        [   16.250000] gizlet iwd[412]: Failed to open rfkill device: Permission denied
+        == dmesg
+        [    0.000000] Machine model: Game Console R36S V30
+        [   18.412004] usb 3-1: new high-speed USB device number 2 using dwc2
+        [   18.690211] rtl8xxxu 3-1:1.0: Firmware revision 11.1 (signature 0x88e1)
+        """
+        try Data(earlyLog.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet.log"))
+        try Data(lateLog.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet-late.log"))
+
+        let report = CardBootLogs.inspect(volumes: [vol])
+        #expect(report.linux?.usbDevices == ["0bda:0179(Realtek 802.11n NIC)"])
+        #expect(report.linux?.wifiPower == [
+            "vcc_wifi:enabled(3300mV)",
+            "otg_switch:enabled(5000mV)",
+            "vcc_host:disabled(5000mV)",
+        ])
+        #expect(report.linux?.iwdErrors.count == 1)
+        #expect(report.summary.contains("usb=0bda:0179(Realtek 802.11n NIC)"))
+        #expect(!report.summary.contains("usb=none"))
+        #expect(report.summary.contains("wifi_power=vcc_wifi:enabled(3300mV),otg_switch:enabled(5000mV),vcc_host:disabled(5000mV)"))
+        #expect(report.summary.contains("iwd_err="))
+        #expect(report.summary.contains("Failed to open rfkill device"))
+        #expect(report.summary.contains("rtl8xxxu 3-1:1.0: Firmware revision 11.1"))
+        #expect(report.summary.contains("failed_units=iwd.service"))
+
+        // Non-empty early failed_units must merge with additional late failures (not drop the late one).
+        let earlyWithFailure = earlyLog.replacingOccurrences(of: "failed_units=none", with: "failed_units=early.service")
+        try Data(earlyWithFailure.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet.log"))
+        let mergedReport = CardBootLogs.inspect(volumes: [vol])
+        #expect(mergedReport.summary.contains("failed_units=early.service,iwd.service"))
+    }
+
+    @Test func abbreviatesLongFileInventorySoDiagnosticSectionsSurvive4000CharBudget() throws {
+        let vol = try makeVolumeDir("GIZLETBOOT")
+        let diagDir = vol.mountPoint.appendingPathComponent("diagnostics", isDirectory: true)
+        try FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
+
+        try Data(sampleUBootV2.utf8).write(to: vol.mountPoint.appendingPathComponent("uboot.log"))
+        try Data(sampleGizletLog.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet.log"))
+        for i in 0..<40 {
+            let longName = String(format: "very-long-extra-diagnostic-log-filename-%02d-abcdef.log", i)
+            try Data("x\n".utf8).write(to: vol.mountPoint.appendingPathComponent(longName))
+        }
+        for i in 0..<25 {
+            let longSnap = String(format: "very-long-hardware-snapshot-filename-%02d-123456.log", i)
+            try Data("y\n".utf8).write(to: diagDir.appendingPathComponent(longSnap))
+        }
+
+        let report = CardBootLogs.inspect(volumes: [vol])
+        #expect(report.summary.count <= CardBootLogs.maxSummaryLength)
+        #expect(report.summary.contains("more"))
+        #expect(report.summary.contains("[uboot]"))
+        #expect(report.summary.contains("[linux]"))
+        #expect(report.summary.contains("Game Console G80C"))
+        #expect(report.summary.contains("[dmesg_key]"))
+    }
+
+    @Test func clearOldLogsCleansExtraLogsAndDiagnosticsWhilePreservingProtectedFilesAndSymlinks() throws {
+        let vol = try makeVolumeDir("GIZLETBOOT")
+        let outside = try temporaryDirectory("clear-outside")
+        let fm = FileManager.default
+
+        let diagDir = vol.mountPoint.appendingPathComponent("diagnostics", isDirectory: true)
+        try fm.createDirectory(at: diagDir, withIntermediateDirectories: true)
+
+        // Files that MUST be deleted
+        for name in ["uboot.log", "gizlet.log", "gizlet-late.log", "gizlet-diag.log", "emmc-0.dtb", "emmc-5.dtb", "emmc-boot.txt"] {
+            try Data("old".utf8).write(to: vol.mountPoint.appendingPathComponent(name))
+        }
+        try Data("wifi".utf8).write(to: diagDir.appendingPathComponent("wifi.log"))
+        try Data("{}".utf8).write(to: diagDir.appendingPathComponent("usb.json"))
+
+        // Files that MUST be preserved
+        for keep in ["setup.ini", "authorized_keys", "secret.key", "features", "diag-safe", "force-r36s", "Image", "boot.scr", "r36s.dtb", "user-note.txt"] {
+            try Data("keep".utf8).write(to: vol.mountPoint.appendingPathComponent(keep))
+        }
+
+        // Symlink inside diagnostics pointing outside volume: must never follow or delete target
+        let victim = outside.appendingPathComponent("outside-victim.log")
+        try Data("DO_NOT_DELETE".utf8).write(to: victim)
+        try fm.createSymbolicLink(at: diagDir.appendingPathComponent("escape.log"), withDestinationURL: victim)
+
+        let removed = try CardBootLogs.clearOldLogs(on: vol)
+        #expect(Set(removed) == [
+            "uboot.log", "gizlet.log", "gizlet-late.log", "gizlet-diag.log",
+            "emmc-0.dtb", "emmc-5.dtb", "emmc-boot.txt",
+            "diagnostics/wifi.log", "diagnostics/usb.json",
+        ])
+
+        for keep in ["setup.ini", "authorized_keys", "secret.key", "features", "diag-safe", "force-r36s", "Image", "boot.scr", "r36s.dtb", "user-note.txt"] {
+            #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent(keep).path), "\(keep) should be preserved")
+        }
+        #expect(try String(contentsOf: victim, encoding: .utf8) == "DO_NOT_DELETE")
+
+        // When diagnostics/ becomes empty (no symlink left behind), clearOldLogs removes the empty directory
+        try fm.removeItem(at: diagDir.appendingPathComponent("escape.log"))
+        try Data("a".utf8).write(to: diagDir.appendingPathComponent("temp.log"))
+        _ = try CardBootLogs.clearOldLogs(on: vol)
+        #expect(!fm.fileExists(atPath: diagDir.path))
+
+        // Symlinked diagnostics directory pointing outside must never be entered or cleaned
+        let outsideDiag = outside.appendingPathComponent("ext-diag", isDirectory: true)
+        try fm.createDirectory(at: outsideDiag, withIntermediateDirectories: true)
+        let outsideSnap = outsideDiag.appendingPathComponent("keep.log")
+        try Data("OUTSIDE_KEEP".utf8).write(to: outsideSnap)
+        try fm.createSymbolicLink(at: diagDir, withDestinationURL: outsideDiag)
+
+        let inspectWithSymDir = CardBootLogs.inspect(volumes: [vol])
+        #expect(!inspectWithSymDir.files.contains(where: { $0.displayName.contains("keep.log") }))
+        _ = try CardBootLogs.clearOldLogs(on: vol)
+        #expect(try String(contentsOf: outsideSnap, encoding: .utf8) == "OUTSIDE_KEEP")
     }
 }

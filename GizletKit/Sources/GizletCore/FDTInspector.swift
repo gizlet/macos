@@ -181,6 +181,54 @@ public struct FDTRegulatorVoltage: Equatable, Sendable {
         case (nil, nil): nil
         }
     }
+
+    /// Regulator name combined with voltage range when present, e.g. `vcc_wifi(3300mV)`.
+    public var namedSummary: String? {
+        switch (regulatorName?.isEmpty == false ? regulatorName : nil, summary) {
+        case let (name?, volt?): "\(name)(\(volt))"
+        case let (name?, nil): name
+        case let (nil, volt?): volt
+        case (nil, nil): nil
+        }
+    }
+}
+
+/// Status and mode of an RK3326/PX30 USB controller node (`usb@ff300000`, `ff340000`, `ff350000`).
+public struct FDTUSBControllerInfo: Equatable, Sendable {
+    public var label: String
+    public var nodeName: String
+    public var status: String
+    public var drMode: String?
+    public var vbusSupply: String?
+
+    public init(label: String, nodeName: String, status: String = "okay", drMode: String? = nil, vbusSupply: String? = nil) {
+        self.label = label
+        self.nodeName = nodeName
+        self.status = status
+        self.drMode = drMode
+        self.vbusSupply = vbusSupply
+    }
+
+    public var isEnabled: Bool {
+        let lower = status.lowercased()
+        return lower == "okay" || lower == "ok"
+    }
+
+    /// Compact summary, e.g. `usb20_otg(host)`, `usb20_otg(host,vbus=vcc_host)`, or `usb_ehci(okay)`.
+    public var summary: String {
+        guard isEnabled else { return "\(label)(\(status))" }
+        var parts: [String] = []
+        if let drMode, !drMode.isEmpty {
+            parts.append(drMode)
+        }
+        if let vbusSupply, !vbusSupply.isEmpty {
+            parts.append("vbus=\(vbusSupply)")
+        }
+        if parts.isEmpty {
+            return "\(label)(okay)"
+        }
+        return "\(label)(\(parts.joined(separator: ",")))"
+    }
 }
 
 /// Analog stick multiplexer and axis inversion configuration from `joypad`.
@@ -242,6 +290,9 @@ public struct FDTInspection: Equatable, Sendable {
     public var pmicCompatible: [String]
     public var ldoReg7: FDTRegulatorVoltage?
     public var ldoReg8: FDTRegulatorVoltage?
+    public var ldoReg9: FDTRegulatorVoltage?
+    public var wifiRegulators: [FDTPowerSupply]
+    public var usbControllers: [FDTUSBControllerInfo]
     public var joypad: FDTJoypadInfo?
     public var speakerAmp: FDTSpeakerAmpInfo
 
@@ -252,6 +303,8 @@ public struct FDTInspection: Equatable, Sendable {
                 panelPowerSupplies: [FDTPowerSupply] = [], panelInitSequence: FDTPanelInitSequence? = nil,
                 displayTiming: FDTDisplayTiming? = nil, pmicCompatible: [String] = [],
                 ldoReg7: FDTRegulatorVoltage? = nil, ldoReg8: FDTRegulatorVoltage? = nil,
+                ldoReg9: FDTRegulatorVoltage? = nil, wifiRegulators: [FDTPowerSupply] = [],
+                usbControllers: [FDTUSBControllerInfo] = [],
                 joypad: FDTJoypadInfo? = nil, speakerAmp: FDTSpeakerAmpInfo = FDTSpeakerAmpInfo()) {
         self.fileName = fileName
         self.byteSize = byteSize
@@ -268,6 +321,9 @@ public struct FDTInspection: Equatable, Sendable {
         self.pmicCompatible = pmicCompatible
         self.ldoReg7 = ldoReg7
         self.ldoReg8 = ldoReg8
+        self.ldoReg9 = ldoReg9
+        self.wifiRegulators = wifiRegulators
+        self.usbControllers = usbControllers
         self.joypad = joypad
         self.speakerAmp = speakerAmp
     }
@@ -289,6 +345,7 @@ public struct FDTInspection: Equatable, Sendable {
         if let sup = panelPowerSupply { panelParts.append("power_supply=\(sup.summary)") }
         if let ldo7 = ldoReg7?.summary { panelParts.append("ldo7=\(ldo7)") }
         if let ldo8 = ldoReg8?.summary { panelParts.append("ldo8=\(ldo8)") }
+        if let ldo9 = ldoReg9?.namedSummary { panelParts.append("ldo9=\(ldo9)") }
         if !panelParts.isEmpty {
             lines.append("  " + panelParts.joined(separator: " "))
         }
@@ -323,6 +380,16 @@ public struct FDTInspection: Equatable, Sendable {
         miscParts.append("ext_amp=\(speakerAmp.summary)")
         if !miscParts.isEmpty {
             lines.append("  " + miscParts.joined(separator: " "))
+        }
+        var usbParts: [String] = []
+        if !usbControllers.isEmpty {
+            usbParts.append("usb=\(usbControllers.map(\.summary).joined(separator: ","))")
+        }
+        if !wifiRegulators.isEmpty {
+            usbParts.append("wifi_reg=\(wifiRegulators.map(\.summary).joined(separator: ","))")
+        }
+        if !usbParts.isEmpty {
+            lines.append("  " + usbParts.joined(separator: " "))
         }
         return lines
     }
@@ -575,11 +642,16 @@ public enum FDTInspector {
 
         let primarySupply = panelSupplies.first(where: { $0.gpio != nil }) ?? panelSupplies.first
 
-        // PMIC & LDO_REG7 / LDO_REG8
+        // PMIC & LDO_REG7 / LDO_REG8 / LDO_REG9
         let pmicIndex = findPMICNode(nodes: nodes)
         let pmicCompatible = pmicIndex.map { nodes[$0].stringList("compatible") } ?? []
         let ldoReg7 = findRegulatorVoltage(named: "LDO_REG7", pmicIndex: pmicIndex, nodes: nodes)
         let ldoReg8 = findRegulatorVoltage(named: "LDO_REG8", pmicIndex: pmicIndex, nodes: nodes)
+        let ldoReg9 = findRegulatorVoltage(named: "LDO_REG9", pmicIndex: pmicIndex, nodes: nodes)
+
+        // Wi-Fi / VBUS fixed regulators and USB controllers
+        let wifiRegulators = extractWifiVbusRegulators(nodes: nodes, gpioBankMap: gpioBankMap)
+        let usbControllers = extractUSBControllers(nodes: nodes, phandleMap: phandleMap)
 
         // Joypad
         let joypad = extractJoypad(nodes: nodes, gpioBankMap: gpioBankMap)
@@ -603,6 +675,9 @@ public enum FDTInspector {
             pmicCompatible: pmicCompatible,
             ldoReg7: ldoReg7,
             ldoReg8: ldoReg8,
+            ldoReg9: ldoReg9,
+            wifiRegulators: wifiRegulators,
+            usbControllers: usbControllers,
             joypad: joypad,
             speakerAmp: speakerAmp
         )
@@ -950,6 +1025,69 @@ public enum FDTInspector {
             minMillivolts: node.u32BE("regulator-min-microvolt").map { $0 / 1000 },
             maxMillivolts: node.u32BE("regulator-max-microvolt").map { $0 / 1000 }
         )
+    }
+
+    private static func extractWifiVbusRegulators(nodes: [Node], gpioBankMap: [UInt32: String]) -> [FDTPowerSupply] {
+        var result: [FDTPowerSupply] = []
+        var seen = Set<String>()
+        for node in nodes where !node.isDisabled {
+            let isFixed = node.stringList("compatible").contains { $0.caseInsensitiveCompare("regulator-fixed") == .orderedSame }
+            guard isFixed else { continue }
+            let regName = node.string("regulator-name")
+            let haystack = "\(node.name) \(regName ?? "")".lowercased()
+            let matches = haystack.contains("wifi")
+                || haystack.contains("vcc_host")
+                || haystack.contains("vbus")
+                || haystack.contains("otg_switch")
+                || haystack.contains("otg-switch")
+            guard matches else { continue }
+            let gpio = parseFixedRegulatorGPIO(node, gpioBankMap: gpioBankMap)
+            let minMV = node.u32BE("regulator-min-microvolt").map { $0 / 1000 }
+            let maxMV = node.u32BE("regulator-max-microvolt").map { $0 / 1000 }
+            let supply = FDTPowerSupply(
+                propertyName: "regulator-fixed",
+                nodeName: node.name,
+                regulatorName: regName,
+                gpio: gpio,
+                minMillivolts: minMV,
+                maxMillivolts: maxMV
+            )
+            if seen.insert(supply.summary.lowercased()).inserted {
+                result.append(supply)
+            }
+        }
+        return result
+    }
+
+    private static func extractUSBControllers(nodes: [Node], phandleMap: [UInt32: Int]) -> [FDTUSBControllerInfo] {
+        let targets: [(addr: String, label: String)] = [
+            ("@ff300000", "usb20_otg"),
+            ("@ff340000", "usb_ehci"),
+            ("@ff350000", "usb_ohci"),
+        ]
+        var result: [FDTUSBControllerInfo] = []
+        for target in targets {
+            guard let node = nodes.first(where: { $0.name.lowercased().hasSuffix(target.addr) }) else { continue }
+            let status = node.string("status") ?? "okay"
+            let drMode = node.string("dr_mode")
+            var vbusSupply: String?
+            if let ph = node.u32BE("vbus-supply"), let regIdx = phandleMap[ph] {
+                let reg = nodes[regIdx]
+                vbusSupply = reg.string("regulator-name") ?? reg.name
+            } else if let phyPh = node.u32BE("phys"), let phyIdx = phandleMap[phyPh],
+                      let vbusPh = nodes[phyIdx].u32BE("vbus-supply"), let regIdx = phandleMap[vbusPh] {
+                let reg = nodes[regIdx]
+                vbusSupply = reg.string("regulator-name") ?? reg.name
+            }
+            result.append(FDTUSBControllerInfo(
+                label: target.label,
+                nodeName: node.name,
+                status: status,
+                drMode: drMode,
+                vbusSupply: vbusSupply
+            ))
+        }
+        return result
     }
 
     private static func extractJoypad(nodes: [Node], gpioBankMap: [UInt32: String]) -> FDTJoypadInfo? {

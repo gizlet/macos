@@ -106,6 +106,8 @@ public enum BootLogFileKind: Equatable, Hashable, Sendable {
     case emmcBootConfig
     case linuxBootLog
     case linuxLateLog
+    case otherLog
+    case diagnosticSnapshot
     case stockDTB
     case stockBootConfig
 }
@@ -187,6 +189,8 @@ public struct LinuxBootLogInfo: Equatable, Sendable {
     public var backlight: String?
     public var audioCards: [String]
     public var usbDevices: [String]
+    public var wifiPower: [String]
+    public var iwdErrors: [String]
     public var failedUnits: [String]
     public var dataMountsStatus: String?
     public var keyDmesgLines: [String]
@@ -194,6 +198,7 @@ public struct LinuxBootLogInfo: Equatable, Sendable {
     public init(diagSummaryLines: [String] = [], osVersion: String? = nil, kernelVersion: String? = nil,
                 machineModel: String? = nil, dsiProbe: String? = nil, drmStatus: [String] = [],
                 backlight: String? = nil, audioCards: [String] = [], usbDevices: [String] = [],
+                wifiPower: [String] = [], iwdErrors: [String] = [],
                 failedUnits: [String] = [], dataMountsStatus: String? = nil, keyDmesgLines: [String] = []) {
         self.diagSummaryLines = diagSummaryLines
         self.osVersion = osVersion
@@ -204,6 +209,8 @@ public struct LinuxBootLogInfo: Equatable, Sendable {
         self.backlight = backlight
         self.audioCards = audioCards
         self.usbDevices = usbDevices
+        self.wifiPower = wifiPower
+        self.iwdErrors = iwdErrors
         self.failedUnits = failedUnits
         self.dataMountsStatus = dataMountsStatus
         self.keyDmesgLines = keyDmesgLines
@@ -264,11 +271,17 @@ public enum BootLogRedactor {
     private static let stationConnectRegex = try! NSRegularExpression(
         pattern: #"(?i)\b(station\s+)\S+(\s+connect(?:-\S+)?\s+)[^\r\n]*"#
     )
+    private static let jsonSecretKVRegex = try! NSRegularExpression(
+        pattern: #"(?i)("[A-Za-z0-9_.-]*(?:psk|wpa_passphrase|passphrase|password|passwd|wifi_pass|secret|token)"\s*:\s*")(?:\\.|[^"\\\r\n])*""#
+    )
+    private static let jsonSsidKVRegex = try! NSRegularExpression(
+        pattern: #"(?i)("(?:e?ssid|network_name)"\s*:\s*")(?:\\.|[^"\\\r\n])*""#
+    )
     private static let secretKVRegex = try! NSRegularExpression(
         pattern: #"(?i)\b([A-Za-z0-9_.-]*(?:psk|wpa_passphrase|passphrase|password|passwd|wifi_pass|secret|token))(\s*=\s*)[^\r\n]*"#
     )
     private static let ssidKVRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(e?ssid)(\s*[:=]\s*)[^\r\n]*"#
+        pattern: #"(?i)\b(e?ssid|network_name)(\s*[:=]\s*)[^\r\n]*"#
     )
     private static let connectedNetworkRegex = try! NSRegularExpression(
         pattern: #"(?i)(Connected network\s*:\s*)[^\r\n]*"#
@@ -299,6 +312,8 @@ public enum BootLogRedactor {
         result = replace(result, regex: wpaPassphraseCmdRegex, template: "$1[REDACTED]")
         result = replace(result, regex: stationConnectRegex, template: "$1[REDACTED]$2[REDACTED]")
         result = replace(result, regex: iwctlConnectRegex, template: "$1[REDACTED]")
+        result = replace(result, regex: jsonSecretKVRegex, template: #"$1[REDACTED]""#)
+        result = replace(result, regex: jsonSsidKVRegex, template: #"$1[REDACTED]""#)
         result = replace(result, regex: secretKVRegex, template: "$1$2[REDACTED]")
         result = replace(result, regex: ssidKVRegex, template: "$1$2[REDACTED]")
         result = replace(result, regex: connectedNetworkRegex, template: "$1[REDACTED]")
@@ -362,16 +377,75 @@ public enum CardBootLogs {
     public static let summaryFooter = "--- END GIZLET BOOT LOG ---"
     public static let maxSummaryLength = 4_000
     public static let maxFileBytes = 2 << 20
+    public static let maxBundleTotalBytes = 10 << 20
+    public static let maxDiagnosticsFiles = 32
+    public static let diagnosticsDirName = "diagnostics"
     public static let maxDmesgKeyLines = 20
 
+    private static let maxLogParseBytes = 4 << 20
+    private static let maxRootExtraLogs = 64
+    private static let maxSummaryFilesListLength = 320
     private static let haltStages: Set<String> = ["low-battery", "load-failed", "booti-returned"]
     private static let fatVolumeKinds: Set<String> = ["msdos", "exfat", "fat", "vfat", "fat16", "fat32"]
-    private static let clearableLogNames: [String] = [
-        "uboot.log", "gizlet.log", "gizlet-late.log",
-        "emmc-0.dtb", "emmc-1.dtb", "emmc-2.dtb", "emmc-3.dtb",
-        "emmc-boot.txt",
-    ]
     private static let maxStockDTBs = 8
+
+    private static let excludedExactNames: Set<String> = [
+        "setup.ini",
+        "authorized_keys",
+        "image",
+        "boot.scr",
+        "features",
+        "diag-safe",
+    ]
+    private static let excludedExtensions: Set<String> = [".key", ".pem", ".p12", ".pfx"]
+    private static let rootExtraLogExtensions: Set<String> = [".log", ".txt"]
+    private static let diagnosticSnapshotExtensions: Set<String> = [".log", ".txt", ".json", ".ini", ".csv"]
+
+    /// Returns `true` when `fileName` (basename) must never be listed, exported, previewed, or deleted.
+    public static func isExcludedFileName(_ fileName: String) -> Bool {
+        guard !fileName.isEmpty,
+              fileName != ".",
+              fileName != "..",
+              !fileName.contains("/"),
+              !fileName.contains("\\"),
+              !fileName.contains("\0") else {
+            return true
+        }
+        if fileName.hasPrefix(".") { return true }
+        let lower = fileName.lowercased()
+        if excludedExactNames.contains(lower) { return true }
+        if lower.hasPrefix("force-") { return true }
+        if excludedExtensions.contains(where: { lower.hasSuffix($0) }) { return true }
+        return false
+    }
+
+    /// Returns `true` when a root filename on `GIZLETBOOT` is an `emmc-*.dtb` dump.
+    static func isEmmcDTBFileName(_ fileName: String) -> Bool {
+        guard !isExcludedFileName(fileName) else { return false }
+        let lower = fileName.lowercased()
+        return lower.hasPrefix("emmc-") && lower.hasSuffix(".dtb") && lower.count > "emmc-.dtb".count
+    }
+
+    /// Returns `true` when a root filename on `GIZLETBOOT` is eligible for `clearOldLogs`.
+    static func isClearableRootFileName(_ fileName: String) -> Bool {
+        guard !isExcludedFileName(fileName) else { return false }
+        let lower = fileName.lowercased()
+        return lower.hasSuffix(".log")
+            || lower == "emmc-boot.txt"
+            || isEmmcDTBFileName(fileName)
+    }
+
+    private static func isAllowedRootExtraLogName(_ fileName: String) -> Bool {
+        guard !isExcludedFileName(fileName) else { return false }
+        let lower = fileName.lowercased()
+        return rootExtraLogExtensions.contains(where: { lower.hasSuffix($0) })
+    }
+
+    private static func isAllowedDiagnosticSnapshotName(_ fileName: String) -> Bool {
+        guard !isExcludedFileName(fileName) else { return false }
+        let lower = fileName.lowercased()
+        return diagnosticSnapshotExtensions.contains(where: { lower.hasSuffix($0) })
+    }
 
     /// Formats the `[client]` identification string for the current Mac.
     public static func defaultClientInfo(appVersion: String) -> String {
@@ -467,34 +541,71 @@ public enum CardBootLogs {
     private static func inspectGizletCard(volume: BootLogVolume, allVolumes: [BootLogVolume], clientInfo: String) -> BootLogReport {
         let fs = SafeVolumeFS(volume: volume)
         var files: [BootLogFile] = []
+        var claimedRootLower = Set<String>()
 
         func findFile(_ name: String, kind: BootLogFileKind, openable: Bool) -> BootLogFile? {
             guard let meta = fs.locateRegularFile(relativePath: name) else { return nil }
+            claimedRootLower.insert(meta.relativePath.lowercased())
             return BootLogFile(volume: volume, url: meta.url, relativePath: meta.relativePath,
                                displayName: meta.relativePath, size: meta.size,
                                modifiedAt: meta.modifiedAt, kind: kind, isOpenable: openable)
         }
 
+        // P0: Core boot logs and eMMC boot config
         let ubootFile = findFile("uboot.log", kind: .ubootLog, openable: true)
         if let ubootFile { files.append(ubootFile) }
-
-        var emmcDTBFiles: [BootLogFile] = []
-        for idx in 0..<4 {
-            if let dtbFile = findFile("emmc-\(idx).dtb", kind: .emmcDTB, openable: false) {
-                files.append(dtbFile)
-                emmcDTBFiles.append(dtbFile)
-            }
-        }
-
-        if let emmcBoot = findFile("emmc-boot.txt", kind: .emmcBootConfig, openable: true) {
-            files.append(emmcBoot)
-        }
 
         let gizletLogFile = findFile("gizlet.log", kind: .linuxBootLog, openable: true)
         if let gizletLogFile { files.append(gizletLogFile) }
 
         let gizletLateFile = findFile("gizlet-late.log", kind: .linuxLateLog, openable: true)
         if let gizletLateFile { files.append(gizletLateFile) }
+
+        if let emmcBoot = findFile("emmc-boot.txt", kind: .emmcBootConfig, openable: true) {
+            files.append(emmcBoot)
+        }
+
+        // Enumerate remaining root regular files once (non-symlink, strictly inside volume)
+        let rootEntries = fs.listRootRegularFiles()
+
+        // P1: emmc-*.dtb files (sorted naturally)
+        let emmcDTBMetas = rootEntries
+            .filter { !claimedRootLower.contains($0.relativePath.lowercased()) && isEmmcDTBFileName($0.relativePath) }
+            .sorted { $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending }
+        var emmcDTBFiles: [BootLogFile] = []
+        for meta in emmcDTBMetas {
+            claimedRootLower.insert(meta.relativePath.lowercased())
+            let dtbFile = BootLogFile(volume: volume, url: meta.url, relativePath: meta.relativePath,
+                                      displayName: meta.relativePath, size: meta.size,
+                                      modifiedAt: meta.modifiedAt, kind: .emmcDTB, isOpenable: false)
+            files.append(dtbFile)
+            emmcDTBFiles.append(dtbFile)
+        }
+
+        // P2: Additional root *.log / *.txt files (newest first, explicit exclusions applied)
+        let extraRootMetas = rootEntries
+            .filter { !claimedRootLower.contains($0.relativePath.lowercased()) && isAllowedRootExtraLogName($0.relativePath) }
+            .sorted(by: newestFirstMetaOrder)
+            .prefix(maxRootExtraLogs)
+        for meta in extraRootMetas {
+            files.append(BootLogFile(volume: volume, url: meta.url, relativePath: meta.relativePath,
+                                     displayName: meta.relativePath, size: meta.size,
+                                     modifiedAt: meta.modifiedAt, kind: .otherLog, isOpenable: true))
+        }
+
+        // P3: diagnostics/ depth-1 text snapshots (newest first, up to 32 files, no recursion, no symlinks)
+        let diagMetas = fs.listRegularFiles(inSubdirectory: diagnosticsDirName, suffix: nil)
+            .filter { meta in
+                let baseName = (meta.relativePath as NSString).lastPathComponent
+                return isAllowedDiagnosticSnapshotName(baseName)
+            }
+            .sorted(by: newestFirstMetaOrder)
+            .prefix(maxDiagnosticsFiles)
+        for meta in diagMetas {
+            files.append(BootLogFile(volume: volume, url: meta.url, relativePath: meta.relativePath,
+                                     displayName: meta.relativePath, size: meta.size,
+                                     modifiedAt: meta.modifiedAt, kind: .diagnosticSnapshot, isOpenable: true))
+        }
 
         // Parse uboot.log
         let ubootInfo: UBootLogInfo? = ubootFile.flatMap { file in
@@ -504,11 +615,11 @@ public enum CardBootLogs {
 
         // Parse gizlet.log & gizlet-late.log
         let gizletLogText: String? = gizletLogFile.flatMap { file in
-            guard let data = try? fs.readRegularFile(relativePath: file.relativePath, limit: maxFileBytes, truncate: true) else { return nil }
+            guard let data = try? fs.readRegularFile(relativePath: file.relativePath, limit: maxLogParseBytes, truncate: true) else { return nil }
             return decodeText(data)
         }
         let gizletLateText: String? = gizletLateFile.flatMap { file in
-            guard let data = try? fs.readRegularFile(relativePath: file.relativePath, limit: maxFileBytes, truncate: true) else { return nil }
+            guard let data = try? fs.readRegularFile(relativePath: file.relativePath, limit: maxLogParseBytes, truncate: true) else { return nil }
             return decodeText(data)
         }
         let linuxInfo: LinuxBootLogInfo? = (gizletLogText != nil || gizletLateText != nil)
@@ -550,6 +661,13 @@ public enum CardBootLogs {
             diagnosticOptions: options,
             summary: summary
         )
+    }
+
+    private static func newestFirstMetaOrder(_ lhs: SafeVolumeFS.FileMeta, _ rhs: SafeVolumeFS.FileMeta) -> Bool {
+        let lTime = lhs.modifiedAt?.timeIntervalSince1970 ?? -Double.infinity
+        let rTime = rhs.modifiedAt?.timeIntervalSince1970 ?? -Double.infinity
+        if lTime != rTime { return lTime > rTime }
+        return lhs.relativePath.localizedStandardCompare(rhs.relativePath) == .orderedAscending
     }
 
     private static func classifyGizletStage(hasUBootLog: Bool, uboot: UBootLogInfo?, hasGizletLog: Bool) -> BootLogStage {
@@ -594,8 +712,8 @@ public enum CardBootLogs {
                 }
             }
 
-            // Root *.dtb and dtb/*.dtb
-            for dir in ["", "dtb"] {
+            // Root *.dtb, dtb/*.dtb, and boot/*.dtb
+            for dir in ["", "dtb", "boot"] {
                 let entries = fs.listRegularFiles(inSubdirectory: dir, suffix: ".dtb")
                 for meta in entries {
                     let file = BootLogFile(volume: volume, url: meta.url, relativePath: meta.relativePath,
@@ -709,7 +827,11 @@ public enum CardBootLogs {
         }
     }
 
-    /// Deletes only the old diagnostic log/dump files from a writable `GIZLETBOOT` and returns the removed filenames.
+    /// Deletes old diagnostic log/dump files (root `*.log`, `emmc-*.dtb`, `emmc-boot.txt`, and
+    /// regular files inside `diagnostics/`) from a writable `GIZLETBOOT` and returns the removed paths.
+    ///
+    /// Never follows symlinks or deletes excluded/system files (`setup.ini`, `authorized_keys`,
+    /// `*.key`, `*.pem`, `features`, `diag-safe`, `force-*`, `Image`, `boot.scr`, or shipped `*.dtb`).
     @discardableResult
     public static func clearOldLogs(on volume: BootLogVolume) throws -> [String] {
         try clearOldLogs(on: volume, verifyIdentity: nil)
@@ -722,10 +844,16 @@ public enum CardBootLogs {
         return try fs.withValidatedWritableRoot(verifyIdentity: verifyIdentity) { dirFD in
             let entries = try fs.listRootEntryNames(in: dirFD)
             var removed: [String] = []
-            for name in clearableLogNames {
-                if let deleted = try fs.deleteRootFileIfPresent(named: name, in: dirFD, rootEntries: entries) {
+            for entry in entries.sorted() where isClearableRootFileName(entry) {
+                if let deleted = try fs.deleteRegularFileIfPresent(named: entry, in: dirFD) {
                     removed.append(deleted)
                 }
+            }
+            if let diagName = entries.first(where: { $0.caseInsensitiveCompare(diagnosticsDirName) == .orderedSame }) {
+                let diagRemoved = try fs.clearRegularFilesInSubdirectory(named: diagName, in: dirFD) { childName in
+                    !isExcludedFileName(childName)
+                }
+                removed.append(contentsOf: diagRemoved)
             }
             return removed
         }
@@ -733,22 +861,30 @@ public enum CardBootLogs {
 
     // MARK: - .zip Bundle Export
 
-    /// Exports `summary.txt` and all relevant logs/DTBs (with text logs redacted) to a `.zip` file.
+    /// Exports `summary.txt` and all discovered logs/DTBs/snapshots (with every text file redacted
+    /// and tail-truncated to 2 MiB) to a `.zip` file capped at `maxBundleTotalBytes` (10 MiB).
     ///
-    /// Every source file is verified to be a regular non-symlink file inside its volume root
-    /// and capped at `maxFileBytes` (2 MiB).
+    /// Every source file is verified to be a regular non-symlink file inside its volume root.
     public static func exportZip(report: BootLogReport, to destination: URL) throws {
-        var entries: [(name: String, data: Data)] = [
-            ("summary.txt", Data((report.summary + "\n").utf8))
-        ]
+        var fileEntries: [(name: String, displayPath: String, data: Data)] = []
+        var skippedPaths: [String] = []
         var seenLower = Set<String>(["summary.txt"])
         let multipleVolumes = Set(report.files.map(\.volume.name)).count > 1
 
+        let initialSummaryBytes = Data((report.summary + "\n").utf8).count
+        var usedFileBytes = 0
+        var budgetExhausted = false
+
         for file in report.files {
+            if budgetExhausted {
+                skippedPaths.append(file.displayName)
+                continue
+            }
+
             let fs = SafeVolumeFS(volume: file.volume)
             let isTextFile: Bool
             switch file.kind {
-            case .linuxBootLog, .linuxLateLog, .emmcBootConfig, .stockBootConfig, .ubootLog:
+            case .ubootLog, .linuxBootLog, .linuxLateLog, .emmcBootConfig, .stockBootConfig, .otherLog, .diagnosticSnapshot:
                 isTextFile = true
             case .emmcDTB, .stockDTB:
                 isTextFile = false
@@ -756,17 +892,23 @@ public enum CardBootLogs {
 
             let rawData: Data
             do {
-                rawData = try fs.readRegularFile(relativePath: file.relativePath, limit: maxFileBytes, truncate: isTextFile)
+                let readLimit = isTextFile ? (maxFileBytes + 65_536) : maxFileBytes
+                rawData = try fs.readRegularFile(
+                    relativePath: file.relativePath,
+                    limit: readLimit,
+                    truncate: isTextFile,
+                    keepTail: isTextFile
+                )
             } catch BootLogsError.fileTooLarge {
-                // Skip oversized binary files rather than aborting the whole export.
+                // Skip oversized binary files (> 2 MiB) rather than aborting the whole export.
                 continue
             }
+
             let payload: Data
-            switch file.kind {
-            case .ubootLog, .linuxBootLog, .linuxLateLog, .emmcBootConfig, .stockBootConfig:
+            if isTextFile {
                 let redacted = BootLogRedactor.redact(decodeText(rawData))
-                payload = Data(redacted.utf8)
-            case .emmcDTB, .stockDTB:
+                payload = trimUTF8Tail(Data(redacted.utf8), limit: maxFileBytes)
+            } else {
                 payload = rawData
             }
 
@@ -779,9 +921,27 @@ public enum CardBootLogs {
                     candidate = "\(prefix)/\(basePath)"
                 }
             }
+
+            if initialSummaryBytes + usedFileBytes + payload.count > maxBundleTotalBytes {
+                budgetExhausted = true
+                skippedPaths.append(file.displayName)
+                continue
+            }
+
             candidate = deduplicateZipName(candidate, seenLower: &seenLower)
-            entries.append((candidate, payload))
+            fileEntries.append((candidate, file.displayName, payload))
+            usedFileBytes += payload.count
         }
+
+        var summaryData = buildBundleSummaryData(baseSummary: report.summary, skippedPaths: skippedPaths)
+        while summaryData.count + usedFileBytes > maxBundleTotalBytes, let dropped = fileEntries.popLast() {
+            usedFileBytes -= dropped.data.count
+            skippedPaths.insert(dropped.displayPath, at: 0)
+            summaryData = buildBundleSummaryData(baseSummary: report.summary, skippedPaths: skippedPaths)
+        }
+
+        var entries: [(name: String, data: Data)] = [("summary.txt", summaryData)]
+        entries.append(contentsOf: fileEntries.map { ($0.name, $0.data) })
 
         let archiveData = try SimpleZipWriter.build(entries: entries)
         do {
@@ -789,6 +949,31 @@ public enum CardBootLogs {
         } catch {
             throw BootLogsError.io("Could not write \(destination.lastPathComponent): \(error.localizedDescription)")
         }
+    }
+
+    private static func buildBundleSummaryData(baseSummary: String, skippedPaths: [String]) -> Data {
+        guard !skippedPaths.isEmpty else {
+            return Data((baseSummary + "\n").utf8)
+        }
+        let skippedLine = "bundle_skipped=" + BootLogRedactor.redact(skippedPaths.joined(separator: ","))
+        let text: String
+        if baseSummary.hasSuffix("\n\(summaryFooter)") {
+            let body = baseSummary.dropLast(summaryFooter.count + 1)
+            text = "\(body)\n\(skippedLine)\n\(summaryFooter)\n"
+        } else {
+            text = "\(baseSummary)\n\(skippedLine)\n"
+        }
+        return Data(text.utf8)
+    }
+
+    static func trimUTF8Tail(_ data: Data, limit: Int) -> Data {
+        guard data.count > limit else { return data }
+        var start = data.index(data.endIndex, offsetBy: -limit)
+        // Advance past UTF-8 continuation bytes (10xxxxxx) so we never split a multi-byte character.
+        while start < data.endIndex && (data[start] & 0xC0) == 0x80 {
+            start = data.index(after: start)
+        }
+        return Data(data[start..<data.endIndex])
     }
 
     private static func sanitizeZipSegment(_ segment: String) -> String {
@@ -878,7 +1063,8 @@ public enum CardBootLogs {
     /// Parses `gizlet.log` and optional `gizlet-late.log` into structured fields and key dmesg lines.
     public static func parseLinuxLogs(bootLog: String?, lateLog: String?) -> LinuxBootLogInfo {
         var info = LinuxBootLogInfo()
-        var dmesgSourceLines: [String] = []
+        var bootDmesgLines: [String] = []
+        var lateDmesgLines: [String] = []
 
         if let bootLog {
             let sections = splitEqualsSections(bootLog)
@@ -906,7 +1092,7 @@ public enum CardBootLogs {
                 } else if lower.contains("display and input") {
                     parseDisplaySection(lines, into: &info)
                 } else if lower == "dmesg" {
-                    dmesgSourceLines = lines
+                    bootDmesgLines = lines
                 }
             }
         }
@@ -932,25 +1118,36 @@ public enum CardBootLogs {
                             info.usbDevices.append(vidPid)
                         }
                     }
+                } else if lower == "regulators" {
+                    parseWifiPowerRegulators(lines, into: &info)
+                } else if lower.contains("unit logs") {
+                    parseIwdUnitErrors(lines, into: &info)
                 } else if lower.contains("failed units") {
                     parseFailedUnits(lines, into: &info)
-                } else if lower == "dmesg", dmesgSourceLines.isEmpty {
-                    dmesgSourceLines = lines
+                } else if lower == "dmesg" {
+                    lateDmesgLines = lines
                 }
             }
         }
 
-        // Extract Machine model, panel DSI probe, and up to 20 high-signal dmesg lines
-        for line in dmesgSourceLines {
-            if info.machineModel == nil, line.hasPrefix("["), let range = line.range(of: "] Machine model: ") {
-                let model = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-                if !model.isEmpty { info.machineModel = model }
-            }
-            if info.dsiProbe == nil, line.contains("display ID ") || line.contains("panel-generic-dsi") {
-                if let idx = line.range(of: "display ID ") {
-                    info.dsiProbe = String(line[idx.lowerBound...]).trimmingCharacters(in: .whitespaces)
+        // Prefer gizlet-late.log dmesg (captures post-boot USB / Wi-Fi / firmware events), falling back to gizlet.log.
+        let dmesgSourceLines = !lateDmesgLines.isEmpty ? lateDmesgLines : bootDmesgLines
+
+        // Extract Machine model, panel DSI probe, and up to 20 high-signal dmesg lines.
+        // Fall back to boot dmesg for early boot markers (Machine model / display ID) if late dmesg rolled past them.
+        for source in [dmesgSourceLines, bootDmesgLines] {
+            for line in source {
+                if info.machineModel == nil, line.hasPrefix("["), let range = line.range(of: "] Machine model: ") {
+                    let model = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                    if !model.isEmpty { info.machineModel = model }
+                }
+                if info.dsiProbe == nil, line.contains("display ID ") || line.contains("panel-generic-dsi") {
+                    if let idx = line.range(of: "display ID ") {
+                        info.dsiProbe = String(line[idx.lowerBound...]).trimmingCharacters(in: .whitespaces)
+                    }
                 }
             }
+            if info.machineModel != nil && info.dsiProbe != nil { break }
         }
         info.keyDmesgLines = selectKeyDmesgLines(dmesgSourceLines, maxLines: maxDmesgKeyLines)
         return info
@@ -1069,13 +1266,75 @@ public enum CardBootLogs {
         return tail.isEmpty ? String(vidPid) : "\(vidPid)(\(tail))"
     }
 
+    private static func parseWifiPowerRegulators(_ lines: [String], into info: inout LinuxBootLogInfo) {
+        // Format: "vcc_wifi: state=enabled uV=3300000 users=1"
+        for raw in lines {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard let colon = trimmed.range(of: ":") else { continue }
+            let name = String(trimmed[..<colon.lowerBound]).trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else { continue }
+            let lowerName = name.lowercased()
+            let relevant = lowerName == "vcc_wifi"
+                || lowerName == "otg_switch"
+                || lowerName == "vcc_host"
+                || lowerName.contains("wifi")
+                || lowerName.contains("vbus")
+                || lowerName.contains("otg_switch")
+            guard relevant else { continue }
+
+            let rest = trimmed[colon.upperBound...]
+            var state: String?
+            var microvolts: Int?
+            for token in rest.split(whereSeparator: \.isWhitespace) {
+                if token.hasPrefix("state=") {
+                    let val = String(token.dropFirst("state=".count))
+                    if !val.isEmpty { state = val }
+                } else if token.hasPrefix("uV=") {
+                    if let uv = Int(token.dropFirst("uV=".count)), uv > 0 {
+                        microvolts = uv
+                    }
+                }
+            }
+            let st = state ?? "unknown"
+            let formatted = microvolts.map { "\(name):\(st)(\($0 / 1000)mV)" } ?? "\(name):\(st)"
+            if !info.wifiPower.contains(formatted) {
+                info.wifiPower.append(formatted)
+            }
+        }
+    }
+
+    private static func parseIwdUnitErrors(_ lines: [String], into info: inout LinuxBootLogInfo) {
+        let errorSignals = [
+            "fail", "error", "unable", "could not", "cannot", "denied",
+            "timeout", "no wireless", "exited", "rfkill", "crash",
+            "segfault", "not found", "unsupported", "refused", "abort",
+        ]
+        for raw in lines {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let lower = trimmed.lowercased()
+            let mentionsIwd = lower.contains("iwd[") || lower.contains("iwd.service") || lower.contains("iwd:")
+            guard mentionsIwd, errorSignals.contains(where: { lower.contains($0) }) else { continue }
+            var concise = trimmed
+            if concise.hasPrefix("["), let close = concise.firstIndex(of: "]") {
+                concise = String(concise[concise.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+            }
+            concise = String(concise.prefix(120))
+            if !concise.isEmpty && !info.iwdErrors.contains(concise) {
+                info.iwdErrors.append(concise)
+                if info.iwdErrors.count >= 3 { break }
+            }
+        }
+    }
+
     private static func selectKeyDmesgLines(_ lines: [String], maxLines: Int) -> [String] {
         let keywords = [
             "machine model:", "panel", "dsi", "drm", "backlight",
             "rk817", "rk809", "rk808", "pmic", "dwmmc", "mmc0", "mmc1", "mmcblk",
             "joypad", "saradc", "asoc", "simple-audio", "sound", "audio",
             "cpufreq", "opp", "oops", "panic", "bug:", "call trace",
-            "rtl8", "aic8800", "brcm", "bluetooth", "iwd",
+            "usb ", "dwc2", "rtl8", "aic8800", "brcm", "cfg80211", "mac80211",
+            "wlan", "rfkill", "firmware", "bluetooth", "iwd",
             "error", "failed", "timeout", "busy",
         ]
         var selected: [String] = []
@@ -1131,6 +1390,28 @@ public enum CardBootLogs {
 
     // MARK: - Summary Builder (<= 4000 characters)
 
+    private static func formatSummaryFilesList(_ files: [BootLogFile]) -> String {
+        guard !files.isEmpty else { return "none" }
+        var shown: [String] = []
+        var used = 0
+        for (idx, file) in files.enumerated() {
+            let name = file.displayName
+            let added = shown.isEmpty ? name.count : (1 + name.count)
+            if !shown.isEmpty && used + added > maxSummaryFilesListLength {
+                let remaining = files.count - idx
+                return shown.joined(separator: ",") + ",+\(remaining) more"
+            }
+            if shown.isEmpty && name.count > maxSummaryFilesListLength {
+                let truncated = String(name.prefix(maxSummaryFilesListLength))
+                let remaining = files.count - 1
+                return remaining > 0 ? "\(truncated),+\(remaining) more" : truncated
+            }
+            shown.append(name)
+            used += added
+        }
+        return shown.joined(separator: ",")
+    }
+
     private static func buildGizletSummary(
         clientInfo: String,
         stage: BootLogStage,
@@ -1141,7 +1422,7 @@ public enum CardBootLogs {
         emmcDTBs: [FDTInspection]
     ) -> String {
         let overrides = options.activeOverrides.isEmpty ? "none" : options.activeOverrides.joined(separator: ",")
-        let fileList = files.isEmpty ? "none" : files.map(\.displayName).joined(separator: ",")
+        let fileList = formatSummaryFilesList(files)
 
         var headerLines = [
             summaryHeader,
@@ -1180,7 +1461,7 @@ public enum CardBootLogs {
         bootConfig: String?,
         dtbs: [FDTInspection]
     ) -> String {
-        let fileList = files.isEmpty ? "none" : files.map(\.displayName).joined(separator: ",")
+        let fileList = formatSummaryFilesList(files)
         let headerLines = [
             summaryHeader,
             "[client]",
@@ -1285,13 +1566,40 @@ public enum CardBootLogs {
         }
 
         var lines: [String] = []
+        var emittedKeys = Set<String>()
         if !linux.diagSummaryLines.isEmpty {
-            lines.append(contentsOf: linux.diagSummaryLines)
+            for rawLine in linux.diagSummaryLines {
+                var line = rawLine
+                if let eq = line.firstIndex(of: "=") {
+                    let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
+                    let val = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                    emittedKeys.insert(key)
+                    if key == "usb" && !linux.usbDevices.isEmpty {
+                        line = "usb=\(linux.usbDevices.joined(separator: ","))"
+                    } else if key == "audio" && val.caseInsensitiveCompare("none") == .orderedSame && !linux.audioCards.isEmpty {
+                        line = "audio=\(linux.audioCards.joined(separator: ","))"
+                    } else if key == "failed_units" && !linux.failedUnits.isEmpty {
+                        var merged: [String] = []
+                        if val.caseInsensitiveCompare("none") != .orderedSame {
+                            for item in val.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }) where !item.isEmpty {
+                                if !merged.contains(item) { merged.append(item) }
+                            }
+                        }
+                        for unit in linux.failedUnits where !merged.contains(unit) {
+                            merged.append(unit)
+                        }
+                        if !merged.isEmpty {
+                            line = "failed_units=\(merged.joined(separator: ","))"
+                        }
+                    }
+                }
+                lines.append(line)
+            }
         } else {
-            if let osVer = linux.osVersion { lines.append("os_version=\(osVer)") }
-            if let model = linux.machineModel { lines.append("machine_model=\(model)") }
-            if let kernel = linux.kernelVersion { lines.append("kernel=\(kernel)") }
-            if let dsi = linux.dsiProbe { lines.append("dsi_probe=\(dsi)") }
+            if let osVer = linux.osVersion { lines.append("os_version=\(osVer)"); emittedKeys.insert("os_version") }
+            if let model = linux.machineModel { lines.append("machine_model=\(model)"); emittedKeys.insert("machine_model") }
+            if let kernel = linux.kernelVersion { lines.append("kernel=\(kernel)"); emittedKeys.insert("kernel") }
+            if let dsi = linux.dsiProbe { lines.append("dsi_probe=\(dsi)"); emittedKeys.insert("dsi_probe") }
         }
 
         if !linux.drmStatus.isEmpty || linux.backlight != nil {
@@ -1299,19 +1607,33 @@ public enum CardBootLogs {
             if !linux.drmStatus.isEmpty { parts.append("drm=\(linux.drmStatus.joined(separator: ","))") }
             if let bl = linux.backlight { parts.append("backlight=\(bl)") }
             let joined = parts.joined(separator: " ")
-            if !lines.contains(where: { $0.hasPrefix("drm=") }) {
+            if !emittedKeys.contains("drm") {
                 lines.append(joined)
+                emittedKeys.insert("drm")
             }
         }
 
         var tailParts: [String] = []
-        if !linux.audioCards.isEmpty { tailParts.append("audio=\(linux.audioCards.joined(separator: ","))") }
-        if !linux.usbDevices.isEmpty { tailParts.append("usb=\(linux.usbDevices.joined(separator: ","))") }
-        let failedText = linux.failedUnits.isEmpty ? "none" : linux.failedUnits.joined(separator: ",")
-        tailParts.append("failed_units=\(failedText)")
+        if !linux.audioCards.isEmpty && !emittedKeys.contains("audio") {
+            tailParts.append("audio=\(linux.audioCards.joined(separator: ","))")
+        }
+        if !linux.usbDevices.isEmpty && !emittedKeys.contains("usb") {
+            tailParts.append("usb=\(linux.usbDevices.joined(separator: ","))")
+        }
+        if !emittedKeys.contains("failed_units") {
+            let failedText = linux.failedUnits.isEmpty ? "none" : linux.failedUnits.joined(separator: ",")
+            tailParts.append("failed_units=\(failedText)")
+        }
         if let dataStatus = linux.dataMountsStatus { tailParts.append("data=\(dataStatus)") }
         if !tailParts.isEmpty {
             lines.append(tailParts.joined(separator: " "))
+        }
+
+        if !linux.wifiPower.isEmpty {
+            lines.append("wifi_power=\(linux.wifiPower.joined(separator: ","))")
+        }
+        if !linux.iwdErrors.isEmpty {
+            lines.append("iwd_err=\(linux.iwdErrors.joined(separator: "; "))")
         }
 
         return lines.isEmpty ? ["gizlet.log=PRESENT"] : lines
@@ -1504,7 +1826,7 @@ private struct SafeVolumeFS {
         var results: [FileMeta] = []
 
         for entry in entries.sorted() {
-            if entry.hasPrefix("._") || entry == ".DS_Store" { continue }
+            if entry.hasPrefix(".") { continue }
             if let lowerSuffix, !entry.lowercased().hasSuffix(lowerSuffix) { continue }
             let fileURL = dirURL.appendingPathComponent(entry, isDirectory: false)
             var st = stat()
@@ -1517,7 +1839,7 @@ private struct SafeVolumeFS {
         return results
     }
 
-    func readRegularFile(relativePath: String, limit: Int, truncate: Bool = false) throws -> Data {
+    func readRegularFile(relativePath: String, limit: Int, truncate: Bool = false, keepTail: Bool = false) throws -> Data {
         guard let meta = locateRegularFile(relativePath: relativePath) else {
             throw BootLogsError.unsafePath(relativePath)
         }
@@ -1558,6 +1880,14 @@ private struct SafeVolumeFS {
             throw BootLogsError.fileTooLarge(relativePath, limit)
         }
 
+        var trimmedHead = false
+        if truncate && keepTail && st.st_size > Int64(limit) {
+            let offset = off_t(st.st_size - Int64(limit))
+            if lseek(fd, offset, SEEK_SET) >= 0 {
+                trimmedHead = true
+            }
+        }
+
         var data = Data()
         let chunkSize = 65_536
         var buffer = [UInt8](repeating: 0, count: chunkSize)
@@ -1576,6 +1906,20 @@ private struct SafeVolumeFS {
             let more = read(fd, &extra, 1)
             if more > 0 {
                 throw BootLogsError.fileTooLarge(relativePath, limit)
+            }
+        }
+        if trimmedHead {
+            // Drop any partial first line when seeking mid-file so redaction never misses a split token.
+            if let nl = data.prefix(65_536).firstIndex(of: 0x0A), nl < data.index(before: data.endIndex) {
+                data = Data(data[data.index(after: nl)..<data.endIndex])
+            } else {
+                var start = data.startIndex
+                while start < data.endIndex && (data[start] & 0xC0) == 0x80 {
+                    start = data.index(after: start)
+                }
+                if start > data.startIndex {
+                    data = Data(data[start..<data.endIndex])
+                }
             }
         }
         return data
@@ -1688,6 +2032,60 @@ private struct SafeVolumeFS {
             throw BootLogsError.io("Cannot remove \(matched): \(String(cString: strerror(errno)))")
         }
         return matched
+    }
+
+    /// Deletes a regular non-symlink file in `dirFD` by exact entry name; safely skips non-regular files and symlinks.
+    @discardableResult
+    func deleteRegularFileIfPresent(named name: String, in dirFD: Int32) throws -> String? {
+        guard isSafeRootFileName(name) else { return nil }
+        var st = stat()
+        guard fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return nil }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        guard unlinkat(dirFD, name, 0) == 0 else {
+            if errno == ENOENT { return nil }
+            if errno == EROFS { throw BootLogsError.readOnlyVolume(volume.name) }
+            throw BootLogsError.io("Cannot remove \(name): \(String(cString: strerror(errno)))")
+        }
+        return name
+    }
+
+    /// Removes matching depth-1 regular files inside a non-symlink subdirectory of `dirFD`,
+    /// then removes the subdirectory itself if it becomes empty. Never follows symlinks or recurses.
+    func clearRegularFilesInSubdirectory(named dirName: String, in dirFD: Int32, shouldDelete: (String) -> Bool) throws -> [String] {
+        guard isSafeRootFileName(dirName) else { return [] }
+        var st = stat()
+        guard fstatat(dirFD, dirName, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return [] }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else { return [] }
+
+        let subFD = openat(dirFD, dirName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard subFD >= 0 else {
+            if errno == ELOOP || errno == ENOTDIR || errno == ENOENT { return [] }
+            throw BootLogsError.io("Cannot open \(dirName): \(String(cString: strerror(errno)))")
+        }
+
+        var removed: [String] = []
+        do {
+            let children = try listRootEntryNames(in: subFD)
+            for child in children.sorted() where shouldDelete(child) {
+                if let deleted = try deleteRegularFileIfPresent(named: child, in: subFD) {
+                    removed.append("\(dirName)/\(deleted)")
+                }
+            }
+            close(subFD)
+        } catch {
+            close(subFD)
+            throw error
+        }
+
+        // Remove the diagnostics directory only when empty; preserve it if protected files, subdirs, or symlinks remain.
+        if unlinkat(dirFD, dirName, AT_REMOVEDIR) != 0 {
+            let err = errno
+            if err != ENOTEMPTY && err != EEXIST && err != ENOENT && err != EBUSY {
+                if err == EROFS { throw BootLogsError.readOnlyVolume(volume.name) }
+                throw BootLogsError.io("Cannot remove \(dirName): \(String(cString: strerror(err)))")
+            }
+        }
+        return removed
     }
 
     private static func verifyLiveDiskIdentity(_ expected: DiskIdentity, expectedPartition: String?, expectedRoot: URL) -> Bool {
