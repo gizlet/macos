@@ -944,6 +944,37 @@ import Testing
         #expect(report.summary.contains("Failed to open rfkill device"))
         #expect(report.summary.contains("rtl8xxxu 3-1:1.0: Firmware revision 11.1"))
         #expect(report.summary.contains("failed_units=iwd.service"))
+
+        // Non-empty early failed_units must merge with additional late failures (not drop the late one).
+        let earlyWithFailure = earlyLog.replacingOccurrences(of: "failed_units=none", with: "failed_units=early.service")
+        try Data(earlyWithFailure.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet.log"))
+        let mergedReport = CardBootLogs.inspect(volumes: [vol])
+        #expect(mergedReport.summary.contains("failed_units=early.service,iwd.service"))
+    }
+
+    @Test func abbreviatesLongFileInventorySoDiagnosticSectionsSurvive4000CharBudget() throws {
+        let vol = try makeVolumeDir("GIZLETBOOT")
+        let diagDir = vol.mountPoint.appendingPathComponent("diagnostics", isDirectory: true)
+        try FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
+
+        try Data(sampleUBootV2.utf8).write(to: vol.mountPoint.appendingPathComponent("uboot.log"))
+        try Data(sampleGizletLog.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet.log"))
+        for i in 0..<40 {
+            let longName = String(format: "very-long-extra-diagnostic-log-filename-%02d-abcdef.log", i)
+            try Data("x\n".utf8).write(to: vol.mountPoint.appendingPathComponent(longName))
+        }
+        for i in 0..<25 {
+            let longSnap = String(format: "very-long-hardware-snapshot-filename-%02d-123456.log", i)
+            try Data("y\n".utf8).write(to: diagDir.appendingPathComponent(longSnap))
+        }
+
+        let report = CardBootLogs.inspect(volumes: [vol])
+        #expect(report.summary.count <= CardBootLogs.maxSummaryLength)
+        #expect(report.summary.contains("more"))
+        #expect(report.summary.contains("[uboot]"))
+        #expect(report.summary.contains("[linux]"))
+        #expect(report.summary.contains("Game Console G80C"))
+        #expect(report.summary.contains("[dmesg_key]"))
     }
 
     @Test func clearOldLogsCleansExtraLogsAndDiagnosticsWhilePreservingProtectedFilesAndSymlinks() throws {

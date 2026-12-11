@@ -384,6 +384,7 @@ public enum CardBootLogs {
 
     private static let maxLogParseBytes = 4 << 20
     private static let maxRootExtraLogs = 64
+    private static let maxSummaryFilesListLength = 320
     private static let haltStages: Set<String> = ["low-battery", "load-failed", "booti-returned"]
     private static let fatVolumeKinds: Set<String> = ["msdos", "exfat", "fat", "vfat", "fat16", "fat32"]
     private static let maxStockDTBs = 8
@@ -1389,6 +1390,28 @@ public enum CardBootLogs {
 
     // MARK: - Summary Builder (<= 4000 characters)
 
+    private static func formatSummaryFilesList(_ files: [BootLogFile]) -> String {
+        guard !files.isEmpty else { return "none" }
+        var shown: [String] = []
+        var used = 0
+        for (idx, file) in files.enumerated() {
+            let name = file.displayName
+            let added = shown.isEmpty ? name.count : (1 + name.count)
+            if !shown.isEmpty && used + added > maxSummaryFilesListLength {
+                let remaining = files.count - idx
+                return shown.joined(separator: ",") + ",+\(remaining) more"
+            }
+            if shown.isEmpty && name.count > maxSummaryFilesListLength {
+                let truncated = String(name.prefix(maxSummaryFilesListLength))
+                let remaining = files.count - 1
+                return remaining > 0 ? "\(truncated),+\(remaining) more" : truncated
+            }
+            shown.append(name)
+            used += added
+        }
+        return shown.joined(separator: ",")
+    }
+
     private static func buildGizletSummary(
         clientInfo: String,
         stage: BootLogStage,
@@ -1399,7 +1422,7 @@ public enum CardBootLogs {
         emmcDTBs: [FDTInspection]
     ) -> String {
         let overrides = options.activeOverrides.isEmpty ? "none" : options.activeOverrides.joined(separator: ",")
-        let fileList = files.isEmpty ? "none" : files.map(\.displayName).joined(separator: ",")
+        let fileList = formatSummaryFilesList(files)
 
         var headerLines = [
             summaryHeader,
@@ -1438,7 +1461,7 @@ public enum CardBootLogs {
         bootConfig: String?,
         dtbs: [FDTInspection]
     ) -> String {
-        let fileList = files.isEmpty ? "none" : files.map(\.displayName).joined(separator: ",")
+        let fileList = formatSummaryFilesList(files)
         let headerLines = [
             summaryHeader,
             "[client]",
@@ -1555,8 +1578,19 @@ public enum CardBootLogs {
                         line = "usb=\(linux.usbDevices.joined(separator: ","))"
                     } else if key == "audio" && val.caseInsensitiveCompare("none") == .orderedSame && !linux.audioCards.isEmpty {
                         line = "audio=\(linux.audioCards.joined(separator: ","))"
-                    } else if key == "failed_units" && val.caseInsensitiveCompare("none") == .orderedSame && !linux.failedUnits.isEmpty {
-                        line = "failed_units=\(linux.failedUnits.joined(separator: ","))"
+                    } else if key == "failed_units" && !linux.failedUnits.isEmpty {
+                        var merged: [String] = []
+                        if val.caseInsensitiveCompare("none") != .orderedSame {
+                            for item in val.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }) where !item.isEmpty {
+                                if !merged.contains(item) { merged.append(item) }
+                            }
+                        }
+                        for unit in linux.failedUnits where !merged.contains(unit) {
+                            merged.append(unit)
+                        }
+                        if !merged.isEmpty {
+                            line = "failed_units=\(merged.joined(separator: ","))"
+                        }
                     }
                 }
                 lines.append(line)
