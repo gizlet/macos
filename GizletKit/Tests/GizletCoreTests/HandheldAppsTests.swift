@@ -85,9 +85,10 @@ import Testing
     }
 
     private func status(_ id: String, installed: String, version: String, status: String = "update", package: Bool = true,
-                        channel: StoreChannel = .stable, repo: String = "github.com/gizlet/x") throws -> StoreUpdateStatus {
+                        channel: StoreChannel = .stable, repo: String = "github.com/gizlet/x", repositoryID: UInt64? = nil) throws -> StoreUpdateStatus {
         let pkg = package ? #", "package": {"file": "x.gzl", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": 10, "sha256": "aa"}"# : ""
-        let json = #"{"repo": "\#(repo)", "id": "\#(id)", "installed": "\#(installed)", "status": "\#(status)", "version": "\#(version)", "channel": "\#(channel.rawValue)"\#(pkg)}"#
+        let rid = repositoryID.map { #", "repository_id": \#($0)"# } ?? ""
+        let json = #"{"repo": "\#(repo)", "id": "\#(id)", "installed": "\#(installed)", "status": "\#(status)", "version": "\#(version)", "channel": "\#(channel.rawValue)"\#(rid)\#(pkg)}"#
         return try JSONDecoder().decode(StoreUpdateStatus.self, from: Data(json.utf8))
     }
 
@@ -151,5 +152,31 @@ import Testing
         #expect(!HandheldOrigins.isStill(overeaten, on: .stable, in: [fork], records: records))
         // Switched to the other channel meanwhile.
         #expect(!HandheldOrigins.isStill(overeaten, on: .dev, in: [overeaten], records: records))
+    }
+
+    /// A repository renamed and its old name taken by another: a copy installed from the new one
+    /// has the same app ID, version, source and channel, but is not the copy the update was found for.
+    @Test func anUpdateGoesOnlyToACopyFromItsRepository() throws {
+        let records = HandheldOrigins.read(file)
+        let answer = try status("io.gizlet.overeaten", installed: "1.4.0", version: "1.5.0", repositoryID: 42)
+        let update = try #require(HandheldOrigins.updates([answer], for: [overeaten], records: records)["io.gizlet.overeaten"])
+        #expect(update.repositoryID == 42)
+        #expect(HandheldOrigins.isStill(update, in: [overeaten], records: records))
+        var replaced = records
+        replaced["io.gizlet.overeaten"]?.repositoryID = 43
+        #expect(!HandheldOrigins.isStill(update, in: [overeaten], records: replaced))
+
+        // The handheld's record is the copy's repository, whatever the Store answers for the name.
+        let renamed = try status("io.gizlet.overeaten", installed: "1.4.0", version: "1.5.0", repositoryID: 43)
+        #expect(HandheldOrigins.updates([renamed], for: [overeaten], records: records)["io.gizlet.overeaten"]?.repositoryID == 42)
+        // None recorded when asked: the repository the Store answered for.
+        let unrecorded = try #require(HandheldOrigins.updates([answer], for: [overeaten])["io.gizlet.overeaten"])
+        #expect(unrecorded.repositoryID == 42)
+        #expect(!HandheldOrigins.isStill(unrecorded, in: [overeaten], records: replaced))
+        // Neither known, or none recorded now: the copy's name, version and channel decide.
+        let unknown = HandheldUpdate(status: answer, program: overeaten)
+        #expect(HandheldOrigins.isStill(unknown, in: [overeaten], records: replaced))
+        replaced["io.gizlet.overeaten"]?.repositoryID = nil
+        #expect(HandheldOrigins.isStill(update, in: [overeaten], records: replaced))
     }
 }

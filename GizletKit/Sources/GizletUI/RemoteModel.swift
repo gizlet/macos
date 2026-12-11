@@ -626,7 +626,7 @@ public final class RemoteModel {
             // The Store out of reach offers nothing; the handheld still works.
             guard let statuses = try? await client.updates(items), self.isCurrent(turn) else { return }
             // Found for the copies listed when asked; those changed since get none (their check is queued).
-            self.updates[id] = HandheldOrigins.keep(HandheldOrigins.updates(statuses, for: list), for: self.programs[id] ?? [])
+            self.updates[id] = HandheldOrigins.keep(HandheldOrigins.updates(statuses, for: list, records: records), for: self.programs[id] ?? [])
         }
         if checkAgain.remove(id) != nil { await checkUpdates(id) }
     }
@@ -655,7 +655,7 @@ public final class RemoteModel {
         updating[id] = program.id
         defer { if updating[id] == program.id { updating[id] = nil } }
         // It replaces only the copy it was found for.
-        if await installStore(repo, channel: update.channel, tag: update.status.tag, replacing: update.program, on: id) {
+        if await installStore(repo, channel: update.channel, tag: update.status.tag, replacing: update, on: id) {
             updates[id]?[program.id] = nil
         }
     }
@@ -861,11 +861,11 @@ public final class RemoteModel {
 
     /// Downloads a gizlet's handheld package and installs it on a handheld, connecting first; true
     /// once installed. `tag` is the release to install, such as a Publish page row's; without one,
-    /// the newest on `channel`. The handheld updates it from `channel` afterwards. With `replacing`, the
-    /// copy an update was found for, it is installed only while that copy is still the one on the
-    /// handheld, on that channel: an update never brings back an app uninstalled meanwhile, nor
-    /// replaces one installed since.
-    public func installStore(_ repo: String, channel: StoreChannel, tag: String? = nil, replacing expected: HandheldProgram? = nil,
+    /// the newest on `channel`. The handheld updates it from `channel` afterwards. With `replacing`, an
+    /// update, it is installed only while the copy the update was found for is still the one on the
+    /// handheld, from the same repository and on that channel: an update never brings back an app
+    /// uninstalled meanwhile, nor replaces one installed since.
+    public func installStore(_ repo: String, channel: StoreChannel, tag: String? = nil, replacing expected: HandheldUpdate? = nil,
                              on id: String) async -> Bool {
         notes[id] = nil
         if connections[id] != .connected {
@@ -896,7 +896,7 @@ public final class RemoteModel {
                     let now = try await link.programs()
                     // A channel that cannot be read stops the update instead of being guessed.
                     let records = try await self.readOrigins(link, turn)
-                    guard HandheldOrigins.isStill(expected, on: channel, in: now, records: records) else {
+                    guard HandheldOrigins.isStill(expected, in: now, records: records) else {
                         throw StaleUpdate(programs: now, records: records)
                     }
                 }
@@ -908,12 +908,12 @@ public final class RemoteModel {
                 self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
                 result = try await link.install(file, uploads: uploads, origin: HandheldOrigin(package), check: check, progress: self.reporter(id))
             } catch let stale as StaleUpdate {
-                guard self.isCurrent(turn), let expected else { return }
+                guard self.isCurrent(turn), let name = expected?.program.name else { return }
                 self.origins[id] = stale.records
-                self.say(id, .failure, self.l("\(expected.name) changed on the handheld, so the update wasn't installed. Its updates are checked again.",
-                                              "\(expected.name)在掌机上变了，所以没有安装这个更新。已重新检查它的更新。",
-                                              "携帯機の\(expected.name)が変わったため、アップデートはインストールしませんでした。アップデートを確認し直しています。",
-                                              "\(expected.name)在掌機上變了，所以沒有安裝這個更新。已重新檢查它的更新。"))
+                self.say(id, .failure, self.l("\(name) changed on the handheld, so the update wasn't installed. Its updates are checked again.",
+                                              "\(name)在掌机上变了，所以没有安装这个更新。已重新检查它的更新。",
+                                              "携帯機の\(name)が変わったため、アップデートはインストールしませんでした。アップデートを確認し直しています。",
+                                              "\(name)在掌機上變了，所以沒有安裝這個更新。已重新檢查它的更新。"))
                 self.show(stale.programs, on: id)
                 return
             }

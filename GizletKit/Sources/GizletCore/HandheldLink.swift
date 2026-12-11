@@ -597,11 +597,19 @@ public enum HandheldOrigins {
 
     /// Whether the copy an update was found for is still the one installed, from the same Store
     /// entry and on the channel the update is for. An update replaces only that copy; an explicit
-    /// install replaces whatever has the app ID.
-    public static func isStill(_ program: HandheldProgram, on channel: StoreChannel, in programs: [HandheldProgram],
-                               records: [String: Record]) -> Bool {
+    /// install replaces whatever has the app ID. `repositoryID` is the repository the update was
+    /// found in: a copy recorded from another one (a renamed repository whose old name was taken
+    /// again) is not that copy, though its name, version and channel match.
+    public static func isStill(_ program: HandheldProgram, on channel: StoreChannel, repositoryID: UInt64? = nil,
+                               in programs: [HandheldProgram], records: [String: Record]) -> Bool {
         guard let current = programs.first(where: { sameCopy($0, program) }) else { return false }
+        if let repositoryID, let recorded = records[current.id]?.repositoryID, recorded != repositoryID { return false }
         return Self.channel(of: current, in: records) == channel
+    }
+
+    /// Whether the copy `update` was found for is still the one installed (`isStill`).
+    public static func isStill(_ update: HandheldUpdate, in programs: [HandheldProgram], records: [String: Record]) -> Bool {
+        isStill(update.program, on: update.channel, repositoryID: update.repositoryID, in: programs, records: records)
     }
 
     /// Whether two listings of a program are the same installed copy: the same version from the
@@ -618,14 +626,17 @@ public enum HandheldOrigins {
 
     /// What the Store answered that the Apps tab offers, by app ID: a newer version of a program
     /// installed from the Store, on the channel it was asked for. Going back to an older version
-    /// (after a channel was switched) is not offered here.
-    public static func updates(_ statuses: [StoreUpdateStatus], for programs: [HandheldProgram]) -> [String: HandheldUpdate] {
+    /// (after a channel was switched) is not offered here. `records` are the origins the Store was
+    /// asked with: each update keeps the repository its copy was recorded from.
+    public static func updates(_ statuses: [StoreUpdateStatus], for programs: [HandheldProgram],
+                               records: [String: Record] = [:]) -> [String: HandheldUpdate] {
         var found: [String: HandheldUpdate] = [:]
         for status in statuses where status.hasUpdate && !status.isDowngrade {
             guard let version = status.version,
                   let program = programs.first(where: { $0.id == status.appID && $0.source?.isEmpty == false }),
                   GizletVersion.compare(version, program.version) > 0 else { continue }
-            found[program.id] = HandheldUpdate(status: status, program: program)
+            found[program.id] = HandheldUpdate(status: status, program: program,
+                                               repositoryID: records[program.id]?.repositoryID ?? status.repositoryID)
         }
         return found
     }
@@ -636,10 +647,14 @@ public enum HandheldOrigins {
 public struct HandheldUpdate: Equatable, Sendable {
     public var status: StoreUpdateStatus
     public var program: HandheldProgram
+    /// The repository the copy was installed from, as recorded on the handheld, else the one the
+    /// Store answered for; nil when neither is known.
+    public var repositoryID: UInt64?
 
-    public init(status: StoreUpdateStatus, program: HandheldProgram) {
+    public init(status: StoreUpdateStatus, program: HandheldProgram, repositoryID: UInt64? = nil) {
         self.status = status
         self.program = program
+        self.repositoryID = repositoryID
     }
 
     public var version: String { status.version ?? "" }
