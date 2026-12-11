@@ -635,12 +635,10 @@ public final class RemoteModel {
     /// not be read (`HandheldOrigins.records`).
     private func readOrigins(_ link: HandheldLink, _ turn: Turn) async throws -> [String: HandheldOrigins.Record] {
         let device = infos[turn.id]?.places.first { $0.id == "device" }?.path ?? "/data/device"
-        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-origins-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: temp) }
         let download: Result<Data, Error>
         do {
-            try await link.download(HandheldPath.join(device, HandheldOrigins.file), to: temp)
-            download = .success(try Data(contentsOf: temp))
+            // Refused as it arrives once past the limit: a damaged file never fills the disk or memory.
+            download = .success(try await link.read(HandheldPath.join(device, HandheldOrigins.file), limit: HandheldOrigins.limit))
         } catch {
             download = .failure(error)
         }

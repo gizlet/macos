@@ -119,6 +119,8 @@ final class FakeLANHandheld: @unchecked Sendable {
     var log: [String] = []
     /// What each `POST /api/install` asked, as JSON.
     var installs: [[String: Any]] = []
+    /// Files `GET /api/file` serves, by path.
+    var files: [String: Data] = [:]
 
     func expireSessions() { lock.withLock { sessions = [] } }
     var challenges: Int { lock.withLock { log.filter { $0 == "challenge" }.count } }
@@ -178,6 +180,10 @@ final class FakeLANHandheld: @unchecked Sendable {
                 // As Gizlet OS does since it takes one: the origin sent is recorded with the install.
                 let recorded = asked["origin"] is [String: Any] ? #", "origin_recorded": true"# : ""
                 return .json(200, #"{"id": "io.gizlet.lights-on", "name": "Lights On", "version": "0.3.3", "kind": "game", "updated": true\#(recorded)}"#)
+            case ("GET", "/api/file"):
+                let path = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "path" }?.value ?? ""
+                guard let data = files[path] else { return .json(404, #"{"code": "not_found", "message": "no such file"}"#) }
+                return RouteProtocol.Answer(status: 200, body: data)
             default:
                 return .json(404, #"{"code": "not_found", "message": "no such request"}"#)
             }
@@ -310,6 +316,21 @@ final class FakeLANHandheld: @unchecked Sendable {
         #expect(origin["tag"] as? String == "v0.3.3")
         #expect(origin["sha256"] as? String == String(repeating: "c", count: 64))
         #expect(origin["channel"] as? String == "dev")
+    }
+
+    /// A small file read into memory; one past the limit is refused, not kept.
+    @Test func readsASmallFileAndRefusesOnePastTheLimit() async throws {
+        let handheld = FakeLANHandheld()
+        let origins = Data(#"{"io.gizlet.lights-on": {"repo": "github.com/gizlet/lights-on", "channel": "dev"}}"#.utf8)
+        handheld.files["/data/device/store/origins.json"] = origins
+        handheld.files["/data/device/big.json"] = Data(repeating: 0x20, count: 4097)
+        let (link, _) = link(handheld)
+        #expect(try await link.read("/data/device/store/origins.json", limit: 4096) == origins)
+        #expect(try await link.read("/data/device/store/origins.json", limit: origins.count) == origins)
+        await #expect(throws: HandheldError.badAnswer) { try await link.read("/data/device/big.json", limit: 4096) }
+        await #expect(throws: HandheldError.refused(status: 404, code: "not_found", message: "no such file")) {
+            try await link.read("/data/device/none.json", limit: 4096)
+        }
     }
 
     @Test func aDisconnectedLinkAsksNothingMore() async throws {

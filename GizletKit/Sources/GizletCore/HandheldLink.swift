@@ -869,6 +869,13 @@ public actor HandheldLink {
         try await save("/api/file", query: [URLQueryItem(name: "path", value: path)], to: destination)
     }
 
+    /// Reads a small file from the handheld into memory. One longer than `limit` bytes is refused
+    /// (`HandheldError.badAnswer`) as soon as it says so or its bytes go past the limit, never
+    /// received or kept whole.
+    public func read(_ path: String, limit: Int) async throws -> Data {
+        try await read("/api/file", query: [URLQueryItem(name: "path", value: path)], limit: limit)
+    }
+
     /// Saves this boot's system journal, as text, into `destination`.
     public func saveLog(to destination: URL) async throws {
         try await save("/api/logs", query: [URLQueryItem(name: "unit", value: "*"), URLQueryItem(name: "download", value: "1")], to: destination, timeout: 120)
@@ -1085,6 +1092,38 @@ public actor HandheldLink {
             throw refusal((try? Data(contentsOf: file)) ?? Data(), status: http.statusCode)
         }
         try Self.replace(destination, with: file)
+    }
+
+    private func read(_ path: String, query: [URLQueryItem], limit: Int, retry: Bool = true) async throws -> Data {
+        guard !closed else { throw CancellationError() }
+        let request = try await request("GET", path, query: query, contentType: nil, headers: [:], authorized: true, timeout: 30)
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: request)
+        } catch {
+            throw failure(error)
+        }
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse else { throw HandheldError.badAnswer }
+        if http.statusCode == 401, retry, !closed {
+            token = nil
+            return try await read(path, query: query, limit: limit, retry: false)
+        }
+        guard http.expectedContentLength <= Int64(limit) else { throw HandheldError.badAnswer }
+        var data = Data()
+        do {
+            for try await byte in bytes {
+                guard data.count < limit else { throw HandheldError.badAnswer }
+                data.append(byte)
+            }
+        } catch let error as HandheldError {
+            throw error
+        } catch {
+            throw failure(error)
+        }
+        guard (200..<300).contains(http.statusCode) else { throw refusal(data, status: http.statusCode) }
+        return data
     }
 
     /// Puts `file` at `destination`: first beside it, then in its place, so a
