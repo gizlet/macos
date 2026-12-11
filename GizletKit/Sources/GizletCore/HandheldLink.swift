@@ -575,6 +575,15 @@ public enum HandheldOrigins {
         return GizletVersion.isPrerelease(program.version) ? .dev : .stable
     }
 
+    /// Whether the copy an update was found for is still the one installed, from the same Store
+    /// entry and on the channel the update is for. An update replaces only that copy; an explicit
+    /// install replaces whatever has the app ID.
+    public static func isStill(_ program: HandheldProgram, on channel: StoreChannel, in programs: [HandheldProgram],
+                               records: [String: Record]) -> Bool {
+        guard let current = programs.first(where: { $0.id == program.id }) else { return false }
+        return current.version == program.version && current.source == program.source && Self.channel(of: current, in: records) == channel
+    }
+
     /// What the Store answered that the Apps tab offers, by app ID: a newer version of a program
     /// installed from the Store, on the channel it was asked for. Going back to an older version
     /// (after a channel was switched) is not offered here.

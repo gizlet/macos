@@ -46,6 +46,8 @@ public final class RemoteModel {
     /// The address a Bonjour service answers at.
     var resolve: @Sendable (HandheldBrowser.Service) async -> String? = { await HandheldBrowser.resolve($0) }
     /// Makes the connection to a handheld; tests pass a session of their own.
+    /// The session Store requests go out on: updates of the handhelds' apps and the packages installed on them.
+    var storeSession: URLSession = .shared
     var makeLink: (String, String, URL, @escaping @Sendable (String) async throws -> String) -> HandheldLink = {
         HandheldLink(deviceID: $0, key: $1, base: $2, ticket: $3)
     }
@@ -416,8 +418,8 @@ public final class RemoteModel {
                 guard let self, generation == self.generation, epochs[id, default: 0] == epoch, links[id] === link else { return }
                 connectTasks[id] = nil
                 infos[id] = loadedInfo
-                programs[id] = loadedPrograms
                 connections[id] = .connected
+                show(loadedPrograms, on: id)
                 app.log.record("Connected to handheld \(device.displayName) at \(address).")
             } catch {
                 guard let self, generation == self.generation, epochs[id, default: 0] == epoch else { return }
@@ -618,7 +620,7 @@ public final class RemoteModel {
                 return
             }
             await self.app.ensureSiteReady()
-            let client = StoreClient(site: self.app.site, platform: CardTarget.r36.platform)
+            let client = StoreClient(site: self.app.site, platform: CardTarget.r36.platform, session: self.storeSession)
             // The Store out of reach offers nothing; the handheld still works.
             guard let statuses = try? await client.updates(items), self.isCurrent(turn) else { return }
             self.updates[id] = HandheldOrigins.updates(statuses, for: list)
@@ -641,7 +643,7 @@ public final class RemoteModel {
         guard let repo = program.source, let status = updates[id]?[program.id] else { return }
         updating[id] = program.id
         defer { if updating[id] == program.id { updating[id] = nil } }
-        if await installStore(repo, channel: status.channel ?? .stable, tag: status.tag, on: id) {
+        if await installStore(repo, channel: status.channel ?? .stable, tag: status.tag, replacing: program, on: id) {
             updates[id]?[program.id] = nil
         }
     }
@@ -847,8 +849,12 @@ public final class RemoteModel {
 
     /// Downloads a gizlet's handheld package and installs it on a handheld, connecting first; true
     /// once installed. `tag` is the release to install, such as a Publish page row's; without one,
-    /// the newest on `channel`. The handheld updates it from `channel` afterwards.
-    public func installStore(_ repo: String, channel: StoreChannel, tag: String? = nil, on id: String) async -> Bool {
+    /// the newest on `channel`. The handheld updates it from `channel` afterwards. With `replacing`, the
+    /// copy an update was found for, it is installed only while that copy is still the one on the
+    /// handheld, on that channel: an update never brings back an app uninstalled meanwhile, nor
+    /// replaces one installed since.
+    public func installStore(_ repo: String, channel: StoreChannel, tag: String? = nil, replacing expected: HandheldProgram? = nil,
+                             on id: String) async -> Bool {
         notes[id] = nil
         if connections[id] != .connected {
             connect(id)
@@ -866,11 +872,25 @@ public final class RemoteModel {
             let cache = HandheldCache(directory: temp)
             let progress: @Sendable (UInt64, UInt64?) -> Void = { done, total in report(done, total ?? 0) }
             let package = if let tag {
-                try await cache.download(repo: repo, tag: tag, channel: channel, site: self.app.site, progress: progress)
+                try await cache.download(repo: repo, tag: tag, channel: channel, site: self.app.site, session: self.storeSession, progress: progress)
             } else {
-                try await cache.update(repo: repo, channel: channel, site: self.app.site, progress: progress)
+                try await cache.update(repo: repo, channel: channel, site: self.app.site, session: self.storeSession, progress: progress)
             }
             guard let file = package.url else { throw HandheldCacheError.noHandheldPackage }
+            if let expected {
+                let now = try await link.programs()
+                let records = await self.readOrigins(link, turn)
+                guard HandheldOrigins.isStill(expected, on: channel, in: now, records: records) else {
+                    guard self.isCurrent(turn) else { return }
+                    self.origins[id] = records
+                    self.say(id, .failure, self.l("\(expected.name) changed on the handheld, so the update wasn't installed. Its updates are checked again.",
+                                                  "\(expected.name)在掌机上变了，所以没有安装这个更新。已重新检查它的更新。",
+                                                  "携帯機の\(expected.name)が変わったため、アップデートはインストールしませんでした。アップデートを確認し直しています。",
+                                                  "\(expected.name)在掌機上變了，所以沒有安裝這個更新。已重新檢查它的更新。"))
+                    self.show(now, on: id)
+                    return
+                }
+            }
             let uploads = try await self.uploadsFolder(link, turn)
             self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
             let result = try await link.install(file, uploads: uploads, origin: HandheldOrigin(package), progress: self.reporter(id))

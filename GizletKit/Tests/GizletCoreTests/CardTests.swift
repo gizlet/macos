@@ -678,6 +678,30 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(HandheldCache.offer(offered, as: noHandheld, for: .r36) == nil)
     }
 
+    /// The newest release dropped its handheld package, and only the row's older one has it: the
+    /// app's repository and ID come from what the Store installs for another of the release's targets.
+    @Test func downloadsAnOlderReleaseWhenOnlyItHasAHandheldPackage() async throws {
+        let directory = try temporaryDirectory()
+        let cache = HandheldCache(directory: directory)
+        let older = handheldPackage(version: "0.8.0", target: gnu)
+        let olderURL = "https://dl.test/live-0.8.0-only.gzl"
+        let release = """
+            {"repo": "github.com/gizlet/live", "tag": "v0.8.0", "version": "0.8.0", "status": "ready", "packages": [
+              {"file": "live.dmg", "target": "aarch64-apple-darwin", "tier": "full", "size": 3, "sha256": "\(sha)", "url": "https://dl.test/live.dmg"},
+              {"file": "live.gzl", "target": "\(gnu)", "tier": "lite", "size": \(older.count), "sha256": "\(sha256(of: older))", "url": "\(olderURL)"}]}
+            """
+        let session = StubProtocol.session([
+            "\(installURL)?target=\(gnu)&tier=lite&channel=stable": noGNU,
+            "\(installURL)?target=\(CardTarget.musl)&tier=lite&channel=stable": noGNU,
+            "\(installURL)?target=aarch64-apple-darwin&tier=full&channel=stable": offer(Data("mac".utf8), version: "0.9.0", target: "aarch64-apple-darwin"),
+            "https://store.test/api/v1/gizlets/github.com/gizlet/live/releases/v0.8.0": .init(status: 200, body: Data(release.utf8)),
+            olderURL: .init(status: 200, body: older),
+        ])
+        let pinned = try await cache.download(repo: "github.com/gizlet/live", tag: "v0.8.0", channel: .stable, site: site, session: session)
+        #expect(pinned.id == "io.gizlet.live" && pinned.version == "0.8.0" && pinned.channel == .stable && pinned.repositoryID == 901234567)
+        #expect(try Data(contentsOf: try #require(pinned.url)) == older)
+    }
+
     /// A file a pending card change copies outlives a newer version, an unstar and a prune.
     @Test func keepsFilesPendingChangesCopy() async throws {
         let directory = try temporaryDirectory()

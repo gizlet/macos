@@ -105,4 +105,20 @@ import Testing
         let updated = HandheldProgram(id: "io.gizlet.overeaten", name: "自助大胃王", version: "1.5.0", source: "github.com/gizlet/overeaten")
         #expect(HandheldOrigins.updates([try status("io.gizlet.overeaten", installed: "1.4.0", version: "1.5.0")], for: [updated]).isEmpty)
     }
+
+    @Test func anUpdateGoesOnlyToTheCopyItWasFoundFor() {
+        let records = HandheldOrigins.read(file)
+        #expect(HandheldOrigins.isStill(overeaten, on: .stable, in: [overeaten, local], records: records))
+        // Uninstalled meanwhile: not brought back.
+        #expect(!HandheldOrigins.isStill(overeaten, on: .stable, in: [local], records: records))
+        // Updated or replaced from elsewhere meanwhile.
+        let newer = HandheldProgram(id: "io.gizlet.overeaten", name: "自助大胃王", version: "1.5.0", source: "github.com/gizlet/overeaten")
+        #expect(!HandheldOrigins.isStill(overeaten, on: .stable, in: [newer], records: records))
+        let fromFile = HandheldProgram(id: "io.gizlet.overeaten", name: "自助大胃王", version: "1.4.0")
+        #expect(!HandheldOrigins.isStill(overeaten, on: .stable, in: [fromFile], records: records))
+        let fork = HandheldProgram(id: "io.gizlet.overeaten", name: "自助大胃王", version: "1.4.0", source: "github.com/someone/overeaten")
+        #expect(!HandheldOrigins.isStill(overeaten, on: .stable, in: [fork], records: records))
+        // Switched to the other channel meanwhile.
+        #expect(!HandheldOrigins.isStill(overeaten, on: .dev, in: [overeaten], records: records))
+    }
 }
