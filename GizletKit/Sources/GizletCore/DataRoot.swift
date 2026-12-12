@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// The launcher's data folder, laid out as on a Gizlet OS card: `device/` holds
@@ -6,6 +7,7 @@ import Foundation
 /// | Path | Holds |
 /// | --- | --- |
 /// | `device/packages/apps/<id>/` | An installed app, shared by every profile |
+/// | `device/shared/<id>/` | An app's writable content shared by every profile |
 /// | `device/settings/` | Device-wide settings and site selection cache |
 /// | `device/store/` | Store origins, downloads and the art cache |
 /// | `device/current-profile` | The ID of the profile in use |
@@ -34,6 +36,29 @@ public struct DataRoot: Sendable, Equatable {
     public var launcher: URL { device.appendingPathComponent("launcher", isDirectory: true) }
     public var profiles: URL { url.appendingPathComponent("profiles", isDirectory: true) }
     public var currentProfileFile: URL { device.appendingPathComponent("current-profile") }
+
+    /// Creates `GIZLET_SHARED_DIR` under the configured prefix. Open each directory
+    /// without following links before creating its child, including on a relaunch.
+    public func prepareSharedDirectory(for appID: String) throws -> URL {
+        guard isValidAppID(appID) else { throw PackageError.invalid("Invalid app ID") }
+        try FileManager.default.ensureDirectory(url)
+        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC
+        var parent = open(url.path, flags)
+        guard parent >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(parent) }
+        var directory = url
+        for component in ["device", "shared", appID] {
+            guard mkdirat(parent, component, 0o700) == 0 || errno == EEXIST else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            let child = openat(parent, component, flags | O_NOFOLLOW)
+            guard child >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            close(parent)
+            parent = child
+            directory.appendPathComponent(component, isDirectory: true)
+        }
+        return directory
+    }
 }
 
 extension FileManager {

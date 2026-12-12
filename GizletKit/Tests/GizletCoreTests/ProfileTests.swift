@@ -55,6 +55,22 @@ import Testing
         #expect(throws: ProfileError.notFound("../x")) { try profiles.delete("../x") }
     }
 
+    @Test func rejectsUnsafeSharedDirectories() throws {
+        let root = DataRoot(url: try temporaryDirectory())
+        #expect(throws: PackageError.self) { try root.prepareSharedDirectory(for: "../escape") }
+        let id = "io.gizlet.test"
+        let other = try root.prepareSharedDirectory(for: "io.gizlet.other")
+        let link = root.device.appendingPathComponent("shared/\(id)")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: other)
+        #expect(throws: POSIXError.self) { try root.prepareSharedDirectory(for: id) }
+
+        let redirected = DataRoot(url: try temporaryDirectory())
+        try FileManager.default.createDirectory(at: redirected.device, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: redirected.device.appendingPathComponent("shared"), withDestinationURL: other)
+        #expect(throws: POSIXError.self) { try redirected.prepareSharedDirectory(for: id) }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: other.path).isEmpty)
+    }
+
     @Test func keepsSettingsAndFavoritesPerProfile() throws {
         let profiles = Profiles(root: DataRoot(url: try temporaryDirectory()))
         let first = ProfileStore(directory: profiles.directory(try profiles.current().id))
