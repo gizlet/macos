@@ -69,13 +69,13 @@ private struct SignInPanel: View {
     var body: some View {
         let publish = model.publishModel!
         CenteredPanel {
-            HeroSymbol(symbol: "paperplane.fill")
-            Text(l("Sign in to gizlet.io to publish", "登录 gizlet.io 后才能发布", "公開するには gizlet.io にサインインしてください", "登入 gizlet.io 後才能發佈"))
+            HeroSymbol(symbol: "shippingbox.fill")
+            Text(l("Sign in to gizlet.io", "登录 gizlet.io 管理我的作品", "gizlet.io にサインインして作品を管理", "登入 gizlet.io 管理我的作品"))
                 .font(.title2.bold()).multilineTextAlignment(.center)
-            Text(l("The publish console uploads builds with your Gizlet account. You sign in in your browser; the Launcher never sees your password.",
-                   "发布台用你的 Gizlet 账号上传 build。登录在浏览器里完成，启动器不会看到你的密码。",
-                   "公開コンソールは Gizlet アカウントでビルドをアップロードします。サインインはブラウザで行うので、ランチャーがパスワードを見ることはありません。",
-                   "發佈台用你的 Gizlet 帳號上傳 build。登入在瀏覽器裡完成，啟動器不會看到你的密碼。"))
+            Text(l("Manage your hosted and GitHub gizlets, upload builds, switch stable releases, and configure Gizlet IDs. You sign in in your browser; the Launcher never sees your password.",
+                   "在这里统一管理你的托管和 GitHub 作品、上传 build、切换稳定版并设置 Gizlet ID。登录在浏览器里完成，启动器不会看到你的密码。",
+                   "ホスト型および GitHub の作品をまとめて管理し、ビルドのアップロード、安定版の切り替え、Gizlet ID の設定ができます。サインインはブラウザで行い、ランチャーがパスワードを見ることはありません。",
+                   "在這裡統一管理你的託管和 GitHub 作品、上傳 build、切換穩定版並設定 Gizlet ID。登入在瀏覽器裡完成，啟動器不會看到你的密碼。"))
                 .foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             if let problem = publish.signInProblem {
                 NoticeBox(text: problem)
@@ -305,10 +305,13 @@ private struct ConsoleHeader: View {
             VStack(alignment: .leading, spacing: 4) {
                 Menu {
                     ForEach(publish.gizlets) { item in
+                        let badge = l.gizletTypeBadge(kind: item.kind, category: item.category, platform: item.platform)
+                        let origin = item.isHosted ? l("Hosted", "托管", "ホスト", "託管") : "GitHub"
+                        let title = "\(item.name) — \(badge) · \(origin)"
                         Button {
                             Task { await publish.select(item.repo) }
                         } label: {
-                            if item.repo == gizlet.repo { Label(item.name, systemImage: "checkmark") } else { Text(item.name) }
+                            if item.repo == gizlet.repo { Label(title, systemImage: "checkmark") } else { Text(title) }
                         }
                     }
                     Divider()
@@ -318,9 +321,24 @@ private struct ConsoleHeader: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .help(l("Switch gizlets or make a new one", "切换 gizlet，或者新建一个", "gizlet を切り替えるか、新しく作成します", "切換 gizlet，或者新建一個"))
+                .help(l("Switch gizlets or make a new one", "切换作品，或者新建一个", "作品を切り替えるか、新しく作成します", "切換作品，或者新建一個"))
                 Text(gizlet.repo).font(.callout.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
-                if let state { VisibilityLabel(state: state) }
+                HStack(spacing: 8) {
+                    let typeBadge = l.gizletTypeBadge(kind: state?.gizletKind ?? gizlet.kind,
+                                                      category: state?.category ?? gizlet.category,
+                                                      platform: state?.platform ?? gizlet.platform)
+                    let isRuntime = (state?.gizletKind ?? gizlet.kind) == "runtime"
+                    StatusPill(text: typeBadge, tone: isRuntime ? .busy : .plain)
+                    let originText: String = {
+                        let hosted = state?.isHosted ?? gizlet.isHosted
+                        if hosted && (state?.github != nil || gizlet.github != nil) {
+                            return l("Hosted · GitHub", "托管 · GitHub", "ホスト · GitHub", "託管 · GitHub")
+                        }
+                        return hosted ? l("Hosted", "托管", "ホスト", "託管") : "GitHub"
+                    }()
+                    StatusPill(text: originText, tone: .plain)
+                    if let state { VisibilityLabel(state: state) }
+                }
             }
             Spacer(minLength: 16)
             if let state, state.builds.contains(where: \.isReady) {
@@ -569,6 +587,7 @@ private struct BuildsTab: View {
                     StatTile(symbol: "number", title: l("Next build", "下一个 build", "次のビルド", "下一個 build"),
                              value: "#\(state.nextBuild)", detail: nextVer) { EmptyView() }
                 }
+                TypeConfigurationCard(state: state)
                 UploadCard(state: state)
             }
             BuildsList(state: state, promoting: $promoting)
@@ -649,6 +668,117 @@ private struct StatTile<Accessory: View>: View {
         .padding(.horizontal, 14).padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(CardSurface())
+    }
+}
+
+/// Type-adapted configuration summary card (Native App / Emulator·PortMaster Game / Runtime / Service).
+private struct TypeConfigurationCard: View {
+    @Environment(\.l) private var l
+    let state: HostedState
+
+    private var isRuntime: Bool { state.effectiveGizletKind == "runtime" }
+    private var isService: Bool { state.effectiveGizletKind == "service" }
+    private var isRunnerBackedGame: Bool {
+        if let p = state.effectiveGamePlatform, p != "native" { return true }
+        return state.runner != nil || state.payload != nil
+    }
+
+    var body: some View {
+        let rows = configRows
+        let note = typeNote
+        if !rows.isEmpty || note != nil {
+            Card(spacing: 10) {
+                HStack(spacing: 10) {
+                    IconTile(symbol: symbol, tint: isRuntime ? .accentColor : isService ? .orange : .secondary, size: 30)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title).font(.headline)
+                        if let note {
+                            Text(note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    StatusPill(text: l.gizletTypeBadge(kind: state.gizletKind, category: state.category, platform: state.platform),
+                               tone: isRuntime ? .busy : .plain)
+                }
+                if !rows.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                                Text(row.label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                                    .frame(width: 110, alignment: .leading)
+                                Text(row.value).font(.callout.monospaced()).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var symbol: String {
+        if isRuntime { return "cube.box.fill" }
+        if isService { return "gearshape.2.fill" }
+        if isRunnerBackedGame { return "gamecontroller.fill" }
+        return "app.badge.checkmark"
+    }
+
+    private var title: String {
+        if isRuntime { return l("Shared Runtime Package", "共享运行时包", "共有ランタイムパッケージ", "共用執行時期套件") }
+        if isService { return l("Background Service", "后台服务", "バックグラウンドサービス", "背景服務") }
+        if isRunnerBackedGame { return l("Runner / Emulator Game", "模拟器 / PortMaster 游戏", "エミュレータ / PortMaster ゲーム", "模擬器 / PortMaster 遊戲") }
+        return state.category == "game"
+            ? l("Native Game", "原生游戏", "ネイティブゲーム", "原生遊戲")
+            : l("Native App", "原生应用", "ネイティブアプリ", "原生應用")
+    }
+
+    private var typeNote: String? {
+        if isRuntime {
+            return l("Hidden from Store browsing; installed and shared automatically on Gizlet OS when dependent gizlets install.",
+                     "默认不在商店主浏览页展示；当依赖它的作品安装到质子 OS 时自动拉取并复用。",
+                     "ストア一覧には表示されず、依存する作品のインストール時に Gizlet OS で自動取得・共有されます。",
+                     "預設不在商店主瀏覽頁展示；當相依作品安裝到質子 OS 時自動取得並共用。")
+        }
+        if isService {
+            return l("Runs in the background on Gizlet OS; users confirm capabilities before installing.",
+                     "在质子 OS 后台运行；用户安装前需要确认权限。",
+                     "Gizlet OS のバックグラウンドで動作し、インストール前に権限の確認が必要です。",
+                     "在質子 OS 背景運行；使用者安裝前需要確認權限。")
+        }
+        if isRunnerBackedGame {
+            return l("Required runner and runtime packages are resolved and downloaded automatically during installation.",
+                     "安装时会自动解析并拉取所需的 runner 与运行时依赖包。",
+                     "インストール時に必要なランナーとランタイムが自動で解決・取得されます。",
+                     "安裝時會自動解析並取得所需的 runner 與執行時期依賴套件。")
+        }
+        return nil
+    }
+
+    private var configRows: [(label: String, value: String)] {
+        var rows: [(String, String)] = []
+        if let p = state.effectiveGamePlatform {
+            rows.append((l("Platform", "平台", "プラットフォーム", "平台"), l.gamePlatform(p)))
+        }
+        if let rootfs = state.rootfs, !rootfs.isEmpty {
+            rows.append(("RootFS", rootfs))
+        }
+        if !state.mountNames.isEmpty {
+            rows.append((l("Mount names", "挂载名", "マウント名", "掛載名稱"), state.mountNames.joined(separator: ", ")))
+        }
+        if let runner = state.runner, !runner.isEmpty {
+            rows.append((l("Runner", "运行器", "ランナー", "執行器"), runner))
+        }
+        if !state.runtimes.isEmpty {
+            rows.append((l("Runtimes", "运行时依赖", "ランタイム", "執行時期依賴"), state.runtimes.joined(separator: ", ")))
+        }
+        if let payload = state.payload, !payload.isEmpty {
+            rows.append((l("Payload", "载荷包", "ペイロード", "載荷包"), payload))
+        }
+        if !state.args.isEmpty {
+            rows.append((l("Arguments", "启动参数", "起動引数", "啟動參數"), state.args.joined(separator: " ")))
+        }
+        return rows
     }
 }
 
@@ -1311,13 +1441,7 @@ private struct GizletSettingsTab: View {
                            note: l("Cannot change; the id in uploaded gizlet.toml files must match it", "建立后不能改；上传的 gizlet.toml 的 id 必须和它一样",
                                    "作成後は変更できません。アップロードする gizlet.toml の id はこれと同じにしてください", "建立後不能改；上傳的 gizlet.toml 的 id 必須和它一樣")) { EmptyView() }
                 Divider().padding(.leading, 62)
-                let link = state.shortLink != nil ? publish.installLink(state) : nil
-                SettingRow(symbol: "link", title: l("Short link", "短链", "短縮リンク", "短鏈"), value: publish.shortLinkText(state) ?? "—",
-                           note: link == nil ? l("Assigned when the first build is ready", "第一个 build 就绪后分配", "最初のビルドの準備ができると割り当てられます", "第一個 build 就緒後分配") : nil) {
-                    if let link {
-                        Button { publish.copy(link) } label: { Label(l("Copy", "复制", "コピー", "複製"), systemImage: "doc.on.doc").labelStyle(.titleAndIcon) }
-                    }
-                }
+                GizletIDSettingRow(state: state)
                 Divider().padding(.leading, 62)
                 SettingRow(symbol: "folder", title: l("Project folder", "项目文件夹", "プロジェクトフォルダ", "專案資料夾"),
                            value: publish.folder(for: state.repo).map { $0.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") } ?? "—") {
@@ -1352,6 +1476,173 @@ private struct GizletSettingsTab: View {
             if case .success(let folder) = result { publish.setFolder(folder, for: state.repo) }
         }
         .sheet(isPresented: $deleting) { DeleteSheet(state: state).environment(model).environment(\.l, l) }
+    }
+}
+
+/// Editable Gizlet ID (short link) row in Settings: checks availability live, saves via PUT, removes via DELETE.
+private struct GizletIDSettingRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let state: HostedState
+    @State private var input = ""
+    @State private var statusText = ""
+    @State private var statusGood = false
+    @State private var checking = false
+    @State private var saving = false
+    @State private var checkTask: Task<Void, Never>?
+
+    private var currentID: String { state.gizletID ?? state.shortLink ?? "" }
+    private var hostPrefix: String {
+        let site = model.site.displaySite.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")
+        return "\(site)/"
+    }
+
+    var body: some View {
+        let publish = model.publishModel!
+        let normalized = GizletLinkValidation.normalize(input)
+        let minLen = publish.accountInfo?.effectiveLinkMinLength ?? 6
+        let unchanged = normalized == currentID
+        let localProblem = normalized.isEmpty ? nil : GizletLinkValidation.problem(for: normalized, minLength: minLen)
+        let canSave = state.canManage && !saving && !normalized.isEmpty && !unchanged && localProblem == nil && !publish.busy.contains(state.repo)
+
+        HStack(alignment: .top, spacing: 12) {
+            IconTile(symbol: "link", tint: .secondary, size: 34)
+            Text("Gizlet ID").foregroundStyle(.secondary).frame(width: 120, alignment: .leading).padding(.top, 6)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 4) {
+                    Text(hostPrefix).font(.body.monospaced()).foregroundStyle(.secondary)
+                    TextField(l("custom-id", "自定义短链", "カスタムID", "自訂短鏈"), text: $input)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.body.monospaced())
+                        .disabled(!state.canManage || saving)
+                        .frame(maxWidth: 240)
+                        .onSubmit { if canSave { submitSave(publish) } }
+                    if state.canManage {
+                        Button(l("Save", "保存", "保存", "儲存")) { submitSave(publish) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!canSave)
+                    }
+                    if !currentID.isEmpty, let url = publish.installLink(state) {
+                        Button { publish.copy(url) } label: {
+                            Label(l("Copy", "复制", "コピー", "複製"), systemImage: "doc.on.doc").labelStyle(.titleAndIcon)
+                        }
+                    }
+                    if state.canManage && !currentID.isEmpty {
+                        Button(l("Remove", "移除", "解除", "移除"), role: .destructive) { submitRemove(publish) }
+                            .disabled(saving || publish.busy.contains(state.repo))
+                    }
+                }
+                if checking {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(l("Checking availability…", "正在检查是否可用…", "利用可能か確認中…", "正在檢查是否可用…"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if !statusText.isEmpty {
+                    Text(statusText).font(.caption).foregroundStyle(statusGood ? Color.green : Color.red)
+                } else {
+                    Text(l("At least \(minLen) characters (lowercase letters, digits, single hyphens). Previous IDs redirect for 30 days.",
+                           "至少 \(minLen) 个字符（小写字母、数字和单个连字符）。修改后旧 ID 仍保留重定向 30 天。",
+                           "\(minLen) 文字以上（小文字・数字・単一のハイフン）。変更後も以前の ID は 30 日間リダイレクトされます。",
+                           "至少 \(minLen) 個字元（小寫字母、數字和單個連字號）。修改後舊 ID 仍保留重導向 30 天。"))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 11)
+        .onAppear { syncFromState() }
+        .onChange(of: state.repo) { _, _ in syncFromState() }
+        .onChange(of: currentID) { _, _ in syncFromState() }
+        .onChange(of: input) { _, newValue in scheduleCheck(newValue, publish: publish, minLen: minLen) }
+    }
+
+    private func syncFromState() {
+        checkTask?.cancel()
+        input = currentID
+        statusText = ""
+        checking = false
+    }
+
+    private func scheduleCheck(_ raw: String, publish: PublishModel, minLen: Int) {
+        checkTask?.cancel()
+        checking = false
+        let id = GizletLinkValidation.normalize(raw)
+        if id.isEmpty || id == currentID {
+            statusText = ""
+            return
+        }
+        if let problem = GizletLinkValidation.problem(for: id, minLength: minLen) {
+            statusGood = false
+            statusText = l.linkProblem(problem)
+            return
+        }
+        checking = true
+        let repo = state.repo
+        checkTask = Task {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            let result = await publish.checkLink(id, for: repo)
+            guard !Task.isCancelled, GizletLinkValidation.normalize(input) == id else { return }
+            checking = false
+            switch result {
+            case .available:
+                statusGood = true
+                statusText = l("\(hostPrefix)\(id) is available.", "\(hostPrefix)\(id) 可用。", "\(hostPrefix)\(id) は利用可能です。", "\(hostPrefix)\(id) 可用。")
+            case .mine(let current):
+                statusGood = true
+                statusText = current
+                    ? l("Already this gizlet's Gizlet ID.", "已是当前作品的 Gizlet ID。", "すでにこの作品の Gizlet ID です。", "已是當前作品的 Gizlet ID。")
+                    : l("\(hostPrefix)\(id) is available.", "\(hostPrefix)\(id) 可用。", "\(hostPrefix)\(id) は利用可能です。", "\(hostPrefix)\(id) 可用。")
+            case .taken:
+                statusGood = false
+                statusText = l("\(hostPrefix)\(id) is already taken.", "\(hostPrefix)\(id) 已被占用。", "\(hostPrefix)\(id) はすでに使用されています。", "\(hostPrefix)\(id) 已被佔用。")
+            case .reserved:
+                statusGood = false
+                statusText = l("\(id) is reserved.", "\(id) 是系统保留词。", "\(id) は予約されています。", "\(id) 是系統保留詞。")
+            case .invalid(let msg):
+                statusGood = false
+                statusText = msg
+            case nil:
+                break
+            }
+        }
+    }
+
+    private func submitSave(_ publish: PublishModel) {
+        checkTask?.cancel()
+        checking = false
+        saving = true
+        let id = input
+        let repo = state.repo
+        Task {
+            let err = await publish.saveLink(id, for: repo)
+            saving = false
+            if let err {
+                statusGood = false
+                statusText = err
+            } else {
+                statusText = ""
+            }
+        }
+    }
+
+    private func submitRemove(_ publish: PublishModel) {
+        checkTask?.cancel()
+        checking = false
+        saving = true
+        let repo = state.repo
+        Task {
+            let err = await publish.removeLink(for: repo)
+            saving = false
+            if let err {
+                statusGood = false
+                statusText = err
+            } else {
+                input = ""
+                statusText = ""
+            }
+        }
     }
 }
 
@@ -1442,8 +1733,12 @@ private struct NewGizletSheet: View {
                 }
                 if let inspect = draft.inspect {
                     let platforms = Set(inspect.packages.map(\.platform)).count
-                    Text("gizlet.toml：") + Text(inspect.name).bold() + Text(" · \(inspect.appID) · version \(inspect.version ?? "0.1.0") · ")
-                        + Text(l("\(platforms) platforms", "\(platforms) 个平台", "\(platforms) プラットフォーム", "\(platforms) 個平台"))
+                    let typeBadge = l.gizletTypeBadge(kind: inspect.kind, category: inspect.category, platform: inspect.platform)
+                    HStack(spacing: 8) {
+                        Text("gizlet.toml：") + Text(inspect.name).bold() + Text(" · \(inspect.appID) · version \(inspect.version ?? "0.1.0") · ")
+                            + Text(l("\(platforms) platforms", "\(platforms) 个平台", "\(platforms) プラットフォーム", "\(platforms) 個平台"))
+                        StatusPill(text: typeBadge, tone: inspect.kind == "runtime" ? .busy : .plain)
+                    }
                     if let existing = draft.existing {
                         HStack {
                             Text(l("This folder is \(existing)'s project already.", "这个文件夹已经是 \(existing) 的项目。", "このフォルダはすでに \(existing) のプロジェクトです。", "這個資料夾已經是 \(existing) 的專案。"))

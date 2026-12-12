@@ -14,6 +14,9 @@ public final class StoreModel {
 
     public private(set) var featured: StoreFeatured?
     public private(set) var shelves: [Shelf: [StoreSummary]] = [:]
+    public var selectedGamePlatform: StoreGamePlatform? = nil
+    public private(set) var platformGames: [StoreGamePlatform: [StoreSummary]] = [:]
+    public private(set) var loadingPlatform: StoreGamePlatform? = nil
     public private(set) var results: [StoreSummary]?
     public private(set) var loading = false
     public private(set) var error: String?
@@ -29,6 +32,7 @@ public final class StoreModel {
     public private(set) var detailErrors: [String: String] = [:]
     public private(set) var installing: [String: Double] = [:]
     private var searchTask: Task<Void, Never>?
+    private var platformTask: Task<Void, Never>?
     /// When each gizlet's page last loaded, so installed gizlets' channel versions stay recent.
     private var detailLoaded: [String: Date] = [:]
     /// Whether a gizlet's newer development release has a package for this Mac,
@@ -48,9 +52,13 @@ public final class StoreModel {
         loadTask = nil
         searchTask?.cancel()
         searchTask = nil
+        platformTask?.cancel()
+        platformTask = nil
         loading = false
+        loadingPlatform = nil
         featured = nil
         shelves = [:]
+        platformGames = [:]
         results = nil
         details = [:]
         detailLoaded = [:]
@@ -99,10 +107,14 @@ public final class StoreModel {
                 async let apps = client.browse(category: Shelf.apps.rawValue)
                 let loaded = try await (featured, games, apps)
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                self.featured = loaded.0
-                shelves[.games] = loaded.1
-                shelves[.apps] = loaded.2
+                self.featured = Self.withoutRuntimes(loaded.0)
+                shelves[.games] = loaded.1.filter { !$0.isRuntime }
+                shelves[.apps] = loaded.2.filter { !$0.isRuntime }
+                platformGames = [:]
                 error = nil
+                if let active = selectedGamePlatform {
+                    selectGamePlatform(active)
+                }
             } catch is CancellationError {
             } catch {
                 guard !Task.isCancelled, siteGeneration == generation else { return }
@@ -121,6 +133,52 @@ public final class StoreModel {
 
     public func retrySearch() {
         queryChanged()
+    }
+
+    /// Games shown on the Games shelf for `platform` (nil = All platforms). Uses server-filtered results
+    /// when loaded, falling back to local filtering (mapping `platform == nil` games to `"native"`).
+    public func games(for platform: StoreGamePlatform?) -> [StoreSummary] {
+        guard let platform else { return shelves[.games] ?? [] }
+        if let loaded = platformGames[platform] { return loaded }
+        return (shelves[.games] ?? []).filter { $0.effectiveGamePlatform == platform.rawValue }
+    }
+
+    /// Selects a Games platform filter and refreshes that platform's slice from the Store API.
+    public func selectGamePlatform(_ platform: StoreGamePlatform?) {
+        selectedGamePlatform = platform
+        platformTask?.cancel()
+        platformTask = nil
+        loadingPlatform = nil
+        guard let platform else { return }
+        let generation = siteGeneration
+        loadingPlatform = platform
+        platformTask = Task {
+            await app.ensureSiteReady()
+            guard !Task.isCancelled, siteGeneration == generation else { return }
+            let client = self.client
+            do {
+                let loaded = try await client.browse(category: Shelf.games.rawValue, platform: platform.rawValue)
+                guard !Task.isCancelled, siteGeneration == generation else { return }
+                platformGames[platform] = loaded.filter { !$0.isRuntime }
+            } catch is CancellationError {
+            } catch {
+                // Keep local fallback slice if offline or transient failure.
+            }
+            if siteGeneration == generation, loadingPlatform == platform {
+                loadingPlatform = nil
+            }
+        }
+    }
+
+    private static func withoutRuntimes(_ featured: StoreFeatured) -> StoreFeatured {
+        var copy = featured
+        copy.hero = copy.hero.filter { !$0.isRuntime }
+        copy.sections = copy.sections.compactMap { section in
+            var s = section
+            s.gizlets = s.gizlets.filter { !$0.isRuntime }
+            return s.gizlets.isEmpty ? nil : s
+        }
+        return copy
     }
 
     private func queryChanged() {
@@ -144,7 +202,7 @@ public final class StoreModel {
             do {
                 let found = try await client.search(words)
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                results = found
+                results = found.filter { !$0.isRuntime }
                 searchError = nil
             } catch is CancellationError {
             } catch {

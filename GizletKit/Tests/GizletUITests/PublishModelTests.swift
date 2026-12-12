@@ -896,7 +896,8 @@ let snailKey = "gizlet.io/idy/rocket-snail"
     @Test func thePublishPageIsInTheSidebar() {
         #expect(Page.device == [.library, .updates, .card, .publish, .logs])
         #expect(Page(name: "publish") == .publish)
-        #expect(Page.publish.title(Localizer(language: .chinese)) == "发布")
+        #expect(Page.publish.title(Localizer(language: .english)) == "Gizlets")
+        #expect(Page.publish.title(Localizer(language: .chinese)) == "我的作品")
     }
 
     /// Cancelling sign-in while `/me` is in flight must not keep the token in the keychain.
@@ -963,6 +964,98 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         server["done"] = "1"
         try await eventually(10, "moon-garden ready") { publish.upload == nil && notices == ["Build #4 is ready: v0.1.0-dev.4."] }
         #expect(PublishSettings.load(from: root).uploads.isEmpty)
+    }
+
+    @Test func checksSavesAndRemovesGizletIDOnModel() async throws {
+        let root = try scratchRoot()
+        let server = FakePublishServer()
+        server["link"] = "old-id"
+        let (model, host) = try publishModel(root) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"):
+                return (200, #"{"user":{"name":"Idy","handle":"idy","link_min_length":4}}"#)
+            case ("GET", "/api/v1/me/gizlets"), ("GET", "/api/v1/hosted"):
+                return (200, snailList)
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/manage"):
+                let linkJSON = server["link"].map { #""\#($0)""# } ?? "null"
+                return (200, """
+                    {"kind":"hosted","can_manage":true,"repo":"gizlet.io/idy/rocket-snail","owner":"idy","slug":"rocket-snail",
+                     "id":"io.gizlet.rocket-snail","name":"Rocket Snail","version":"0.1.0","next_build":2,
+                     "gizlet_id":\(linkJSON),"short_link":\(linkJSON),"share_url":"https://gizlet.io/idy/rocket-snail","latest_art":[],"builds":[]}
+                    """)
+            case ("GET", "/api/v1/links/new-id"):
+                return (404, #"{"error":{"code":"not_found","message":"no","available":true}}"#)
+            case ("PUT", "/api/v1/me/gizlets/gizlet.io/idy/rocket-snail/link"):
+                server["link"] = "new-id"
+                return (200, #"{"id":"new-id","url":"https://gizlet.io/new-id","repo":"gizlet.io/idy/rocket-snail"}"#)
+            case ("DELETE", "/api/v1/me/gizlets/gizlet.io/idy/rocket-snail/link"):
+                server["link"] = nil
+                return (204, "")
+            default:
+                return (404, notFound)
+            }
+        }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(10, "state loaded") { publish.states[snailKey]?.gizletID == "old-id" }
+
+        #expect(await publish.checkLink("new-id", for: snailKey) == .available)
+        // Local validation blocks too-short IDs before sending a network request.
+        let tooShort = await publish.saveLink("ab", for: snailKey)
+        #expect(tooShort != nil)
+        #expect(await publish.saveLink("new-id", for: snailKey) == nil)
+        #expect(publish.states[snailKey]?.gizletID == "new-id")
+
+        #expect(await publish.removeLink(for: snailKey) == nil)
+        #expect(publish.states[snailKey]?.gizletID == nil)
+        let methods = PublishSiteProtocol.requests(to: host).filter { $0.path.hasSuffix("/link") }.map(\.method)
+        #expect(methods == ["PUT", "DELETE"])
+    }
+
+    @Test func storeModelHidesRuntimesAndFiltersGamesByPlatform() async throws {
+        let root = try scratchRoot()
+        let host = "s\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(12)).test"
+        setenv("GIZLET_MIRROR", "https://\(host)", 1)
+        defer { unsetenv("GIZLET_MIRROR") }
+        let model = AppModel(root: root, tokens: MemoryTokenStore(nil))
+        let session = PublishSiteProtocol.serve(host) { request in
+            switch request.path {
+            case "/api/v1/featured":
+                return (200, """
+                    {"hero":[
+                      {"repo":"github.com/gizlet/rt","id":"io.gizlet.rt","name":"RT","kind":"runtime","category":"app"},
+                      {"repo":"github.com/gizlet/hero-game","id":"io.gizlet.hero","name":"Hero","kind":"app","category":"game"}
+                    ],"sections":[
+                      {"id":"games","title":"Games","gizlets":[
+                        {"repo":"github.com/gizlet/rt","id":"io.gizlet.rt","name":"RT","kind":"runtime","category":"app"},
+                        {"repo":"github.com/gizlet/hero-game","id":"io.gizlet.hero","name":"Hero","kind":"app","category":"game"}
+                      ]}
+                    ]}
+                    """)
+            case "/api/v1/gizlets":
+                return (200, """
+                    {"gizlets":[
+                      {"repo":"github.com/gizlet/legacy-game","id":"io.gizlet.legacy","name":"Legacy","kind":"app","category":"game","platform":null},
+                      {"repo":"github.com/gizlet/pm-game","id":"io.gizlet.pm","name":"PM","kind":"app","category":"game","platform":"portmaster"},
+                      {"repo":"github.com/gizlet/rt","id":"io.gizlet.rt","name":"RT","kind":"runtime","category":"app"}
+                    ]}
+                    """)
+            default:
+                return (404, notFound)
+            }
+        }
+        model.storeModel.client = StoreClient(site: model.site, platform: model.platform, session: session)
+        await model.storeModel.reload()
+
+        // Runtimes are stripped defensively from hero, sections, and shelves.
+        #expect(model.storeModel.featured?.hero.map(\.repo) == ["github.com/gizlet/hero-game"])
+        #expect(model.storeModel.featured?.sections.first?.gizlets.map(\.repo) == ["github.com/gizlet/hero-game"])
+        #expect(model.storeModel.shelves[.games]?.map(\.repo) == ["github.com/gizlet/legacy-game", "github.com/gizlet/pm-game"])
+
+        // Local fallback maps platform == nil games to "native".
+        #expect(model.storeModel.games(for: .native).map(\.repo) == ["github.com/gizlet/legacy-game"])
+        #expect(model.storeModel.games(for: .portmaster).map(\.repo) == ["github.com/gizlet/pm-game"])
+        #expect(model.storeModel.games(for: .psp).isEmpty)
     }
 }
 

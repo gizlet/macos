@@ -514,6 +514,73 @@ public final class PublishModel {
         openInBrowser(url)
     }
 
+    /// Checks whether a Gizlet ID is available for `key`.
+    public func checkLink(_ id: String, for key: String) async -> GizletLinkAvailability? {
+        let caller = currentCaller()
+        do {
+            let result = try await caller.client.checkLink(id, for: key)
+            guard isCurrent(caller) else { return nil }
+            return result
+        } catch is CancellationError {
+            return nil
+        } catch {
+            guard isCurrent(caller) else { return nil }
+            return .invalid(l.publishError(error))
+        }
+    }
+
+    /// Saves a Gizlet ID for `key` via `PUT /api/v1/me/gizlets/{key}/link`. Returns an error message on failure, else nil.
+    public func saveLink(_ rawID: String, for key: String) async -> String? {
+        guard let repo = StoreRepo(key) else { return nil }
+        let id = GizletLinkValidation.normalize(rawID)
+        let minLen = accountInfo?.effectiveLinkMinLength ?? 6
+        if let problem = GizletLinkValidation.problem(for: id, minLength: minLen) {
+            return l.linkProblem(problem)
+        }
+        busy.insert(key)
+        defer { busy.remove(key) }
+        let caller = currentCaller()
+        do {
+            let info = try await caller.client.setLink(repo, id: id)
+            guard isCurrent(caller) else { return nil }
+            let host = app?.site.displaySite.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "") ?? "gizlet.io"
+            let shown = "\(host)/\(info.id)"
+            say(.success, l("Saved Gizlet ID \(shown).", "已保存 Gizlet ID \(shown)。", "Gizlet ID \(shown) を保存しました。", "已儲存 Gizlet ID \(shown)。"),
+                installLink: info.url?.absoluteString ?? "https://\(shown)")
+            await loadState(key)
+            return nil
+        } catch {
+            guard isCurrent(caller) else { return nil }
+            if failed(error) { return nil }
+            return l.publishError(error)
+        }
+    }
+
+    /// Removes the Gizlet ID of `key` via `DELETE /api/v1/me/gizlets/{key}/link`.
+    public func removeLink(for key: String) async -> String? {
+        guard let repo = StoreRepo(key) else { return nil }
+        let previous = states[key]?.shortLink
+        busy.insert(key)
+        defer { busy.remove(key) }
+        let caller = currentCaller()
+        do {
+            try await caller.client.removeLink(repo)
+            guard isCurrent(caller) else { return nil }
+            if let previous {
+                say(.info, l("Removed Gizlet ID \(previous); it keeps working for 30 days.",
+                             "已移除 Gizlet ID \(previous)，旧链接仍保留 30 天。",
+                             "Gizlet ID \(previous) を解除しました（30 日間は引き続き有効です）。",
+                             "已移除 Gizlet ID \(previous)，舊連結仍保留 30 天。"))
+            }
+            await loadState(key)
+            return nil
+        } catch {
+            guard isCurrent(caller) else { return nil }
+            if failed(error) { return nil }
+            return l.publishError(error)
+        }
+    }
+
     public func copy(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)

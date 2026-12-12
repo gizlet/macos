@@ -589,7 +589,6 @@ struct CardFavoritesForErase: View {
 
     var body: some View {
         @Bindable var card = model.cardModel!
-        let handheld = model.handheldModel!
         let candidates = card.eraseCandidates
         SwiftUI.Section {
             Toggle(isOn: $card.includeFavorites) {
@@ -611,11 +610,10 @@ struct CardFavoritesForErase: View {
             }
             HStack {
                 let chosen = card.eraseCandidates.filter(card.isChosenForErase)
-                let chosenIDs = Set(chosen)
-                let extraRuntimes = card.erasePackages.filter { $0.kind == .runtime && !chosenIDs.contains($0.id) }
-                let bytes = chosen.compactMap { handheld.packages[$0]?.size }.reduce(0, +) + extraRuntimes.map(\.size).reduce(0, +)
+                let breakdown = card.eraseWriteSizeBreakdown
+                let sizeSummary = breakdown.runtimeCount > 0 ? l.writeBreakdown(breakdown) : l.bytes(breakdown.totalBytes)
                 Text(card.includeFavorites && card.eraseCanIncludeApps
-                     ? l("\(chosen.count) chosen · \(l.bytes(bytes))", "已选 \(chosen.count) 个 · \(l.bytes(bytes))", "\(chosen.count) 個を選択 · \(l.bytes(bytes))", "已選 \(chosen.count) 個 · \(l.bytes(bytes))")
+                     ? l("\(chosen.count) chosen · \(sizeSummary)", "已选 \(chosen.count) 个 · \(sizeSummary)", "\(chosen.count) 個を選択 · \(sizeSummary)", "已選 \(chosen.count) 個 · \(sizeSummary)")
                      : l("No apps written", "不写入应用", "アプリは書き込みません", "不寫入應用"))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -665,10 +663,16 @@ struct CardFavoritesForErase: View {
             if let error = handheld.errors[id] { return error }
             return handheld.downloading[id] != nil ? l("Downloading the handheld version…", "正在下载掌机版…", "携帯機版をダウンロード中…", "正在下載掌機版…") : l("Offline, not downloaded yet", "离线，还没下载", "オフラインのため未ダウンロード", "離線，還沒下載")
         }
+        let sizeText: String = {
+            if let breakdown = model.cardModel.writeSizeBreakdown(forFavorite: id, onCard: nil), breakdown.runtimeCount > 0 {
+                return l.writeBreakdown(breakdown)
+            }
+            return l.bytes(cached.size)
+        }()
         if cached.packageKind == .service {
-            return l("Service · \(cached.version) · \(l.bytes(cached.size)) · confirm when ticked", "服务 · \(cached.version) · \(l.bytes(cached.size)) · 勾选时确认", "サービス · \(cached.version) · \(l.bytes(cached.size)) · チェック時に確認", "服務 · \(cached.version) · \(l.bytes(cached.size)) · 勾選時確認")
+            return l("Service · \(cached.version) · \(sizeText) · confirm when ticked", "服务 · \(cached.version) · \(sizeText) · 勾选时确认", "サービス · \(cached.version) · \(sizeText) · チェック時に確認", "服務 · \(cached.version) · \(sizeText) · 勾選時確認")
         }
-        return "\(cached.version) · \(l.bytes(cached.size))"
+        return "\(cached.version) · \(sizeText)"
     }
 }
 
@@ -959,8 +963,14 @@ struct CardAppsView: View {
                         Text(l("\(l.bytes(space.shortfall)) short · \(l.bytes(space.free)) free", "空间不够，还差 \(l.bytes(space.shortfall)) · 剩余 \(l.bytes(space.free))", "\(l.bytes(space.shortfall)) 足りません · 空き \(l.bytes(space.free))", "空間不夠，還差 \(l.bytes(space.shortfall)) · 剩餘 \(l.bytes(space.free))"))
                             .font(.caption).foregroundStyle(.red)
                     } else if space.stageBytes > 0 {
-                        Text(l("Needs \(l.bytes(space.stageBytes)) · \(l.bytes(space.free)) free", "需要 \(l.bytes(space.stageBytes)) · 剩余 \(l.bytes(space.free))", "必要 \(l.bytes(space.stageBytes)) · 空き \(l.bytes(space.free))", "需要 \(l.bytes(space.stageBytes)) · 剩餘 \(l.bytes(space.free))"))
-                            .font(.caption).foregroundStyle(.secondary)
+                        let breakdown = card.stagedWriteSizeBreakdown
+                        if breakdown.runtimeCount > 0 {
+                            Text("\(l.writeBreakdown(breakdown)) · \(l("\(l.bytes(space.free)) free", "剩余 \(l.bytes(space.free))", "空き \(l.bytes(space.free))", "剩餘 \(l.bytes(space.free))"))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text(l("Needs \(l.bytes(space.stageBytes)) · \(l.bytes(space.free)) free", "需要 \(l.bytes(space.stageBytes)) · 剩余 \(l.bytes(space.free))", "必要 \(l.bytes(space.stageBytes)) · 空き \(l.bytes(space.free))", "需要 \(l.bytes(space.stageBytes)) · 剩餘 \(l.bytes(space.free))"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     } else {
                         Text(l("\(l.bytes(space.free)) free", "剩余 \(l.bytes(space.free))", "空き \(l.bytes(space.free))", "剩餘 \(l.bytes(space.free))")).font(.caption).foregroundStyle(.secondary)
                     }
@@ -1213,7 +1223,13 @@ struct CardFavoriteRow: View {
         case .runtime: l("Runtime", "运行时", "ランタイム", "執行時期")
         case .app: handheld.records[id]?.category == "game" ? l("Game", "游戏", "ゲーム", "遊戲") : l("App", "应用", "アプリ", "應用")
         }
-        return "\(cached.version) · \(kind) · \(l.bytes(cached.size))"
+        let sizeText: String = {
+            if let breakdown = model.cardModel.writeSizeBreakdown(forFavorite: id, onCard: model.cardModel.session?.contents), breakdown.runtimeCount > 0 {
+                return l.writeBreakdown(breakdown)
+            }
+            return l.bytes(cached.size)
+        }()
+        return "\(cached.version) · \(kind) · \(sizeText)"
     }
 }
 

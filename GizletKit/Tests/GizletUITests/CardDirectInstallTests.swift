@@ -880,4 +880,76 @@ func handheldGZL(id: String, name: String, version: String, kind: String? = nil,
         model.handheldModel.collectGarbage()
         #expect(model.handheldModel.packages["io.gizlet.rt.love2d"] == nil)
     }
+
+    /// Write size breakdown separates app size and missing shared runtimes on both opened cards and new cards,
+    /// deduplicating shared runtimes across chosen favorites and omitting runtimes already installed on the card.
+    @Test func computesRuntimeWriteSizeBreakdownOnCardAndErase() async throws {
+        let root = try scratchRoot()
+        let fake = FakeCard()
+        let model = try await open(fake, root: root)
+        let card = model.cardModel!
+        let cache = HandheldCache(root: root)
+
+        // Seed cached Love2D runtime + two games that both depend on it.
+        let rtDir = cache.directory.appendingPathComponent("io.gizlet.rt.love2d", isDirectory: true)
+        try FileManager.default.createDirectory(at: rtDir, withIntermediateDirectories: true)
+        let rtSrc = try handheldGZL(id: "io.gizlet.rt.love2d", name: "Love2D", version: "11.5.0", kind: "runtime", rootfs: "runtime.sqfs", in: rtDir)
+        let rtName = "io.gizlet.rt.love2d-11.5.0-aarch64-unknown-linux-gnu-lite.gzl"
+        let rtURL = rtDir.appendingPathComponent(rtName)
+        try FileManager.default.moveItem(at: rtSrc, to: rtURL)
+        let rtSize = UInt64(try Data(contentsOf: rtURL).count)
+        let rtRec = CachedHandheldPackage(id: "io.gizlet.rt.love2d", version: "11.5.0", kind: "runtime", size: rtSize,
+                                          sha256: try GizletCore.sha256(of: rtURL), repo: "github.com/gizlet/love2d", repositoryID: 99, channel: .stable)
+        try writeAtomically(JSONEncoder.sorted.encode(rtRec), to: rtDir.appendingPathComponent(rtName + ".json"))
+
+        var gameSizes: [UInt64] = []
+        for idx in 1...2 {
+            let gid = "io.gizlet.lovegame\(idx)"
+            let gDir = cache.directory.appendingPathComponent(gid, isDirectory: true)
+            try FileManager.default.createDirectory(at: gDir, withIntermediateDirectories: true)
+            let gSrc = try handheldGZL(id: gid, name: "Love Game \(idx)", version: "1.0.0",
+                                       runner: "github.com/gizlet/love2d", payload: "game.sqfs", in: gDir)
+            let gName = "\(gid)-1.0.0-aarch64-unknown-linux-gnu-lite.gzl"
+            let gURL = gDir.appendingPathComponent(gName)
+            try FileManager.default.moveItem(at: gSrc, to: gURL)
+            let gSize = UInt64(try Data(contentsOf: gURL).count)
+            gameSizes.append(gSize)
+            let gRec = CachedHandheldPackage(id: gid, version: "1.0.0", kind: "app", size: gSize,
+                                             sha256: try GizletCore.sha256(of: gURL), repo: "github.com/gizlet/lovegame\(idx)", repositoryID: UInt64(100 + idx), channel: .stable)
+            try writeAtomically(JSONEncoder.sorted.encode(gRec), to: gDir.appendingPathComponent(gName + ".json"))
+            model.setFavorite(gid, true)
+        }
+
+        model.handheldModel.refresh(force: true)
+        for _ in 0..<60 where model.handheldModel.inspected.count < 3 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        // On an empty card, favorite 1 needs app + Love2D runtime.
+        let single = try #require(card.writeSizeBreakdown(forFavorite: "io.gizlet.lovegame1", onCard: card.session?.contents))
+        #expect(single.appBytes == gameSizes[0])
+        #expect(single.runtimeBytes == rtSize && single.runtimeCount == 1)
+        #expect(single.totalBytes == gameSizes[0] + rtSize)
+
+        // New-card erase breakdown deduplicates Love2D across BOTH games (counted once).
+        let erase = card.eraseWriteSizeBreakdown
+        #expect(erase.appBytes == gameSizes[0] + gameSizes[1])
+        #expect(erase.runtimeBytes == rtSize && erase.runtimeCount == 1)
+        #expect(erase.totalBytes == gameSizes[0] + gameSizes[1] + rtSize)
+
+        // Staging game 1 updates stagedWriteSizeBreakdown to report both app + runtime.
+        card.install(favorite: "io.gizlet.lovegame1")
+        let staged = card.stagedWriteSizeBreakdown
+        #expect(staged.appBytes == gameSizes[0])
+        #expect(staged.runtimeBytes == rtSize && staged.runtimeCount == 1)
+
+        // Once Love2D is already installed on the card, favorite 2 reports 0 missing runtimes.
+        var installedContents = try #require(card.session?.contents)
+        let rtManifest = try JSONDecoder().decode(CardManifest.self, from: Data(#"{"id":"io.gizlet.rt.love2d","name":"Love2D","version":"11.5.0"}"#.utf8))
+        let rtOrigin = CardOrigin(repo: "github.com/gizlet/love2d", version: "11.5.0")
+        installedContents.packages.append(CardPackage(kind: .runtime, id: "io.gizlet.rt.love2d", manifest: rtManifest, bytes: rtSize, origin: rtOrigin))
+        card.undo("io.gizlet.lovegame1")
+        let afterRT = try #require(card.writeSizeBreakdown(forFavorite: "io.gizlet.lovegame2", onCard: installedContents))
+        #expect(afterRT.appBytes == gameSizes[1] && afterRT.runtimeBytes == 0 && afterRT.runtimeCount == 0)
+    }
 }

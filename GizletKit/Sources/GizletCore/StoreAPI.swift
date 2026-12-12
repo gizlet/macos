@@ -43,6 +43,12 @@ public struct StoreChannels: Codable, Hashable, Sendable {
     }
 }
 
+/// Supported Games platforms in Store Schema 3. Legacy games with `platform == nil` default to `.native`.
+public enum StoreGamePlatform: String, Codable, CaseIterable, Hashable, Identifiable, Sendable {
+    case native, portmaster, nes, snes, gb, gba, pce, wswan, psp
+    public var id: String { rawValue }
+}
+
 /// A gizlet as the Store lists it.
 public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
     public var id: String { repo }
@@ -54,6 +60,7 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
     public var descriptions: [String: String]?
     public var kind: String?
     public var category: String?
+    public var platform: String?
     public var tags: [String]?
     public var color: String?
     public var iconURL: URL?
@@ -69,7 +76,7 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
     public var channels: StoreChannels?
 
     enum CodingKeys: String, CodingKey {
-        case repo, name, names, description, descriptions, kind, category, tags, color, version, tag, targets, tiers, downloads, visibility, channels
+        case repo, name, names, description, descriptions, kind, category, platform, tags, color, version, tag, targets, tiers, downloads, visibility, channels
         case appID = "id"
         case iconURL = "icon_url"
         case coverURL = "cover_url"
@@ -78,6 +85,20 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
 
     public func name(for language: String) -> String { localized(names ?? [:], language) ?? name }
     public func description(for language: String) -> String? { localized(descriptions ?? [:], language) ?? description }
+
+    /// Whether this gizlet is a shared runtime package (hidden from normal Store browsing).
+    public var isRuntime: Bool { kind == "runtime" }
+
+    /// Effective platform string for games; legacy games with `nil` default to `"native"`.
+    public var effectiveGamePlatform: String? {
+        guard category == "game" && !isRuntime else { return nil }
+        let normalized = platform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (normalized?.isEmpty == false) ? normalized : StoreGamePlatform.native.rawValue
+    }
+
+    public var gamePlatform: StoreGamePlatform? {
+        effectiveGamePlatform.flatMap(StoreGamePlatform.init(rawValue:))
+    }
 
     /// Whether the gizlet has development releases only, no stable one yet.
     public var isDevOnly: Bool { channels.map { $0.stable == nil && $0.dev != nil } ?? false }
@@ -99,6 +120,34 @@ public struct StorePackage: Codable, Hashable, Sendable {
     public var size: UInt64?
     public var sha256: String?
     public var url: URL?
+    public var rootfs: String?
+    public var runner: String?
+    public var runtimes: [String]?
+    public var args: [String]?
+    public var payload: String?
+    public var mountNames: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case file, target, tier, size, sha256, url, rootfs, runner, runtimes, args, payload
+        case mountNames = "mount_names"
+    }
+
+    public init(file: String, target: String, tier: String, size: UInt64? = nil, sha256: String? = nil, url: URL? = nil,
+                rootfs: String? = nil, runner: String? = nil, runtimes: [String]? = nil, args: [String]? = nil,
+                payload: String? = nil, mountNames: [String]? = nil) {
+        self.file = file
+        self.target = target
+        self.tier = tier
+        self.size = size
+        self.sha256 = sha256
+        self.url = url
+        self.rootfs = rootfs
+        self.runner = runner
+        self.runtimes = runtimes
+        self.args = args
+        self.payload = payload
+        self.mountNames = mountNames
+    }
 }
 
 public struct StoreControl: Codable, Hashable, Sendable {
@@ -400,13 +449,14 @@ public struct StoreClient: Sendable {
         rewrite(try await get("/v1/featured", catalogQuery))
     }
 
-    /// Listed gizlets, optionally of one category (`game` or `app`) and matching words.
+    /// Listed gizlets, optionally of one category (`game` or `app`), game platform, and matching words.
     /// Leave sorting to the Store (Fame) unless a caller requests a different order.
-    public func browse(category: String? = nil, words: String? = nil, sort: String? = nil) async throws -> [StoreSummary] {
+    public func browse(category: String? = nil, platform: String? = nil, words: String? = nil, sort: String? = nil) async throws -> [StoreSummary] {
         struct Page: Decodable { var gizlets: [StoreSummary] }
         var query = catalogQuery + [URLQueryItem(name: "limit", value: "48")]
         if let sort { query.append(URLQueryItem(name: "sort", value: sort)) }
         if let category { query.append(URLQueryItem(name: "category", value: category)) }
+        if let platform { query.append(URLQueryItem(name: "platform", value: platform)) }
         if let words = words?.trimmingCharacters(in: .whitespacesAndNewlines), !words.isEmpty {
             query.append(URLQueryItem(name: "q", value: words))
         }
