@@ -802,4 +802,59 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         try Data("not json".utf8).write(to: PublishSettings.fileURL(in: root))
         #expect(PublishSettings.load(from: root) == PublishSettings())
     }
+
+    @Test func decodesSchema3ManageMetadataAndManagesGizletIDLinks() async throws {
+        let host = testHost()
+        let client = publishClient(host) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"):
+                return .json(200, #"{"user": {"name": "Idy", "handle": "idy", "link_min_length": 4}}"#)
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/manage"):
+                return .json(200, """
+                    {"kind": "hosted", "can_manage": true, "repo": "gizlet.io/idy/rocket-snail", "owner": "idy", "slug": "rocket-snail",
+                     "id": "io.gizlet.rocket-snail", "name": "Rocket Snail", "gizlet_kind": "app", "category": "game", "platform": "portmaster",
+                     "runner": "github.com/gizlet/runtime-frt", "runtimes": ["github.com/gizlet/runtime-mesa"], "args": ["--fullscreen"],
+                     "payload": "game.squashfs", "gizlet_id": "snail", "short_url": "https://gizlet.io/snail",
+                     "version": "1.0.0", "next_build": 2, "latest_art": [], "builds": []}
+                    """)
+            case ("GET", "/api/v1/links/free-id"):
+                return .json(404, #"{"error": {"code": "not_found", "message": "free-id leads nowhere", "available": true}}"#)
+            case ("GET", "/api/v1/links/taken-id"):
+                return .json(200, #"{"id": "taken-id", "url": "https://gizlet.io/taken-id", "repo": "github.com/other/game", "current": true}"#)
+            case ("GET", "/api/v1/links/snail"):
+                return .json(200, #"{"id": "snail", "url": "https://gizlet.io/snail", "repo": "gizlet.io/idy/rocket-snail", "current": true}"#)
+            case ("GET", "/api/v1/links/explore"):
+                return .json(400, #"{"error": {"code": "reserved", "message": "that id is reserved"}}"#)
+            case ("PUT", "/api/v1/me/gizlets/gizlet.io/idy/rocket-snail/link"):
+                #expect(request.json["id"] as? String == "free-id")
+                return .json(200, #"{"id": "free-id", "url": "https://gizlet.io/free-id", "repo": "gizlet.io/idy/rocket-snail"}"#)
+            case ("DELETE", "/api/v1/me/gizlets/gizlet.io/idy/rocket-snail/link"):
+                return RouteProtocol.Answer(status: 204)
+            default:
+                return .error(404, "not_found")
+            }
+        }
+        let me = try await client.me()
+        #expect(me.linkMinLength == 4 && me.effectiveLinkMinLength == 4)
+
+        let state = try await client.state(snail)
+        #expect(state.gizletKind == "app" && state.category == "game" && state.effectiveGamePlatform == "portmaster")
+        #expect(state.runner == "github.com/gizlet/runtime-frt")
+        #expect(state.runtimes == ["github.com/gizlet/runtime-mesa"])
+        #expect(state.args == ["--fullscreen"] && state.payload == "game.squashfs")
+        #expect(state.gizletID == "snail" && state.shortLink == "snail")
+
+        #expect(GizletLinkValidation.problem(for: "ab", minLength: 4) == .tooShort(4))
+        #expect(GizletLinkValidation.problem(for: "1bad", minLength: 4) == .format)
+        #expect(GizletLinkValidation.problem(for: "good-id", minLength: 4) == nil)
+
+        #expect(try await client.checkLink("free-id", for: snail.key) == .available)
+        #expect(try await client.checkLink("taken-id", for: snail.key) == .taken)
+        #expect(try await client.checkLink("snail", for: snail.key) == .mine(current: true))
+        #expect(try await client.checkLink("explore", for: snail.key) == .reserved)
+
+        let saved = try await client.setLink(snail, id: "Free-ID")
+        #expect(saved.id == "free-id" && saved.repo == snail.key)
+        try await client.removeLink(snail)
+    }
 }

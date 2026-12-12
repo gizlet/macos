@@ -362,4 +362,30 @@ import Testing
         #expect(statuses[0].runtimes[0].channel == .dev)
         #expect(statuses[0].runtimes[0].url?.absoluteString == "https://gizlet.cc/assets/rt2.gzl")
     }
+
+    @Test func filtersGamesByPlatformAndDefaultsNullGamePlatformToNative() async throws {
+        let session = StubProtocol.session([
+            "https://store.test/v1/gizlets": .init(status: 200, body: Data("""
+                {"gizlets":[
+                  {"repo":"github.com/dev/legacy-game","id":"dev.example.legacy","name":"Legacy","kind":"app","category":"game","platform":null},
+                  {"repo":"github.com/dev/pm-game","id":"dev.example.pm","name":"PM","kind":"app","category":"game","platform":"portmaster"},
+                  {"repo":"github.com/dev/plain-app","id":"dev.example.app","name":"App","kind":"app","category":"app","platform":null},
+                  {"repo":"github.com/dev/rt","id":"dev.example.rt","name":"RT","kind":"runtime","category":"app","platform":null}
+                ]}
+                """.utf8)),
+        ])
+        let client = StoreClient(api: api, session: session)
+        let items = try await client.browse(category: "game", platform: "portmaster")
+        let reqURL = try #require(StubProtocol.requests.last { $0.url?.path == "/v1/gizlets" }?.url)
+        let queryItems = URLComponents(url: reqURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(queryItems.contains(URLQueryItem(name: "category", value: "game")))
+        #expect(queryItems.contains(URLQueryItem(name: "platform", value: "portmaster")))
+
+        #expect(items[0].effectiveGamePlatform == "native")
+        #expect(items[0].gamePlatform == .native)
+        #expect(items[1].effectiveGamePlatform == "portmaster")
+        #expect(items[1].gamePlatform == .portmaster)
+        #expect(items[2].effectiveGamePlatform == nil)
+        #expect(items[3].isRuntime && items[3].effectiveGamePlatform == nil)
+    }
 }

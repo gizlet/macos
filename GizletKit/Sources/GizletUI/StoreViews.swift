@@ -91,24 +91,95 @@ struct ShelfPage: View {
 
     var body: some View {
         let store = model.storeModel!
-        let items = store.shelves[shelf]
-        StoreLoading(ready: items != nil) {
+        let allItems = store.shelves[shelf]
+        let items = shelf == .games ? store.games(for: store.selectedGamePlatform) : (allItems ?? [])
+        StoreLoading(ready: allItems != nil) {
             PageScroll(title: shelf == .games ? l("Games", "游戏", "ゲーム", "遊戲") : l("Apps", "应用", "アプリ", "應用")) {
-                let items = items ?? []
+                if shelf == .games {
+                    GamePlatformFilterBar()
+                }
                 if items.isEmpty {
-                    EmptyState(symbol: shelf == .games ? "gamecontroller" : "square.grid.2x2", title: l("Nothing here yet", "这里还没有内容", "まだ何もありません", "這裡還沒有內容"),
-                               message: l("New gizlets appear here once they are published and approved.", "新的作品发布并通过审核后会出现在这里。", "公開・承認された新しいGizletがここに表示されます。", "新的作品發佈並通過審核後會出現在這裡。"))
+                    if shelf == .games, let selected = store.selectedGamePlatform {
+                        EmptyState(symbol: "gamecontroller",
+                                   title: l("No \(l.gamePlatform(selected)) games yet", "还没有 \(l.gamePlatform(selected)) 游戏", "\(l.gamePlatform(selected)) ゲームはまだありません", "還沒有 \(l.gamePlatform(selected)) 遊戲"),
+                                   message: l("Try another platform or view all games.", "切换其他平台，或查看全部游戏。", "別のプラットフォームを選ぶか、すべてのゲームを表示してください。", "切換其他平台，或查看全部遊戲。")) {
+                            Button(l("All Platforms", "全部平台", "すべて", "全部平台")) { store.selectGamePlatform(nil) }
+                        }
+                    } else {
+                        EmptyState(symbol: shelf == .games ? "gamecontroller" : "square.grid.2x2", title: l("Nothing here yet", "这里还没有内容", "まだ何もありません", "這裡還沒有內容"),
+                                   message: l("New gizlets appear here once they are published and approved.", "新的作品发布并通过审核后会出现在这里。", "公開・承認された新しいGizletがここに表示されます。", "新的作品發佈並通過審核後會出現在這裡。"))
+                    }
                 } else {
                     if let top = items.first(where: { $0.coverURL != nil }) ?? items.first {
                         HeroCard(item: top, eyebrow: shelf == .games ? l("Top game", "热门游戏", "人気のゲーム", "熱門遊戲") : l("Top app", "热门应用", "人気のアプリ", "熱門應用"))
                     }
-                    ShelfHeader(title: shelf == .games ? l("All Games", "全部游戏", "すべてのゲーム", "全部遊戲") : l("All Apps", "全部应用", "すべてのアプリ", "全部應用"))
+                    let headerTitle: String = {
+                        if shelf != .games { return l("All Apps", "全部应用", "すべてのアプリ", "全部應用") }
+                        if let p = store.selectedGamePlatform {
+                            return l("\(l.gamePlatform(p)) Games", "\(l.gamePlatform(p)) 游戏", "\(l.gamePlatform(p)) ゲーム", "\(l.gamePlatform(p)) 遊戲")
+                        }
+                        return l("All Games", "全部游戏", "すべてのゲーム", "全部遊戲")
+                    }()
+                    ShelfHeader(title: headerTitle)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 250, maximum: 380), spacing: 22)], alignment: .leading, spacing: 26) {
                         ForEach(items) { GameCard(item: $0) }
                     }
                 }
             }
         }
+    }
+}
+
+/// Horizontal platform filter pills shown on the Games shelf.
+private struct GamePlatformFilterBar: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        let store = model.storeModel!
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                chip(title: l("All", "全部", "すべて", "全部"), selected: store.selectedGamePlatform == nil) {
+                    store.selectGamePlatform(nil)
+                }
+                ForEach(StoreGamePlatform.allCases) { platform in
+                    chip(title: l.gamePlatform(platform), selected: store.selectedGamePlatform == platform) {
+                        store.selectGamePlatform(platform)
+                    }
+                }
+                if store.loadingPlatform != nil {
+                    ProgressView().controlSize(.small).padding(.leading, 4)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func chip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.callout.weight(selected ? .semibold : .medium))
+                .padding(.horizontal, 13).padding(.vertical, 6)
+                .background(selected ? Color.accentColor : Color.primary.opacity(0.07), in: Capsule())
+                .foregroundStyle(selected ? Color.white : Color.primary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// Compact badge showing a non-native game's platform (e.g. PortMaster, NES, PSP).
+struct GamePlatformPill: View {
+    let text: String
+    var onDark = false
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 7).padding(.vertical, 2)
+            .background(onDark ? Color.white.opacity(0.2) : Color.accentColor.opacity(0.14), in: Capsule())
+            .foregroundStyle(onDark ? Color.white : Color.accentColor)
+            .fixedSize()
     }
 }
 
@@ -281,6 +352,7 @@ struct GameCard: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(item.name(for: l.tag)).font(.headline).lineLimit(1)
+                        if let p = item.gamePlatform, p != .native { GamePlatformPill(text: l.gamePlatform(p)) }
                         if item.isDevOnly { DevOnlyLabel() }
                     }
                     Text(item.description(for: l.tag) ?? item.kindLabel(l)).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
@@ -329,6 +401,7 @@ struct ListGrid: View {
                             Text(item.description(for: l.tag) ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
                             HStack(spacing: 6) {
                                 Text(item.kindLabel(l)).font(.caption).foregroundStyle(.tertiary)
+                                if let p = item.gamePlatform, p != .native { GamePlatformPill(text: l.gamePlatform(p)) }
                                 if item.isDevOnly { DevOnlyLabel() }
                             }
                         }
@@ -473,6 +546,7 @@ struct StoreDetailView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 8) {
                                 Text(summary.kindLabel(l).uppercased()).font(.caption.weight(.bold)).tracking(0.8).foregroundStyle(.white.opacity(0.75))
+                                if let p = info.gamePlatform { GamePlatformPill(text: l.gamePlatform(p), onDark: true) }
                                 if info.isDevOnly { DevOnlyLabel(onDark: true) }
                             }
                             Text(summary.name(for: l.tag)).font(.system(size: 38, weight: .bold)).foregroundStyle(.white)
@@ -491,7 +565,7 @@ struct StoreDetailView: View {
 
                 facts(detail)
 
-                HandheldNote(item: info)
+                HandheldNote(item: info, detail: detail)
 
                 channelRow(info)
 
@@ -602,15 +676,21 @@ struct StoreDetailView: View {
         return detail?.owner
     }
 
-    /// Category, version, license and where it runs, as a row of facts.
+    /// Category, platform (for games), version, license and where it runs, as a row of facts.
     private func facts(_ detail: StoreDetail?) -> some View {
-        let runsHere = model.storeModel.runsHere(detail?.summary ?? summary)
-        let items: [(String, String)] = [
-            (l("Category", "类别", "カテゴリ", "類別"), summary.kindLabel(l)),
-            (l("Version", "版本", "バージョン", "版本"), summary.version ?? "—"),
+        let info = detail?.summary ?? summary
+        let runsHere = model.storeModel.runsHere(info)
+        var items: [(String, String)] = [
+            (l("Category", "类别", "カテゴリ", "類別"), info.kindLabel(l)),
+        ]
+        if let p = info.gamePlatform {
+            items.append((l("Platform", "平台", "プラットフォーム", "平台"), l.gamePlatform(p)))
+        }
+        items.append(contentsOf: [
+            (l("Version", "版本", "バージョン", "版本"), info.version ?? "—"),
             (l("Runs on", "运行于", "動作環境", "運行於"), runsHere ? l("This Mac", "这台 Mac", "このMac", "這台 Mac") : l("Handhelds", "掌机", "携帯ゲーム機", "掌機")),
             (l("License", "许可", "ライセンス", "許可"), detail?.license ?? "—"),
-        ]
+        ])
         return HStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.offset) { index, fact in
                 if index > 0 { Divider().frame(height: 36) }
@@ -680,15 +760,37 @@ struct HandheldNote: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
     let item: StoreSummary
+    var detail: StoreDetail? = nil
 
     var body: some View {
         let handheld = model.handheldModel!
         let id = item.appID
         if item.hasHandheldPackage || handheld.packages[id] != nil {
-            Label(text(handheld), systemImage: "sdcard")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                Label(text(handheld), systemImage: "sdcard")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if let deps = runtimeNames, !deps.isEmpty {
+                    Label(l("Shared runtimes: \(deps.joined(separator: ", ")) (installed automatically on Gizlet OS).",
+                            "共享运行时：\(deps.joined(separator: "、"))（安装到质子 OS 时自动拉取并复用）。",
+                            "共有ランタイム：\(deps.joined(separator: "、"))（Gizlet OS へのインストール時に自動取得・共有）。",
+                            "共用執行時期：\(deps.joined(separator: "、"))（安裝到質子 OS 時自動取得並共用）。"), systemImage: "shippingbox")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
+    }
+
+    private var runtimeNames: [String]? {
+        guard let pkgs = detail?.packages else { return nil }
+        var seen = Set<String>()
+        var names: [String] = []
+        for pkg in pkgs where CardTarget.r36.targets.contains(pkg.target) {
+            if let runner = pkg.runner, seen.insert(runner).inserted { names.append(StoreRepo.shortName(of: runner)) }
+            for rt in pkg.runtimes ?? [] where seen.insert(rt).inserted { names.append(StoreRepo.shortName(of: rt)) }
+        }
+        return names.isEmpty ? nil : names
     }
 
     private func text(_ handheld: HandheldModel) -> String {
@@ -697,10 +799,16 @@ struct HandheldNote: View {
             return l("Star it to put it on a handheld’s card on the TF Card page.", "收藏后，可以在「TF 卡」页把它装进掌机。", "お気に入りにすると、「TF カード」ページで携帯機のカードに入れられます。", "收藏後，可以在「TF 卡」頁把它裝進掌機。")
         }
         if let package = handheld.packages[id] {
-            return l("The handheld version \(package.version) is downloaded (\(l.bytes(package.size))). Insert the handheld’s TF card to put it on the card on the TF Card page.",
-                     "掌机版 \(package.version) 已下载（\(l.bytes(package.size))）。插上掌机的 TF 卡，就能在「TF 卡」页把它装进卡里。",
-                     "携帯機版 \(package.version) をダウンロードしました（\(l.bytes(package.size))）。携帯機の TF カードを挿すと、「TF カード」ページでカードに入れられます。",
-                     "掌機版 \(package.version) 已下載（\(l.bytes(package.size))）。插上掌機的 TF 卡，就能在「TF 卡」頁把它裝進卡裡。")
+            let sizeDesc: String = {
+                if let breakdown = model.cardModel?.writeSizeBreakdown(forFavorite: id, onCard: nil), breakdown.runtimeCount > 0 {
+                    return l.writeBreakdown(breakdown)
+                }
+                return l.bytes(package.size)
+            }()
+            return l("The handheld version \(package.version) is downloaded (\(sizeDesc)). Insert the handheld’s TF card to put it on the card on the TF Card page.",
+                     "掌机版 \(package.version) 已下载（\(sizeDesc)）。插上掌机的 TF 卡，就能在「TF 卡」页把它装进卡里。",
+                     "携帯機版 \(package.version) をダウンロードしました（\(sizeDesc)）。携帯機の TF カードを挿すと、「TF カード」ページでカードに入れられます。",
+                     "掌機版 \(package.version) 已下載（\(sizeDesc)）。插上掌機的 TF 卡，就能在「TF 卡」頁把它裝進卡裡。")
         }
         if handheld.downloading[id] != nil {
             return l("Downloading the handheld version…", "正在下载掌机版…", "携帯機版をダウンロード中…", "正在下載掌機版…")

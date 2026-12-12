@@ -1107,6 +1107,97 @@ public final class CardModel {
 
     // MARK: Space
 
+    /// Breakdown of package bytes vs missing shared runtime bytes to be written to a card.
+    public struct WriteSizeBreakdown: Equatable, Sendable {
+        public var appBytes: UInt64
+        public var runtimeBytes: UInt64
+        public var runtimeCount: Int
+        public var unknownRuntimeCount: Int
+
+        public init(appBytes: UInt64, runtimeBytes: UInt64 = 0, runtimeCount: Int = 0, unknownRuntimeCount: Int = 0) {
+            self.appBytes = appBytes
+            self.runtimeBytes = runtimeBytes
+            self.runtimeCount = runtimeCount
+            self.unknownRuntimeCount = unknownRuntimeCount
+        }
+
+        public var totalBytes: UInt64 { appBytes + runtimeBytes }
+    }
+
+    /// Computes app size plus any shared runtimes missing from `contents` (pass `nil` for a new card).
+    public func writeSizeBreakdown(forFavorite id: String, onCard contents: CardContents?) -> WriteSizeBreakdown? {
+        guard let cached = handheld.packages[id] else { return nil }
+        let specs = handheld.inspected[cached.sha256]?.manifest.runtimeDependencies ?? []
+        let plan = planRuntimeDependencies(for: specs, extraOffers: cached.runtimes ?? [],
+                                           target: session?.target ?? .r36, contents: contents)
+        var runtimeBytes: UInt64 = 0
+        var runtimeCount = 0
+        var unknownRuntimeCount = 0
+        for rt in plan.ready {
+            runtimeBytes += rt.size
+            runtimeCount += 1
+        }
+        for missing in plan.missing {
+            runtimeCount += 1
+            if let size = missing.offer?.size {
+                runtimeBytes += size
+            } else {
+                unknownRuntimeCount += 1
+            }
+        }
+        return WriteSizeBreakdown(appBytes: cached.size, runtimeBytes: runtimeBytes,
+                                  runtimeCount: runtimeCount, unknownRuntimeCount: unknownRuntimeCount)
+    }
+
+    /// Breakdown of currently staged installs on the opened card (apps/services vs missing runtimes).
+    public var stagedWriteSizeBreakdown: WriteSizeBreakdown {
+        var appBytes: UInt64 = 0
+        var runtimeBytes: UInt64 = 0
+        var runtimeCount = 0
+        for case .install(let pkg) in changes {
+            if pkg.kind == .runtime {
+                runtimeBytes += pkg.size
+                runtimeCount += 1
+            } else {
+                appBytes += pkg.size
+            }
+        }
+        return WriteSizeBreakdown(appBytes: appBytes, runtimeBytes: runtimeBytes, runtimeCount: runtimeCount)
+    }
+
+    /// Breakdown for a new TF card: chosen favorites plus deduplicated required runtimes.
+    public var eraseWriteSizeBreakdown: WriteSizeBreakdown {
+        let chosen = eraseCandidates.filter(isChosenForErase)
+        var appBytes: UInt64 = 0
+        var runtimeBytes: UInt64 = 0
+        var seenRuntimes = Set<String>()
+        var runtimeCount = 0
+        var unknownRuntimeCount = 0
+        for id in chosen {
+            guard let cached = handheld.packages[id] else { continue }
+            appBytes += cached.size
+            let specs = handheld.inspected[cached.sha256]?.manifest.runtimeDependencies ?? []
+            let plan = planRuntimeDependencies(for: specs, extraOffers: cached.runtimes ?? [],
+                                               target: .r36, contents: nil)
+            for rt in plan.ready where seenRuntimes.insert(rt.id).inserted {
+                runtimeBytes += rt.size
+                runtimeCount += 1
+            }
+            for missing in plan.missing {
+                let key = missing.offer?.id ?? missing.spec.lowercased()
+                guard seenRuntimes.insert(key).inserted else { continue }
+                runtimeCount += 1
+                if let size = missing.offer?.size {
+                    runtimeBytes += size
+                } else {
+                    unknownRuntimeCount += 1
+                }
+            }
+        }
+        return WriteSizeBreakdown(appBytes: appBytes, runtimeBytes: runtimeBytes,
+                                  runtimeCount: runtimeCount, unknownRuntimeCount: unknownRuntimeCount)
+    }
+
     public var space: CardSpace? {
         guard let session else { return nil }
         let ordered = orderedChanges

@@ -11,12 +11,31 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
         public var entry: String?
         /// `gizlet-os`, `windows`, `macos` or `web`.
         public var platform: String
+        public var rootfs: String?
+        public var runner: String?
+        public var runtimes: [String]?
+        public var args: [String]?
+        public var payload: String?
+        public var mountNames: [String]?
 
-        public init(target: String, tier: String, entry: String? = nil, platform: String) {
+        enum CodingKeys: String, CodingKey {
+            case target, tier, entry, platform, rootfs, runner, runtimes, args, payload
+            case mountNames = "mount_names"
+        }
+
+        public init(target: String, tier: String, entry: String? = nil, platform: String,
+                    rootfs: String? = nil, runner: String? = nil, runtimes: [String]? = nil,
+                    args: [String]? = nil, payload: String? = nil, mountNames: [String]? = nil) {
             self.target = target
             self.tier = tier
             self.entry = entry
             self.platform = platform
+            self.rootfs = rootfs
+            self.runner = runner
+            self.runtimes = runtimes
+            self.args = args
+            self.payload = payload
+            self.mountNames = mountNames
         }
     }
 
@@ -24,21 +43,26 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
     public var name: String
     public var version: String?
     public var kind: String?
+    public var category: String?
+    public var platform: String?
     public var hosted: String?
     /// Every repository path the file names (icon, cover, screenshots, about pages), each uploaded or reused with a build.
     public var files: [String]
     public var packages: [Package]
 
     enum CodingKeys: String, CodingKey {
-        case name, version, kind, hosted, files, packages
+        case name, version, kind, category, platform, hosted, files, packages
         case appID = "id"
     }
 
-    public init(appID: String, name: String, version: String? = nil, kind: String? = nil, hosted: String? = nil, files: [String] = [], packages: [Package] = []) {
+    public init(appID: String, name: String, version: String? = nil, kind: String? = nil, category: String? = nil,
+                platform: String? = nil, hosted: String? = nil, files: [String] = [], packages: [Package] = []) {
         self.appID = appID
         self.name = name
         self.version = version
         self.kind = kind
+        self.category = category
+        self.platform = platform
         self.hosted = hosted
         self.files = files
         self.packages = packages
@@ -50,6 +74,8 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
         name = try container.decodeIfPresent(String.self, forKey: .name) ?? appID
         version = try container.decodeIfPresent(String.self, forKey: .version)
         kind = try container.decodeIfPresent(String.self, forKey: .kind)
+        category = try container.decodeIfPresent(String.self, forKey: .category)
+        platform = try container.decodeIfPresent(String.self, forKey: .platform)
         hosted = try container.decodeIfPresent(String.self, forKey: .hosted)
         files = try container.decodeIfPresent([String].self, forKey: .files) ?? []
         packages = try container.decodeIfPresent([Package].self, forKey: .packages) ?? []
@@ -65,41 +91,55 @@ public struct HostedGizlet: Decodable, Equatable, Identifiable, Sendable {
     public var slug: String
     public var appID: String
     public var name: String
+    public var kind: String?
+    public var category: String?
+    public var platform: String?
     public var iconURL: URL?
     public var version: String?
     public var nextBuild: Int?
     public var stable: String?
     public var dev: String?
     public var github: String?
+    public var gizletID: String?
     public var shareURL: URL?
     public var isHosted: Bool
     public var canManage: Bool
 
     enum CodingKeys: String, CodingKey {
-        case repo, owner, slug, name, version, stable, dev, github, hosted
+        case repo, owner, slug, name, kind, category, platform, version, stable, dev, github, hosted, link
         case appID = "id"
         case iconURL = "icon_url"
         case deviceIconURL = "device_icon_url"
         case nextBuild = "next_build"
         case shareURL = "share_url"
         case boundGitHub = "bound_github"
+        case gizletID = "gizlet_id"
         case canManage = "can_manage"
     }
 
-    public init(repo: String, owner: String, slug: String, appID: String, name: String, iconURL: URL? = nil, version: String? = nil,
-                nextBuild: Int? = nil, stable: String? = nil, dev: String? = nil, github: String? = nil, shareURL: URL? = nil,
+    private struct LinkRef: Decodable { var id: String? }
+
+    public init(repo: String, owner: String, slug: String, appID: String, name: String,
+                kind: String? = nil, category: String? = nil, platform: String? = nil,
+                iconURL: URL? = nil, version: String? = nil,
+                nextBuild: Int? = nil, stable: String? = nil, dev: String? = nil, github: String? = nil,
+                gizletID: String? = nil, shareURL: URL? = nil,
                 isHosted: Bool? = nil, canManage: Bool = true) {
         self.repo = repo
         self.owner = owner
         self.slug = slug
         self.appID = appID
         self.name = name
+        self.kind = kind
+        self.category = category
+        self.platform = platform
         self.iconURL = iconURL
         self.version = version
         self.nextBuild = nextBuild
         self.stable = stable
         self.dev = dev
         self.github = github
+        self.gizletID = gizletID
         self.shareURL = shareURL
         self.isHosted = isHosted ?? (StoreRepo(repo)?.isHosted ?? true)
         self.canManage = canManage
@@ -113,6 +153,9 @@ public struct HostedGizlet: Decodable, Equatable, Identifiable, Sendable {
         slug = try container.decodeIfPresent(String.self, forKey: .slug) ?? key?.name ?? ""
         appID = try container.decodeIfPresent(String.self, forKey: .appID) ?? ""
         name = try container.decodeIfPresent(String.self, forKey: .name) ?? slug
+        kind = try container.decodeIfPresent(String.self, forKey: .kind)
+        category = try container.decodeIfPresent(String.self, forKey: .category)
+        platform = try container.decodeIfPresent(String.self, forKey: .platform)
         iconURL = (try? container.decodeIfPresent(URL.self, forKey: .iconURL))
             ?? (try? container.decodeIfPresent(URL.self, forKey: .deviceIconURL))
         version = try container.decodeIfPresent(String.self, forKey: .version)
@@ -121,9 +164,17 @@ public struct HostedGizlet: Decodable, Equatable, Identifiable, Sendable {
         dev = try container.decodeIfPresent(String.self, forKey: .dev)
         github = (try? container.decodeIfPresent(String.self, forKey: .github))
             ?? (try? container.decodeIfPresent(String.self, forKey: .boundGitHub))
+        gizletID = (try? container.decodeIfPresent(String.self, forKey: .gizletID))
+            ?? (try? container.decodeIfPresent(LinkRef.self, forKey: .link))?.id
         shareURL = try? container.decodeIfPresent(URL.self, forKey: .shareURL)
         isHosted = (try? container.decodeIfPresent(Bool.self, forKey: .hosted)) ?? (key?.isHosted ?? true)
         canManage = (try? container.decodeIfPresent(Bool.self, forKey: .canManage)) ?? true
+    }
+
+    public var effectiveGamePlatform: String? {
+        guard category == "game" && kind != "runtime" else { return nil }
+        let normalized = platform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (normalized?.isEmpty == false) ? normalized : StoreGamePlatform.native.rawValue
     }
 }
 
@@ -276,6 +327,15 @@ public struct HostedState: Decodable, Equatable, Sendable {
     public var slug: String
     public var appID: String
     public var name: String
+    public var gizletKind: String?
+    public var category: String?
+    public var platform: String?
+    public var runner: String?
+    public var runtimes: [String]
+    public var args: [String]
+    public var payload: String?
+    public var rootfs: String?
+    public var mountNames: [String]
     public var repositoryID: UInt64?
     public var version: String
     public var nextBuild: Int
@@ -285,6 +345,8 @@ public struct HostedState: Decodable, Equatable, Sendable {
     public var dev: String?
     public var github: HostedGitHub?
     public var shortLink: String?
+    public var gizletID: String?
+    public var shortURL: URL?
     public var shareURL: URL?
     public var visibility: String?
     public var visibilityReason: String?
@@ -292,7 +354,9 @@ public struct HostedState: Decodable, Equatable, Sendable {
     public var builds: [HostedBuild]
 
     enum CodingKeys: String, CodingKey {
-        case kind, repo, owner, slug, name, version, stable, dev, github, visibility, builds
+        case kind, repo, owner, slug, name, category, platform, runner, runtimes, args, payload, rootfs, version, stable, dev, github, visibility, builds
+        case gizletKind = "gizlet_kind"
+        case mountNames = "mount_names"
         case canManage = "can_manage"
         case appID = "id"
         case repositoryID = "repository_id"
@@ -300,6 +364,8 @@ public struct HostedState: Decodable, Equatable, Sendable {
         case stableTag = "stable_tag"
         case previousStableTag = "previous_stable_tag"
         case shortLink = "short_link"
+        case gizletID = "gizlet_id"
+        case shortURL = "short_url"
         case shareURL = "share_url"
         case visibilityReason = "visibility_reason"
         case latestArt = "latest_art"
@@ -307,9 +373,13 @@ public struct HostedState: Decodable, Equatable, Sendable {
 
     public init(repo: String, appID: String, name: String, version: String = "0.1.0", nextBuild: Int, repositoryID: UInt64? = nil,
                 stable: String? = nil, stableTag: String? = nil, previousStableTag: String? = nil, dev: String? = nil,
-                github: HostedGitHub? = nil, shortLink: String? = nil, shareURL: URL? = nil, visibility: String? = nil,
+                github: HostedGitHub? = nil, shortLink: String? = nil, gizletID: String? = nil, shortURL: URL? = nil,
+                shareURL: URL? = nil, visibility: String? = nil,
                 visibilityReason: String? = nil, latestArt: [LatestArt] = [], builds: [HostedBuild] = [],
-                kind: String? = nil, canManage: Bool = true) {
+                kind: String? = nil, canManage: Bool = true,
+                gizletKind: String? = nil, category: String? = nil, platform: String? = nil,
+                runner: String? = nil, runtimes: [String] = [], args: [String] = [],
+                payload: String? = nil, rootfs: String? = nil, mountNames: [String] = []) {
         self.repo = repo
         let key = StoreRepo(repo)
         self.kind = kind ?? (key?.isHosted == false ? "github" : "hosted")
@@ -318,6 +388,15 @@ public struct HostedState: Decodable, Equatable, Sendable {
         slug = key?.name ?? ""
         self.appID = appID
         self.name = name
+        self.gizletKind = gizletKind
+        self.category = category
+        self.platform = platform
+        self.runner = runner
+        self.runtimes = runtimes
+        self.args = args
+        self.payload = payload
+        self.rootfs = rootfs
+        self.mountNames = mountNames
         self.version = version
         self.nextBuild = nextBuild
         self.repositoryID = repositoryID
@@ -326,7 +405,9 @@ public struct HostedState: Decodable, Equatable, Sendable {
         self.previousStableTag = previousStableTag
         self.dev = dev
         self.github = github
-        self.shortLink = shortLink
+        self.shortLink = shortLink ?? gizletID
+        self.gizletID = gizletID ?? shortLink
+        self.shortURL = shortURL
         self.shareURL = shareURL
         self.visibility = visibility
         self.visibilityReason = visibilityReason
@@ -344,6 +425,15 @@ public struct HostedState: Decodable, Equatable, Sendable {
         slug = try container.decodeIfPresent(String.self, forKey: .slug) ?? key?.name ?? ""
         appID = try container.decodeIfPresent(String.self, forKey: .appID) ?? ""
         name = try container.decodeIfPresent(String.self, forKey: .name) ?? slug
+        gizletKind = try container.decodeIfPresent(String.self, forKey: .gizletKind)
+        category = try container.decodeIfPresent(String.self, forKey: .category)
+        platform = try container.decodeIfPresent(String.self, forKey: .platform)
+        runner = try container.decodeIfPresent(String.self, forKey: .runner)
+        runtimes = try container.decodeIfPresent([String].self, forKey: .runtimes) ?? []
+        args = try container.decodeIfPresent([String].self, forKey: .args) ?? []
+        payload = try container.decodeIfPresent(String.self, forKey: .payload)
+        rootfs = try container.decodeIfPresent(String.self, forKey: .rootfs)
+        mountNames = try container.decodeIfPresent([String].self, forKey: .mountNames) ?? []
         repositoryID = try container.decodeIfPresent(UInt64.self, forKey: .repositoryID)
         version = try container.decodeIfPresent(String.self, forKey: .version) ?? "0.1.0"
         nextBuild = try container.decodeIfPresent(Int.self, forKey: .nextBuild) ?? 1
@@ -354,7 +444,11 @@ public struct HostedState: Decodable, Equatable, Sendable {
         previousStableTag = try container.decodeIfPresent(String.self, forKey: .previousStableTag)
         dev = try container.decodeIfPresent(String.self, forKey: .dev)
         github = try? container.decodeIfPresent(HostedGitHub.self, forKey: .github)
-        shortLink = try container.decodeIfPresent(String.self, forKey: .shortLink)
+        let decodedShortLink = try container.decodeIfPresent(String.self, forKey: .shortLink)
+        let decodedGizletID = try container.decodeIfPresent(String.self, forKey: .gizletID)
+        shortLink = decodedShortLink ?? decodedGizletID
+        gizletID = decodedGizletID ?? decodedShortLink
+        shortURL = try? container.decodeIfPresent(URL.self, forKey: .shortURL)
         shareURL = try? container.decodeIfPresent(URL.self, forKey: .shareURL)
         visibility = try container.decodeIfPresent(String.self, forKey: .visibility)
         visibilityReason = try container.decodeIfPresent(String.self, forKey: .visibilityReason)
@@ -364,11 +458,68 @@ public struct HostedState: Decodable, Equatable, Sendable {
 
     public var key: StoreRepo? { StoreRepo(repo) }
     public var isHosted: Bool { kind != "github" && (key?.isHosted ?? true) }
+    public var effectiveGizletKind: String { gizletKind ?? "app" }
+    public var effectiveGamePlatform: String? {
+        guard category == "game" && effectiveGizletKind != "runtime" else { return nil }
+        let normalized = platform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (normalized?.isEmpty == false) ? normalized : StoreGamePlatform.native.rawValue
+    }
     public var reusableArtPaths: Set<String> { Set(latestArt.map(\.path)) }
     public var devBuilds: [HostedBuild] { builds.filter { !$0.isStablePointer } }
     public var stableBuilds: [HostedBuild] { builds.filter { $0.isStablePointer || $0.isPreviousStable } }
     /// The newest ready build on the dev channel.
     public var latestDev: HostedBuild? { builds.first { $0.role == "latest" } ?? builds.first(where: \.isReady) }
+}
+
+/// What `PUT /api/v1/me/gizlets/{repo}/link` answers.
+public struct GizletLinkInfo: Decodable, Equatable, Sendable {
+    public var id: String
+    public var url: URL?
+    public var repo: String
+    public var shareURL: URL?
+
+    enum CodingKeys: String, CodingKey {
+        case id, url, repo
+        case shareURL = "share_url"
+    }
+
+    public init(id: String, url: URL? = nil, repo: String, shareURL: URL? = nil) {
+        self.id = id
+        self.url = url
+        self.repo = repo
+        self.shareURL = shareURL
+    }
+}
+
+/// Availability check result from `GET /api/v1/links/{id}`.
+public enum GizletLinkAvailability: Equatable, Sendable {
+    case available
+    case mine(current: Bool)
+    case taken
+    case reserved
+    case invalid(String)
+}
+
+/// Client-side format validation matching `gizlet/gizlet` `src/links.ts`.
+public enum GizletLinkValidation {
+    public static let maxLength = 32
+
+    public enum Problem: Equatable, Sendable {
+        case empty, tooShort(Int), tooLong, format
+    }
+
+    public static func normalize(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public static func problem(for raw: String, minLength: Int = 6) -> Problem? {
+        let id = normalize(raw)
+        if id.isEmpty { return .empty }
+        if id.count > maxLength { return .tooLong }
+        if id.range(of: #"^[a-z](?:[a-z0-9]|-(?=[a-z0-9]))*$"#, options: .regularExpression) == nil { return .format }
+        if id.count < minLength { return .tooShort(minLength) }
+        return nil
+    }
 }
 
 /// A store art file handed in when opening a build (Step 1): either fresh bytes or reused from the latest ready release.
@@ -802,6 +953,59 @@ public struct PublishClient: Sendable {
 
     public func delete(_ key: StoreRepo, confirm slug: String) async throws {
         let _: Empty = try await send("DELETE", try hostedOnlyPath(key), body: ["confirm": slug])
+    }
+
+    // MARK: Gizlet ID (short links)
+
+    /// Checks whether `id` can be claimed for `repo` via `GET /api/v1/links/{id}`.
+    public func checkLink(_ rawID: String, for repo: String) async throws -> GizletLinkAvailability {
+        let id = GizletLinkValidation.normalize(rawID)
+        guard !id.isEmpty, let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
+            return .invalid("bad_link")
+        }
+        let req = try request("GET", "/v1/links/\(encoded)")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch let error as URLError where [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .timedOut,
+                                             .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff, .secureConnectionFailed].contains(error.code) {
+            throw PublishAPIError.offline
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if (200..<300).contains(status) {
+            struct Resolved: Decodable { var repo: String; var current: Bool? }
+            let resolved = try JSONDecoder().decode(Resolved.self, from: data)
+            if resolved.repo.lowercased() == repo.lowercased() {
+                return .mine(current: resolved.current ?? true)
+            }
+            return .taken
+        }
+        if status == 404 {
+            if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let err = obj["error"] as? [String: Any],
+               let available = err["available"] as? Bool {
+                return available ? .available : .taken
+            }
+            return .taken
+        }
+        if status == 400, let apiError = PublishAPIError.parse(data, status: status) {
+            if apiError.code == "reserved" { return .reserved }
+            return .invalid(apiError.message)
+        }
+        throw PublishAPIError.parse(data, status: status) ?? PublishAPIError(status: status, code: "http_\(status)", message: "gizlet.io answered \(status)")
+    }
+
+    /// Sets or updates a gizlet's Gizlet ID (`PUT /api/v1/me/gizlets/{repo}/link`).
+    public func setLink(_ key: StoreRepo, id: String) async throws -> GizletLinkInfo {
+        try await send("PUT", "/v1/me/gizlets/\(key.key)/link", body: ["id": GizletLinkValidation.normalize(id)])
+    }
+
+    /// Removes a gizlet's Gizlet ID (`DELETE /api/v1/me/gizlets/{repo}/link`).
+    public func removeLink(_ key: StoreRepo) async throws {
+        let _: Empty = try await send("DELETE", "/v1/me/gizlets/\(key.key)/link")
     }
 
     // MARK: Requests

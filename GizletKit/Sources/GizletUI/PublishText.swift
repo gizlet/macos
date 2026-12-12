@@ -16,6 +16,81 @@ extension Localizer {
         }
     }
 
+    /// Localized name of a Games platform (`native`, `portmaster`, `nes`, `snes`, `gb`, `gba`, `pce`, `wswan`, `psp`).
+    func gamePlatform(_ key: String) -> String {
+        switch key.lowercased() {
+        case "native": self("Native", "原生", "ネイティブ", "原生")
+        case "portmaster": "PortMaster"
+        case "nes": "NES"
+        case "snes": "SNES"
+        case "gb": "GB"
+        case "gba": "GBA"
+        case "pce": "PCE"
+        case "wswan": "WSwan"
+        case "psp": "PSP"
+        default: key
+        }
+    }
+
+    func gamePlatform(_ platform: StoreGamePlatform) -> String {
+        gamePlatform(platform.rawValue)
+    }
+
+    /// Concise type/platform badge for a gizlet in "My Gizlets" switcher & header.
+    func gizletTypeBadge(kind: String?, category: String?, platform: String?) -> String {
+        if kind == "runtime" { return self("Runtime", "Runtime", "ランタイム", "Runtime") }
+        if kind == "service" { return self("Service", "服务", "サービス", "服務") }
+        if category == "game" {
+            let p = (platform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? "native"
+            if p == "native" { return self("Native Game", "原生游戏", "ネイティブゲーム", "原生遊戲") }
+            return gamePlatform(p)
+        }
+        return self("App", "应用", "アプリ", "應用")
+    }
+
+    /// Local validation message for a Gizlet ID.
+    func linkProblem(_ problem: GizletLinkValidation.Problem) -> String {
+        switch problem {
+        case .empty:
+            return self("Enter a Gizlet ID.", "请输入 Gizlet ID。", "Gizlet ID を入力してください。", "請輸入 Gizlet ID。")
+        case .tooLong:
+            return self("At most \(GizletLinkValidation.maxLength) characters.", "最多 \(GizletLinkValidation.maxLength) 个字符。", "最大 \(GizletLinkValidation.maxLength) 文字までです。", "最多 \(GizletLinkValidation.maxLength) 個字元。")
+        case .tooShort(let min):
+            return self("Needs at least \(min) characters.", "至少需要 \(min) 个字符。", "\(min) 文字以上必要です。", "至少需要 \(min) 個字元。")
+        case .format:
+            return self("Use lowercase letters, digits and single hyphens, starting with a letter.",
+                        "只能用小写字母、数字和单个连字符，且必须以字母开头。",
+                        "小文字・数字・単一のハイフンのみ使用でき、英字で始める必要があります。",
+                        "只能用小寫字母、數字和單個連字號，且必須以字母開頭。")
+        }
+    }
+
+    /// Formats an app + missing runtimes write-size breakdown ("本体 + 缺失 runtime = 合计").
+    func writeBreakdown(_ breakdown: CardModel.WriteSizeBreakdown, includeTotal: Bool = true) -> String {
+        let app = bytes(breakdown.appBytes)
+        guard breakdown.runtimeCount > 0 else { return app }
+        let rtCount = breakdown.runtimeCount
+        if breakdown.unknownRuntimeCount == rtCount {
+            return self("\(app) + \(rtCount) missing \(rtCount == 1 ? "runtime" : "runtimes")",
+                        "本体 \(app) + 缺失运行时 \(rtCount) 个",
+                        "本体 \(app) + 不足ランタイム \(rtCount) 個",
+                        "本體 \(app) + 缺失執行時期 \(rtCount) 個")
+        }
+        let rt = bytes(breakdown.runtimeBytes)
+        let plus = breakdown.unknownRuntimeCount > 0 ? "+" : ""
+        let total = bytes(breakdown.totalBytes)
+        if includeTotal {
+            return self("\(app) + \(rt)\(plus) (\(rtCount) \(rtCount == 1 ? "runtime" : "runtimes")) = \(total)\(plus)",
+                        "本体 \(app) + 缺失运行时 \(rt)\(plus)（\(rtCount) 个）= 共 \(total)\(plus)",
+                        "本体 \(app) + ランタイム \(rt)\(plus)（\(rtCount) 個）= 合計 \(total)\(plus)",
+                        "本體 \(app) + 缺失執行時期 \(rt)\(plus)（\(rtCount) 個）= 共 \(total)\(plus)")
+        }
+        return self("\(app) + \(rt)\(plus) (\(rtCount) \(rtCount == 1 ? "runtime" : "runtimes"))",
+                    "本体 \(app) + 缺失运行时 \(rt)\(plus)（\(rtCount) 个）",
+                    "本体 \(app) + ランタイム \(rt)\(plus)（\(rtCount) 個）",
+                    "本體 \(app) + 缺失執行時期 \(rt)\(plus)（\(rtCount) 個）")
+    }
+
     /// Where a build came from.
     func source(_ source: HostedBuild.Source?) -> String {
         switch source?.kind {
@@ -226,6 +301,14 @@ extension Localizer {
                         "このリポジトリはすでに別の gizlet と連携しているか、GitHub Actions でストアに公開されています。", "這個儲存庫已經綁給了別的 gizlet，或者已經用 GitHub Actions 發佈到 Store。")
         case "not_found":
             return self("gizlet.io cannot find it; it may have been deleted.", "gizlet.io 上找不到它，可能已经删除了。", "gizlet.io で見つかりません。削除された可能性があります。", "gizlet.io 上找不到它，可能已經刪除了。")
+        case "taken":
+            return self("That Gizlet ID is already taken.", "这个 Gizlet ID 已被占用。", "その Gizlet ID はすでに使用されています。", "這個 Gizlet ID 已被佔用。")
+        case "reserved":
+            return self("That Gizlet ID is reserved.", "这个 Gizlet ID 是系统保留词。", "その Gizlet ID は予約されています。", "這個 Gizlet ID 是系統保留詞。")
+        case "too_short", "bad_link":
+            return self(message, "Gizlet ID 格式或长度不符合要求：\(message)", "Gizlet ID の形式または長さが正しくありません：\(message)", "Gizlet ID 格式或長度不符合要求：\(message)")
+        case "github_relink":
+            return self("GitHub no longer accepts the linked account; reconnect GitHub on gizlet.io.", "GitHub 授权已失效，请在 gizlet.io 重新连接 GitHub。", "GitHub 連携の認証が失効しました。gizlet.io で再接続してください。", "GitHub 授權已失效，請在 gizlet.io 重新連接 GitHub。")
         default:
             return self("gizlet.io: \(message)", "gizlet.io：\(message)", "gizlet.io：\(message)", "gizlet.io：\(message)")
         }

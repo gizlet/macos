@@ -6,14 +6,19 @@ public struct GizletAccount: Decodable, Equatable, Sendable {
     public var name: String?
     public var handle: String?
     public var image: URL?
+    public var linkMinLength: Int?
 
     enum CodingKeys: String, CodingKey { case user }
-    enum UserKeys: String, CodingKey { case name, handle, image }
+    enum UserKeys: String, CodingKey {
+        case name, handle, image
+        case linkMinLength = "link_min_length"
+    }
 
-    public init(name: String?, handle: String?, image: URL? = nil) {
+    public init(name: String?, handle: String?, image: URL? = nil, linkMinLength: Int? = nil) {
         self.name = name
         self.handle = handle
         self.image = image
+        self.linkMinLength = linkMinLength
     }
 
     public init(from decoder: Decoder) throws {
@@ -21,7 +26,11 @@ public struct GizletAccount: Decodable, Equatable, Sendable {
         name = try user.decodeIfPresent(String.self, forKey: .name)
         handle = try user.decodeIfPresent(String.self, forKey: .handle)
         image = try? user.decodeIfPresent(URL.self, forKey: .image)
+        linkMinLength = try user.decodeIfPresent(Int.self, forKey: .linkMinLength)
     }
+
+    /// Shortest Gizlet ID length this account may claim (default 6).
+    public var effectiveLinkMinLength: Int { max(1, linkMinLength ?? 6) }
 
     /// The account's name, else its handle.
     public var displayName: String {
