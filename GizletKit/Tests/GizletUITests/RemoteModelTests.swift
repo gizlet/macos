@@ -92,6 +92,7 @@ final class FakeLAN: @unchecked Sendable {
             callback.set(onChange)
             return nil
         }
+        remote.makeUsbMonitor = { _, _, _ in nil }
         remote.probe = { address, expected in
             if network.isHeld(address) { network.wait(address) }
             while network.isHeld(address) { try? await Task.sleep(nanoseconds: 10_000_000) }
@@ -367,6 +368,39 @@ final class FakeLAN: @unchecked Sendable {
         #expect(body.contains(#""channel":"dev""#))
         #expect(body.contains(#""repository_id":1000000000042"#))
         #expect(!body.contains("io.example.local"))
+    }
+
+    @Test func usbHandheldPrefersUsbAddressAndExposesUnmatchedDevices() async throws {
+        defer { UserDefaults.standard.removeObject(forKey: "gizlet.usb.shareInternet") }
+        let network = FakeLAN()
+        network["10.0.8.23"] = keyA
+        network["169.254.9.2"] = keyA
+        let (model, _) = try model(network)
+        let remote = model.remoteModel!
+        try await eventually(10, "the list") { remote.loaded && !remote.searching }
+        #expect(remote.found["sa"] == "10.0.8.23")
+
+        let matchedUsb = UsbHandheld(
+            id: "if:en7", hostname: "gizlet-a1b2", model: "R36S", signedIn: true,
+            keyPrefix: LANKey.prefix(keyA), ipv4: "169.254.9.2", ipv6LL: "fe80::2",
+            interfaceName: "en7", sharingInternet: true, connected: true
+        )
+        let unsignedUsb = UsbHandheld(
+            id: "if:en8", hostname: "gizlet-new", model: "R36MAX2", signedIn: false,
+            keyPrefix: nil, ipv4: "169.254.10.2", ipv6LL: "fe80::2",
+            interfaceName: "en8", sharingInternet: true, connected: true
+        )
+        remote.usbChanged([matchedUsb, unsignedUsb])
+
+        try await eventually(10, "USB address preferred") { remote.found["sa"] == "169.254.9.2" }
+        #expect(remote.usbConnection(for: try #require(remote.device("sa")))?.id == "if:en7")
+        #expect(remote.unmatchedUsbHandhelds.map(\.id) == ["if:en8"])
+
+        remote.setShareInternetOverUSB(false)
+        #expect(remote.shareInternetOverUSB == false)
+        #expect(remote.usbHandhelds.allSatisfy { !$0.sharingInternet })
+        remote.setShareInternetOverUSB(true)
+        #expect(remote.shareInternetOverUSB == true)
     }
 
     @Test func theHandheldsPageIsInTheSidebar() {
