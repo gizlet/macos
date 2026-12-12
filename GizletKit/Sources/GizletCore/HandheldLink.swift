@@ -665,8 +665,8 @@ public struct HandheldUpdate: Equatable, Sendable {
     /// that one's package, which an update does not install.
     public func fits(_ package: CachedHandheldPackage) -> Bool {
         guard package.id == program.id else { return false }
-        guard let repositoryID, package.repositoryID != 0 else { return true }
-        return package.repositoryID == repositoryID
+        guard let repositoryID, let packageRepositoryID = package.repositoryID, packageRepositoryID != 0 else { return true }
+        return packageRepositoryID == repositoryID
     }
 }
 

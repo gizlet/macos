@@ -118,8 +118,10 @@ public final class CardModel {
         /// The change to add once confirmed; nil for a favorite chosen for a new card.
         var change: CardChange?
         var favorite: String?
-        /// What its manifest declares it needs (`capabilities`).
+        /// Capabilities declared by the service.
         var capabilities: [String] = []
+        /// Runtime dependencies to stage alongside the service once confirmed.
+        var runtimes: [StagedPackage] = []
         /// The card's system runs services without root (`unprivileged` in
         /// `device/info.json`); false when the card does not say, or is new.
         var unprivileged = false
@@ -234,6 +236,11 @@ public final class CardModel {
     public private(set) var cardUpdates: [String: StoreUpdateStatus] = [:]
     /// Apps whose update is downloading, to be added as changes once it is in.
     private var awaitingUpdate: Set<String> = []
+    /// Apps or favorites whose runtime dependencies are downloading before staging.
+    public private(set) var awaitingDependencies: Set<String> = []
+    private var dependencyTasks: [String: Task<Void, Never>] = [:]
+    /// Runtimes automatically staged by `changes` (runtime ID -> staged dependent package IDs).
+    private var autoStagedRuntimes: [String: Set<String>] = [:]
 
     // New card
     public var includeFavorites = true
@@ -437,6 +444,10 @@ public final class CardModel {
         systemImage = nil
         cardUpdates = [:]
         awaitingUpdate = []
+        awaitingDependencies = []
+        for task in dependencyTasks.values { task.cancel() }
+        dependencyTasks = [:]
+        autoStagedRuntimes = [:]
         profileID = nil
         folder = []
         _ = listing.show(nil)
@@ -614,6 +625,7 @@ public final class CardModel {
         // A package also checked in the handheld cache has its unpacked size known; see `CardPlan.pending`.
         onCard = CardPlan.pending(on: session.contents, unpackedSizes: handheld.inspected.mapValues(\.unpackedBytes))
         changes = onCard
+        autoStagedRuntimes = [:]
     }
 
     /// A cached package's unpacked size became known: waiting changes of it take it,
@@ -673,25 +685,58 @@ public final class CardModel {
     /// Undoes the change of `key`, including one waiting on the card.
     public func undo(_ key: String) {
         changes.removeAll { $0.key == key }
+        autoStagedRuntimes.removeValue(forKey: key)
+        for runtimeID in Array(autoStagedRuntimes.keys) {
+            autoStagedRuntimes[runtimeID]?.remove(key)
+            if autoStagedRuntimes[runtimeID]?.isEmpty == true {
+                autoStagedRuntimes.removeValue(forKey: runtimeID)
+                changes.removeAll { $0.key == runtimeID }
+            }
+        }
         if key == CardChange.systemKey { systemImage = nil }
         handheld.collectGarbage()
     }
 
-    /// Adds an install, asking first when it puts a service on the card that is not there already.
-    private func add(_ staged: StagedPackage, name: String) {
+    /// Adds an install (plus any required shared runtimes), asking first when it puts a service on the card that is not there already.
+    private func add(_ staged: StagedPackage, name: String, runtimes: [StagedPackage] = []) {
         if session?.contents.needsServiceConfirmation(id: staged.id, kind: staged.kind) ?? (staged.kind == .service) {
             serviceRequest = ServiceRequest(name: name, change: .install(staged), capabilities: staged.capabilities ?? [],
-                                            unprivileged: session?.contents.info?.unprivileged == true)
+                                            runtimes: runtimes, unprivileged: session?.contents.info?.unprivileged == true)
         } else {
-            set(.install(staged))
+            commitStaged(staged, runtimes: runtimes)
         }
     }
 
-    /// The changes in the order the handheld makes them.
+    private func commitStaged(_ staged: StagedPackage, runtimes: [StagedPackage]) {
+        for runtime in runtimes {
+            autoStagedRuntimes[runtime.id, default: []].insert(staged.id)
+            if case .install(let existing) = change(for: runtime.id),
+               GizletVersion.compare(existing.version, runtime.version) >= 0 {
+                continue
+            }
+            set(.install(runtime))
+        }
+        if staged.kind == .runtime {
+            autoStagedRuntimes.removeValue(forKey: staged.id)
+        }
+        set(.install(staged))
+    }
+
+    /// The changes in the order they are applied: non-runtime uninstalls, runtime uninstalls,
+    /// runtime installs, other installs, then system updates.
     var orderedChanges: [CardChange] {
-        changes.filter { if case .uninstall = $0 { true } else { false } }
-            + changes.filter { if case .install = $0 { true } else { false } }
-            + changes.filter { if case .system = $0 { true } else { false } }
+        Self.orderChanges(changes)
+    }
+
+    private static func orderChanges(_ list: [CardChange]) -> [CardChange] {
+        func bucket(_ change: CardChange) -> Int {
+            switch change {
+            case .uninstall(_, let kind): return kind == .runtime ? 1 : 0
+            case .install(let pkg): return pkg.kind == .runtime ? 2 : 3
+            case .system: return 4
+            }
+        }
+        return (0...4).flatMap { b in list.filter { bucket($0) == b } }
     }
 
     public func uninstall(_ package: CardPackage) {
@@ -699,15 +744,20 @@ public final class CardModel {
         set(.uninstall(id: package.id, kind: package.kind))
     }
 
-    /// The installed apps by name.
+    /// User-facing installed packages (apps and services), sorted by name.
     public var cardPackages: [CardPackage] {
-        (session?.contents.packages ?? []).sorted { $0.name(for: l.tag).localizedStandardCompare($1.name(for: l.tag)) == .orderedAscending }
+        (session?.contents.userPackages ?? []).sorted { $0.name(for: l.tag).localizedStandardCompare($1.name(for: l.tag)) == .orderedAscending }
     }
 
-    /// An update of a Store app on the card: online, the newest version of its
+    /// Shared runtimes installed on the card, sorted by name.
+    public var cardRuntimes: [CardPackage] {
+        (session?.contents.runtimePackages ?? []).sorted { $0.name(for: l.tag).localizedStandardCompare($1.name(for: l.tag)) == .orderedAscending }
+    }
+
+    /// An update of a Store package on the card: online, the newest version of its
     /// channel for the card's target; offline, a newer package downloaded on this Mac.
     public func update(for package: CardPackage) -> UpdateOffer? {
-        guard let session, let origin = session.contents.origins[package.id] else { return nil }
+        guard let session, let origin = session.contents.origin(for: package.id) else { return nil }
         let cached = handheld.packages[package.id].flatMap { cached -> CachedHandheldPackage? in
             guard cached.repo.lowercased() == origin.repo.lowercased(), cached.channel == origin.channel,
                   GizletVersion.compare(cached.version, package.version) > 0, fits(cached) == nil else { return nil }
@@ -727,24 +777,28 @@ public final class CardModel {
         return version
     }
 
-    /// Updates a card app from its downloaded package, or downloads it first.
+    /// Updates a card package from its downloaded package, or downloads it first.
     public func update(_ package: CardPackage) {
-        guard appsEditable, let offer = update(for: package), let origin = session?.contents.origins[package.id] else { return }
+        guard appsEditable, let offer = update(for: package), let origin = session?.contents.origin(for: package.id) else { return }
+        let offers = cardUpdates[package.id]?.runtimes ?? []
         if let cached = offer.package, let staged = staged(cached, favorite: false) {
-            add(staged, name: package.name(for: l.tag))
+            stageWithDependencies(staged, name: package.name(for: l.tag), extraOffers: offers)
             return
         }
         awaitingUpdate.insert(package.id)
         handheld.start(package.id, repo: origin.repo, channel: origin.channel)
     }
 
-    public func isDownloadingUpdate(_ id: String) -> Bool { awaitingUpdate.contains(id) && handheld.downloading[id] != nil }
+    public func isDownloadingUpdate(_ id: String) -> Bool {
+        (awaitingUpdate.contains(id) && handheld.downloading[id] != nil) || awaitingDependencies.contains(id)
+    }
 
     /// A package downloaded for a waiting update.
     func packageArrived(_ id: String) {
         guard awaitingUpdate.remove(id) != nil, let package = session?.contents.package(id), appsEditable,
               let offer = update(for: package), let cached = offer.package, let staged = staged(cached, favorite: false) else { return }
-        add(staged, name: package.name(for: l.tag))
+        let offers = cardUpdates[id]?.runtimes ?? []
+        stageWithDependencies(staged, name: package.name(for: l.tag), extraOffers: offers)
     }
 
     /// Why a cached package cannot go on this card; nil when it can.
@@ -764,11 +818,12 @@ public final class CardModel {
         guard let url = cached.url, let checked = handheld.inspected[cached.sha256] else { return nil }
         return StagedPackage(id: cached.id, version: cached.version, kind: cached.packageKind, file: url.lastPathComponent, size: cached.size,
                              sha256: cached.sha256, unpackedBytes: checked.unpackedBytes, source: url, store: cached.store, favorite: favorite,
-                             name: handheld.name(of: cached.id), capabilities: checked.manifest.capabilities)
+                             name: handheld.name(of: cached.id), capabilities: checked.manifest.capabilities,
+                             runtimeDependencies: checked.manifest.runtimeDependencies)
     }
 
     /// Pending installs with no row of their own, listed by themselves with
-    /// Undo: a local `.gzl`, or a change waiting on the card, for an app that is
+    /// Undo: a local `.gzl`, or a change waiting on the card, for a package that is
     /// neither installed nor among the favorites listed.
     public var otherInstalls: [StagedPackage] {
         var rows = Set(session?.contents.packages.map(\.id) ?? [])
@@ -779,7 +834,9 @@ public final class CardModel {
     /// The current profile's favorites that are not on the card.
     public var favoritesToAdd: [String] {
         let installed = Set(session?.contents.packages.map(\.id) ?? [])
-        return app.settings.favorites.filter { !installed.contains($0) && hasHandheldVersion($0) }
+        return app.settings.favorites.filter {
+            !installed.contains($0) && handheld.packages[$0]?.packageKind != .runtime && hasHandheldVersion($0)
+        }
     }
 
     /// Whether a favorite has or may have a handheld package.
@@ -793,14 +850,152 @@ public final class CardModel {
     /// Installs a favorite from its downloaded package; a service is confirmed first.
     public func install(favorite id: String) {
         guard appsEditable, let cached = handheld.packages[id], fits(cached) == nil, let staged = staged(cached, favorite: true) else { return }
-        add(staged, name: handheld.name(of: id))
+        stageWithDependencies(staged, name: handheld.name(of: id), extraOffers: cached.runtimes ?? [])
     }
 
     /// Adds the service the alert showed; dismissing it has already cleared `serviceRequest`.
     public func confirmService(_ request: ServiceRequest) {
         serviceRequest = nil
-        if let change = request.change { set(change) }
+        if case .install(let pkg) = request.change {
+            commitStaged(pkg, runtimes: request.runtimes)
+        } else if let change = request.change {
+            set(change)
+        }
         if let id = request.favorite { checkedServices.insert(id) }
+    }
+
+    private func stageWithDependencies(_ staged: StagedPackage, name: String, extraOffers: [StoreRuntimePackage]) {
+        guard let session else { return }
+        let generation = sessionGeneration
+        let plan = planRuntimeDependencies(for: staged.runtimeDependencies, extraOffers: extraOffers,
+                                           target: session.target, contents: session.contents)
+        if plan.missing.isEmpty {
+            add(staged, name: name, runtimes: plan.ready)
+            return
+        }
+        guard dependencyTasks[staged.id] == nil else { return }
+        awaitingDependencies.insert(staged.id)
+        dependencyTasks[staged.id] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.dependencyTasks[staged.id] = nil
+                self.awaitingDependencies.remove(staged.id)
+            }
+            do {
+                let runtimes = try await self.resolveRuntimeDependencies(
+                    for: staged.runtimeDependencies, extraOffers: extraOffers,
+                    target: session.target, contents: session.contents
+                )
+                guard self.sessionGeneration == generation, self.appsEditable else { return }
+                self.add(staged, name: name, runtimes: runtimes)
+            } catch is CancellationError {
+            } catch {
+                guard self.sessionGeneration == generation else { return }
+                self.notice = Notice(
+                    title: self.l("\(name) needs a shared runtime", "\(name) 需要共享运行时", "\(name) には共有ランタイムが必要です", "\(name) 需要共享執行時期"),
+                    message: self.app.l.describe(error)
+                )
+            }
+        }
+    }
+
+    /// Checks which required shared runtimes are already satisfied or ready in cache, and which must be fetched.
+    private func planRuntimeDependencies(
+        for specs: [String], extraOffers: [StoreRuntimePackage], target: CardTarget, contents: CardContents?
+    ) -> (ready: [StagedPackage], missing: [(spec: String, offer: StoreRuntimePackage?)]) {
+        let items = handheld.runtimeSpecsToResolve(specs: specs, offers: extraOffers)
+        var ready: [StagedPackage] = []
+        var missing: [(spec: String, offer: StoreRuntimePackage?)] = []
+        var queue = items
+        var visited = Set<String>()
+        while !queue.isEmpty {
+            let item = queue.removeFirst()
+            let key = item.offer?.id ?? item.spec.lowercased()
+            guard visited.insert(key).inserted else { continue }
+            if isRuntimeSatisfied(spec: item.spec, offer: item.offer, contents: contents, queued: ready) {
+                continue
+            }
+            if let cached = handheld.cachedRuntime(matching: item.offer?.id ?? item.spec, minimumVersion: item.offer?.version),
+               fits(cached) == nil, let rtStaged = self.staged(cached, favorite: false) {
+                if !isRuntimeSatisfied(spec: rtStaged.id, offer: item.offer, contents: contents, queued: ready) {
+                    ready.append(rtStaged)
+                    for subSpec in rtStaged.runtimeDependencies { queue.append((subSpec, nil)) }
+                }
+            } else {
+                missing.append(item)
+            }
+        }
+        return (ready, missing)
+    }
+
+    private func isRuntimeSatisfied(spec: String, offer: StoreRuntimePackage?, contents: CardContents?, queued: [StagedPackage]) -> Bool {
+        let lower = spec.lowercased()
+        let matchesIDOrRepo: (String, String?) -> Bool = { id, repo in
+            id == spec || (offer != nil && id == offer?.id) || repo?.lowercased() == lower
+        }
+        if let contents {
+            let uninstalling = Set(changes.compactMap { if case .uninstall(let id, _) = $0 { id } else { nil } })
+            if let installed = contents.runtimePackages.first(where: {
+                !uninstalling.contains($0.id) && matchesIDOrRepo($0.id, contents.origin(for: $0.id)?.repo)
+            }) {
+                if offer == nil || GizletVersion.compare(installed.version, offer!.version) >= 0 {
+                    return true
+                }
+            }
+        }
+        for case .install(let pkg) in changes where pkg.kind == .runtime {
+            if matchesIDOrRepo(pkg.id, pkg.store?.repo) && (offer == nil || GizletVersion.compare(pkg.version, offer!.version) >= 0) {
+                return true
+            }
+        }
+        return queued.contains {
+            matchesIDOrRepo($0.id, $0.store?.repo) && (offer == nil || GizletVersion.compare($0.version, offer!.version) >= 0)
+        }
+    }
+
+    private func resolveRuntimeDependencies(
+        for specs: [String], extraOffers: [StoreRuntimePackage], target: CardTarget, contents: CardContents?
+    ) async throws -> [StagedPackage] {
+        let plan = planRuntimeDependencies(for: specs, extraOffers: extraOffers, target: target, contents: contents)
+        var resolved = plan.ready
+        var pending = plan.missing
+        var visitedSpecs = Set<String>()
+        while !pending.isEmpty {
+            let item = pending.removeFirst()
+            let visitKey = item.offer?.id ?? item.spec.lowercased()
+            guard visitedSpecs.insert(visitKey).inserted else { continue }
+            if isRuntimeSatisfied(spec: item.spec, offer: item.offer, contents: contents, queued: resolved) {
+                continue
+            }
+            let cached = try await handheld.ensureRuntime(spec: item.spec, offer: item.offer, target: target, keepForCard: true)
+            if let problem = fits(cached) { throw PackageError.unsupported(problem) }
+            guard let rtStaged = self.staged(cached, favorite: false) else {
+                throw HandheldCacheError.badOffer("runtime \(cached.id) failed package check")
+            }
+            guard !isRuntimeSatisfied(spec: rtStaged.id, offer: item.offer, contents: contents, queued: resolved) else {
+                continue
+            }
+            resolved.append(rtStaged)
+            var transitiveQueue = rtStaged.runtimeDependencies.map { ($0, StoreRuntimePackage?.none) }
+            while !transitiveQueue.isEmpty {
+                let (subSpec, subOffer) = transitiveQueue.removeFirst()
+                let subKey = subSpec.lowercased()
+                guard !isRuntimeSatisfied(spec: subSpec, offer: subOffer, contents: contents, queued: resolved) else { continue }
+                if let subCached = handheld.cachedRuntime(matching: subSpec),
+                   fits(subCached) == nil,
+                   let subStaged = self.staged(subCached, favorite: false) {
+                    if !isRuntimeSatisfied(spec: subStaged.id, offer: nil, contents: contents, queued: resolved) {
+                        resolved.append(subStaged)
+                        for nextSpec in subStaged.runtimeDependencies {
+                            transitiveQueue.append((nextSpec, nil))
+                        }
+                    }
+                } else if !visitedSpecs.contains(subKey) {
+                    pending.append((subSpec, subOffer))
+                }
+            }
+        }
+        return resolved
     }
 
     /// "Open .gzl File…": checks the package as the handheld will before it becomes a change.
@@ -820,8 +1015,12 @@ public final class CardModel {
             }
             let staged = StagedPackage(id: manifest.id, version: manifest.version, kind: manifest.kind, file: package.inboxName, size: package.size,
                                        sha256: package.sha256, unpackedBytes: package.unpackedBytes, source: url, store: nil, favorite: false,
-                                       name: manifest.name(for: l.tag), capabilities: manifest.capabilities)
-            add(staged, name: manifest.name(for: l.tag))
+                                       name: manifest.name(for: l.tag), capabilities: manifest.capabilities,
+                                       runtimeDependencies: manifest.runtimeDependencies)
+            let runtimes = try await resolveRuntimeDependencies(for: manifest.runtimeDependencies, extraOffers: [],
+                                                              target: target, contents: self.session?.contents)
+            guard generation == sessionGeneration, appsEditable else { return }
+            add(staged, name: manifest.name(for: l.tag), runtimes: runtimes)
         } catch {
             notice = Notice(title: l("\(url.lastPathComponent) cannot go on this card", "不能把 \(url.lastPathComponent) 装进这张卡", "\(url.lastPathComponent) はこのカードに入れられません", "不能把 \(url.lastPathComponent) 裝進這張卡"),
                             message: app.l.describe(error))
@@ -1057,11 +1256,17 @@ public final class CardModel {
             for (index, id) in write.uninstalls.enumerated() {
                 try stop.checkpoint()
                 appsStarted = true
+                let uninstallKind = ordered.lazy.compactMap {
+                    if case .uninstall(let uid, let kind) = $0, uid == id { return kind }
+                    return nil
+                }.first
                 do {
-                    let removed = try await client.uninstall(id).removed
+                    let result = try await client.uninstall(id, kind: uninstallKind)
+                    let removed = result.removed
                     apps[index].status = .done
                     made.insert(id)
-                    app.log.record("Card: uninstalled \(id)\(removed ? "" : " (it was not installed)").")
+                    let gcSuffix = (result.gcRuntimes.flatMap { $0.isEmpty ? nil : " (removed unused runtimes: \($0.joined(separator: ", ")))" }) ?? ""
+                    app.log.record("Card: uninstalled \(id)\(removed ? "" : " (it was not installed)")\(gcSuffix).")
                 } catch {
                     apps[index].status = .failed(app.l.describe(error))
                     app.log.record("Card: uninstalling \(id) failed", error: error)
@@ -1249,7 +1454,7 @@ public final class CardModel {
             case .system: system = true
             }
         }
-        let services = !inbox.contains(where: \.isApp)
+        let services = !inbox.contains { $0.isApp || $0.isRuntime }
         var bits: [String] = []
         if uninstalls > 0 {
             bits.append(services
@@ -1414,12 +1619,12 @@ public final class CardModel {
 
     // MARK: Store updates of the card's apps
 
-    /// Asks the Store for updates of the card's Store apps, each on its channel,
+    /// Asks the Store for updates of the card's Store apps and runtimes, each on its channel,
     /// for the card's target and tier. Offline, only downloaded packages count.
     func checkCardUpdates() async {
         guard let session else { return }
         let items = session.contents.packages.compactMap { package -> StoreClient.InstalledItem? in
-            guard let origin = session.contents.origins[package.id] else { return nil }
+            guard let origin = session.contents.origin(for: package.id) else { return nil }
             return StoreClient.InstalledItem(repo: origin.repo, repositoryID: origin.repositoryID, id: package.id, version: package.version, channel: origin.channel)
         }
         guard !items.isEmpty else { return }
@@ -1575,12 +1780,13 @@ public final class CardModel {
 
     /// The favorites a new card can take, in the order starred.
     public var eraseCandidates: [String] {
-        app.settings.favorites.filter(hasHandheldVersion)
+        app.settings.favorites.filter { handheld.packages[$0]?.packageKind != .runtime && hasHandheldVersion($0) }
     }
 
     /// Whether a favorite goes on the new card: downloaded, an R36 runs it, ticked, and a service confirmed.
     public func isChosenForErase(_ id: String) -> Bool {
-        guard includeFavorites, let cached = handheld.packages[id], handheld.inspected[cached.sha256] != nil, fits(cached) == nil else { return false }
+        guard includeFavorites, let cached = handheld.packages[id], cached.packageKind != .runtime,
+              handheld.inspected[cached.sha256] != nil, fits(cached) == nil else { return false }
         if cached.packageKind == .service { return checkedServices.contains(id) }
         return !uncheckedFavorites.contains(id)
     }
@@ -1603,7 +1809,37 @@ public final class CardModel {
     }
 
     var erasePackages: [StagedPackage] {
-        eraseCandidates.filter(isChosenForErase).compactMap { id in handheld.packages[id].flatMap { staged($0, favorite: true) } }
+        var userPackages: [StagedPackage] = []
+        var runtimePackages: [StagedPackage] = []
+        var seenRuntimes = Set<String>()
+        for id in eraseCandidates.filter(isChosenForErase) {
+            guard let cached = handheld.packages[id], let pkg = staged(cached, favorite: true) else { continue }
+            let plan = planRuntimeDependencies(for: pkg.runtimeDependencies, extraOffers: cached.runtimes ?? [],
+                                               target: .r36, contents: nil)
+            for rt in plan.ready where seenRuntimes.insert(rt.id).inserted {
+                runtimePackages.append(rt)
+            }
+            userPackages.append(pkg)
+        }
+        return runtimePackages + userPackages
+    }
+
+    private func prepareErasePackages(for target: CardTarget) async throws -> [StagedPackage] {
+        guard includeFavorites && eraseCanIncludeApps else { return [] }
+        var userPackages: [StagedPackage] = []
+        var runtimePackages: [StagedPackage] = []
+        var seenRuntimes = Set<String>()
+        for id in eraseCandidates.filter(isChosenForErase) {
+            guard let cached = handheld.packages[id], let pkg = staged(cached, favorite: true) else { continue }
+            let runtimes = try await resolveRuntimeDependencies(for: pkg.runtimeDependencies,
+                                                              extraOffers: cached.runtimes ?? [],
+                                                              target: target, contents: nil)
+            for rt in runtimes where seenRuntimes.insert(rt.id).inserted {
+                runtimePackages.append(rt)
+            }
+            userPackages.append(pkg)
+        }
+        return runtimePackages + userPackages
     }
 
     /// The image's features, read once the page shows it.
@@ -1628,7 +1864,7 @@ public final class CardModel {
     /// image's system takes the stars of a card with no profile, else in its
     /// inbox for the first start, as services always go.
     func eraseAndWrite(_ chosen: DiskInfo) async {
-        let packages = includeFavorites && eraseCanIncludeApps ? erasePackages : []
+        var packages = includeFavorites && eraseCanIncludeApps ? erasePackages : []
         previews[chosen.identity] = nil
         let name = chosen.displayName
         // The image's features decide how the apps go on; until it is read again, as the page read them.
@@ -1650,6 +1886,8 @@ public final class CardModel {
             handheld.collectGarbage()
         }
         do {
+            packages = try await prepareErasePackages(for: .r36)
+            writingFiles = CardPlan.sources(of: packages.map { .install($0) })
             let image = try await flash.prepare { [weak self] _, fraction in
                 Task { @MainActor in self?.setFraction(fraction) }
             }
@@ -1676,7 +1914,10 @@ public final class CardModel {
                 guard space.fits else { throw CardPageError.notEnoughSpace(space.shortfall) }
             }
             let apps = packages.filter { $0.kind == .app }.count
-            let route = direct ? "\(apps) apps to install, \(packages.count - apps) services for the inbox"
+            let runtimes = packages.filter { $0.kind == .runtime }.count
+            let services = packages.filter { $0.kind == .service }.count
+            let runtimeText = runtimes > 0 ? ", \(runtimes) runtimes" : ""
+            let route = direct ? "\(apps) apps\(runtimeText) to install, \(services) services for the inbox"
                                : "\(packages.count) packages for the inbox, as the image's system does not take stars on a card with no profile"
             app.log.record("Card: erasing \(chosen.bsdName) with \(image.releaseTag ?? "a local image") (\(image.size) bytes), \(route).")
             let opened = try await flash.authorize(chosen.identity)
@@ -1723,7 +1964,9 @@ public final class CardModel {
             close(fd)
             fd = -1
             await ejectAndShow(Done(title: l("“\(name)” is written and verified", "「\(name)」已写入并校验", "「\(name)」への書き込みと検証が完了しました", "「\(name)」已寫入並驗證"),
-                                    detail: newCardDetail(apps: apps, services: packages.count - apps, direct: direct), apps: results),
+                                    detail: newCardDetail(apps: packages.filter { $0.kind == .app }.count,
+                                                          services: packages.filter { $0.kind == .service }.count, direct: direct),
+                                    apps: results),
                                target: chosen.identity)
             mode = .pick
         } catch {

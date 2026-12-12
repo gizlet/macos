@@ -10,18 +10,20 @@ public struct CachedHandheldPackage: Codable, Equatable, Sendable {
     public var size: UInt64
     public var sha256: String
     public var repo: String
-    public var repositoryID: UInt64
+    public var repositoryID: UInt64?
     public var channel: StoreChannel
+    /// Runtime dependencies from the Store offer when downloaded.
+    public var runtimes: [StoreRuntimePackage]?
     /// The package file, beside its record; not part of the record.
     public var url: URL?
 
     enum CodingKeys: String, CodingKey {
-        case id, version, kind, size, sha256, repo, channel
+        case id, version, kind, size, sha256, repo, channel, runtimes
         case repositoryID = "repository_id"
     }
 
-    public init(id: String, version: String, kind: String, size: UInt64, sha256: String, repo: String, repositoryID: UInt64,
-                channel: StoreChannel, url: URL? = nil) {
+    public init(id: String, version: String, kind: String, size: UInt64, sha256: String, repo: String, repositoryID: UInt64?,
+                channel: StoreChannel, runtimes: [StoreRuntimePackage]? = nil, url: URL? = nil) {
         self.id = id
         self.version = version
         self.kind = kind
@@ -30,10 +32,11 @@ public struct CachedHandheldPackage: Codable, Equatable, Sendable {
         self.repo = repo
         self.repositoryID = repositoryID
         self.channel = channel
+        self.runtimes = runtimes
         self.url = url
     }
 
-    public var packageKind: PackageKind { kind == "service" ? .service : .app }
+    public var packageKind: PackageKind { PackageKind(rawValue: kind) ?? .app }
     public var file: String { url?.lastPathComponent ?? "" }
     public var store: StoreReference { StoreReference(repo: repo, repositoryID: repositoryID, channel: channel) }
 }
@@ -143,9 +146,9 @@ public struct HandheldCache: Sendable {
     /// record. It must match the Store's size and SHA-256
     /// and pass the handheld's checks. Older versions stay until
     /// `removeOlderVersions`, which spares the files pending card changes copy.
-    public func update(repo: String, channel: StoreChannel, site: GizletSite, session: URLSession = .shared,
+    public func update(repo: String, channel: StoreChannel, site: GizletSite, target: CardTarget = .r36, session: URLSession = .shared,
                        progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }) async throws -> CachedHandheldPackage {
-        let client = StoreClient(site: site, platform: CardTarget.r36.platform, session: session)
+        let client = StoreClient(site: site, platform: target.platform, session: session)
         let offer: StoreOffer
         do {
             offer = try await client.offer(repo, channel: channel)
@@ -218,23 +221,64 @@ public struct HandheldCache: Sendable {
                   progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> CachedHandheldPackage {
         let package = offer.package
         guard isValidAppID(offer.appID) else { throw HandheldCacheError.badOffer("id \(offer.appID)") }
-        guard let repositoryID = offer.repositoryID else { throw HandheldCacheError.badOffer("no repository id") }
-        guard offer.kind == "app" || offer.kind == "service" else { throw HandheldCacheError.badOffer("kind \(offer.kind)") }
+        guard offer.kind == "app" || offer.kind == "service" || offer.kind == "runtime" else {
+            throw HandheldCacheError.badOffer("kind \(offer.kind)")
+        }
         guard CardTarget.r36.runs(target: package.target, tier: package.tier), package.tier == "lite" else {
             throw HandheldCacheError.badOffer("\(package.target) \(package.tier)")
         }
         guard let rawURL = package.url, let sha256 = package.sha256, let size = package.size else { throw StoreInstallError.notReady }
-        let url = site.assetURL(for: rawURL)
-        guard isSHA256Hex(sha256), size > 0, size <= Self.packageLimit, site.allows(url) else { throw StoreInstallError.badPackage }
         let name = HandheldPackage.fileName(id: offer.appID, version: offer.version, target: package.target, tier: package.tier)
         guard CardPlan.isInboxName(name) else { throw HandheldCacheError.badOffer("version \(offer.version)") }
+        return try await fetchAndRecord(
+            id: offer.appID, version: offer.version, kind: offer.kind, fileName: name,
+            rawURL: rawURL, sha256: sha256, size: size, repo: offer.repo,
+            repositoryID: offer.repositoryID, channel: channel,
+            runtimes: offer.runtimes.isEmpty ? nil : offer.runtimes,
+            target: .r36, site: site, session: session, progress: progress
+        )
+    }
+
+    /// Downloads a `StoreRuntimePackage` directly from its offer metadata when ready,
+    /// falling back to querying `/install` on its repository otherwise.
+    public func downloadRuntime(_ runtime: StoreRuntimePackage, target: CardTarget = .r36, site: GizletSite,
+                                session: URLSession = .shared,
+                                progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }) async throws -> CachedHandheldPackage {
+        let channel = runtime.channel ?? .stable
+        if let rawURL = runtime.url, let sha256 = runtime.sha256, let size = runtime.size {
+            guard isValidAppID(runtime.id) else { throw HandheldCacheError.badOffer("id \(runtime.id)") }
+            let assetName = rawURL.lastPathComponent
+            let candidate = assetName.hasSuffix(".gzl") && CardPlan.isInboxName(assetName)
+                ? assetName
+                : HandheldPackage.fileName(id: runtime.id, version: runtime.version,
+                                           target: target.targets.first ?? "aarch64-unknown-linux-gnu", tier: target.tier)
+            guard CardPlan.isInboxName(candidate) else { throw HandheldCacheError.badOffer("version \(runtime.version)") }
+            return try await fetchAndRecord(
+                id: runtime.id, version: runtime.version, kind: PackageKind.runtime.rawValue, fileName: candidate,
+                rawURL: rawURL, sha256: sha256, size: size, repo: runtime.repo,
+                repositoryID: runtime.repositoryID, channel: channel, runtimes: nil,
+                target: target, site: site, session: session, progress: progress
+            )
+        }
+        return try await update(repo: runtime.repo, channel: channel, site: site, session: session, progress: progress)
+    }
+
+    private func fetchAndRecord(
+        id: String, version: String, kind: String, fileName name: String,
+        rawURL: URL, sha256: String, size: UInt64, repo: String, repositoryID: UInt64?,
+        channel: StoreChannel, runtimes: [StoreRuntimePackage]?, target: CardTarget,
+        site: GizletSite, session: URLSession, progress: @escaping @Sendable (UInt64, UInt64?) -> Void
+    ) async throws -> CachedHandheldPackage {
+        let url = site.assetURL(for: rawURL)
+        guard isSHA256Hex(sha256), size > 0, size <= Self.packageLimit, site.allows(url) else { throw StoreInstallError.badPackage }
         // The cached file is trusted only while it still hashes to its record: one damaged
         // without its size changing is downloaded again, under the same name.
-        if let cached = self.package(offer.appID), cached.sha256 == sha256, cached.channel == channel, cached.repo == offer.repo,
+        if let cached = self.package(id), cached.sha256 == sha256, cached.channel == channel,
+           cached.repo.lowercased() == repo.lowercased(), cached.runtimes == runtimes,
            let cachedURL = cached.url, (try? GizletCore.sha256(of: cachedURL)) == sha256 {
             return cached
         }
-        let folder = folder(offer.appID)
+        let folder = folder(id)
         // Cleanup leaves the folder alone from before it is created until the record is written.
         HandheldDownloads.shared.begin(folder)
         defer { HandheldDownloads.shared.end(folder) }
@@ -242,13 +286,13 @@ public struct HandheldCache: Sendable {
         let file = folder.appendingPathComponent(name)
         try await Downloader(session: session).download(url, to: file, size: size, sha256: sha256, limit: Self.packageLimit, progress: progress)
         do {
-            _ = try HandheldPackage.inspect(file, for: .r36, expectedID: offer.appID)
+            _ = try HandheldPackage.inspect(file, for: target, expectedID: id)
         } catch {
             try? FileManager.default.removeItem(at: file)
             throw error
         }
-        var record = CachedHandheldPackage(id: offer.appID, version: offer.version, kind: offer.kind, size: size, sha256: sha256,
-                                           repo: offer.repo, repositoryID: repositoryID, channel: channel)
+        var record = CachedHandheldPackage(id: id, version: version, kind: kind, size: size, sha256: sha256,
+                                           repo: repo, repositoryID: repositoryID, channel: channel, runtimes: runtimes)
         try writeAtomically(JSONEncoder.sorted.encode(record), to: folder.appendingPathComponent(name + ".json"))
         record.url = file
         return record

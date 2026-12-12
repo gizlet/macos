@@ -38,6 +38,55 @@ import Testing
         #expect(try Manifest.parse(Data(manifestJSON().utf8)).capabilities == nil)
     }
 
+    @Test func readsSchemaThreeRuntimesAndRunnerApps() throws {
+        let runtime = try Manifest.parse(Data("""
+            {"schema": 3, "kind": "runtime", "id": "io.gizlet.runtime.love2d", "name": "Love2D",
+             "version": "11.5.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite",
+             "rootfs": "runtime.sqfs", "platform": "r36s"}
+            """.utf8))
+        #expect(runtime.kind == .runtime)
+        #expect(runtime.nonEmptyEntry == nil)
+        #expect(runtime.rootfs == "runtime.sqfs")
+        #expect(runtime.runtimeDependencies.isEmpty)
+
+        let game = try Manifest.parse(Data("""
+            {"schema": 3, "kind": "app", "id": "io.gizlet.game", "name": "Game",
+             "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite",
+             "runner": "github.com/gizlet/love2d-runtime", "runtimes": ["io.gizlet.runtime.sdl2", "github.com/gizlet/love2d-runtime"],
+             "payload": "package.sqfs", "mount_names": ["saves", "assets"], "args": ["--fullscreen"]}
+            """.utf8))
+        #expect(game.kind == .app)
+        #expect(game.runner == "github.com/gizlet/love2d-runtime")
+        #expect(game.payload == "package.sqfs")
+        #expect(game.mountNames == ["saves", "assets"])
+        #expect(game.runtimeDependencies == ["github.com/gizlet/love2d-runtime", "io.gizlet.runtime.sdl2"])
+
+        let relativeRootfs = try Manifest.parse(Data("""
+            {"schema": 3, "kind": "runtime", "id": "io.gizlet.rt.rel", "name": "Rel",
+             "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite",
+             "rootfs": "dir/rt.sqfs"}
+            """.utf8))
+        #expect(relativeRootfs.rootfs == "dir/rt.sqfs")
+
+        let bad = [
+            #"{"schema": 2, "kind": "runtime", "id": "io.gizlet.rt", "name": "RT", "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "rootfs": "rt.sqfs"}"#,
+            #"{"schema": 3, "kind": "app", "id": "io.gizlet.a", "name": "A", "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite"}"#,
+            #"{"schema": 3, "kind": "runtime", "id": "io.gizlet.rt", "name": "RT", "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite"}"#,
+            #"{"schema": 3, "kind": "runtime", "id": "io.gizlet.rt", "name": "RT", "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "rootfs": "../rt.sqfs"}"#,
+            #"{"schema": 3, "kind": "service", "id": "io.gizlet.svc", "name": "S", "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/s", "rootfs": "rt.sqfs"}"#,
+            #"{"schema": 3, "kind": "runtime", "id": "io.gizlet.rt", "name": "RT", "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "rootfs": "rt.sqfs", "payload": "p.sqfs"}"#,
+            #"{"schema": 3, "kind": "app", "id": "io.gizlet.a", "name": "A", "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "runner": "github.com/gizlet/love2d", "payload": "dir/pkg.sqfs"}"#,
+            #"{"schema": 3, "kind": "app", "id": "io.gizlet.a", "name": "A", "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "runner": "github.com/gizlet/love2d", "entry": "   "}"#,
+            #"{"schema": 3, "kind": "runtime", "id": "io.gizlet.rt", "name": "RT", "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "rootfs": "rt.sqfs", "entry": "   "}"#,
+            #"{"schema": 3, "kind": "app", "id": "io.gizlet.a", "name": "A", "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "runner": "../evil"}"#,
+            #"{"schema": 3, "kind": "app", "id": "io.gizlet.a", "name": "A", "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "runner": "github.com/org/repo?q=1"}"#,
+            #"{"schema": 3, "kind": "app", "id": "io.gizlet.a", "name": "A", "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "runner": "a//b"}"#,
+        ]
+        for json in bad {
+            #expect(throws: PackageError.self) { try Manifest.parse(Data(json.utf8)) }
+        }
+    }
+
     @Test func localizesNamesByPrimarySubtag() throws {
         let manifest = try Manifest.parse(Data(manifestJSON(extra: #", "names": {"zh-CN": "你好"}"#).utf8))
         #expect(manifest.name(for: "zh-CN") == "你好")
@@ -53,6 +102,28 @@ import Testing
         for bad in ["", "/a", "a//b", "a/./b", "a/../b", "a\\b", "C:/a"] {
             #expect(relativePathProblem(bad) != nil, "\(bad)")
         }
+        #expect(runtimeSpecProblem("github.com/gizlet/love2d") == nil)
+        #expect(runtimeSpecProblem("io.gizlet.rt.love2d") == nil)
+        for bad in ["", "   ", "/abs", "a//b", "a/./b", "../evil", "github.com/org/repo?x=1", "a#frag", "a\\b"] {
+            #expect(runtimeSpecProblem(bad) != nil, "\(bad)")
+        }
+    }
+
+    @Test func checksHandheldAppRootfsStillRequiresEntryFile() throws {
+        let directory = try temporaryDirectory()
+        let rootfsMissingEntry = makePackage(
+            manifest: #"{"schema":2,"kind":"app","id":"io.gizlet.rfs","name":"RFS","version":"1.0.0","target":"aarch64-unknown-linux-gnu","tier":"lite","entry":"bin/app","rootfs":"dir/root.sqfs"}"#,
+            files: [ZipFile(name: "dir/root.sqfs", data: Data("sqfs".utf8))]
+        )
+        #expect(throws: HandheldPackageProblem.invalid("no entry file bin/app")) {
+            _ = try HandheldPackage.inspect(write(rootfsMissingEntry, to: directory, name: "missing-entry.gzl"), for: .r36)
+        }
+        let runtimeValid = makePackage(
+            manifest: #"{"schema":3,"kind":"runtime","id":"io.gizlet.rt","name":"RT","version":"1.0.0","target":"aarch64-unknown-linux-gnu","tier":"lite","rootfs":"dir/root.sqfs"}"#,
+            files: [ZipFile(name: "dir/root.sqfs", data: Data("sqfs".utf8))]
+        )
+        let inspected = try HandheldPackage.inspect(write(runtimeValid, to: directory, name: "runtime.gzl"), for: .r36)
+        #expect(inspected.manifest.kind == .runtime)
     }
 }
 
@@ -159,6 +230,9 @@ import Testing
         let directory = try temporaryDirectory()
         let library = AppLibrary(root: DataRoot(url: directory.appendingPathComponent("data")))
         #expect(throws: PackageError.self) { try library.install(write(makePackage(), to: directory), expectedID: "dev.example.other") }
+        let runtime = makePackage(manifest: #"{"schema":3,"kind":"runtime","id":"io.gizlet.rt","name":"RT","version":"1.0.0","target":"\#(hostTarget)","tier":"lite","rootfs":"rt.sqfs"}"#,
+                                  files: [ZipFile(name: "rt.sqfs", data: Data("sqfs".utf8))])
+        #expect(throws: PackageError.self) { try library.install(write(runtime, to: directory, name: "rt.gzl")) }
     }
 
     @Test func readsATruncatedUniversalHeaderSafely() throws {

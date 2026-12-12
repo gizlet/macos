@@ -26,6 +26,8 @@ public final class HandheldModel {
     private var tasks: [String: Task<Void, Never>] = [:]
     /// Packages downloaded for a card's updates this run, kept although not starred.
     private var keptForCards: Set<String> = []
+    /// Deduplicated in-flight runtime downloads keyed by spec, runtime ID, or repository slug.
+    private var runtimeTasks: [String: (id: UUID, task: Task<CachedHandheldPackage, Error>)] = [:]
     private var lastRefresh: Date?
 
     /// Packages being checked now, by SHA-256, so each is hashed once.
@@ -178,7 +180,8 @@ public final class HandheldModel {
                 cache.removeOlderVersions(of: id, keeping: package, protecting: protectedFiles)
                 packages[id] = package
                 unavailable.remove(id)
-                await inspectNow(package)
+                let checked = await inspectNow(package)
+                prefetchRuntimes(for: package, manifest: checked?.manifest)
                 app.cardModel?.packageArrived(id)
             } catch HandheldCacheError.noHandheldPackage {
                 unavailable.insert(id)
@@ -215,11 +218,170 @@ public final class HandheldModel {
     /// Package files pending card changes or a running erase-and-write copy: never deleted until then.
     var protectedFiles: Set<URL> { app.cardModel?.protectedFiles ?? [] }
 
+    private func manifestDependencies(for package: CachedHandheldPackage) -> [String] {
+        if let deps = inspected[package.sha256]?.manifest.runtimeDependencies {
+            return deps
+        }
+        guard let url = package.url, let manifest = try? AppLibrary.readManifest(of: url) else {
+            return []
+        }
+        return manifest.runtimeDependencies
+    }
+
+    /// IDs of cached runtimes still referenced (directly or transitively) by any starred favorite on this Mac.
+    private func neededRuntimeIDs() -> Set<String> {
+        let allCached = packages.merging(cache.all()) { current, _ in current }
+        var needed = Set<String>()
+        var queue = Array(allFavorites())
+        var visited = Set<String>()
+        while !queue.isEmpty {
+            let id = queue.removeFirst()
+            guard visited.insert(id).inserted, let pkg = allCached[id] else { continue }
+            for runtime in pkg.runtimes ?? [] {
+                if needed.insert(runtime.id).inserted {
+                    queue.append(runtime.id)
+                }
+            }
+            for spec in manifestDependencies(for: pkg) {
+                if let cached = cachedRuntime(matching: spec, in: allCached.values) {
+                    if needed.insert(cached.id).inserted {
+                        queue.append(cached.id)
+                    }
+                }
+            }
+        }
+        return needed
+    }
+
+    /// Finds a cached runtime package matching either its reverse-DNS ID or repository key.
+    func cachedRuntime(matching spec: String, minimumVersion: String? = nil) -> CachedHandheldPackage? {
+        cachedRuntime(matching: spec, minimumVersion: minimumVersion, in: packages.values)
+    }
+
+    private func cachedRuntime<S: Sequence>(
+        matching spec: String,
+        minimumVersion: String? = nil,
+        in candidates: S
+    ) -> CachedHandheldPackage? where S.Element == CachedHandheldPackage {
+        let lower = spec.lowercased()
+        return candidates.first { cached in
+            guard cached.packageKind == .runtime else { return false }
+            let matchesID = cached.id == spec
+            let matchesRepo = cached.repo.lowercased() == lower
+            guard matchesID || matchesRepo else { return false }
+            if let minimumVersion, GizletVersion.compare(cached.version, minimumVersion) < 0 { return false }
+            return true
+        }
+    }
+
+    /// Downloads any runtime dependencies declared by `package` so they stay ready offline.
+    private func prefetchRuntimes(for package: CachedHandheldPackage, manifest: Manifest?) {
+        let specs = manifest?.runtimeDependencies ?? []
+        let offers = package.runtimes ?? []
+        guard !specs.isEmpty || !offers.isEmpty else { return }
+        let items = runtimeSpecsToResolve(specs: specs, offers: offers)
+        for item in items where cachedRuntime(matching: item.spec, minimumVersion: item.offer?.version) == nil {
+            Task { [weak self] in
+                _ = try? await self?.ensureRuntime(spec: item.spec, offer: item.offer, target: .r36, keepForCard: false)
+            }
+        }
+    }
+
+    func runtimeSpecsToResolve(specs: [String], offers: [StoreRuntimePackage]) -> [(spec: String, offer: StoreRuntimePackage?)] {
+        if specs.isEmpty {
+            return offers.map { ($0.id, $0) }
+        }
+        var items: [(spec: String, offer: StoreRuntimePackage?)] = []
+        var seen = Set<String>()
+        for spec in specs {
+            let lower = spec.lowercased()
+            let offer = offers.first { $0.id == spec || $0.repo.lowercased() == lower }
+            let dedupKey = offer?.id ?? cachedRuntime(matching: spec)?.id ?? lower
+            if seen.insert(dedupKey).inserted {
+                items.append((spec, offer))
+            }
+        }
+        for offer in offers where seen.insert(offer.id).inserted {
+            items.append((offer.id, offer))
+        }
+        return items
+    }
+
+    /// Downloads (if missing) and inspects a single runtime dependency, keeping it in `packages`.
+    @discardableResult
+    func ensureRuntime(
+        spec: String,
+        offer: StoreRuntimePackage?,
+        target: CardTarget,
+        keepForCard: Bool = false
+    ) async throws -> CachedHandheldPackage {
+        if keepForCard, let offer {
+            keptForCards.insert(offer.id)
+        }
+        if let existing = cachedRuntime(matching: offer?.id ?? spec, minimumVersion: offer?.version),
+           existing.url != nil {
+            let sha = existing.sha256
+            if inspected[sha] == nil { _ = await inspectNow(existing) }
+            if inspected[sha] != nil {
+                if keepForCard { keptForCards.insert(existing.id) }
+                return existing
+            }
+        }
+        var keys = Set([spec.lowercased()])
+        if let offer {
+            keys.insert(offer.id.lowercased())
+            keys.insert(offer.repo.lowercased())
+        }
+        if let inflight = keys.lazy.compactMap({ self.runtimeTasks[$0]?.task }).first {
+            let package = try await inflight.value
+            if keepForCard { keptForCards.insert(package.id) }
+            return package
+        }
+        let taskID = UUID()
+        let task = Task<CachedHandheldPackage, Error> { [weak self] in
+            guard let self else { throw CancellationError() }
+            await app.ensureSiteReady()
+            let package: CachedHandheldPackage
+            if let offer {
+                package = try await cache.downloadRuntime(offer, target: target, site: app.site)
+            } else if StoreRepo(spec) != nil {
+                do {
+                    package = try await cache.update(repo: spec, channel: .stable, site: app.site, target: target)
+                } catch HandheldCacheError.noHandheldPackage {
+                    let client = StoreClient(site: app.site, platform: target.platform)
+                    guard let detail = try? await client.detail(spec), detail.summary.isDevOnly else {
+                        throw HandheldCacheError.noHandheldPackage
+                    }
+                    package = try await cache.update(repo: spec, channel: .dev, site: app.site, target: target)
+                }
+            } else {
+                throw HandheldCacheError.badOffer("missing runtime \(spec)")
+            }
+            guard package.packageKind == .runtime else {
+                throw HandheldCacheError.badOffer("\(package.id) is \(package.kind), not runtime")
+            }
+            cache.removeOlderVersions(of: package.id, keeping: package, protecting: protectedFiles)
+            packages[package.id] = package
+            let checked = await inspectNow(package)
+            prefetchRuntimes(for: package, manifest: checked?.manifest)
+            return package
+        }
+        for key in keys { runtimeTasks[key] = (taskID, task) }
+        defer {
+            for key in keys where runtimeTasks[key]?.id == taskID {
+                runtimeTasks.removeValue(forKey: key)
+            }
+        }
+        let package = try await task.value
+        if keepForCard { keptForCards.insert(package.id) }
+        return package
+    }
+
     /// Once card changes are written or dropped: removes the packages no profile
     /// stars and the older versions that were kept only for them.
     func collectGarbage() {
         let protected = protectedFiles
-        let kept = allFavorites().union(keptForCards)
+        let kept = allFavorites().union(keptForCards).union(neededRuntimeIDs())
         cache.prune(keeping: kept, protecting: protected)
         for (id, package) in cache.all() where kept.contains(id) {
             cache.removeOlderVersions(of: id, keeping: package, protecting: protected)
@@ -234,19 +396,23 @@ public final class HandheldModel {
         if !force, let lastRefresh, Date().timeIntervalSince(lastRefresh) < 60 { return }
         lastRefresh = Date()
         let starred = allFavorites()
-        cache.prune(keeping: starred.union(keptForCards), protecting: protectedFiles)
-        packages = cache.all().filter { starred.union(keptForCards).contains($0.key) }
+        let kept = starred.union(keptForCards).union(neededRuntimeIDs())
+        cache.prune(keeping: kept, protecting: protectedFiles)
+        packages = cache.all().filter { kept.contains($0.key) }
         for package in packages.values { inspect(package) }
         for id in starred.sorted() where source(of: id) != nil && records[id]?.handheld != false {
             start(id)
         }
     }
 
-    private func inspectNow(_ package: CachedHandheldPackage) async {
-        guard inspected[package.sha256] == nil, let url = package.url else { return }
+    @discardableResult
+    private func inspectNow(_ package: CachedHandheldPackage) async -> HandheldPackage? {
+        if let existing = inspected[package.sha256] { return existing }
+        guard let url = package.url else { return nil }
         let id = package.id
         let checked = await Task.detached(priority: .userInitiated) { try? HandheldPackage.inspect(url, for: .r36, expectedID: id) }.value
         if let checked { checkedPackage(checked, sha256: package.sha256) }
+        return checked
     }
 
     private func checkedPackage(_ checked: HandheldPackage, sha256: String) {

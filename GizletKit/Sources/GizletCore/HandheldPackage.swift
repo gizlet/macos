@@ -82,7 +82,15 @@ public struct HandheldPackage: Equatable, Sendable {
             guard let checksumsEntry = zip.entry(named: "CHECKSUMS") else { throw PackageError.invalid("no CHECKSUMS") }
             let manifest = try Manifest.parse(zip.read(manifestEntry, limit: AppLibrary.maxManifestBytes))
             let listed = String(decoding: try zip.read(checksumsEntry, limit: AppLibrary.maxChecksumsBytes), as: UTF8.self)
-            guard zip.entry(named: manifest.entry) != nil else { throw PackageError.invalid("no entry file \(manifest.entry)") }
+            if let rootfs = manifest.rootfs, zip.entry(named: rootfs) == nil {
+                throw PackageError.invalid("no rootfs file \(rootfs)")
+            }
+            if let payload = manifest.payload, zip.entry(named: payload) == nil {
+                throw PackageError.invalid("no payload file \(payload)")
+            }
+            if let entry = manifest.nonEmptyEntry, manifest.kind != .runtime && manifest.payload == nil {
+                guard zip.entry(named: entry) != nil else { throw PackageError.invalid("no entry file \(entry)") }
+            }
             if let expectedID, manifest.id != expectedID { throw HandheldPackageProblem.id(expected: expectedID, found: manifest.id) }
             guard card.targets.contains(manifest.target) else { throw HandheldPackageProblem.target(manifest.target) }
             guard card.runs(target: manifest.target, tier: manifest.tier) else { throw HandheldPackageProblem.tier }

@@ -160,7 +160,11 @@ public final class StoreInstaller: @unchecked Sendable {
                          beginInstall: @Sendable () async throws -> Void,
                          progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> InstalledApp {
         guard isValidAppID(id) else { throw StoreInstallError.badPackage }
-        guard kind == "app" else { throw PackageError.unsupported("Services run on Gizlet OS handhelds, not on a Mac") }
+        guard kind == "app" else {
+            throw PackageError.unsupported(kind == "runtime"
+                ? "Shared runtimes run on Gizlet OS handhelds, not on a Mac"
+                : "Services run on Gizlet OS handhelds, not on a Mac")
+        }
         try commitLock.withLock {
             try checkSource(repo: repo, repositoryID: repositoryID, id: id, replaces: replaces)
         }

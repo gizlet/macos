@@ -142,7 +142,7 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
         case "uninstall":
             let id = request[CardInstallRequest.appKey] as! String
             origins[id] = nil
-            return ["removed": packages.removeValue(forKey: id) != nil]
+            return ["removed": packages.removeValue(forKey: id) != nil, "gc_runtimes": [String]()]
         case "close":
             return ["check": ["ok": true, "problems": [String]()]]
         default:
@@ -152,14 +152,26 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
 }
 
 /// A `.gzl` as the Store builds one, stored: `manifest.json`, an executable, `CHECKSUMS`.
-func handheldGZL(id: String, name: String, version: String, kind: String? = nil, capabilities: [String]? = nil, in directory: URL) throws -> URL {
-    let declared = (kind.map { #", "kind": "\#($0)""# } ?? "")
+func handheldGZL(id: String, name: String, version: String, kind: String? = nil, capabilities: [String]? = nil,
+                 runner: String? = nil, payload: String? = nil, rootfs: String? = nil, in directory: URL) throws -> URL {
+    let schema = (runner != nil || payload != nil || rootfs != nil || kind == "runtime") ? 3 : (kind == nil ? 1 : 2)
+    let entryField = (kind == "runtime" || runner != nil) ? "" : #", "entry": "bin/app""#
+    let declaredKind = kind ?? (schema >= 2 ? "app" : nil)
+    let declared = (declaredKind.map { #", "kind": "\#($0)""# } ?? "")
         + (capabilities.map { #", "capabilities": [\#($0.map { "\"\($0)\"" }.joined(separator: ", "))]"# } ?? "")
-    let manifest = #"{"schema": \#(kind == nil ? 1 : 2), "id": "\#(id)", "name": "\#(name)", "version": "\#(version)", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/app"\#(declared)}"#
-    let entry = Data(repeating: 7, count: 5000)
-    let sums = [("manifest.json", Data(manifest.utf8)), ("bin/app", entry)]
+        + (runner.map { #", "runner": "\#($0)""# } ?? "")
+        + (payload.map { #", "payload": "\#($0)""# } ?? "")
+        + (rootfs.map { #", "rootfs": "\#($0)""# } ?? "")
+    let manifest = #"{"schema": \#(schema), "id": "\#(id)", "name": "\#(name)", "version": "\#(version)", "target": "aarch64-unknown-linux-gnu", "tier": "lite"\#(entryField)\#(declared)}"#
+    var contentFiles: [(String, Data, UInt32)] = []
+    if kind != "runtime" && runner == nil {
+        contentFiles.append(("bin/app", Data(repeating: 7, count: 5000), 0o100755))
+    }
+    if let rootfs { contentFiles.append((rootfs, Data(repeating: 8, count: 4096), 0o100644)) }
+    if let payload { contentFiles.append((payload, Data(repeating: 9, count: 4096), 0o100644)) }
+    let sums = ([("manifest.json", Data(manifest.utf8))] + contentFiles.map { ($0.0, $0.1) })
         .map { "\(SHA256.hash(data: $0.1).map { String(format: "%02x", $0) }.joined())  \($0.0)\n" }.joined()
-    let files: [(String, Data, UInt32)] = [("manifest.json", Data(manifest.utf8), 0o100644), ("bin/app", entry, 0o100755), ("CHECKSUMS", Data(sums.utf8), 0o100644)]
+    let files: [(String, Data, UInt32)] = [("manifest.json", Data(manifest.utf8), 0o100644)] + contentFiles + [("CHECKSUMS", Data(sums.utf8), 0o100644)]
     var out = Data(), central = Data()
     func u16(_ value: Int, _ data: inout Data) { data.append(contentsOf: [UInt8(value & 0xFF), UInt8(value >> 8 & 0xFF)]) }
     func u32(_ value: UInt32, _ data: inout Data) { for shift in stride(from: 0, to: 32, by: 8) { data.append(UInt8(value >> UInt32(shift) & 0xFF)) } }
@@ -781,5 +793,91 @@ func handheldGZL(id: String, name: String, version: String, kind: String? = nil,
         #expect(card.isOnCard("io.gizlet.relay"))
         #expect(card.tag(for: try #require(card.change(for: "io.example.one"))).state == .edit)
         #expect(launcherLog(root).contains("Card: the write failed; done on the card: io.gizlet.hello; kept on the page to write again: io.gizlet.relay, io.example.one (plan "))
+    }
+
+    @Test func schemaThreeAppStagesMissingCachedRuntimeFirstAndExcludesRuntimesFromCardPackages() async throws {
+        let root = try scratchRoot()
+        let fake = FakeCard()
+        fake.packages = [
+            "io.gizlet.hello": .init(version: "0.1.0", name: "Hello"),
+            "io.gizlet.rt.existing": .init(version: "1.0.0", name: "Existing RT", kind: "runtime"),
+        ]
+        let model = try await open(fake, root: root)
+        let card = model.cardModel!
+        #expect(card.cardPackages.map(\.id) == ["io.gizlet.hello"])
+        #expect(card.cardRuntimes.map(\.id) == ["io.gizlet.rt.existing"])
+
+        let cache = HandheldCache(root: root)
+        let cacheFolder = cache.directory.appendingPathComponent("io.gizlet.rt.love2d", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        let rtURL = try handheldGZL(id: "io.gizlet.rt.love2d", name: "Love2D", version: "11.5.0", kind: "runtime", rootfs: "runtime.sqfs", in: cacheFolder)
+        let cachedRTName = "io.gizlet.rt.love2d-11.5.0-aarch64-unknown-linux-gnu-lite.gzl"
+        let cachedRTURL = cacheFolder.appendingPathComponent(cachedRTName)
+        try FileManager.default.moveItem(at: rtURL, to: cachedRTURL)
+        let rtRecord = CachedHandheldPackage(
+            id: "io.gizlet.rt.love2d", version: "11.5.0", kind: "runtime",
+            size: UInt64(try Data(contentsOf: cachedRTURL).count),
+            sha256: try GizletCore.sha256(of: cachedRTURL),
+            repo: "github.com/gizlet/love2d", repositoryID: 99, channel: .stable
+        )
+        try writeAtomically(JSONEncoder.sorted.encode(rtRecord), to: cacheFolder.appendingPathComponent(cachedRTName + ".json"))
+
+        // A starred favorite on this Mac references Love2D, so refreshing keeps the cached runtime
+        // (reading the favorite's manifest transitively before async inspect populates `inspected`).
+        let starredFolder = cache.directory.appendingPathComponent("io.gizlet.starredlove", isDirectory: true)
+        try FileManager.default.createDirectory(at: starredFolder, withIntermediateDirectories: true)
+        let starredURL = try handheldGZL(id: "io.gizlet.starredlove", name: "Starred Love", version: "1.0.0",
+                                           runner: "github.com/gizlet/love2d", payload: "package.sqfs", in: starredFolder)
+        let starredName = "io.gizlet.starredlove-1.0.0-aarch64-unknown-linux-gnu-lite.gzl"
+        let cachedStarredURL = starredFolder.appendingPathComponent(starredName)
+        try FileManager.default.moveItem(at: starredURL, to: cachedStarredURL)
+        let starredRecord = CachedHandheldPackage(
+            id: "io.gizlet.starredlove", version: "1.0.0", kind: "app",
+            size: UInt64(try Data(contentsOf: cachedStarredURL).count),
+            sha256: try GizletCore.sha256(of: cachedStarredURL),
+            repo: "github.com/gizlet/starred-love", repositoryID: 100, channel: .stable
+        )
+        try writeAtomically(JSONEncoder.sorted.encode(starredRecord), to: starredFolder.appendingPathComponent(starredName + ".json"))
+        model.setFavorite("io.gizlet.starredlove", true)
+
+        model.handheldModel.refresh(force: true)
+        // Wait briefly for initial inspect to populate `inspected`.
+        for _ in 0..<50 where model.handheldModel.inspected[rtRecord.sha256] == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(model.handheldModel.inspected[rtRecord.sha256] != nil)
+
+        // Adding a Schema 3 game needing Love2D stages Love2D before the game!
+        let directory = root.url.appendingPathComponent("packages", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let gameURL = try handheldGZL(id: "io.gizlet.loveapp", name: "Love App", version: "1.0.0",
+                                      runner: "github.com/gizlet/love2d", payload: "package.sqfs", in: directory)
+        fake.versions[rtRecord.sha256] = "11.5.0"
+        fake.versions[try GizletCore.sha256(of: gameURL)] = "1.0.0"
+        await card.addPackage(gameURL)
+        #expect(card.orderedChanges.map(\.key) == ["io.gizlet.rt.love2d", "io.gizlet.loveapp"])
+
+        // Undoing the app cleans up the auto-staged runtime dependency too.
+        card.undo("io.gizlet.loveapp")
+        #expect(card.changes.isEmpty)
+
+        // Staging a runtime manually first means undoing an app later keeps the runtime.
+        await card.addPackage(cachedRTURL)
+        await card.addPackage(gameURL)
+        #expect(card.orderedChanges.map(\.key) == ["io.gizlet.rt.love2d", "io.gizlet.loveapp"])
+        card.undo("io.gizlet.loveapp")
+        #expect(card.orderedChanges.map(\.key) == ["io.gizlet.rt.love2d"])
+        card.undo("io.gizlet.rt.love2d")
+        #expect(card.changes.isEmpty)
+
+        // Staging again and writing installs the runtime before the app.
+        await card.addPackage(gameURL)
+        #expect(await card.writeChanges() == .written)
+        #expect(fake.requests("install").map { $0["app"] as? String } == ["io.gizlet.rt.love2d", "io.gizlet.loveapp"])
+
+        // Unstarring the favorite that kept Love2D allows GC to remove the cached runtime.
+        model.setFavorite("io.gizlet.starredlove", false)
+        model.handheldModel.collectGarbage()
+        #expect(model.handheldModel.packages["io.gizlet.rt.love2d"] == nil)
     }
 }

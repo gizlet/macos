@@ -10,8 +10,8 @@ public struct InstalledApp: Identifiable, Equatable, Sendable {
     public var installedAt: Date
     let originRecord: AppOriginRecord
 
-    public var entry: URL { directory.appendingPathComponent(manifest.entry) }
-    public var usesGameHost: Bool { manifest.entry.hasSuffix(".wasm") }
+    public var entry: URL { directory.appendingPathComponent(manifest.nonEmptyEntry ?? "") }
+    public var usesGameHost: Bool { manifest.nonEmptyEntry?.hasSuffix(".wasm") == true }
     public var icon: URL? { manifest.icon.map { directory.appendingPathComponent($0) } }
 }
 
@@ -124,6 +124,12 @@ public final class AppLibrary: @unchecked Sendable {
         if manifest.kind == .service {
             return "\(manifest.name) is a background service; services run on Gizlet OS handhelds"
         }
+        if manifest.kind == .runtime {
+            return "\(manifest.name) is a shared runtime; runtimes run on Gizlet OS handhelds"
+        }
+        if manifest.runner != nil || manifest.rootfs != nil || manifest.payload != nil || manifest.nonEmptyEntry == nil {
+            return "\(manifest.name) requires Gizlet OS handheld runtimes"
+        }
         if !platform.runs(target: manifest.target, tier: manifest.tier) {
             return "\(manifest.name) is built for \(manifest.target) (\(manifest.tier)); this Mac runs \(platform.targets.joined(separator: ", "))"
         }
@@ -153,9 +159,12 @@ public final class AppLibrary: @unchecked Sendable {
             throw PackageError.invalid("the package is \(manifest.id), not \(expectedID)")
         }
         if let problem = compatibilityProblem(manifest) { throw PackageError.unsupported(problem) }
-        let entry = staging.appendingPathComponent(manifest.entry)
+        guard let entryRel = manifest.nonEmptyEntry else {
+            throw PackageError.unsupported("\(manifest.name) requires Gizlet OS handheld runtimes")
+        }
+        let entry = staging.appendingPathComponent(entryRel)
         let format = ExecutableFormat.of(entry)
-        if manifest.entry.hasSuffix(".wasm") {
+        if entryRel.hasSuffix(".wasm") {
             guard format == .hostedGame, try entry.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max <= 4 << 20 else {
                 throw PackageError.unsupported("Invalid hosted game module")
             }
@@ -169,10 +178,10 @@ public final class AppLibrary: @unchecked Sendable {
             break
         case .machO(let cpuTypes):
             guard let wanted = Platform.cpuType(of: manifest.target), cpuTypes.contains(wanted) else {
-                throw PackageError.unsupported("\(manifest.entry) is not an executable for \(manifest.target)")
+                throw PackageError.unsupported("\(entryRel) is not an executable for \(manifest.target)")
             }
         case .other:
-            throw PackageError.unsupported("\(manifest.entry) is not a macOS executable")
+            throw PackageError.unsupported("\(entryRel) is not a macOS executable")
         }
         if isRunning(manifest.id) { throw PackageError.running(manifest.id) }
         try AppOriginRecord.write(origin, to: staging, keeping: previous)
@@ -264,12 +273,16 @@ public final class AppLibrary: @unchecked Sendable {
         try verifyChecksums(listed, actual: sums)
 
         let manifest = try Manifest.parse(Data(contentsOf: destination.appendingPathComponent("manifest.json")))
-        let entry = destination.appendingPathComponent(manifest.entry)
-        var isDirectory: ObjCBool = false
-        guard fm.fileExists(atPath: entry.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
-            throw PackageError.invalid("no entry file \(manifest.entry)")
+        if let entryRel = manifest.nonEmptyEntry, manifest.kind != .runtime && manifest.payload == nil {
+            let entry = destination.appendingPathComponent(entryRel)
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: entry.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
+                throw PackageError.invalid("no entry file \(entryRel)")
+            }
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: entry.path)
+        } else if manifest.kind == .app && (manifest.runner?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) && manifest.payload == nil {
+            throw PackageError.invalid("missing entry")
         }
-        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: entry.path)
         return manifest
     }
 }
