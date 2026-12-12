@@ -49,11 +49,12 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_gizlet._tcp</string>
+		<string>_gizlet-usb._tcp</string>
 	</array>
 	<key>NSHumanReadableCopyright</key>
 	<string>Gizlet</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Gizlet finds your handhelds on this network and connects to them, so you can manage them over Wi-Fi.</string>
+	<string>Gizlet finds your handhelds on this network and connects to them, so you can manage them over Wi-Fi or USB.</string>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>

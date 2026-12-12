@@ -768,10 +768,11 @@ public actor HandheldLink {
         if ownsSession { session.invalidateAndCancel() }
     }
 
-    /// `https://<address>`, an IPv6 address in brackets; `host:port` stays as it is.
+    /// `https://<address>`, an IPv6 address in brackets (with zone `%` escaped as `%25`); `host:port` stays as it is.
     public static func baseURL(_ address: String) -> URL? {
         let isIPv6 = address.filter { $0 == ":" }.count >= 2 && !address.hasPrefix("[")
-        let host = isIPv6 ? "[\(address)]" : address
+        let escaped = isIPv6 ? address.replacingOccurrences(of: "%", with: "%25") : address
+        let host = isIPv6 ? "[\(escaped)]" : escaped
         return URL(string: "https://\(host)")
     }
 

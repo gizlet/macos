@@ -41,6 +41,10 @@ public final class RemoteModel {
     unowned let app: AppModel
     /// Makes the Bonjour browser; tests make none.
     var makeBrowser: (@escaping @Sendable ([HandheldBrowser.Service], HandheldBrowser.State) -> Void) -> HandheldBrowser? = { HandheldBrowser(onChange: $0) }
+    /// Makes the USB relay monitor; tests may stub or disable it.
+    var makeUsbMonitor: (String, Bool, @escaping @Sendable ([UsbHandheld]) -> Void) -> UsbHandheldMonitor? = {
+        UsbHandheldMonitor(hostName: $0, shareInternet: $1, onChange: $2)
+    }
     /// Checks the key an address presents; tests answer without a network.
     var probe: @Sendable (String, String?) async -> HandheldProbe.Answer = { await HandheldProbe.check($0, expected: $1) }
     /// The address a Bonjour service answers at.
@@ -83,6 +87,13 @@ public final class RemoteModel {
     public var notes: [String: Note] = [:]
     /// The newest Gizlet OS release with a system update, once read.
     public private(set) var latestSystem: OSSystemBundle?
+    /// Handhelds currently connected over USB Device mode (CDC-NCM relay).
+    public private(set) var usbHandhelds: [UsbHandheld] = []
+    /// Whether this Mac shares its internet connection with USB-connected handhelds.
+    public private(set) var shareInternetOverUSB: Bool = true
+
+    private static let shareInternetDefaultsKey = "gizlet.usb.shareInternet"
+    private var usbMonitor: UsbHandheldMonitor?
 
     private var links: [String: HandheldLink] = [:]
     /// Handhelds whose programs changed while their updates were being asked for.
@@ -109,6 +120,9 @@ public final class RemoteModel {
 
     init(app: AppModel) {
         self.app = app
+        if let saved = UserDefaults.standard.object(forKey: Self.shareInternetDefaultsKey) as? Bool {
+            self.shareInternetOverUSB = saved
+        }
     }
 
     var l: Localizer { app.l }
@@ -135,9 +149,11 @@ public final class RemoteModel {
     // MARK: The account
 
     /// The app started: the account's handhelds are read once it is signed in, for the sidebar.
+    /// USB handheld detection runs even while signed out so new handhelds can bootstrap online.
     func start() {
         guard !started else { return }
         started = true
+        startUsbMonitoring()
         if isSignedIn { refresh() }
     }
 
@@ -183,9 +199,77 @@ public final class RemoteModel {
     /// The page appeared: reads the list again unless it was read in the last 15 seconds.
     func pageAppeared() {
         started = true
+        startUsbMonitoring()
         guard isSignedIn else { return }
         if let lastRefresh, Date().timeIntervalSince(lastRefresh) < 15 { return }
         refresh()
+    }
+
+    // MARK: USB reverse network sharing
+
+    private func startUsbMonitoring() {
+        guard usbMonitor == nil else { return }
+        usbMonitor = makeUsbMonitor(Self.computerName, shareInternetOverUSB) { [weak self] list in
+            Task { @MainActor [weak self] in self?.usbChanged(list) }
+        }
+        usbMonitor?.start()
+    }
+
+    public func setShareInternetOverUSB(_ enabled: Bool) {
+        guard shareInternetOverUSB != enabled else { return }
+        shareInternetOverUSB = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.shareInternetDefaultsKey)
+        for idx in usbHandhelds.indices {
+            usbHandhelds[idx].sharingInternet = enabled
+        }
+        usbMonitor?.setShareInternet(enabled)
+    }
+
+    /// The live USB relay connection matching one of the account's handhelds, if plugged in.
+    public func usbConnection(for device: AccountDevice) -> UsbHandheld? {
+        guard let lan = device.lan else { return nil }
+        let prefix = LANKey.prefix(lan.key)
+        if let byKey = usbHandhelds.first(where: { $0.keyPrefix == prefix }) { return byKey }
+        let host = lan.host.lowercased()
+        if !host.isEmpty, let byHost = usbHandhelds.first(where: { $0.hostname.lowercased() == host }) { return byHost }
+        return nil
+    }
+
+    /// USB-connected handhelds not matched to any device on the signed-in account
+    /// (unsigned handhelds, signed-out desktop, or another account's handheld).
+    public var unmatchedUsbHandhelds: [UsbHandheld] {
+        let matchedIDs = Set(devices.compactMap { usbConnection(for: $0)?.id })
+        return usbHandhelds.filter { !matchedIDs.contains($0.id) }
+    }
+
+    func usbChanged(_ next: [UsbHandheld]) {
+        let previous = Dictionary(uniqueKeysWithValues: usbHandhelds.map { ($0.id, $0) })
+        usbHandhelds = next
+        guard isSignedIn else { return }
+
+        let knownPrefixes = Set(devices.compactMap { $0.lan.map { LANKey.prefix($0.key) } })
+        let newlySignedIn = next.contains { usb in
+            guard usb.signedIn, let kp = usb.keyPrefix, !knownPrefixes.contains(kp) else { return false }
+            return previous[usb.id]?.signedIn != true || previous[usb.id]?.keyPrefix != kp
+        }
+        if newlySignedIn {
+            refresh()
+            return
+        }
+
+        let addressChanged = next.contains { usb in
+            let prev = previous[usb.id]
+            return prev == nil || prev?.preferredAddress != usb.preferredAddress || prev?.ipv4 != usb.ipv4
+        }
+        if addressChanged, loaded {
+            if searching {
+                searchAgain = true
+                return
+            }
+            probeTask?.cancel()
+            let generation = generation
+            probeTask = Task { [weak self] in await self?.search(generation: generation) }
+        }
     }
 
     /// The network changed: the handhelds are looked for again.
@@ -304,8 +388,11 @@ public final class RemoteModel {
         for device in candidates {
             guard let lan = device.lan, generation == self.generation, !Task.isCancelled else { return }
             let prefix = LANKey.prefix(lan.key)
+            let usbAddresses: [String] = usbConnection(for: device).map { usb in
+                unique([usb.ipv4, usb.preferredAddress].compactMap { $0 })
+            } ?? []
             let advertised = services.filter { $0.keyPrefix == prefix }.compactMap { resolved[$0] }
-            let addresses = unique(advertised + lan.addresses + (found[device.id].map { [$0] } ?? []))
+            let addresses = unique(usbAddresses + advertised + lan.addresses + (found[device.id].map { [$0] } ?? []))
             var confirmed: String?
             var other: (address: String, key: String)?
             await withTaskGroup(of: (String, HandheldProbe.Answer).self) { group in
@@ -313,9 +400,15 @@ public final class RemoteModel {
                 for await (address, answer) in group {
                     switch answer {
                     case .confirmed:
-                        // Prefer the address Bonjour gave, else the first to answer.
-                        if confirmed == nil || advertised.contains(address) && !advertised.contains(confirmed!) { confirmed = address }
-                    case .other(let key) where advertised.contains(address):
+                        // Prefer USB, then Bonjour, then the first reported address to answer.
+                        if confirmed == nil {
+                            confirmed = address
+                        } else if usbAddresses.contains(address) && !usbAddresses.contains(confirmed!) {
+                            confirmed = address
+                        } else if !usbAddresses.contains(confirmed!) && advertised.contains(address) && !advertised.contains(confirmed!) {
+                            confirmed = address
+                        }
+                    case .other(let key) where usbAddresses.contains(address) || advertised.contains(address):
                         other = (address, key)
                     default:
                         break

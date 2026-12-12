@@ -86,6 +86,18 @@ extension Localizer {
     var allHandhelds: String { self("All Handhelds", "所有掌机", "すべての携帯機", "所有掌機") }
     var findHandhelds: String { self("Find Handhelds", "查找掌机", "携帯機を探す", "查找掌機") }
     var installOnHandheld: String { self("Install on Handheld", "装到掌机", "携帯機にインストール", "裝到掌機") }
+    var shareMacInternet: String {
+        self("Share This Mac's Internet", "共享本机网络给掌机", "この Mac のインターネットを共有", "共享本機網路給掌機")
+    }
+    var connectedViaUSB: String {
+        self("Connected via USB", "已通过 USB 连接", "USB で接続済み", "已透過 USB 連線")
+    }
+    var usbSharingOn: String {
+        self("Connected via USB · Sharing Internet", "已通过 USB 连接 · 正在共享网络", "USB で接続済み · インターネット共有中", "已透過 USB 連線 · 正在共享網路")
+    }
+    var usbSharingOff: String {
+        self("Connected via USB · Internet Sharing Off", "已通过 USB 连接 · 未共享网络", "USB で接続済み · インターネット共有オフ", "已透過 USB 連線 · 未共享網路")
+    }
 
     /// A handheld's battery, as its page's header chip says it.
     func battery(_ battery: HandheldInfo.Battery) -> String {
@@ -170,7 +182,19 @@ struct HandheldsView: View {
         case .unknown:
             ProgressView()
         case .signedOut:
-            HandheldsSignIn()
+            if remote.unmatchedUsbHandhelds.isEmpty {
+                HandheldsSignIn()
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        UsbHandheldsSection()
+                        HandheldsSignIn()
+                    }
+                    .padding(28)
+                    .frame(maxWidth: 900, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                }
+            }
         case .authorizing(let code):
             HandheldsCode(code: code)
         case .signedIn:
@@ -185,7 +209,19 @@ struct HandheldsView: View {
                     ProgressView()
                 }
             } else if remote.devices.isEmpty {
-                NoHandhelds()
+                if remote.unmatchedUsbHandhelds.isEmpty {
+                    NoHandhelds()
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            UsbHandheldsSection()
+                            NoHandhelds()
+                        }
+                        .padding(28)
+                        .frame(maxWidth: 900, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                    }
+                }
             } else {
                 HandheldList()
             }
@@ -300,6 +336,7 @@ private struct HandheldList: View {
                 }
                 if remote.localNetworkDenied { LocalNetworkBanner() }
                 if let problem = remote.listProblem { NoticeBox(text: problem) }
+                if !remote.unmatchedUsbHandhelds.isEmpty { UsbHandheldsSection() }
                 Card(padding: 0, spacing: 0) {
                     ForEach(Array(remote.devices.enumerated()), id: \.element.id) { index, device in
                         if index > 0 { Divider().padding(.leading, 70) }
@@ -339,26 +376,46 @@ private struct HandheldRow: View {
     var body: some View {
         let remote = model.remoteModel!
         let status = remote.status(of: device)
-        HStack(alignment: .center, spacing: 14) {
-            HandheldGlyph(size: 40)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(device.displayName).font(.headline)
-                Text(meta).font(.caption).foregroundStyle(.secondary)
-                if let hint = l.handheldHint(status) {
-                    Text(hint).font(.caption).foregroundStyle(status == .needsUpdate || status == .accessOff ? Color.orange : Color.red)
-                        .fixedSize(horizontal: false, vertical: true)
+        let usb = remote.usbConnection(for: device)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 14) {
+                HandheldGlyph(size: 40)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(device.displayName).font(.headline)
+                        if usb != nil { Chip(text: "USB", tint: .blue) }
+                    }
+                    Text(meta).font(.caption).foregroundStyle(.secondary)
+                    if let hint = l.handheldHint(status) {
+                        Text(hint).font(.caption).foregroundStyle(status == .needsUpdate || status == .accessOff ? Color.orange : Color.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                Spacer(minLength: 12)
+                HStack(spacing: 7) {
+                    StatusDot(color: status.color)
+                    Text(l.handheldStatus(status, lastActive: device.lastActive, searching: remote.searching))
+                        .font(.callout).foregroundStyle(status.isOnNetwork ? Color.green : status == .notOnNetwork ? Color.secondary : status.color)
+                        .lineLimit(1)
+                }
+                Button(l("Open", "打开", "開く", "打開")) { remote.open(device.id) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!status.isOnNetwork && !isUnconfirmed(status))
             }
-            Spacer(minLength: 12)
-            HStack(spacing: 7) {
-                StatusDot(color: status.color)
-                Text(l.handheldStatus(status, lastActive: device.lastActive, searching: remote.searching))
-                    .font(.callout).foregroundStyle(status.isOnNetwork ? Color.green : status == .notOnNetwork ? Color.secondary : status.color)
-                    .lineLimit(1)
+            if usb != nil {
+                HStack(spacing: 10) {
+                    Image(systemName: "cable.connector").foregroundStyle(.blue).font(.caption)
+                    Text(remote.shareInternetOverUSB ? l.usbSharingOn : l.usbSharingOff)
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Toggle(l.shareMacInternet, isOn: Binding(
+                        get: { remote.shareInternetOverUSB },
+                        set: { remote.setShareInternetOverUSB($0) }
+                    ))
+                    .toggleStyle(.switch).controlSize(.mini).font(.caption)
+                }
+                .padding(.top, 8).padding(.leading, 54)
             }
-            Button(l("Open", "打开", "開く", "打開")) { remote.open(device.id) }
-                .buttonStyle(.borderedProminent)
-                .disabled(!status.isOnNetwork && !isUnconfirmed(status))
         }
         .padding(.horizontal, 16).padding(.vertical, 12)
         .contentShape(Rectangle())
@@ -396,6 +453,75 @@ private struct LocalNetworkBanner: View {
         .padding(12)
         .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.orange.opacity(0.3)))
+    }
+}
+
+private struct UsbHandheldsSection: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+
+    var body: some View {
+        let remote = model.remoteModel!
+        let publish = model.publishModel!
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "cable.connector").foregroundStyle(.blue)
+                Text(l.connectedViaUSB).font(.headline)
+                Spacer()
+                Toggle(l.shareMacInternet, isOn: Binding(
+                    get: { remote.shareInternetOverUSB },
+                    set: { remote.setShareInternetOverUSB($0) }
+                ))
+                .toggleStyle(.switch).controlSize(.small)
+            }
+            Card(padding: 0, spacing: 0) {
+                ForEach(Array(remote.unmatchedUsbHandhelds.enumerated()), id: \.element.id) { index, usb in
+                    if index > 0 { Divider().padding(.leading, 70) }
+                    HStack(alignment: .center, spacing: 14) {
+                        HandheldGlyph(size: 40)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(usb.displayName).font(.headline)
+                                Chip(text: "USB", tint: .blue)
+                            }
+                            if !usb.model.isEmpty && usb.model != usb.displayName {
+                                Text(usb.model).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Text(hint(for: usb, signedInOnMac: publish.isSignedIn))
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 12)
+                        HStack(spacing: 7) {
+                            StatusDot(color: .green)
+                            Text(remote.shareInternetOverUSB ? l.usbSharingOn : l.usbSharingOff)
+                                .font(.callout).foregroundStyle(.green)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                }
+            }
+        }
+    }
+
+    private func hint(for usb: UsbHandheld, signedInOnMac: Bool) -> String {
+        if !signedInOnMac {
+            return l("Internet sharing works without signing in. Sign in to Gizlet below to manage apps and files over USB.",
+                     "无需登录即可共享网络。登录后可通过 USB 管理应用和文件。",
+                     "サインインせずにインターネット共有を使えます。USB でアプリやファイルを管理するには下でサインインしてください。",
+                     "無需登入即可共享網路。登入後可透過 USB 管理應用與檔案。")
+        }
+        if !usb.signedIn {
+            return l("Not signed in on the handheld yet — open Settings → Remote Connection on the handheld to sign in using this Mac's internet.",
+                     "掌机尚未登录 — 可直接用这台 Mac 共享的网络，在掌机的 设置 → 远程连接 里登录。",
+                     "携帯機はまだサインインしていません。この Mac の共有インターネットを使って、携帯機の 設定 → リモート接続 からサインインできます。",
+                     "掌機尚未登入 — 可直接用這台 Mac 共享的網路，在掌機的 設定 → 遠端連線 裡登入。")
+        }
+        return l("Signed in to another Gizlet account — internet sharing only.",
+                 "已登录其他 Gizlet 账号 — 仅共享网络。",
+                 "別の Gizlet アカウントでサインイン済み — インターネット共有のみ。",
+                 "已登入其他 Gizlet 帳號 — 僅共享網路。")
     }
 }
 
@@ -485,30 +611,52 @@ private struct HandheldPage: View {
     private func header(_ remote: RemoteModel) -> some View {
         let connected = remote.connections[device.id] == .connected
         let info = remote.infos[device.id]
-        return HStack(alignment: .center, spacing: 16) {
-            HandheldGlyph(size: 62)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(device.displayName).font(.title.bold())
-                Text(meta(remote)).font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
-                if connected {
-                    HStack(spacing: 6) {
-                        Chip(text: l("Connected · Encrypted", "已连接 · 加密", "接続済み · 暗号化", "已連線 · 加密"), tint: .green, dot: true)
-                        if let battery = info?.system?.battery {
-                            Chip(text: l.battery(battery))
-                        }
-                        ForEach(info?.system?.storage ?? []) { storage in
-                            Chip(text: storage.id == "tf2"
-                                 ? l("TF2 \(l.bytes(storage.free)) free", "TF2 剩余 \(l.bytes(storage.free))", "TF2 空き \(l.bytes(storage.free))", "TF2 剩餘 \(l.bytes(storage.free))")
-                                 : l("\(l.bytes(storage.free)) free", "剩余 \(l.bytes(storage.free))", "空き \(l.bytes(storage.free))", "剩餘 \(l.bytes(storage.free))"))
+        let usb = remote.usbConnection(for: device)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 16) {
+                HandheldGlyph(size: 62)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(device.displayName).font(.title.bold())
+                        if usb != nil { Chip(text: "USB", tint: .blue) }
+                    }
+                    Text(meta(remote)).font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
+                    if connected {
+                        HStack(spacing: 6) {
+                            Chip(text: l("Connected · Encrypted", "已连接 · 加密", "接続済み · 暗号化", "已連線 · 加密"), tint: .green, dot: true)
+                            if let battery = info?.system?.battery {
+                                Chip(text: l.battery(battery))
+                            }
+                            ForEach(info?.system?.storage ?? []) { storage in
+                                Chip(text: storage.id == "tf2"
+                                     ? l("TF2 \(l.bytes(storage.free)) free", "TF2 剩余 \(l.bytes(storage.free))", "TF2 空き \(l.bytes(storage.free))", "TF2 剩餘 \(l.bytes(storage.free))")
+                                     : l("\(l.bytes(storage.free)) free", "剩余 \(l.bytes(storage.free))", "空き \(l.bytes(storage.free))", "剩餘 \(l.bytes(storage.free))"))
+                            }
                         }
                     }
                 }
+                Spacer()
+                if connected || remote.isConnecting(device.id) {
+                    Button(l("Disconnect", "断开", "切断", "中斷連線")) { remote.disconnect(device.id) }
+                } else {
+                    Button(l("All Handhelds", "所有掌机", "すべての携帯機", "所有掌機")) { remote.selected = nil }
+                }
             }
-            Spacer()
-            if connected || remote.isConnecting(device.id) {
-                Button(l("Disconnect", "断开", "切断", "中斷連線")) { remote.disconnect(device.id) }
-            } else {
-                Button(l("All Handhelds", "所有掌机", "すべての携帯機", "所有掌機")) { remote.selected = nil }
+            if usb != nil {
+                HStack(spacing: 10) {
+                    Image(systemName: "cable.connector").foregroundStyle(.blue)
+                    Text(remote.shareInternetOverUSB ? l.usbSharingOn : l.usbSharingOff)
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Toggle(l.shareMacInternet, isOn: Binding(
+                        get: { remote.shareInternetOverUSB },
+                        set: { remote.setShareInternetOverUSB($0) }
+                    ))
+                    .toggleStyle(.switch).controlSize(.small)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.blue.opacity(0.22)))
             }
         }
     }

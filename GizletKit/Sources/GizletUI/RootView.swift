@@ -125,7 +125,9 @@ struct Sidebar: View {
             }
             SwiftUI.Section(l.handheldsTitle) {
                 if model.publishModel.isSignedIn {
-                    Label(l.allHandhelds, systemImage: Page.handhelds.symbol).tag(SidebarItem.page(.handhelds))
+                    Label(l.allHandhelds, systemImage: Page.handhelds.symbol)
+                        .badge(remote.unmatchedUsbHandhelds.count)
+                        .tag(SidebarItem.page(.handhelds))
                     ForEach(remote.devices) { device in
                         let status = remote.status(of: device)
                         Label {
@@ -137,7 +139,9 @@ struct Sidebar: View {
                         .tag(SidebarItem.handheld(device.id))
                     }
                 } else {
-                    Label(l.findHandhelds, systemImage: "magnifyingglass").tag(SidebarItem.page(.handhelds))
+                    Label(l.findHandhelds, systemImage: "magnifyingglass")
+                        .badge(remote.usbHandhelds.count)
+                        .tag(SidebarItem.page(.handhelds))
                 }
             }
         }
