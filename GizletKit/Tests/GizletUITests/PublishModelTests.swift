@@ -896,7 +896,8 @@ let snailKey = "gizlet.io/idy/rocket-snail"
     @Test func thePublishPageIsInTheSidebar() {
         #expect(Page.device == [.library, .updates, .card, .publish, .logs])
         #expect(Page(name: "publish") == .publish)
-        #expect(Page.publish.title(Localizer(language: .chinese)) == "发布")
+        #expect(Page.publish.title(Localizer(language: .english)) == "Gizlets")
+        #expect(Page.publish.title(Localizer(language: .chinese)) == "我的作品")
     }
 
     /// Cancelling sign-in while `/me` is in flight must not keep the token in the keychain.
