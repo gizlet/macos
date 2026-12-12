@@ -473,6 +473,30 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(publish.upload == nil)
     }
 
+    /// A 401 from an expired per-build `upload_token` drops only that build and keeps the user's account signed in.
+    @Test func anExpiredUploadTokenDoesNotSignOutTheAccount() async throws {
+        let root = try scratchRoot()
+        _ = try project(root)
+        let (pending, _) = try keptUpload(root, build: 7)
+        try PublishSettings(uploads: [pending.repo: pending]).save(to: root)
+        let (model, _) = try publishModel(root) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+            case ("GET", "/api/v1/me/gizlets"), ("GET", "/api/v1/hosted"): return (200, snailList)
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/manage"): return (200, state(next: 8))
+            case ("PUT", let p) where p.contains("/builds/7/blobs/"):
+                return (401, #"{"error": {"code": "unauthorized", "message": "upload token expired"}}"#)
+            default: return (404, notFound)
+            }
+        }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(10, "upload dropped") { PublishSettings.load(from: root).uploads.isEmpty && publish.banner != nil }
+        #expect(publish.isSignedIn)
+        #expect(publish.tokens.read() == "tok")
+        #expect(publish.banner?.text == "Build #7 was not finished within 24 hours and was dropped. Upload again; build number #7 is not used again.")
+    }
+
     /// An upload kept while signed out goes on once the account is signed in again.
     @Test func aKeptUploadGoesOnAfterALaterSignIn() async throws {
         let root = try scratchRoot()

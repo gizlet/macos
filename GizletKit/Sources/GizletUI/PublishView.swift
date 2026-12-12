@@ -1061,7 +1061,7 @@ private struct BuildsList: View {
                 }
             }
             if build.isReady {
-                InstallOnHandheldMenu(repo: key, channel: build.isStablePointer ? .stable : .dev, tag: build.tag, hasPackage: build.platforms.contains("gizlet-os"))
+                InstallOnHandheldMenu(repo: key, channel: (build.isStablePointer || build.isPreviousStable) ? .stable : .dev, tag: build.tag, hasPackage: build.platforms.contains("gizlet-os"))
             }
         }
     }

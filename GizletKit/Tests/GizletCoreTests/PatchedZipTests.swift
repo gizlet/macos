@@ -175,4 +175,22 @@ import zlib
         #expect(manifest.version == "0.1.0-dev.2")
         #expect(try archive.read(#require(archive.entry(named: "assets/f1999.txt")), limit: 1 << 20) == Data("item-1999".utf8))
     }
+
+    @Test func rewritesCRLFChecksumsCleanly() throws {
+        let dir = try temporaryDirectory()
+        let manifestStr = manifestJSON(id: "io.gizlet.crlf", name: "CRLF", version: "0.1.0")
+        let manifestData = Data(manifestStr.utf8)
+        let crlfChecksums = "\(sha256(of: manifestData))  manifest.json\r\n\(sha256(of: helloScript))  bin/hello\r\n"
+        let original = makePackage(manifest: manifestStr, checksums: crlfChecksums, deflate: false)
+        let src = try write(original, to: dir, name: "crlf.gzl")
+
+        let patched = try PatchedZip.open(url: src, targetVersion: "0.1.0-dev.8")
+        #expect(patched.patched)
+        let bytes = try readAll(patched, chunkSize: 128)
+        let outURL = try write(bytes, to: dir, name: "crlf-out.gzl")
+        let archive = try ZipArchive(url: outURL)
+        let newManifestData = try archive.read(#require(archive.entry(named: "manifest.json")), limit: 1 << 20)
+        let newChecksums = try String(decoding: archive.read(#require(archive.entry(named: "CHECKSUMS")), limit: 1 << 20), as: UTF8.self)
+        #expect(newChecksums == "\(sha256(of: newManifestData))  manifest.json\r\n\(sha256(of: helloScript))  bin/hello\r\n")
+    }
 }

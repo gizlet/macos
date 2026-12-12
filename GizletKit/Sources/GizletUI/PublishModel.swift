@@ -612,10 +612,13 @@ public final class PublishModel {
 
     private func runUpload(_ repo: StoreRepo, scan: ProjectScan, as caller: Caller) async {
         let key = repo.key
+        var openedBuild: Int?
+        var usingUploadToken = false
         do {
             // Step 1: Reserve build #N and receive per-build upload_token.
             let opened = try await caller.client.openBuild(repo, gizletToml: scan.gizletToml, art: scan.buildArt)
             guard isCurrent(caller) else { return }
+            openedBuild = opened.build
 
             // Step 2: Zero-copy patch each `.gzl` to `opened.version`, compute SHA-256, and register packages.
             let targetVersion = opened.version
@@ -628,6 +631,7 @@ public final class PublishModel {
             }.value
             guard isCurrent(caller) else { return }
 
+            usingUploadToken = true
             let pkgPayload = patchedPairs.map { BuildPackage(target: $0.package.target, tier: $0.package.tier, size: $0.patched.size, sha256: $0.patched.sha256) }
             let registered = try await caller.client.registerPackages(repo, build: opened.build, packages: pkgPayload, uploadToken: opened.uploadToken)
             guard isCurrent(caller) else { return }
@@ -651,7 +655,7 @@ public final class PublishModel {
             if isCurrent(caller), upload?.repo == key { upload = nil }
         } catch {
             guard isCurrent(caller) else { return }
-            endUpload(error, key: key, build: nil)
+            endUpload(error, key: key, build: openedBuild, uploadTokenAuth: usingUploadToken)
         }
     }
 
@@ -686,7 +690,7 @@ public final class PublishModel {
             scheduleResume()
         } catch {
             guard isCurrent(caller) else { return }
-            endUpload(error, key: pending.repo, build: pending.build)
+            endUpload(error, key: pending.repo, build: pending.build, uploadTokenAuth: !pending.uploadToken.isEmpty)
         }
     }
 
@@ -707,13 +711,20 @@ public final class PublishModel {
 
     /// Ends an upload that cannot go on: the build it opened is dropped, so the same files may be
     /// uploaded again, and the next gizlet's upload goes on. One refused to this account is kept
-    /// for the account it belongs to.
-    private func endUpload(_ error: Error, key: String, build: Int?) {
-        if failed(error) { return }
+    /// for the account it belongs to. A 401 on a per-build `upload_token` drops only that build
+    /// without signing out the user's account session.
+    private func endUpload(_ error: Error, key: String, build: Int?, uploadTokenAuth: Bool = false) {
+        if !uploadTokenAuth, failed(error) { return }
+        let displayError: Error
+        if uploadTokenAuth, let apiError = error as? PublishAPIError, apiError.status == 401 {
+            displayError = PublishAPIError(status: 410, code: "build_expired", message: apiError.message)
+        } else {
+            displayError = error
+        }
         if upload?.repo == key { upload = nil }
-        if let error = error as? PublishAPIError, ["not_owner", "scope"].contains(error.code) {
+        if !uploadTokenAuth, let apiError = displayError as? PublishAPIError, ["not_owner", "scope"].contains(apiError.code) {
             refused.insert(key)
-            say(.failure, l.publishError(error))
+            say(.failure, l.publishError(apiError))
             resumePending()
             return
         }
@@ -722,11 +733,11 @@ public final class PublishModel {
             forget(build, of: key)
         }
         saveSettings()
-        app.log.record("Publish: upload\(build.map { " of build #\($0)" } ?? "") failed", error: error)
+        app.log.record("Publish: upload\(build.map { " of build #\($0)" } ?? "") failed", error: displayError)
         let name = states[key]?.name ?? gizlets.first { $0.repo == key }?.name
-        say(.failure, l.publishError(error, build: build, name: name, key: key), notify: build != nil)
+        say(.failure, l.publishError(displayError, build: build, name: name, key: key), notify: build != nil)
         Task { await loadState(key) }
-        if case PublishProjectError.fileChanged = error { scan(key) }
+        if case PublishProjectError.fileChanged = displayError { scan(key) }
         resumePending()
     }
 

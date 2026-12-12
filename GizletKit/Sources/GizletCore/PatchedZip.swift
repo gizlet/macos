@@ -417,12 +417,12 @@ public struct PatchedZip: Sendable {
     }
 
     private static func rewriteChecksums(_ text: String, manifestSha256: String, fileName: String) throws -> Data {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        // Split on raw UTF-8 LF (0x0A) so CRLF (`\r\n`, a single Swift Character grapheme cluster) splits cleanly.
+        let lines = text.utf8.split(separator: 0x0A, omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
         var replaced = 0
         var out: [String] = []
         out.reserveCapacity(lines.count)
-        for sub in lines {
-            let line = String(sub)
+        for line in lines {
             let hasCR = line.hasSuffix("\r")
             let body = hasCR ? String(line.dropLast()) : line
             if body.count > 66 {
