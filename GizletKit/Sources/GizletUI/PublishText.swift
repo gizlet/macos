@@ -25,6 +25,7 @@ extension Localizer {
         case "script": self("Script", "脚本", "スクリプト", "腳本")
         case "api-key": "API key"
         case "github-actions": "GitHub Actions"
+        case "github": "GitHub Release"
         default: source?.kind ?? ""
         }
     }
@@ -58,20 +59,20 @@ extension Localizer {
         }
     }
 
-    /// Why a development build did not pass the checks, and what to do.
+    /// Why a build did not pass the checks, and what to do.
     func buildFailure(_ build: HostedBuild) -> String {
         let reason = build.error.map { $0.hasSuffix(".") || $0.hasSuffix("。") ? String($0.dropLast()) : $0 }
-        let n = build.build
+        let label = build.build.map { "#\($0)" } ?? build.tag
         if let reason {
-            return self("Build #\(n) did not pass the checks: \(reason). Fix it, package again and upload; build number #\(n) is not used again.",
-                        "build #\(n) 没通过检查：\(reason)。修好后重新打包再上传；build 号 #\(n) 不会再用。",
-                        "ビルド #\(n) はチェックに通りませんでした：\(reason)。修正してパッケージを作り直し、アップロードしてください。ビルド番号 #\(n) は再利用されません。",
-                        "build #\(n) 沒通過檢查：\(reason)。修好後重新打包再上傳；build 號 #\(n) 不會再用。")
+            return self("Build \(label) did not pass the checks: \(reason). Fix it, package again and upload; build number \(label) is not used again.",
+                        "build \(label) 没通过检查：\(reason)。修好后重新打包再上传；build 号 \(label) 不会再用。",
+                        "ビルド \(label) はチェックに通りませんでした：\(reason)。修正してパッケージを作り直し、アップロードしてください。ビルド番号 \(label) は再利用されません。",
+                        "build \(label) 沒通過檢查：\(reason)。修好後重新打包再上傳；build 號 \(label) 不會再用。")
         }
-        return self("Build #\(n) did not pass the checks. Fix it, package again and upload; build number #\(n) is not used again.",
-                    "build #\(n) 没通过检查。修好后重新打包再上传；build 号 #\(n) 不会再用。",
-                    "ビルド #\(n) はチェックに通りませんでした。修正してパッケージを作り直し、アップロードしてください。ビルド番号 #\(n) は再利用されません。",
-                    "build #\(n) 沒通過檢查。修好後重新打包再上傳；build 號 #\(n) 不會再用。")
+        return self("Build \(label) did not pass the checks. Fix it, package again and upload; build number \(label) is not used again.",
+                    "build \(label) 没通过检查。修好后重新打包再上传；build 号 \(label) 不会再用。",
+                    "ビルド \(label) はチェックに通りませんでした。修正してパッケージを作り直し、アップロードしてください。ビルド番号 \(label) は再利用されません。",
+                    "build \(label) 沒通過檢查。修好後重新打包再上傳；build 號 \(label) 不會再用。")
     }
 
     /// Why a repository cannot be bound.
@@ -168,11 +169,36 @@ extension Localizer {
             return self("Some files are not uploaded yet; try again.", "还有文件没传完，再试一次。", "まだアップロードが終わっていないファイルがあります。もう一度お試しください。", "還有檔案沒傳完，再試一次。")
         case "bad_part":
             return self("A part did not match what gizlet.io expected; upload again.", "分片和服务器对不上，重新上传。", "パートがサーバーの想定と一致しません。もう一度アップロードしてください。", "分片和伺服器對不上，重新上傳。")
-        case "not_promotable":
-            return self("This build can no longer be published as stable: it is not a kept, ready development build of the next version. Refresh and choose another.",
-                        "这个 build 不能发成正式版：它不是保留着的、已就绪的下一版本开发版。刷新后再选一个。",
-                        "このビルドは正式版として公開できません。保持中で準備完了の、次のバージョンの開発版ではありません。更新してから別のビルドを選んでください。",
-                        "這個 build 不能發成正式版：它不是保留著的、已就緒的下一版本開發版。重新整理後再選一個。")
+        case "not_promotable", "not_ready":
+            return self("This build cannot be set as stable yet: choose a ready release. Refresh and try again.",
+                        "这个版本还不能设为稳定版：请选择已就绪的版本。刷新后再试。",
+                        "このビルドは安定版に設定できません。準備完了のリリースを選んでからもう一度お試しください。",
+                        "這個版本還不能設為穩定版：請選擇已就緒的版本。重新整理後再試。")
+        case "source_not_mirrored":
+            return self("This build's packages are no longer in storage; upload a fresh build first.",
+                        "这个版本的包已不在存储中，请先上传一个新的 build。",
+                        "このビルドのパッケージはストレージに残っていません。新しいビルドをアップロードしてください。",
+                        "這個版本的套件已不在儲存空間中，請先上傳一個新的 build。")
+        case "packages_not_registered", "packages_already_registered":
+            return self("The upload session changed; start the upload again.",
+                        "上传会话状态已变，请重新开始上传。",
+                        "アップロードの状態が変わりました。最初からやり直してください。",
+                        "上傳工作階段狀態已變，請重新開始上傳。")
+        case "infected":
+            return self("This build was quarantined by malware checks and cannot be set as stable.",
+                        "这个版本未通过安全检查，不能设为稳定版。",
+                        "このビルドはセキュリティ検査で隔離されたため、安定版に設定できません。",
+                        "這個版本未通過安全檢查，不能設為穩定版。")
+        case "repeat_infringer":
+            return self("This account is suspended from publishing.",
+                        "该账号已被暂停发布权限。",
+                        "このアカウントは公開が停止されています。",
+                        "該帳號已被暫停發佈權限。")
+        case "bad_request":
+            return self("The request was rejected (\(message)); refresh and try again.",
+                        "请求被拒绝（\(message)），刷新后再试。",
+                        "リクエストが拒否されました（\(message)）。更新してからもう一度お試しください。",
+                        "請求被拒絕（\(message)），重新整理後再試。")
         case "stable_in_progress":
             return self("A stable release is being checked; wait until it is live or has failed.", "正式版正在检查，等它上线或者失败后再试。",
                         "正式版を確認中です。公開されるか失敗するまでお待ちください。", "正式版正在檢查，等它上線或者失敗後再試。")

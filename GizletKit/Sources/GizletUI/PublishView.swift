@@ -150,20 +150,13 @@ private struct NoGizletsPanel: View {
     var body: some View {
         VStack(spacing: 14) {
             BannerView()
-            EmptyState(symbol: "shippingbox", title: l("No hosted gizlets yet", "还没有托管 gizlet", "ホスト型 gizlet はまだありません", "還沒有託管 gizlet"),
-                       message: l("A hosted gizlet needs no GitHub repository: package it on this computer and upload it from here. You can bind a GitHub repository later.",
-                                  "托管 gizlet 不需要 GitHub 仓库：在这台电脑上打包，从这里上传。以后也可以绑定一个 GitHub 仓库。",
-                                  "ホスト型 gizlet に GitHub リポジトリは不要です。このコンピュータでパッケージを作り、ここからアップロードします。あとから GitHub リポジトリを連携することもできます。",
-                                  "託管 gizlet 不需要 GitHub 儲存庫：在這台電腦上打包，從這裡上傳。以後也可以綁定一個 GitHub 儲存庫。")) {
-                VStack(spacing: 10) {
-                    Button(l("New Gizlet", "新建 gizlet", "新しい gizlet", "新建 gizlet")) { model.publishModel.newGizlet() }
-                        .buttonStyle(.borderedProminent).controlSize(.large)
-                    Text(l("Gizlets published with GitHub Actions keep publishing from GitHub and are not managed here.",
-                           "用 GitHub Actions 发布的 gizlet 继续由 GitHub 发布，不在这里管理。",
-                           "GitHub Actions で公開している gizlet は引き続き GitHub から公開され、ここでは管理しません。",
-                           "用 GitHub Actions 發佈的 gizlet 繼續由 GitHub 發佈，不在這裡管理。"))
-                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 380)
-                }
+            EmptyState(symbol: "shippingbox", title: l("No gizlets yet", "还没有 gizlet", "gizlet はまだありません", "還沒有 gizlet"),
+                       message: l("Create a hosted gizlet to upload packages from this Mac, or connect your GitHub account on gizlet.io to manage GitHub gizlets here too.",
+                                  "新建托管 gizlet 即可从这台 Mac 上传包；在 gizlet.io 绑定 GitHub 账号后，也可以在这里直接管理 GitHub 仓库的 gizlet。",
+                                  "ホスト型 gizlet を作成してこの Mac からアップロードするか、gizlet.io で GitHub アカウントを連携して GitHub gizlet もここから管理できます。",
+                                  "新建託管 gizlet 即可從這台 Mac 上傳套件；在 gizlet.io 綁定 GitHub 帳號後，也可以在這裡直接管理 GitHub 儲存庫的 gizlet。")) {
+                Button(l("New Gizlet", "新建 gizlet", "新しい gizlet", "新建 gizlet")) { model.publishModel.newGizlet() }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
             }
         }
         .padding(.horizontal, 36)
@@ -185,7 +178,8 @@ private struct PublishConsole: View {
                 if let gizlet = publish.current {
                     VStack(alignment: .leading, spacing: 16) {
                         ConsoleHeader(gizlet: gizlet, state: publish.states[gizlet.repo])
-                        ConsoleTabs(selection: $bindable.tab, githubBound: publish.states[gizlet.repo]?.github != nil)
+                        ConsoleTabs(selection: $bindable.tab, showGitHub: publish.states[gizlet.repo]?.isHosted ?? gizlet.isHosted,
+                                    githubBound: publish.states[gizlet.repo]?.github != nil)
                     }
                     if let problem = publish.stateProblems[gizlet.repo], publish.states[gizlet.repo] == nil {
                         Card {
@@ -195,7 +189,7 @@ private struct PublishConsole: View {
                     } else if let state = publish.states[gizlet.repo] {
                         switch publish.tab {
                         case .builds: BuildsTab(gizlet: gizlet, state: state)
-                        case .github: GitHubTab(state: state)
+                        case .github: if state.isHosted { GitHubTab(state: state) } else { BuildsTab(gizlet: gizlet, state: state) }
                         case .settings: GizletSettingsTab(state: state)
                         }
                     } else {
@@ -216,13 +210,16 @@ private struct PublishConsole: View {
 private struct ConsoleTabs: View {
     @Environment(\.l) private var l
     @Binding var selection: PublishModel.Tab
+    let showGitHub: Bool
     let githubBound: Bool
     @Namespace private var underline
 
     var body: some View {
         HStack(spacing: 2) {
             tab(.builds, l("Build", "Build", "ビルド", "Build"), symbol: "shippingbox")
-            tab(.github, l("GitHub Repository", "GitHub 仓库", "GitHub リポジトリ", "GitHub 儲存庫"), symbol: "chevron.left.forwardslash.chevron.right", dot: githubBound)
+            if showGitHub {
+                tab(.github, l("GitHub Repository", "GitHub 仓库", "GitHub リポジトリ", "GitHub 儲存庫"), symbol: "chevron.left.forwardslash.chevron.right", dot: githubBound)
+            }
             tab(.settings, l("Settings", "设置", "設定", "設定"), symbol: "gearshape")
             Spacer(minLength: 0)
         }
@@ -553,31 +550,33 @@ private struct BuildsTab: View {
     @Environment(\.l) private var l
     let gizlet: HostedGizlet
     let state: HostedState
-    @State private var versioning = false
     @State private var promoting: HostedBuild?
 
     var body: some View {
         let publish = model.publishModel!
+        let nextVer: String? = {
+            if case .ready(let scan) = publish.scans[state.repo], let v = scan.inspect.version, !v.isEmpty {
+                return "v\(v)-dev.\(state.nextBuild)"
+            }
+            return state.dev
+        }()
         VStack(alignment: .leading, spacing: 24) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
-                    StatTile(symbol: "tag.fill", title: l("Next stable", "下一正式版", "次の正式版", "下一正式版"), value: state.version) {
-                        Button(l("New Version…", "新版本…", "新しいバージョン…", "新版本…")) { versioning = true }
-                            .disabled(publish.stableBusy(state.repo) || publish.busy.contains(state.repo))
-                    }
-                    StatTile(symbol: "number", title: l("Next build", "下一个 build", "次のビルド", "下一個 build"), value: "#\(state.nextBuild)",
-                             detail: "v\(state.version)-dev.\(state.nextBuild)") { EmptyView() }
+                    StatTile(symbol: "checkmark.seal.fill", title: l("Current stable", "当前稳定版", "現在の安定版", "目前穩定版"),
+                             value: state.stableTag ?? "—",
+                             detail: state.previousStableTag.map { l("Prev: \($0)", "上一版：\($0)", "前：\($0)", "上一版：\($0)") }) { EmptyView() }
+                    StatTile(symbol: "number", title: l("Next build", "下一个 build", "次のビルド", "下一個 build"),
+                             value: "#\(state.nextBuild)", detail: nextVer) { EmptyView() }
                 }
                 UploadCard(state: state)
             }
-            DevBuilds(state: state, promoting: $promoting)
-            StableBuilds(state: state)
+            BuildsList(state: state, promoting: $promoting)
         }
-        .sheet(isPresented: $versioning) { VersionSheet(state: state).environment(model).environment(\.l, l) }
-        .alert(promoting.map { l("Publish Stable \($0.baseVersion)", "发布正式版 \($0.baseVersion)", "正式版 \($0.baseVersion) を公開", "發佈正式版 \($0.baseVersion)") } ?? "",
+        .alert(promoting.map { promoteTitle($0) } ?? "",
                isPresented: Binding(get: { promoting != nil }, set: { if !$0 { promoting = nil } }), presenting: promoting) { build in
             Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) {}
-            Button(l("Publish Stable \(build.baseVersion)", "发布正式版 \(build.baseVersion)", "正式版 \(build.baseVersion) を公開", "發佈正式版 \(build.baseVersion)")) {
+            Button(promoteConfirmLabel(build)) {
                 Task { await publish.publishStable(build, of: state.repo) }
             }
         } message: { build in
@@ -585,22 +584,40 @@ private struct BuildsTab: View {
         }
     }
 
+    private func promoteTitle(_ build: HostedBuild) -> String {
+        if build.isPreviousStable {
+            return l("Roll Back Stable to \(build.tag)", "将稳定版回滚至 \(build.tag)", "安定版を \(build.tag) にロールバック", "將穩定版回滾至 \(build.tag)")
+        }
+        return l("Set \(build.tag) as Stable", "将 \(build.tag) 设为稳定版", "\(build.tag) を安定版に設定", "將 \(build.tag) 設為穩定版")
+    }
+
+    private func promoteConfirmLabel(_ build: HostedBuild) -> String {
+        if build.isPreviousStable {
+            return l("Roll Back to Stable", "回滚为稳定版", "安定版にロールバック", "回滾為穩定版")
+        }
+        return l("Set as Stable", "设为稳定版", "安定版に設定", "設為穩定版")
+    }
+
     private func promoteMessage(_ build: HostedBuild) -> String {
-        let parts = build.baseVersion.split(separator: ".").compactMap { Int($0) }
-        let next = parts.count == 3 ? "\(parts[0]).\(parts[1]).\(parts[2] + 1)" : build.baseVersion
-        let n = build.build, tag = build.tag, version = build.baseVersion
-        var text = l("Publish build #\(n) (\(tag)) as stable \(version), as it is:", "把 build #\(n)（\(tag)）原样发布为正式版 \(version)：",
-                     "ビルド #\(n)（\(tag)）をそのまま正式版 \(version) として公開します：", "把 build #\(n)（\(tag)）原樣發佈為正式版 \(version)：")
-        text += "\n\n• " + l("Handhelds, Macs and Windows PCs on the stable channel get this version.", "stable 通道的掌机、Mac、Windows 会收到这个版本。",
-                             "stable チャンネルの携帯機、Mac、Windows にこのバージョンが届きます。", "stable 通道的掌機、Mac、Windows 會收到這個版本。")
-        text += "\n• " + l("Only the version in its packages changes; every other byte is the same as build #\(n).", "包里只改版本号，其他字节和 build #\(n) 一样。",
-                           "パッケージ内で変わるのはバージョンだけで、ほかはビルド #\(n) とまったく同じです。", "套件裡只改版本號，其他位元組和 build #\(n) 一樣。")
-        text += "\n• " + l("Once it is live, the next stable becomes \(next).", "上线后下一正式版变成 \(next)。", "公開後、次の正式版は \(next) になります。", "上線後下一正式版變成 \(next)。")
-        if let latest = state.latestDev, latest.build != build.build {
-            text += "\n\n" + l("This is the spare build. The newest, build #\(latest.build), is not affected and stays a development build.",
-                               "这是备用的 build。最新的 build #\(latest.build) 不受影响，继续留在开发版里。",
-                               "これは予備のビルドです。最新のビルド #\(latest.build) は影響を受けず、開発版のままです。",
-                               "這是備用的 build。最新的 build #\(latest.build) 不受影響，繼續留在開發版裡。")
+        let tag = build.tag
+        var text = build.isPreviousStable
+            ? l("Point the stable channel back to \(tag) immediately:", "立即将稳定版通道切回 \(tag)：",
+                "安定版チャンネルをすぐに \(tag) へ戻します：", "立即將穩定版通道切回 \(tag)：")
+            : l("Point the stable channel to \(tag) immediately:", "立即将稳定版通道指向 \(tag)：",
+                "安定版チャンネルをすぐに \(tag) へ向けます：", "立即將穩定版通道指向 \(tag)：")
+        text += "\n\n• " + l("Takes effect instantly with no repackaging; every byte stays identical.",
+                             "无需重新打包，秒级生效；包内容逐字节不变。",
+                             "再パッケージなしで即時反映され、パッケージ内容は 1 バイトも変わりません。",
+                             "無需重新打包，秒級生效；套件內容逐位元組不變。")
+        text += "\n• " + l("Handhelds, Macs and Windows PCs on the stable channel receive \(tag).",
+                           "stable 通道的掌机、Mac 和 Windows 会收到 \(tag)。",
+                           "安定版チャンネルの携帯機、Mac、Windows に \(tag) が届きます。",
+                           "stable 通道的掌機、Mac 和 Windows 會收到 \(tag)。")
+        if let current = state.stableTag, current != tag {
+            text += "\n• " + l("\(current) is kept as the previous stable release for one-click rollback.",
+                               "\(current) 会保留为上一稳定版，随时可一键回滚。",
+                               "\(current) は前の安定版として保持され、いつでもロールバックできます。",
+                               "\(current) 會保留為上一穩定版，隨時可一鍵回滾。")
         }
         return text
     }
@@ -774,11 +791,12 @@ private struct UploadCard: View {
             HStack(spacing: 12) {
                 Text(summary(publish, scan)).font(.callout).foregroundStyle(.secondary)
                 Spacer(minLength: 12)
+                let baseVersion = scan.inspect.version ?? state.version
                 Button {
                     publish.startUpload(state.repo)
                 } label: {
-                    Label(l("Upload as Build #\(state.nextBuild) (v\(state.version)-dev.\(state.nextBuild))", "上传为 build #\(state.nextBuild)（v\(state.version)-dev.\(state.nextBuild)）",
-                            "ビルド #\(state.nextBuild) としてアップロード（v\(state.version)-dev.\(state.nextBuild)）", "上傳為 build #\(state.nextBuild)（v\(state.version)-dev.\(state.nextBuild)）"),
+                    Label(l("Upload as Build #\(state.nextBuild) (v\(baseVersion)-dev.\(state.nextBuild))", "上传为 build #\(state.nextBuild)（v\(baseVersion)-dev.\(state.nextBuild)）",
+                            "ビルド #\(state.nextBuild) としてアップロード（v\(baseVersion)-dev.\(state.nextBuild)）", "上傳為 build #\(state.nextBuild)（v\(baseVersion)-dev.\(state.nextBuild)）"),
                           systemImage: "arrow.up.circle.fill").labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(.borderedProminent).controlSize(.large)
@@ -789,7 +807,14 @@ private struct UploadCard: View {
     }
 
     private func summary(_ publish: PublishModel, _ scan: ProjectScan) -> String {
-        let packages = scan.packages.count, files = scan.files.count
+        let packages = scan.packages.count, files = scan.files.count, reused = scan.reusedFiles.count
+        if reused > 0 {
+            let size = l.bytes(scan.totalBytes)
+            return l("\(packages) packages, \(files) store files (\(reused) reused), \(size) in all",
+                     "\(packages) 个包，\(files) 个商店文件（沿用 \(reused) 个），共 \(size)",
+                     "パッケージ \(packages) 個、ストア用ファイル \(files) 個（\(reused) 個を再利用）、合計 \(size)",
+                     "\(packages) 個套件，\(files) 個商店檔案（沿用 \(reused) 個），共 \(size)")
+        }
         if publish.storeFilesUnchanged(state.repo, scan) {
             let size = l.bytes(scan.packages.reduce(0) { $0 + $1.size })
             return l("\(packages) packages; the store files have not changed and are not sent; \(size) in all", "\(packages) 个包；商店文件没变，不用传，共 \(size)",
@@ -974,7 +999,7 @@ extension HostedBuild {
     }
 }
 
-private struct DevBuilds: View {
+private struct BuildsList: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
     let state: HostedState
@@ -983,37 +1008,46 @@ private struct DevBuilds: View {
     var body: some View {
         let publish = model.publishModel!
         let key = state.repo
-        let builds = state.devBuilds.filter { !($0.isFailed && publish.isDismissed($0, of: key)) }
-        let stableBusy = publish.stableBusy(key)
+        let builds = state.builds.filter { !($0.isFailed && publish.isDismissed($0, of: key)) }
         VStack(alignment: .leading, spacing: 10) {
-            GroupHeader(title: l("Development builds", "开发版", "開発版", "開發版"), count: builds.count,
-                        note: l("The newest 2 are kept: the newest for the dev channel, the one before as a spare", "保留最新 2 个：最新的给 dev 通道，上一个备用",
-                                "最新の 2 つを保持：最新は dev チャンネル用、ひとつ前は予備", "保留最新 2 個：最新的給 dev 通道，上一個備用"))
+            GroupHeader(title: l("Builds & releases", "构建与发布", "ビルドとリリース", "建置與發佈"), count: builds.count,
+                        note: l("Current stable, previous stable and the newest unpinned dev builds are kept. Point stable at any ready release instantly.",
+                                "永久保留当前稳定版、上一稳定版及最新开发版；任意已就绪版本均可秒级设为稳定版或回滚。",
+                                "現在の安定版・前の安定版と最新の開発版を保持します。準備完了のビルドをいつでも即座に安定版へ切り替えられます。",
+                                "永久保留目前穩定版、上一穩定版及最新開發版；任意已就緒版本均可秒級設為穩定版或回滾。"))
             Card(padding: 0, spacing: 0) {
                 if builds.isEmpty {
                     EmptyRow(symbol: "hammer", text: l("Builds show here once the first is uploaded.", "上传第一个 build 后显示在这里。", "最初のビルドをアップロードするとここに表示されます。", "上傳第一個 build 後顯示在這裡。"))
                 }
                 ForEach(Array(builds.enumerated()), id: \.element.id) { index, build in
                     if index > 0 { Divider().padding(.leading, 66) }
-                    row(build, publish: publish, key: key, stableBusy: stableBusy)
+                    row(build, publish: publish, key: key)
                 }
             }
         }
     }
 
-    @ViewBuilder private func row(_ build: HostedBuild, publish: PublishModel, key: String, stableBusy: Bool) -> some View {
+    @ViewBuilder private func row(_ build: HostedBuild, publish: PublishModel, key: String) -> some View {
         BuildRow(symbol: build.symbol, tone: build.tone, tag: build.tag, status: l.role(build), platforms: build.platforms, meta: meta(build),
                  busy: build.isPending, failure: build.isFailed ? l.buildFailure(build) : nil) {
             if build.isFailed {
                 Button(l("OK", "知道了", "OK", "知道了")) { publish.dismiss(build, of: key) }
             }
-            if build.isReady && build.promotable && build.baseVersion == state.version && !stableBusy {
-                Button { promoting = build } label: {
-                    Label(l("Publish Stable \(build.baseVersion)", "发布正式版 \(build.baseVersion)", "正式版 \(build.baseVersion) を公開", "發佈正式版 \(build.baseVersion)"),
-                          systemImage: "checkmark.seal.fill").labelStyle(.titleAndIcon)
+            if build.isReady && !build.isStablePointer && build.promotable {
+                if build.isPreviousStable {
+                    Button { promoting = build } label: {
+                        Label(l("Roll Back to Stable", "回滚为稳定版", "安定版にロールバック", "回滾為穩定版"),
+                              systemImage: "clock.arrow.circlepath").labelStyle(.titleAndIcon)
+                    }
+                    .disabled(publish.busy.contains(key))
+                } else {
+                    Button { promoting = build } label: {
+                        Label(l("Set as Stable", "设为稳定版", "安定版に設定", "設為穩定版"),
+                              systemImage: "checkmark.seal.fill").labelStyle(.titleAndIcon)
+                    }
+                    .buttonStyle(.borderedProminent).tint(.green)
+                    .disabled(publish.busy.contains(key))
                 }
-                .buttonStyle(.borderedProminent).tint(.green)
-                .disabled(publish.busy.contains(key))
             }
             if build.isReady && build.role == "latest" {
                 if publish.installing.contains(key) {
@@ -1026,61 +1060,21 @@ private struct DevBuilds: View {
                     .help(build.platforms.contains("macos") ? "" : l("This build has no macOS package", "这个 build 没有 macOS 包", "このビルドには macOS パッケージがありません", "這個 build 沒有 macOS 套件"))
                 }
             }
-            // Every ready build goes to a handheld as itself, the spare too; it is updated from the dev channel after.
             if build.isReady {
-                InstallOnHandheldMenu(repo: key, channel: .dev, tag: build.tag, hasPackage: build.platforms.contains("gizlet-os"))
+                InstallOnHandheldMenu(repo: key, channel: (build.isStablePointer || build.isPreviousStable) ? .stable : .dev, tag: build.tag, hasPackage: build.platforms.contains("gizlet-os"))
             }
         }
     }
 
     private func meta(_ build: HostedBuild) -> String {
-        var parts = ["#\(build.build)", l.source(build.source)]
+        var parts: [String] = []
+        if let n = build.build { parts.append("#\(n)") }
+        parts.append(l.source(build.source))
         if let commit = build.source?.commit { parts.append(String(commit.prefix(7))) }
         if let date = build.createdAt.flatMap(parseServerDate) {
             parts.append(date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(l.locale)))
         }
         return parts.filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-}
-
-private struct StableBuilds: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.l) private var l
-    let state: HostedState
-
-    var body: some View {
-        let publish = model.publishModel!
-        let key = state.repo
-        let builds = state.stableBuilds.filter { !($0.isFailed && publish.isDismissed($0, of: key)) }
-        VStack(alignment: .leading, spacing: 10) {
-            GroupHeader(title: l("Stable releases", "正式版", "正式版", "正式版"), count: builds.count, note: l("The newest 2 are kept", "保留最新 2 个", "最新の 2 つを保持", "保留最新 2 個"))
-            Card(padding: 0, spacing: 0) {
-                if builds.isEmpty {
-                    EmptyRow(symbol: "checkmark.seal", text: l("No stable release yet. Choose Publish Stable on a development build.", "还没有正式版。在开发版那一行点「发布正式版」。",
-                                                               "正式版はまだありません。開発版の行で「正式版を公開」を選んでください。", "還沒有正式版。在開發版那一行點「發佈正式版」。"))
-                }
-                ForEach(Array(builds.enumerated()), id: \.element.id) { index, build in
-                    let failure = build.isFailed
-                        ? l("Stable \(build.version) did not pass the checks; the next stable is still \(state.version). You can publish another development build.",
-                            "正式版 \(build.version) 没通过检查，下一正式版还是 \(state.version)。可以换一个开发版再发。",
-                            "正式版 \(build.version) はチェックに通りませんでした。次の正式版は \(state.version) のままです。別の開発版を公開できます。",
-                            "正式版 \(build.version) 沒通過檢查，下一正式版還是 \(state.version)。可以換一個開發版再發。") + (build.error.map { " (\($0))" } ?? "")
-                        : nil
-                    if index > 0 { Divider().padding(.leading, 66) }
-                    BuildRow(symbol: build.symbol, tone: build.tone, tag: build.tag, status: l.role(build), platforms: build.platforms,
-                             meta: l("Published from build #\(build.build)", "由 build #\(build.build) 发布", "ビルド #\(build.build) から公開", "由 build #\(build.build) 發佈"),
-                             busy: build.isPending, failure: failure) {
-                        if build.isFailed {
-                            Button(l("OK", "知道了", "OK", "知道了")) { publish.dismiss(build, of: key) }
-                        }
-                        // The previous stable release too, as itself; it is updated from the stable channel after.
-                        if build.isReady {
-                            InstallOnHandheldMenu(repo: key, channel: .stable, tag: build.tag, hasPackage: build.platforms.contains("gizlet-os"))
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1103,81 +1097,6 @@ private struct GroupHeader: View {
             Text(note).font(.caption).foregroundStyle(.secondary)
         }
         .padding(.leading, 2)
-    }
-}
-
-/// The next stable version: minor, major or one typed, only higher.
-private struct VersionSheet: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.l) private var l
-    @Environment(\.dismiss) private var dismiss
-    let state: HostedState
-    @State private var choice = "minor"
-    @State private var custom = ""
-    @State private var saving = false
-
-    private var current: [Int] { state.version.split(separator: ".").compactMap { Int($0) } + [0, 0, 0] }
-
-    private var target: [Int]? {
-        let (x, y) = (current[0], current[1])
-        switch choice {
-        case "major": return [x + 1, 0, 0]
-        case "custom":
-            let parts = custom.trimmingCharacters(in: .whitespaces).split(separator: ".", omittingEmptySubsequences: false)
-            guard parts.count == 3, parts.allSatisfy({ !$0.isEmpty && $0.count <= 4 && $0.allSatisfy(\.isASCIIDigit) }) else { return nil }
-            return parts.compactMap { Int($0) }
-        default: return [x, y + 1, 0]
-        }
-    }
-
-    private var higher: Bool { target.map { $0.lexicographicallyPrecedes(Array(current.prefix(3))) == false && $0 != Array(current.prefix(3)) } ?? false }
-
-    var body: some View {
-        let (x, y) = (current[0], current[1])
-        let text = target.map { $0.map(String.init).joined(separator: ".") }
-        VStack(alignment: .leading, spacing: 14) {
-            Text(l("New Version", "新版本", "新しいバージョン", "新版本")).font(.title3.bold())
-            Text(l("The next stable is \(state.version); it goes up one patch after each stable release. To move to a new minor or major version, change it here.",
-                   "现在的下一正式版是 \(state.version)，每次发布正式版后会自动 +1 patch。要跳到新的 minor 或 major，在这里改。",
-                   "次の正式版は \(state.version) です。正式版を公開するたびにパッチが 1 つ上がります。新しいマイナーやメジャーに進むときはここで変更します。",
-                   "現在的下一正式版是 \(state.version)，每次發佈正式版後會自動 +1 patch。要跳到新的 minor 或 major，在這裡改。"))
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(alignment: .bottom, spacing: 8) {
-                Picker("", selection: $choice) {
-                    Text("\(x).\(y + 1).0  " + l("New features (minor)", "新功能（minor）", "新機能（マイナー）", "新功能（minor）")).tag("minor")
-                    Text("\(x + 1).0.0  " + l("Major version (major)", "大版本（major）", "メジャーバージョン（メジャー）", "大版本（major）")).tag("major")
-                    Text(l("Custom", "自己填", "指定する", "自己填")).tag("custom")
-                }
-                .pickerStyle(.radioGroup).labelsHidden()
-                // Typing a version picks Custom.
-                TextField("\(x).\(y + 2).0", text: $custom)
-                    .textFieldStyle(.roundedBorder).frame(width: 110)
-                    .accessibilityLabel(l("Custom version", "自己填的版本号", "指定するバージョン", "自己填的版本號"))
-                    .onChange(of: custom) { if !custom.isEmpty { choice = "custom" } }
-            }
-            Text(target == nil ? l("Enter X.Y.Z, such as 0.4.0.", "填 X.Y.Z，比如 0.4.0。", "X.Y.Z の形で入力してください（例：0.4.0）。", "填 X.Y.Z，比如 0.4.0。")
-                 : higher ? l("The next build is v\(text ?? "")-dev.\(state.nextBuild). Existing builds stay as they are.", "下一个 build 是 v\(text ?? "")-dev.\(state.nextBuild)。已有的 build 不变。",
-                              "次のビルドは v\(text ?? "")-dev.\(state.nextBuild) です。既存のビルドは変わりません。", "下一個 build 是 v\(text ?? "")-dev.\(state.nextBuild)。已有的 build 不變。")
-                 : l("It must be higher than \(state.version).", "要比现在的 \(state.version) 高。", "\(state.version) より大きくしてください。", "要比現在的 \(state.version) 高。"))
-                .font(.callout).foregroundStyle(higher ? Color.secondary : Color.red)
-            HStack {
-                Spacer()
-                Button(l("Cancel", "取消", "キャンセル", "取消")) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(higher ? l("Change to \(text ?? "")", "改为 \(text ?? "")", "\(text ?? "") に変更", "改為 \(text ?? "")") : l("Change Version", "改版本", "バージョンを変更", "改版本")) {
-                    guard let text else { return }
-                    saving = true
-                    Task {
-                        let done = await model.publishModel.setVersion(text, of: state.repo)
-                        saving = false
-                        if done { dismiss() }
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(!higher || saving)
-            }
-        }
-        .padding(20)
-        .frame(width: 440)
     }
 }
 
@@ -1354,8 +1273,8 @@ private struct GitHubTab: View {
                     Label(l("Copy", "复制", "コピー", "複製"), systemImage: "doc.on.doc").labelStyle(.titleAndIcon)
                 }
                 Spacer()
-                if let last = state.builds.first(where: { $0.source?.kind == "github-actions" && !$0.isStable }) {
-                    Text(l("Latest: build #\(last.build), from GitHub Actions.", "最近一次：build #\(last.build)，来自 GitHub Actions。", "最新：GitHub Actions からのビルド #\(last.build)。", "最近一次：build #\(last.build)，來自 GitHub Actions。"))
+                if let last = state.builds.first(where: { $0.source?.kind == "github-actions" }), let n = last.build {
+                    Text(l("Latest: build #\(n), from GitHub Actions.", "最近一次：build #\(n)，来自 GitHub Actions。", "最新：GitHub Actions からのビルド #\(n)。", "最近一次：build #\(n)，來自 GitHub Actions。"))
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     Text(l("No builds from GitHub yet.", "还没有来自 GitHub 的 build。", "GitHub からのビルドはまだありません。", "還沒有來自 GitHub 的 build。")).font(.caption).foregroundStyle(.secondary)
@@ -1406,6 +1325,7 @@ private struct GizletSettingsTab: View {
                         .disabled(publish.upload?.repo == state.repo)
                 }
             }
+            if state.isHosted {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .top, spacing: 12) {
                     IconTile(symbol: "trash.fill", tint: .red, size: 36)
@@ -1426,6 +1346,7 @@ private struct GizletSettingsTab: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.red.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.red.opacity(0.25)))
+            }
         }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
             if case .success(let folder) = result { publish.setFolder(folder, for: state.repo) }
