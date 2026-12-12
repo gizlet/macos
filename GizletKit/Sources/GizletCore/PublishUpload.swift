@@ -49,6 +49,47 @@ public struct PendingUpload: Codable, Equatable, Sendable {
         }
     }
 
+    /// A local `.gzl` package saved with a Step 1 build reservation until Step 2 (`PUT .../packages`) finishes.
+    public struct ReservedPackage: Codable, Equatable, Sendable {
+        public var target: String
+        public var tier: String
+        public var platform: String
+        public var file: String
+        public var sourceSize: UInt64
+        public var modified: Date
+
+        enum CodingKeys: String, CodingKey {
+            case target, tier, platform, file, modified
+            case sourceSize = "source_size"
+        }
+
+        public init(target: String, tier: String, platform: String, file: String, sourceSize: UInt64, modified: Date) {
+            self.target = target
+            self.tier = tier
+            self.platform = platform
+            self.file = file
+            self.sourceSize = sourceSize
+            self.modified = modified
+        }
+    }
+
+    /// A local store art file saved with a Step 1 build reservation until Step 2 finishes.
+    public struct ReservedFile: Codable, Equatable, Sendable {
+        public var path: String
+        public var file: String
+        public var size: UInt64
+        public var sha256: String
+        public var modified: Date
+
+        public init(path: String, file: String, size: UInt64, sha256: String, modified: Date) {
+            self.path = path
+            self.file = file
+            self.size = size
+            self.sha256 = sha256
+            self.modified = modified
+        }
+    }
+
     public var repo: String
     public var build: Int
     public var tag: String
@@ -62,16 +103,24 @@ public struct PendingUpload: Codable, Equatable, Sendable {
     public var totals: [String: UInt64]
     public var blobs: [Blob]
     public var submitted: Bool
+    /// False between Step 1 (`POST .../builds`) and Step 2 (`PUT .../packages`) so a failure or restart resumes the same build.
+    public var packagesRegistered: Bool
+    public var reservedPackages: [ReservedPackage]
+    public var reservedFiles: [ReservedFile]
 
     enum CodingKeys: String, CodingKey {
         case repo, build, tag, version, fingerprint, totals, blobs, submitted
         case partSize = "part_size"
         case uploadToken = "upload_token"
         case expiresAt = "expires_at"
+        case packagesRegistered = "packages_registered"
+        case reservedPackages = "reserved_packages"
+        case reservedFiles = "reserved_files"
     }
 
     public init(repo: String, build: Int, tag: String, version: String, partSize: UInt64, uploadToken: String = "",
-                expiresAt: String?, fingerprint: String, totals: [String: UInt64], blobs: [Blob], submitted: Bool = false) {
+                expiresAt: String?, fingerprint: String, totals: [String: UInt64], blobs: [Blob], submitted: Bool = false,
+                packagesRegistered: Bool = true, reservedPackages: [ReservedPackage] = [], reservedFiles: [ReservedFile] = []) {
         self.repo = repo
         self.build = build
         self.tag = tag
@@ -83,6 +132,9 @@ public struct PendingUpload: Codable, Equatable, Sendable {
         self.totals = totals
         self.blobs = blobs
         self.submitted = submitted
+        self.packagesRegistered = packagesRegistered
+        self.reservedPackages = reservedPackages
+        self.reservedFiles = reservedFiles
     }
 
     public init(from decoder: Decoder) throws {
@@ -98,6 +150,71 @@ public struct PendingUpload: Codable, Equatable, Sendable {
         totals = try container.decode([String: UInt64].self, forKey: .totals)
         blobs = try container.decode([Blob].self, forKey: .blobs)
         submitted = try container.decodeIfPresent(Bool.self, forKey: .submitted) ?? false
+        packagesRegistered = try container.decodeIfPresent(Bool.self, forKey: .packagesRegistered) ?? true
+        reservedPackages = try container.decodeIfPresent([ReservedPackage].self, forKey: .reservedPackages) ?? []
+        reservedFiles = try container.decodeIfPresent([ReservedFile].self, forKey: .reservedFiles) ?? []
+    }
+
+    /// Persists a Step 1 reservation immediately so a transient failure or restart before Step 2 resumes this same build.
+    public init(reserving opened: OpenedBuild, repo: String, scan: ProjectScan) {
+        var totals: [String: UInt64] = [:]
+        for pkg in scan.packages { totals[pkg.platform, default: 0] += pkg.size }
+        for file in scan.files { totals["files", default: 0] += file.size }
+        self.init(
+            repo: repo, build: opened.build, tag: opened.tag, version: opened.version, partSize: opened.partSize,
+            uploadToken: opened.uploadToken, expiresAt: opened.expiresAt, fingerprint: scan.fingerprint,
+            totals: totals, blobs: [], submitted: false, packagesRegistered: false,
+            reservedPackages: scan.packages.map {
+                ReservedPackage(target: $0.target, tier: $0.tier, platform: $0.platform, file: $0.url.path, sourceSize: $0.size, modified: $0.modified)
+            },
+            reservedFiles: scan.files.map {
+                ReservedFile(path: $0.path, file: $0.url.path, size: $0.size, sha256: $0.sha256, modified: $0.modified)
+            }
+        )
+    }
+
+    /// Finalizes a Step 1 reservation once Step 2 (`PUT .../packages`) returns the missing blobs.
+    public func completingRegistration(_ registered: RegisteredPackages,
+                                       patchedPackages: [(package: ReservedPackage, patched: PatchedZip)]) throws -> PendingUpload {
+        let nextPartSize = registered.partSize > 0 ? registered.partSize : partSize
+        var nextBlobs: [Blob] = []
+        for missing in registered.missing where !nextBlobs.contains(where: { $0.sha256 == missing.sha256 }) {
+            if let match = patchedPackages.first(where: { $0.patched.sha256 == missing.sha256 }) {
+                let size = missing.size ?? match.patched.size
+                nextBlobs.append(Blob(
+                    sha256: missing.sha256,
+                    size: size,
+                    sourceSize: match.package.sourceSize,
+                    parts: max(missing.parts, PartPlan.count(size: size, partSize: nextPartSize)),
+                    file: match.package.file,
+                    platform: match.package.platform,
+                    targetVersion: version,
+                    modified: match.package.modified
+                ))
+            } else if let file = reservedFiles.first(where: { $0.sha256 == missing.sha256 }) {
+                let size = missing.size ?? file.size
+                nextBlobs.append(Blob(
+                    sha256: missing.sha256,
+                    size: size,
+                    sourceSize: nil,
+                    parts: max(missing.parts, PartPlan.count(size: size, partSize: nextPartSize)),
+                    file: file.file,
+                    platform: "files",
+                    targetVersion: nil,
+                    modified: file.modified
+                ))
+            } else {
+                throw PublishAPIError(status: 0, code: "bad_answer", message: "gizlet.io asked for a file that was not handed in")
+            }
+        }
+        var nextTotals: [String: UInt64] = [:]
+        for item in patchedPackages { nextTotals[item.package.platform, default: 0] += item.patched.size }
+        for file in reservedFiles { nextTotals["files", default: 0] += file.size }
+        return PendingUpload(
+            repo: repo, build: build, tag: tag, version: version, partSize: nextPartSize,
+            uploadToken: uploadToken, expiresAt: expiresAt, fingerprint: fingerprint,
+            totals: nextTotals, blobs: nextBlobs, submitted: false, packagesRegistered: true
+        )
     }
 
     /// Creates a pending upload from Step 1 (`opened`), Step 2 (`registered`), the local `scan`, and zero-copy patched packages.

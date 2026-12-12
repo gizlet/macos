@@ -304,7 +304,7 @@ public final class ProjectScanner: @unchecked Sendable {
                            reusedFiles: reusedFiles, packages: packages, missingPackages: missingPackages, missingFiles: missingFiles)
     }
 
-    static func info(_ url: URL) -> (size: UInt64, modified: Date)? {
+    public static func info(_ url: URL) -> (size: UInt64, modified: Date)? {
         guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
               values.isRegularFile == true
         else { return nil }

@@ -497,6 +497,63 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(publish.banner?.text == "Build #7 was not finished within 24 hours and was dropped. Upload again; build number #7 is not used again.")
     }
 
+    /// If Step 2 (`PUT .../packages`) fails transiently after Step 1 reserved a build, the reservation and `upload_token`
+    /// are persisted in `publish.json` and resuming retries Step 2 on that same build without opening a second one.
+    @Test func resumesPackageRegistrationOnSameReservedBuildAfterTransientFailure() async throws {
+        let root = try scratchRoot()
+        let (folder, _) = try project(root)
+        let pkgURL = folder.appendingPathComponent("dist/rocket-snail-os.gzl")
+        let expectedPatched = try PatchedZip.open(url: pkgURL, targetVersion: "0.1.0-dev.4")
+        let patchedSha = expectedPatched.sha256
+        let patchedSize = expectedPatched.size
+        let server = FakePublishServer()
+        server["state"] = state(next: 4)
+        server["failReg"] = "1"
+        let (model, host) = try publishModel(root) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Idy", "handle": "idy"}}"#)
+            case ("GET", "/api/v1/me/gizlets"), ("GET", "/api/v1/hosted"): return (200, snailList)
+            case ("POST", "/api/v1/hosted/inspect"): return (200, snailInspect)
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/manage"):
+                let current = server["state"]!
+                if server["checking"] == "1" { server["checking"] = nil; server["state"] = state(next: 5, builds: devBuild(4, status: "ready", role: "latest")) }
+                return (200, current)
+            case ("POST", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds"):
+                return (201, #"{"build": 4, "version": "0.1.0-dev.4", "tag": "v0.1.0-dev.4", "status": "reserved", "part_size": 16777216, "upload_token": "gzu_res4", "missing_art": [], "expires_at": "2099-01-01T00:00:00Z"}"#)
+            case ("PUT", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds/4/packages"):
+                if server["failReg"] != nil {
+                    server["failReg"] = nil
+                    return (503, #"{"error": {"code": "unavailable", "message": "temporary"}}"#)
+                }
+                return (200, #"{"build": 4, "status": "uploading", "part_size": 16777216, "missing": [{"sha256": "\#(patchedSha)", "size": \#(patchedSize), "parts": 1}]}"#)
+            case ("PUT", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds/4/blobs/\(patchedSha)/1"):
+                return (201, #"{"sha256": "\#(patchedSha)", "size": \#(patchedSize)}"#)
+            case ("POST", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds/4/submit"):
+                server["state"] = state(next: 5, builds: devBuild(4, status: "checking", role: "pending"))
+                server["checking"] = "1"
+                return (202, #"{"build": 4, "tag": "v0.1.0-dev.4", "version": "0.1.0-dev.4", "status": "checking"}"#)
+            default: return (404, notFound)
+            }
+        }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(5, "ready") { publish.selected == snailKey && publish.states[snailKey] != nil }
+        publish.setFolder(folder, for: snailKey)
+        try await eventually(10, "scan") { if case .ready = publish.scans[snailKey] { true } else { false } }
+
+        publish.startUpload(snailKey)
+        try await eventually(10, "interrupted at Step 2") { publish.upload?.phase == .interrupted }
+        let saved = try #require(PublishSettings.load(from: root).uploads[snailKey])
+        #expect(saved.build == 4 && saved.uploadToken == "gzu_res4" && !saved.packagesRegistered)
+
+        publish.resumeUpload()
+        try await eventually(20, "build ready after resume") { publish.upload == nil && publish.banner?.text == "Build #4 is ready: v0.1.0-dev.4." }
+        let openPosts = PublishSiteProtocol.requests(to: host).filter { $0.method == "POST" && $0.path.hasSuffix("/builds") }
+        let regPuts = PublishSiteProtocol.requests(to: host).filter { $0.method == "PUT" && $0.path.hasSuffix("/builds/4/packages") }
+        #expect(openPosts.count == 1)
+        #expect(regPuts.count == 2)
+    }
+
     /// An upload kept while signed out goes on once the account is signed in again.
     @Test func aKeptUploadGoesOnAfterALaterSignIn() async throws {
         let root = try scratchRoot()
