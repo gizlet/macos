@@ -243,12 +243,16 @@ public enum UsbRelayProto {
             }
         }
 
-        /// Blocks loopback, unspecified, and link-local destinations so the
-        /// handheld cannot reach services bound to the desktop's localhost.
+        /// Blocks loopback, unspecified, link-local, and any address assigned to a local
+        /// interface on this Mac so the handheld cannot reach host-local services.
         public var isBlocked: Bool {
+            isBlocked(localAddresses: [])
+        }
+
+        public func isBlocked(localAddresses: Set<Host>) -> Bool {
             switch host {
             case let .ipv4(a, b, _, _):
-                return Self.isBlockedV4(a, b)
+                return Self.isBlockedV4(a, b) || localAddresses.contains(host)
             case let .ipv6(bytes):
                 guard bytes.count == 16 else { return true }
                 // Unspecified ::
@@ -259,9 +263,10 @@ public enum UsbRelayProto {
                 if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true }
                 // IPv4-mapped ::ffff:a.b.c.d
                 if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
-                    return Self.isBlockedV4(bytes[12], bytes[13])
+                    let mapped = Host.ipv4(bytes[12], bytes[13], bytes[14], bytes[15])
+                    return Self.isBlockedV4(bytes[12], bytes[13]) || localAddresses.contains(mapped) || localAddresses.contains(host)
                 }
-                return false
+                return localAddresses.contains(host)
             }
         }
 
@@ -411,15 +416,24 @@ public enum UsbRelayDNS {
     }
 
     private static func resolveHost(_ q: Question) -> Data {
+        // Resolve with AF_UNSPEC so an IPv4-only hostname queried for AAAA (or vice
+        // versa) returns NOERROR with zero answers instead of a false NXDOMAIN.
         var hints = addrinfo()
-        hints.ai_family = q.qtype == 1 ? AF_INET : AF_INET6
+        hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
         var res: UnsafeMutablePointer<addrinfo>?
         let rc = getaddrinfo(q.name, nil, &hints, &res)
         defer { if let res { freeaddrinfo(res) } }
 
         if rc != 0 {
-            let rcode: UInt8 = (rc == EAI_NONAME || rc == EAI_NODATA) ? 3 : 2
+            let rcode: UInt8
+            if rc == EAI_NODATA {
+                rcode = 0
+            } else if rc == EAI_NONAME {
+                rcode = 3
+            } else {
+                rcode = 2
+            }
             return buildReply(question: q, rcode: rcode, records: [])
         }
 
@@ -579,6 +593,35 @@ public enum UsbInterfaceScanner {
         }
         return found.sorted { $0.name < $1.name }
     }
+
+    /// Returns all IPv4 and IPv6 unicast addresses currently assigned to this Mac's interfaces.
+    public static func localIPAddresses() -> Set<UsbRelayProto.TargetAddress.Host> {
+        var listPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&listPtr) == 0, let first = listPtr else { return [] }
+        defer { freeifaddrs(first) }
+
+        var hosts = Set<UsbRelayProto.TargetAddress.Host>()
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            guard let addr = current.pointee.ifa_addr else { continue }
+            switch Int32(addr.pointee.sa_family) {
+            case AF_INET:
+                let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let ip = sin.sin_addr.s_addr
+                hosts.insert(.ipv4(UInt8(ip & 0xFF), UInt8((ip >> 8) & 0xFF), UInt8((ip >> 16) & 0xFF), UInt8((ip >> 24) & 0xFF)))
+            case AF_INET6:
+                var sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                let bytes = withUnsafeBytes(of: &sin6.sin6_addr) { Array($0) }
+                if bytes.count == 16 {
+                    hosts.insert(.ipv6(bytes))
+                }
+            default:
+                break
+            }
+        }
+        return hosts
+    }
 }
 
 // MARK: - Discovered USB handheld snapshot
@@ -640,6 +683,8 @@ public final class UsbRelaySession: @unchecked Sendable {
         var opened = false
         var sendCredit: UInt32 = UsbRelayProto.initialWindow
         var reading = false
+        var upstreamEof = false
+        var downstreamEof = false
         var consumedSinceCredit: UInt32 = 0
         var connectTimer: DispatchWorkItem?
 
@@ -825,7 +870,7 @@ public final class UsbRelaySession: @unchecked Sendable {
         case UsbRelayProto.typeTcpWindow:
             handleTcpWindow(streamID: frame.streamID, payload: frame.payload)
         case UsbRelayProto.typeTcpClose:
-            closeTcpStream(streamID: frame.streamID)
+            handleTcpClose(streamID: frame.streamID, flags: frame.flags)
         case UsbRelayProto.typeUdpDgram:
             handleUdpDgram(streamID: frame.streamID, payload: frame.payload)
         case UsbRelayProto.typeDnsQuery:
@@ -846,7 +891,8 @@ public final class UsbRelaySession: @unchecked Sendable {
             sendFrame(.tcpOpenAck(streamID: streamID, status: UsbRelayProto.ackErr))
             return
         }
-        guard (allowLoopbackForTests || !target.isBlocked), let nwPort = NWEndpoint.Port(rawValue: target.port) else {
+        guard (allowLoopbackForTests || !target.isBlocked(localAddresses: UsbInterfaceScanner.localIPAddresses())),
+              let nwPort = NWEndpoint.Port(rawValue: target.port) else {
             sendFrame(.tcpOpenAck(streamID: streamID, status: UsbRelayProto.ackBlocked))
             return
         }
@@ -889,9 +935,14 @@ public final class UsbRelaySession: @unchecked Sendable {
             switch nwState {
             case .ready:
                 guard !state.opened else { return }
-                state.opened = true
                 state.connectTimer?.cancel()
                 state.connectTimer = nil
+                guard self.shareInternet else {
+                    self.sendFrame(.tcpOpenAck(streamID: streamID, status: UsbRelayProto.ackBlocked))
+                    self.closeTcpStream(streamID: streamID)
+                    return
+                }
+                state.opened = true
                 self.sendFrame(.tcpOpenAck(streamID: streamID, status: UsbRelayProto.ackOk))
                 self.pumpTcpRead(state)
             case .failed:
@@ -912,7 +963,7 @@ public final class UsbRelaySession: @unchecked Sendable {
     }
 
     private func pumpTcpRead(_ state: TcpStreamState) {
-        guard !closed, tcpStreams[state.id] === state, state.opened, !state.reading, state.sendCredit > 0 else { return }
+        guard !closed, tcpStreams[state.id] === state, state.opened, !state.reading, !state.upstreamEof, state.sendCredit > 0 else { return }
         let maxLen = Int(min(UInt32(UsbRelayProto.maxChunk), state.sendCredit))
         state.reading = true
         state.connection.receive(minimumIncompleteLength: 1, maximumLength: maxLen) { [weak self, weak state] data, _, isComplete, error in
@@ -921,14 +972,21 @@ public final class UsbRelaySession: @unchecked Sendable {
             if let data, !data.isEmpty {
                 let len = UInt32(data.count)
                 state.sendCredit = state.sendCredit > len ? state.sendCredit - len : 0
-                self.sendFrame(.tcpData(streamID: state.id, data: data, fin: isComplete && error == nil))
-                if isComplete && error == nil {
-                    self.closeTcpStream(streamID: state.id)
+                let eof = isComplete && error == nil
+                self.sendFrame(.tcpData(streamID: state.id, data: data, fin: eof))
+                if eof {
+                    state.upstreamEof = true
+                    if state.downstreamEof {
+                        self.closeTcpStream(streamID: state.id)
+                    }
                     return
                 }
             } else if isComplete && error == nil {
+                state.upstreamEof = true
                 self.sendFrame(.tcpClose(streamID: state.id, rst: false))
-                self.closeTcpStream(streamID: state.id)
+                if state.downstreamEof {
+                    self.closeTcpStream(streamID: state.id)
+                }
                 return
             }
             if error != nil {
@@ -941,9 +999,10 @@ public final class UsbRelaySession: @unchecked Sendable {
     }
 
     private func handleTcpData(streamID: UInt32, flags: UInt8, payload: Data) {
-        guard let state = tcpStreams[streamID] else { return }
+        guard let state = tcpStreams[streamID], !state.downstreamEof else { return }
         let fin = (flags & UsbRelayProto.flagFin) != 0
         guard !payload.isEmpty || fin else { return }
+        if fin { state.downstreamEof = true }
         let content: Data? = payload.isEmpty ? nil : payload
         state.connection.send(content: content, contentContext: fin ? .finalMessage : .defaultMessage,
                               isComplete: fin, completion: .contentProcessed { [weak self, weak state] error in
@@ -958,6 +1017,26 @@ public final class UsbRelaySession: @unchecked Sendable {
                 let credit = state.consumedSinceCredit
                 state.consumedSinceCredit = 0
                 self.sendFrame(.tcpWindow(streamID: streamID, credit: credit))
+            }
+            if state.downstreamEof && state.upstreamEof {
+                self.closeTcpStream(streamID: streamID)
+            }
+        })
+    }
+
+    private func handleTcpClose(streamID: UInt32, flags: UInt8) {
+        guard let state = tcpStreams[streamID] else { return }
+        if (flags & UsbRelayProto.flagRst) != 0 || state.upstreamEof {
+            closeTcpStream(streamID: streamID)
+            return
+        }
+        guard !state.downstreamEof else { return }
+        state.downstreamEof = true
+        state.connection.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                              completion: .contentProcessed { [weak self, weak state] _ in
+            guard let self, let state, !self.closed, self.tcpStreams[streamID] === state else { return }
+            if state.upstreamEof {
+                self.closeTcpStream(streamID: streamID)
             }
         })
     }
@@ -984,7 +1063,7 @@ public final class UsbRelaySession: @unchecked Sendable {
     private func handleUdpDgram(streamID: UInt32, payload: Data) {
         guard shareInternet else { return }
         guard let (target, dgram) = UsbRelayProto.TargetAddress.decode(from: payload),
-              (allowLoopbackForTests || !target.isBlocked) else { return }
+              (allowLoopbackForTests || !target.isBlocked(localAddresses: UsbInterfaceScanner.localIPAddresses())) else { return }
         let isV6: Bool
         switch target.host {
         case .ipv4: isV6 = false
@@ -1136,15 +1215,15 @@ public final class UsbRelaySession: @unchecked Sendable {
 
 // MARK: - USB Handheld Monitor (Bonjour + 02:67:7a interface fallback)
 
-/// Watches for Gizlet handhelds plugged in over USB (CDC-NCM) via both
-/// `_gizlet-usb._tcp` Bonjour browsing and direct `02:67:7a` NCM interface
-/// scanning (`fe80::2%<iface>:4438`), keeping one live `UsbRelaySession` per
-/// attached handheld.
+/// Watches for Gizlet handhelds plugged in over USB (CDC-NCM) exclusively on
+/// verified `02:67:7a` USB gadget interfaces (`fe80::2%<iface>:4438`), keeping
+/// one live `UsbRelaySession` per attached handheld. Non-USB LAN peers are
+/// never connected automatically.
 public final class UsbHandheldMonitor: @unchecked Sendable {
     private struct Entry {
         var id: String
         var endpoint: NWEndpoint
-        var interfaceName: String?
+        var interfaceName: String
         var session: UsbRelaySession?
         var ack: UsbRelayProto.HelloAck?
         var nextRetry: Date = .distantPast
@@ -1156,10 +1235,8 @@ public final class UsbHandheldMonitor: @unchecked Sendable {
 
     private var running = false
     private var shareInternet: Bool
-    private var browser: NWBrowser?
     private var pathMonitor: NWPathMonitor?
     private var scanTimer: DispatchSourceTimer?
-    private var bonjourServices: [String: NWEndpoint] = [:]
     private var entries: [String: Entry] = [:]
 
     public init(hostName: String, shareInternet: Bool = true, onChange: @escaping @Sendable ([UsbHandheld]) -> Void) {
@@ -1176,15 +1253,6 @@ public final class UsbHandheldMonitor: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, !self.running else { return }
             self.running = true
-
-            let params = NWParameters()
-            params.includePeerToPeer = false
-            let browser = NWBrowser(for: .bonjourWithTXTRecord(type: UsbRelayProto.serviceType, domain: nil), using: params)
-            browser.browseResultsChangedHandler = { [weak self] results, _ in
-                self?.updateBonjour(results)
-            }
-            browser.start(queue: self.queue)
-            self.browser = browser
 
             let pm = NWPathMonitor()
             pm.pathUpdateHandler = { [weak self] _ in
@@ -1205,15 +1273,12 @@ public final class UsbHandheldMonitor: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, self.running else { return }
             self.running = false
-            self.browser?.cancel()
-            self.browser = nil
             self.pathMonitor?.cancel()
             self.pathMonitor = nil
             self.scanTimer?.cancel()
             self.scanTimer = nil
             for entry in self.entries.values { entry.session?.stop() }
             self.entries.removeAll()
-            self.bonjourServices.removeAll()
             self.emit()
         }
     }
@@ -1229,37 +1294,18 @@ public final class UsbHandheldMonitor: @unchecked Sendable {
         }
     }
 
-    private func updateBonjour(_ results: Set<NWBrowser.Result>) {
-        var next: [String: NWEndpoint] = [:]
-        for result in results {
-            if case .service(let name, _, _, _) = result.endpoint {
-                next[name] = result.endpoint
-            }
-        }
-        bonjourServices = next
-        reconcile()
-    }
-
     private func reconcile() {
         guard running else { return }
         let ifaces = UsbInterfaceScanner.scan()
-        var desired: [String: (endpoint: NWEndpoint, iface: String?)] = [:]
+        var desired: [String: (endpoint: NWEndpoint, iface: String)] = [:]
 
-        // Prefer direct fe80::2%<iface>:4438 for every detected Gizlet NCM interface
-        // (works immediately even when Bonjour / Local Network permission is denied).
+        // Connect strictly to verified 02:67:7a CDC-NCM USB gadget interfaces
+        // via deterministic link-local fe80::2%<iface>:4438.
         for iface in ifaces {
             if let v6 = IPv6Address("\(UsbRelayProto.defaultIPv6LL)%\(iface.name)"),
                let port = NWEndpoint.Port(rawValue: UsbRelayProto.port) {
                 let id = "if:\(iface.name)"
                 desired[id] = (.hostPort(host: .ipv6(v6), port: port), iface.name)
-            }
-        }
-
-        // Only fall back to Bonjour endpoints when no local 02:67:7a interface is present
-        // (prevents opening duplicate sessions to the same physical handheld).
-        if desired.isEmpty {
-            for (name, endpoint) in bonjourServices {
-                desired["mdns:\(name)"] = (endpoint, nil)
             }
         }
 

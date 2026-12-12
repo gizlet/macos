@@ -52,6 +52,14 @@ struct UsbRelayTests {
         let (decV6, remV6) = try #require(UsbRelayProto.TargetAddress.decode(from: v6Public.encode()))
         #expect(decV6 == v6Public)
         #expect(remV6.isEmpty)
+
+        // Locally assigned host interface addresses (and IPv4-mapped forms) must also be blocked.
+        let hostLan: UsbRelayProto.TargetAddress.Host = .ipv4(192, 168, 1, 50)
+        let locals: Set<UsbRelayProto.TargetAddress.Host> = [hostLan]
+        #expect(UsbRelayProto.TargetAddress(host: hostLan, port: 8080).isBlocked(localAddresses: locals))
+        let mappedHostLan = UsbRelayProto.TargetAddress(host: .ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 168, 1, 50]), port: 8080)
+        #expect(mappedHostLan.isBlocked(localAddresses: locals))
+        #expect(!pubV4.isBlocked(localAddresses: locals))
     }
 
     @Test func dnsQueryParsingAndSynthesis() throws {
