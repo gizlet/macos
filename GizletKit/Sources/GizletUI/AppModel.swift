@@ -29,6 +29,39 @@ public struct Notice: Identifiable, Equatable {
     public var message: String
 }
 
+/// A sheet edits only the IDs it could show when opened, in a private copy.
+struct FavoriteOrder {
+    let profileID: String
+    private let original: [String]
+    private(set) var ids: [String]
+    var changed: Bool { ids != original }
+
+    init(profileID: String, ids: [String]) {
+        self.profileID = profileID
+        original = ids
+        self.ids = ids
+    }
+
+    /// A List drop specifies an insertion point in the original list.
+    mutating func move(from offsets: IndexSet, to destination: Int) {
+        ids.move(fromOffsets: offsets, toOffset: destination)
+    }
+
+    /// The arrow and top buttons specify the final position instead.
+    mutating func move(_ id: String, to position: Int) {
+        guard ids.indices.contains(position), let index = ids.firstIndex(of: id) else { return }
+        move(from: IndexSet(integer: index), to: position > index ? position + 1 : position)
+    }
+
+    /// Fill only the slots of still-starred, still-editable IDs. New and hidden
+    /// stars stay in their latest slots, and a removed star has no slot to fill.
+    func merged(with latest: [String], editable: Set<String>) -> [String] {
+        let slots = editable.intersection(latest).intersection(ids)
+        var reordered = ids.filter(slots.contains).makeIterator()
+        return latest.map { slots.contains($0) ? reordered.next() ?? $0 : $0 }
+    }
+}
+
 /// The launcher's state: the shared app library, the profile in use with its
 /// settings, and the apps running now. Sub-models drive the Store, Flash and updates.
 @MainActor @Observable
@@ -222,6 +255,32 @@ public final class AppModel {
             if ra != rb { return ra > rb }
             return first.manifest.name(for: l.tag).localizedStandardCompare(second.manifest.name(for: l.tag)) == .orderedAscending
         }
+    }
+
+    /// The Library grid still shows installed apps only. The editor can also
+    /// identify an uninstalled favorite from its saved Store record.
+    private var editableFavoriteIDs: Set<String> {
+        Set(apps.map(\.id)).union(handheldModel.records.keys)
+    }
+
+    var favoriteOrder: FavoriteOrder {
+        FavoriteOrder(profileID: profile.id, ids: settings.favorites.filter(editableFavoriteIDs.contains))
+    }
+
+    /// Re-read at Save, then publish to the Library only after the atomic write.
+    /// A reorder never goes through the star/unstar download and cleanup paths.
+    func saveFavoriteOrder(_ order: FavoriteOrder) throws {
+        guard profile.id == order.profileID else { throw CancellationError() }
+        guard order.changed else { return }
+        var latest = try profileStore.readSettings()
+        let merged = order.merged(with: latest.favorites, editable: editableFavoriteIDs)
+        if merged != latest.favorites {
+            latest.favorites = merged
+            try profileStore.save(latest)
+        }
+        let appearanceChanged = settings.appearance != latest.appearance
+        settings = latest
+        if appearanceChanged { applyAppearance() }
     }
 
     public func isFavorite(_ id: String) -> Bool { settings.favorites.contains(id) }

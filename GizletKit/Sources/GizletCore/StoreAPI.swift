@@ -401,9 +401,11 @@ public struct StoreClient: Sendable {
     }
 
     /// Listed gizlets, optionally of one category (`game` or `app`) and matching words.
-    public func browse(category: String? = nil, words: String? = nil, sort: String = "score") async throws -> [StoreSummary] {
+    /// Leave sorting to the Store (Fame) unless a caller requests a different order.
+    public func browse(category: String? = nil, words: String? = nil, sort: String? = nil) async throws -> [StoreSummary] {
         struct Page: Decodable { var gizlets: [StoreSummary] }
-        var query = catalogQuery + [URLQueryItem(name: "sort", value: sort), URLQueryItem(name: "limit", value: "48")]
+        var query = catalogQuery + [URLQueryItem(name: "limit", value: "48")]
+        if let sort { query.append(URLQueryItem(name: "sort", value: sort)) }
         if let category { query.append(URLQueryItem(name: "category", value: category)) }
         if let words = words?.trimmingCharacters(in: .whitespacesAndNewlines), !words.isEmpty {
             query.append(URLQueryItem(name: "q", value: words))

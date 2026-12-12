@@ -191,6 +191,24 @@ private func query(_ request: URLRequest?) -> [String: String] {
         }
     }
 
+    @Test func browseAndSearchKeepStoreOrderUnlessSortIsExplicit() async throws {
+        let page = #"{"gizlets":[{"repo":"github.com/dev/z","id":"dev.example.z","name":"Z","fame":8},{"repo":"github.com/dev/a","id":"dev.example.a","name":"A","fame":1}]}"#
+        let session = StubProtocol.session(["\(api.absoluteString)/v1/gizlets": .init(status: 200, body: Data(page.utf8))])
+        let client = StoreClient(api: api, session: session)
+        let games = try await client.browse(category: "game")
+        #expect(games.map(\.appID) == ["dev.example.z", "dev.example.a"])
+        #expect(query(lastRequest("/v1/gizlets"))["sort"] == nil)
+        #expect(query(lastRequest("/v1/gizlets"))["category"] == "game")
+        let results = try await client.search("  game  ")
+        #expect(results.map(\.appID) == games.map(\.appID))
+        #expect(query(lastRequest("/v1/gizlets"))["sort"] == nil)
+        #expect(query(lastRequest("/v1/gizlets"))["q"] == "game")
+        for sort in ["updated", "score", "fame"] {
+            _ = try await client.browse(sort: sort)
+            #expect(query(lastRequest("/v1/gizlets"))["sort"] == sort)
+        }
+    }
+
     @Test func readsEachChannelsRelease() throws {
         // A newer development release beside the stable one; then a gizlet whose
         // development releases are all older; then a Store from before channels.

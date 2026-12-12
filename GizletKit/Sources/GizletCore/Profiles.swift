@@ -289,7 +289,12 @@ public struct ProfileStore: Sendable {
     }
 
     public func loadSettings() -> ProfileSettings {
-        guard let data = try? Data(contentsOf: settingsFile) else { return ProfileSettings() }
+        (try? readSettings()) ?? ProfileSettings()
+    }
+
+    /// Read before merging edits. An unreadable file must never be mistaken for empty settings.
+    public func readSettings() throws -> ProfileSettings {
+        let data = try Data(contentsOf: settingsFile)
         return ProfileSettings.parse(String(decoding: data, as: UTF8.self))
     }
 
