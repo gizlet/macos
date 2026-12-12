@@ -7,18 +7,28 @@ struct LibraryView: View {
     @Environment(\.l) private var l
     @State private var selection: String?
     @State private var uninstalling: InstalledApp?
+    @State private var reordering = false
     @FocusState private var focused: Bool
 
     var body: some View {
         @Bindable var model = model
         PageScroll(title: l("Library", "游戏库", "ライブラリ", "遊戲庫"), subtitle: l("\(l.name(of: model.profile))'s games and apps", "\(l.name(of: model.profile)) 的游戏和应用", "\(l.name(of: model.profile))のゲームとアプリ", "\(l.name(of: model.profile)) 的遊戲和應用")) {
-            Picker(l("Show", "显示", "表示", "顯示"), selection: $model.showFavoritesOnly) {
-                Text(l("All", "全部", "すべて", "全部")).tag(false)
-                Text(l("Favorites", "收藏", "お気に入り", "收藏")).tag(true)
+            let visible = model.visibleApps
+            let favoriteCount = model.showFavoritesOnly ? model.favoriteOrder.ids.count : 0
+            HStack(spacing: 12) {
+                Picker(l("Show", "显示", "表示", "顯示"), selection: $model.showFavoritesOnly) {
+                    Text(l("All", "全部", "すべて", "全部")).tag(false)
+                    Text(l("Favorites", "收藏", "お気に入り", "收藏")).tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                if favoriteCount > 1 {
+                    Button { reordering = true } label: {
+                        Label(l("Reorder…", "排序…", "並べ替え…", "排序…"), systemImage: "arrow.up.arrow.down")
+                    }
+                }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
 
             if model.apps.isEmpty {
                 EmptyState(symbol: "gamecontroller", title: l("Your library is empty", "游戏库还是空的", "ライブラリは空です", "遊戲庫還是空的"),
@@ -29,11 +39,14 @@ struct LibraryView: View {
                         Button(l("Install Package…", "安装软件包…", "パッケージをインストール…", "安裝軟體套件…")) { model.requestImport = true }
                     }
                 }
-            } else if model.visibleApps.isEmpty {
+            } else if favoriteCount > 0 && visible.isEmpty {
+                EmptyState(symbol: "star", title: l("No favorites installed", "尚未安装收藏的应用", "インストール済みのお気に入りはありません", "尚未安裝收藏的應用"),
+                           message: l("Install a favorite on this Mac to see it here.", "在这台 Mac 上安装收藏的应用后，就会显示在这里。", "お気に入りをこのMacにインストールすると、ここに表示されます。", "在這台 Mac 上安裝收藏的應用後，就會顯示在這裡。"))
+            } else if visible.isEmpty {
                 EmptyState(symbol: "star", title: l("No favorites", "没有收藏", "お気に入りはまだありません", "沒有收藏"), message: l("Star a game to keep it at the front.", "收藏游戏，让它排在最前面。", "ゲームをお気に入りに追加すると先頭に表示されます。", "收藏遊戲，讓它排在最前面。"))
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 240, maximum: 340), spacing: 22)], alignment: .leading, spacing: 26) {
-                    ForEach(model.visibleApps) { app in
+                    ForEach(visible) { app in
                         LibraryTile(app: app, selected: selection == app.id)
                             .onTapGesture(count: 2) { model.launch(app) }
                             .simultaneousGesture(TapGesture().onEnded { selection = app.id; focused = true })
@@ -54,6 +67,8 @@ struct LibraryView: View {
                 }
             }
         }
+        .sheet(isPresented: $reordering) { FavoriteOrderSheet(draft: model.favoriteOrder) }
+        .onChange(of: model.profile.id) { reordering = false }
         .toolbar {
             ToolbarItemGroup {
                 Button { model.requestImport = true } label: { Label(l("Install Package", "安装软件包", "パッケージをインストール", "安裝軟體套件"), systemImage: "square.and.arrow.down") }
@@ -106,6 +121,114 @@ struct LibraryView: View {
         }
         let step = key == .leftArrow ? -1 : key == .rightArrow ? 1 : key == .upArrow ? -3 : 3
         selection = apps[max(0, min(apps.count - 1, current + step))].id
+    }
+}
+
+/// A native movable List keeps the grip draggable and scrolls during long drags.
+/// Only Save commits the draft. Escape or closing the sheet discards it.
+struct FavoriteOrderSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State var draft: FavoriteOrder
+    @State private var saveError: String?
+
+    var body: some View {
+        let installed = Dictionary(uniqueKeysWithValues: model.apps.map { ($0.id, $0) })
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "star.fill").foregroundStyle(.yellow).accessibilityHidden(true)
+                Text(l("Reorder Favorites", "收藏排序", "お気に入りの並べ替え", "收藏排序"))
+                    .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Text(draft.changed ? l("Unsaved changes", "有改动尚未保存", "未保存の変更があります", "有變更尚未儲存")
+                                   : l("Drag a handle or use the buttons.", "拖动行首手柄或使用右侧按钮。", "ドラッグか右のボタンで移動できます。", "拖曳行首把手或使用右側按鈕。"))
+                    .foregroundStyle(.secondary)
+            }
+            ScrollViewReader { proxy in
+                List {
+                    ForEach(Array(draft.ids.enumerated()), id: \.element) { index, id in
+                        row(id, installed: installed[id], index: index) { position in
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                                draft.move(id, to: position)
+                            }
+                            // Wait for the List to lay out the new position before following it.
+                            DispatchQueue.main.async { proxy.scrollTo(id) }
+                        }
+                    }
+                    .onMove { offsets, destination in draft.move(from: offsets, to: destination) }
+                }
+                .listStyle(.inset)
+                .frame(height: min(CGFloat(draft.ids.count) * 52 + 16, 360))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+            }
+            HStack {
+                if let saveError {
+                    Label(l("Couldn’t save the order.", "无法保存排序。", "順序を保存できませんでした。", "無法儲存排序。"), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.red).help(saveError).accessibilityHint(saveError)
+                }
+                Spacer()
+                Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(saveError == nil ? l("Save", "保存", "保存", "儲存") : l("Retry", "重试", "再試行", "重試"), action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!draft.changed)
+            }
+        }
+        .onChange(of: draft.ids) { saveError = nil }
+        .frame(width: 530)
+        .padding(20)
+    }
+
+    private func row(_ id: String, installed: InstalledApp?, index: Int, move: @escaping (Int) -> Void) -> some View {
+        let record = model.handheldModel.records[id]
+        let name = installed?.manifest.name(for: l.tag) ?? record?.name(for: l.tag) ?? id
+        let up = l("Move Up", "上移", "上へ", "上移")
+        let down = l("Move Down", "下移", "下へ", "下移")
+        let top = l("Move to Top", "置顶", "先頭へ", "置頂")
+        return HStack(spacing: 10) {
+            Image(systemName: "line.3.horizontal")
+                .frame(width: 20, height: 36).contentShape(Rectangle())
+                .foregroundStyle(.secondary).accessibilityHidden(true)
+            Text("\(index + 1)").monospacedDigit().foregroundStyle(.secondary)
+                .frame(minWidth: 20, alignment: .trailing)
+            AppIcon(file: installed?.icon ?? model.handheldModel.favorites.savedIcon(id), name: name,
+                    color: installed?.manifest.color ?? record?.color, size: 34)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.headline).lineLimit(1).help(name)
+                if installed == nil {
+                    Text(l("Not installed on this Mac", "未在这台 Mac 上安装", "このMacには未インストール", "未在這台 Mac 上安裝"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 6) {
+                Button(top) { move(0) }.disabled(index == 0)
+                Button(up, systemImage: "chevron.up") { move(index - 1) }
+                    .labelStyle(.iconOnly).help(up).disabled(index == 0)
+                Button(down, systemImage: "chevron.down") { move(index + 1) }
+                    .labelStyle(.iconOnly).help(down).disabled(index == draft.ids.count - 1)
+            }
+            .fixedSize().buttonStyle(.bordered).controlSize(.small)
+        }
+        .frame(height: 42)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(name)
+    }
+
+    private func save() {
+        do {
+            try model.saveFavoriteOrder(draft)
+            dismiss()
+        } catch is CancellationError {
+            dismiss() // The profile changed while the sheet was open.
+        } catch {
+            model.log.record("Could not save favorite order", error: error)
+            saveError = l.describe(error)
+        }
     }
 }
 
