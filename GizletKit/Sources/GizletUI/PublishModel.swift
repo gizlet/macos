@@ -132,10 +132,6 @@ public final class PublishModel {
     public private(set) var upload: Upload?
     private var uploadTask: Task<Void, Never>?
     private var resumeTask: Task<Void, Never>?
-    /// The stable release asked for from this Mac, by key, with when: only to announce how it
-    /// ended, and to keep asking until the server lists it. Whether one is being checked comes
-    /// from the server's list (`stableBusy`), and this is cleared on every ready or failed answer.
-    private var stableAsked: [String: (tag: String, asked: Date)] = [:]
     /// Failed builds whose "OK" was clicked.
     public private(set) var dismissed: Set<String> = []
     public private(set) var busy: Set<String> = []
@@ -288,7 +284,6 @@ public final class PublishModel {
         states = [:]
         scans = [:]
         repos = [:]
-        stableAsked = [:]
         readFailures = [:]
         refused = []
         selected = nil
@@ -327,7 +322,7 @@ public final class PublishModel {
         guard token != nil else { return }
         let caller = currentCaller()
         do {
-            let list = try await caller.client.hostedGizlets()
+            let list = try await caller.client.managedGizlets()
             guard isCurrent(caller) else { return }
             gizlets = list
             gizletsLoaded = true
@@ -383,7 +378,7 @@ public final class PublishModel {
             readFailures[key] = nil
             // A submitted upload whose build is no longer listed (dropped or cleaned up) makes way for the next.
             if let upload, upload.repo == key, upload.phase == .checking, let build = upload.build,
-               !state.builds.contains(where: { !$0.isStable && $0.build == build }) {
+               !state.builds.contains(where: { $0.build == build }) {
                 if settings.uploads[key]?.build == build {
                     settings.uploads[key] = nil
                     saveSettings()
@@ -419,21 +414,16 @@ public final class PublishModel {
 
     // MARK: Watching
 
-    /// Whether a stable release of `key` is being written and checked, as the server lists it.
-    public func stableBusy(_ key: String) -> Bool { states[key]?.stableInProgress != nil }
-
     private func needsWatching(_ key: String) -> Bool {
         if let upload, upload.repo == key, upload.phase == .checking { return true }
-        if let asked = stableAsked[key], Date().timeIntervalSince(asked.asked) < 15 * 60 { return true }
         guard let state = states[key] else { return false }
-        return state.stableInProgress != nil || state.builds.contains { $0.status == "checking" }
+        return state.builds.contains { $0.status == "checking" }
     }
 
-    /// The gizlets to keep asking about: the one whose submitted upload is being checked, whichever
-    /// is shown and whether or not its state could be read yet, and every one with a build or stable
-    /// release being checked.
+    /// The gizlets to keep asking about: the one whose submitted upload is being checked and every
+    /// one with a build still being checked.
     private var watchedKeys: [String] {
-        var keys = Set(states.keys).union(stableAsked.keys).filter(needsWatching)
+        var keys = Set(states.keys).filter(needsWatching)
         if let upload, upload.phase == .checking { keys.insert(upload.repo) }
         return keys.sorted()
     }
@@ -468,54 +458,35 @@ public final class PublishModel {
     private func announce(_ state: HostedState, before: HostedState?) {
         let key = state.repo
         var freed = false
-        // A build or stable release being checked (again: a stable version can be tried once more after
-        // it failed) is announced when it ends, even if the same one was announced before.
         for build in state.builds where build.isPending || build.role == "pending" {
             announced = announced.filter { !$0.hasPrefix("\(key) \(build.id) ") }
         }
         for build in state.builds where build.isReady || build.isFailed {
-            let asked = build.isStable && stableAsked[key]?.tag == build.tag
-            // Every ready or failed answer ends the stable release asked for, announced already or not.
-            if asked { stableAsked[key] = nil }
             let id = "\(key) \(build.id) \(build.status)"
             guard !announced.contains(id) else { continue }
-            let mine = upload?.repo == key && upload?.build == build.build && !build.isStable
+            let mine = upload?.repo == key && build.build != nil && upload?.build == build.build
             let wasChecking = before?.builds.first { $0.id == build.id }.map { $0.isPending || $0.role == "pending" } ?? false
-            guard mine || wasChecking || asked else { continue }
+            guard mine || wasChecking else { continue }
             announced.insert(id)
-            if build.isStable {
-                if build.isReady {
-                    say(.success, l("Stable \(build.version) is live. The next stable is \(state.version).", "正式版 \(build.version) 已上线。下一正式版是 \(state.version)。",
-                                    "正式版 \(build.version) を公開しました。次の正式版は \(state.version) です。", "正式版 \(build.version) 已上線。下一正式版是 \(state.version)。"),
-                        notify: true, page: state.shareURL)
-                } else {
-                    say(.failure, l("Stable \(build.version) did not pass the checks; the next stable is still \(state.version). You can publish another development build.",
-                                    "正式版 \(build.version) 没通过检查，下一正式版还是 \(state.version)。可以换一个开发版再发。",
-                                    "正式版 \(build.version) はチェックに通りませんでした。次の正式版は \(state.version) のままです。別の開発版を公開できます。",
-                                    "正式版 \(build.version) 沒通過檢查，下一正式版還是 \(state.version)。可以換一個開發版再發。"), notify: true)
-                }
-            } else if build.isReady {
-                say(.success, l("Build #\(build.build) is ready: \(build.tag).", "build #\(build.build) 已就绪：\(build.tag)。", "ビルド #\(build.build) の準備ができました：\(build.tag)。", "build #\(build.build) 已就緒：\(build.tag)。"),
+            let label = build.build.map { "#\($0)" } ?? build.tag
+            if build.isReady {
+                say(.success, l("Build \(label) is ready: \(build.tag).", "build \(label) 已就绪：\(build.tag)。", "ビルド \(label) の準備ができました：\(build.tag)。", "build \(label) 已就緒：\(build.tag)。"),
                     notify: true, page: state.shareURL, installLink: installLink(state))
             } else {
                 say(.failure, l.buildFailure(build), notify: true)
             }
             if mine {
-                if settings.uploads[key]?.build == build.build {
+                if let b = build.build, settings.uploads[key]?.build == b {
                     settings.uploads[key] = nil
                     saveSettings()
                 }
                 upload = nil
                 freed = true
-                app.log.record("Publish: build #\(build.build) of \(key) is \(build.status).")
+                app.log.record("Publish: build \(label) of \(key) is \(build.status).")
             }
         }
         // The next gizlet's upload goes on once this one's build is checked.
         if freed { resumePending() }
-        // A stable release that failed and was taken out of the list ends with the next version unchanged.
-        if let asked = stableAsked[key], !state.builds.contains(where: { $0.tag == asked.tag }), before?.builds.contains(where: { $0.tag == asked.tag }) == true {
-            stableAsked[key] = nil
-        }
     }
 
     func say(_ kind: Banner.Kind, _ text: String, notify: Bool = false, page: URL? = nil, installLink: String? = nil) {
@@ -572,6 +543,8 @@ public final class PublishModel {
         let generation = scanGenerations[key]
         scans[key] = .scanning
         let appID = states[key]?.appID ?? gizlets.first { $0.repo == key }?.appID
+        let reusableArt = states[key]?.reusableArtPaths ?? []
+        let isHostedKey = StoreRepo(key)?.isHosted ?? true
         let caller = currentCaller()
         let client = caller.client, scanner = scanner, l = l
         Task {
@@ -581,10 +554,14 @@ public final class PublishModel {
                 let inspect = try await client.inspect(toml)
                 if let appID, !appID.isEmpty, inspect.appID != appID {
                     result = .failed(.idMismatch(inspect.appID))
-                } else if let hosted = inspect.hosted, hosted.lowercased() != key.lowercased() {
+                } else if isHostedKey, let hosted = inspect.hosted, hosted.lowercased() != key.lowercased() {
+                    result = .failed(.hostedMismatch(hosted))
+                } else if !isHostedKey, let hosted = inspect.hosted, !hosted.isEmpty {
                     result = .failed(.hostedMismatch(hosted))
                 } else {
-                    result = .ready(try await Task.detached { try scanner.scan(folder: folder, gizletToml: toml, inspect: inspect) }.value)
+                    result = .ready(try await Task.detached {
+                        try scanner.scan(folder: folder, gizletToml: toml, inspect: inspect, reusableArt: reusableArt)
+                    }.value)
                 }
             } catch PublishProjectError.noGizletToml {
                 result = .failed(.noGizletToml)
@@ -597,13 +574,11 @@ public final class PublishModel {
     }
 
     /// Whether the scan holds the same as the last build uploaded from this Mac, which
-    /// was submitted (being checked, ready or failed) and is of the next version: that
-    /// build's number. A build dropped before it was submitted, no longer kept, or of
-    /// a version before New Version raised it, does not count.
+    /// was submitted (being checked, ready or failed): that build's number.
     public func unchangedBuild(_ key: String, _ scan: ProjectScan) -> Int? {
         guard let project = settings.projects[key], project.lastFingerprint == scan.fingerprint, let build = project.lastBuild,
               let state = states[key],
-              state.builds.contains(where: { !$0.isStable && $0.build == build && $0.baseVersion == state.version && ["checking", "ready", "failed"].contains($0.status) })
+              state.builds.contains(where: { $0.build == build && ["checking", "ready", "failed"].contains($0.status) })
         else { return nil }
         return build
     }
@@ -638,9 +613,28 @@ public final class PublishModel {
     private func runUpload(_ repo: StoreRepo, scan: ProjectScan, as caller: Caller) async {
         let key = repo.key
         do {
-            let opened = try await caller.client.openBuild(repo, gizletToml: scan.gizletToml, files: scan.buildFiles, packages: scan.buildPackages)
+            // Step 1: Reserve build #N and receive per-build upload_token.
+            let opened = try await caller.client.openBuild(repo, gizletToml: scan.gizletToml, art: scan.buildArt)
             guard isCurrent(caller) else { return }
-            let pending = try PendingUpload(opened: opened, repo: key, scan: scan)
+
+            // Step 2: Zero-copy patch each `.gzl` to `opened.version`, compute SHA-256, and register packages.
+            let targetVersion = opened.version
+            let scannedPackages = scan.packages
+            let patchedPairs: [(package: ProjectPackage, patched: PatchedZip)] = try await Task.detached {
+                try scannedPackages.map { pkg in
+                    let patched = try PatchedZip.open(url: pkg.url, targetVersion: targetVersion)
+                    return (package: pkg, patched: patched)
+                }
+            }.value
+            guard isCurrent(caller) else { return }
+
+            let pkgPayload = patchedPairs.map { BuildPackage(target: $0.package.target, tier: $0.package.tier, size: $0.patched.size, sha256: $0.patched.sha256) }
+            let registered = try await caller.client.registerPackages(repo, build: opened.build, packages: pkgPayload, uploadToken: opened.uploadToken)
+            guard isCurrent(caller) else { return }
+
+            let pending = try PendingUpload(opened: opened, registered: registered, repo: key, scan: scan, patchedPackages: patchedPairs)
+            let preloadedZips = Dictionary(uniqueKeysWithValues: patchedPairs.map { ($0.patched.sha256, $0.patched) })
+
             var project = settings.projects[key] ?? PublishSettings.Project(folder: scan.folder.path)
             project.lastBuild = opened.build
             project.lastFingerprint = scan.fingerprint
@@ -652,7 +646,7 @@ public final class PublishModel {
             upload = Upload(repo: key, phase: .sending, pending: pending, build: opened.build, tag: opened.tag)
             await loadState(key)
             guard isCurrent(caller) else { return }
-            await send(pending, as: caller)
+            await send(pending, preloadedZips: preloadedZips, as: caller)
         } catch is CancellationError {
             if isCurrent(caller), upload?.repo == key { upload = nil }
         } catch {
@@ -661,11 +655,11 @@ public final class PublishModel {
         }
     }
 
-    /// Sends what is left of `pending` with the token of the sign-in it was started in, and submits it.
-    private func send(_ pending: PendingUpload, as caller: Caller) async {
+    /// Sends what is left of `pending` using its `upload_token` (3 concurrent workers) and submits it.
+    private func send(_ pending: PendingUpload, preloadedZips: [String: PatchedZip] = [:], as caller: Caller) async {
         let uploader = BuildUploader(client: caller.client)
         do {
-            let (done, submitted) = try await uploader.finish(pending, saved: { [weak self] upload in
+            let (done, submitted) = try await uploader.finish(pending, preloadedZips: preloadedZips, saved: { [weak self] upload in
                 await self?.saved(upload, as: caller)
             }, sending: { [weak self] platform, bytes in
                 Task { @MainActor in self?.sending(platform, bytes, as: caller) }
@@ -792,14 +786,14 @@ public final class PublishModel {
         let mine = settings.uploads.values
             .filter { saved in gizlets.contains { $0.repo == saved.repo } && !refused.contains(saved.repo) }
             .sorted { $0.repo < $1.repo }
-        let expired = mine.filter { !$0.submitted && $0.isExpired(now: now) }
+        let expired = mine.filter { !$0.submitted && ($0.isExpired(now: now) || $0.uploadToken.isEmpty) }
         for pending in expired {
             settings.uploads[pending.repo] = nil
             forget(pending.build, of: pending.repo)
             say(.failure, l.publishError(PublishAPIError(status: 410, code: "build_expired", message: "expired"), build: pending.build))
         }
         if !expired.isEmpty { saveSettings() }
-        guard let pending = mine.first(where: { $0.submitted || !$0.isExpired(now: now) }) else { return }
+        guard let pending = mine.first(where: { $0.submitted || (!$0.isExpired(now: now) && !$0.uploadToken.isEmpty) }) else { return }
         upload = Upload(repo: pending.repo, phase: pending.submitted ? .checking : .interrupted, pending: pending, build: pending.build, tag: pending.tag)
         if pending.submitted {
             Task { await loadState(pending.repo); watch() }
@@ -824,10 +818,6 @@ public final class PublishModel {
                 return l("Checking build \(build)…", "build \(build) 检查中…", "ビルド \(build) を確認中…", "build \(build) 檢查中…")
             }
         }
-        if let stable = states.keys.sorted().lazy.compactMap({ self.states[$0]?.stableInProgress }).first {
-            let version = stable.version
-            return l("Checking stable \(version)…", "正式版 \(version) 检查中…", "正式版 \(version) を確認中…", "正式版 \(version) 檢查中…")
-        }
         return nil
     }
 
@@ -845,7 +835,7 @@ public final class PublishModel {
 
     public func isDismissed(_ build: HostedBuild, of key: String) -> Bool { dismissed.contains("\(key) \(build.id)") }
 
-    /// Publishes a kept, ready development build as the next stable version.
+    /// Synchronously points the `stable` channel at any ready build (or rolls back to `previous_stable`).
     public func publishStable(_ build: HostedBuild, of key: String) async {
         guard let repo = StoreRepo(key) else { return }
         busy.insert(key)
@@ -853,38 +843,21 @@ public final class PublishModel {
         SystemNotification.requestPermission()
         let caller = currentCaller()
         do {
-            let release = try await caller.client.publishStable(repo, build: build.build)
+            let release = try await caller.client.setStable(repo, tag: build.tag)
             guard isCurrent(caller) else { return }
-            stableAsked[key] = (release.tag, Date())
-            app.log.record("Publish: stable \(release.tag) of \(key) from build #\(build.build).")
+            app.log.record("Publish: stable of \(key) now points to \(release.stable).")
+            let message = build.isPreviousStable
+                ? l("Rolled stable back to \(release.stable).", "已将稳定版回滚至 \(release.stable)。",
+                    "安定版を \(release.stable) にロールバックしました。", "已將穩定版回滾至 \(release.stable)。")
+                : l("Stable channel now points to \(release.stable).", "稳定版已切换至 \(release.stable)。",
+                    "安定版チャンネルを \(release.stable) に切り替えました。", "穩定版已切換至 \(release.stable)。")
+            say(.success, message, notify: true, page: states[key]?.shareURL)
             await loadState(key)
-            guard isCurrent(caller) else { return }
-            watch()
         } catch {
             guard isCurrent(caller) else { return }
             if failed(error) { return }
             say(.failure, l.publishError(error, build: build.build))
             await loadState(key)
-        }
-    }
-
-    /// Sets the next stable version; only higher is taken.
-    public func setVersion(_ version: String, of key: String) async -> Bool {
-        guard let repo = StoreRepo(key) else { return false }
-        busy.insert(key)
-        defer { busy.remove(key) }
-        let caller = currentCaller()
-        do {
-            let answer = try await caller.client.setVersion(repo, version: version)
-            guard isCurrent(caller) else { return false }
-            say(.success, l("The next stable is now \(answer.version).", "下一正式版改成 \(answer.version)。", "次の正式版を \(answer.version) に変更しました。", "下一正式版改成 \(answer.version)。"))
-            await loadState(key)
-            return true
-        } catch {
-            guard isCurrent(caller) else { return false }
-            if failed(error) { return false }
-            say(.failure, l.publishError(error))
-            return false
         }
     }
 

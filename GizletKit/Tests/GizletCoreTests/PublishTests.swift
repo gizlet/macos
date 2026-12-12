@@ -7,18 +7,20 @@ func publishClient(_ host: String, token: String? = "t0ken", _ handler: @escapin
 }
 
 let snail = StoreRepo("gizlet.io/idy/rocket-snail")!
+let ghSnail = StoreRepo("github.com/idy/rocket-snail")!
 
 let stateJSON = """
-    {"repo": "gizlet.io/idy/rocket-snail", "owner": "idy", "slug": "rocket-snail", "id": "io.gizlet.rocket-snail", "name": "Rocket Snail",
-     "repository_id": 1000000000042, "version": "0.2.0", "next_build": 11, "stable": "v0.1.0", "dev": "v0.2.0-dev.10",
+    {"kind": "hosted", "can_manage": true, "repo": "gizlet.io/idy/rocket-snail", "owner": "idy", "slug": "rocket-snail", "id": "io.gizlet.rocket-snail", "name": "Rocket Snail",
+     "repository_id": 1000000000042, "version": "0.2.0", "next_build": 11, "stable_tag": "v0.1.0", "previous_stable_tag": "v0.0.9", "stable": "v0.1.0", "dev": "v0.2.0-dev.10",
      "github": {"repo": "github.com/idy/rocket-snail", "repository_id": 812345678, "private": false, "bound_by": "idy", "bound_at": "2026-12-07T10:00:00Z"},
      "short_link": "k3x9", "share_url": "https://gizlet.io/idy/rocket-snail", "visibility": "published", "visibility_reason": "awaiting editorial approval",
+     "latest_art": [{"path": "store/icon.png", "url": "https://gizlet.io/assets/x/icon.png", "sha256": "aaaa", "size": 4}],
      "builds": [
-       {"build": 10, "tag": "v0.2.0-dev.10", "version": "0.2.0-dev.10", "channel": "dev", "status": "ready", "role": "latest", "promotable": true,
+       {"build": 10, "tag": "v0.2.0-dev.10", "version": "0.2.0-dev.10", "channel": "dev", "status": "ready", "role": "latest", "is_stable": false, "is_previous_stable": false, "promotable": true,
         "source": {"kind": "github-actions", "commit": "3f9c2e1d"}, "platforms": ["gizlet-os", "windows", "macos", "web"], "error": null, "created_at": "2026-12-07T10:02:00Z"},
-       {"build": 9, "tag": "v0.2.0-dev.9", "version": "0.2.0-dev.9", "channel": "dev", "status": "failed", "role": "failed", "promotable": false,
+       {"build": 9, "tag": "v0.2.0-dev.9", "version": "0.2.0-dev.9", "channel": "dev", "status": "failed", "role": "failed", "is_stable": false, "is_previous_stable": false, "promotable": false,
         "source": {"kind": "macos"}, "platforms": ["gizlet-os"], "error": "entry bin/rocket-snail.exe is not a Windows executable", "created_at": "2026-12-07T09:00:00Z"},
-       {"build": 7, "tag": "v0.1.0", "version": "0.1.0", "channel": "stable", "status": "ready", "role": "stable", "promotable": false,
+       {"build": 7, "tag": "v0.1.0", "version": "0.1.0", "channel": "stable", "status": "ready", "role": "stable", "is_stable": true, "is_previous_stable": false, "promotable": false,
         "source": {"kind": "web"}, "platforms": ["gizlet-os", "windows", "macos", "web"], "error": null, "created_at": "2026-12-01T09:00:00Z"}
      ]}
     """
@@ -146,10 +148,23 @@ let stateJSON = """
         #expect(inspect.packages.map(\.platform) == ["gizlet-os", "windows"])
     }
 
-    @Test func listsAndCreatesHostedGizlets() async throws {
+    @Test func listsManagedAndCreatesHostedGizlets() async throws {
         let host = testHost()
         let client = publishClient(host) { request in
             switch (request.method, request.path) {
+            case ("GET", "/api/v1/me/gizlets"):
+                return .json(200, """
+                    {"gizlets": [
+                      {"repo": "gizlet.io/idy/rocket-snail", "owner": "idy", "slug": "rocket-snail", "id": "io.gizlet.rocket-snail",
+                       "name": "Rocket Snail", "icon_url": "https://gizlet.io/assets/x/icon.png", "version": "0.2.0", "next_build": 11,
+                       "stable": "v0.1.0", "dev": "v0.2.0-dev.10", "github": "github.com/idy/rocket-snail", "share_url": "https://gizlet.io/idy/rocket-snail",
+                       "hosted": true, "can_manage": true},
+                      {"repo": "github.com/idy/gh-game", "owner": "idy", "slug": "gh-game", "id": "io.gizlet.gh-game",
+                       "name": "GH Game", "stable": "v1.0.0", "hosted": false, "can_manage": true},
+                      {"repo": "github.com/other/readonly", "owner": "other", "slug": "readonly", "id": "io.gizlet.ro",
+                       "name": "RO", "hosted": false, "can_manage": false}
+                    ]}
+                    """)
             case ("GET", "/api/v1/hosted"):
                 return .json(200, """
                     {"gizlets": [{"repo": "gizlet.io/idy/rocket-snail", "owner": "idy", "slug": "rocket-snail", "id": "io.gizlet.rocket-snail",
@@ -166,21 +181,49 @@ let stateJSON = """
                 return .error(404, "not_found")
             }
         }
+        let managed = try await client.managedGizlets()
+        #expect(managed.map(\.repo) == ["gizlet.io/idy/rocket-snail", "github.com/idy/gh-game"])
+        #expect(managed[0].isHosted && !managed[1].isHosted)
         let gizlets = try await client.hostedGizlets()
         #expect(gizlets.map(\.repo) == ["gizlet.io/idy/rocket-snail"])
         #expect(gizlets[0].appID == "io.gizlet.rocket-snail" && gizlets[0].nextBuild == 11 && gizlets[0].github == "github.com/idy/rocket-snail")
         let created = try await client.create(.init(slug: "rocket-snail", id: "io.gizlet.rocket-snail", name: "Rocket Snail", version: "0.1.0"))
         #expect(created.repo == "gizlet.io/idy/rocket-snail")
+
+        // Fallback to /v1/hosted when /v1/me/gizlets returns 404.
+        let legacyClient = publishClient(testHost()) { request in
+            switch request.path {
+            case "/api/v1/me/gizlets": return .error(404, "not_found")
+            case "/api/v1/hosted": return .json(200, #"{"gizlets": [{"repo": "gizlet.io/idy/rocket-snail", "owner": "idy", "slug": "rocket-snail", "id": "io.gizlet.rocket-snail", "name": "Rocket Snail"}]}"#)
+            default: return .error(404, "not_found")
+            }
+        }
+        #expect(try await legacyClient.managedGizlets().map(\.repo) == ["gizlet.io/idy/rocket-snail"])
     }
 
-    @Test func readsTheConsoleState() async throws {
+    @Test func readsTheConsoleStateForHostedAndGitHub() async throws {
         let host = testHost()
         let client = publishClient(host) { request in
-            #expect(request.method == "GET" && request.path == "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds")
-            return .json(200, stateJSON)
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/manage"):
+                return .json(200, stateJSON)
+            case ("GET", "/api/v1/gizlets/github.com/idy/rocket-snail/manage"):
+                return .json(200, """
+                    {"kind": "github", "can_manage": true, "repo": "github.com/idy/rocket-snail", "id": "io.gizlet.rocket-snail", "name": "Rocket Snail",
+                     "next_build": 3, "stable_tag": "v1.0.0", "previous_stable_tag": null, "latest_art": [],
+                     "builds": [
+                       {"build": null, "tag": "v1.0.0", "version": "1.0.0", "channel": "stable", "status": "ready", "role": "stable", "is_stable": true, "promotable": false,
+                        "source": {"kind": "github"}, "platforms": ["gizlet-os"]}
+                     ]}
+                    """)
+            default:
+                return .error(404, "not_found")
+            }
         }
         let state = try await client.state(snail)
-        #expect(state.version == "0.2.0" && state.nextBuild == 11 && state.shortLink == "k3x9")
+        #expect(state.isHosted && state.canManage && state.version == "0.2.0" && state.nextBuild == 11 && state.shortLink == "k3x9")
+        #expect(state.stableTag == "v0.1.0" && state.previousStableTag == "v0.0.9")
+        #expect(state.reusableArtPaths == ["store/icon.png"])
         #expect(state.github?.shortName == "idy/rocket-snail" && state.github?.boundBy == "idy" && state.github?.boundDate != nil)
         #expect(state.devBuilds.map(\.build) == [10, 9])
         #expect(state.stableBuilds.map(\.tag) == ["v0.1.0"])
@@ -188,54 +231,64 @@ let stateJSON = """
         #expect(state.builds[1].isFailed && state.builds[1].error == "entry bin/rocket-snail.exe is not a Windows executable")
         #expect(state.builds[0].source == .init(kind: "github-actions", commit: "3f9c2e1d"))
         #expect(state.builds[0].baseVersion == "0.2.0")
-        #expect(state.stableInProgress == nil)
+
+        let ghState = try await client.state(ghSnail)
+        #expect(!ghState.isHosted && ghState.canManage && ghState.nextBuild == 3 && ghState.stableTag == "v1.0.0")
+        #expect(ghState.builds.first?.build == nil && ghState.builds.first?.source?.kind == "github")
     }
 
-    @Test func opensUploadsAndSubmitsABuild() async throws {
+    @Test func opensRegistersUploadsAndSubmitsABuild() async throws {
         let host = testHost()
+        let sha = String(repeating: "a", count: 64)
         let client = publishClient(host) { request in
             switch (request.method, request.path) {
             case ("POST", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds"):
+                #expect(request.headers["Authorization"] == "Bearer t0ken")
                 #expect(request.json["gizlet_toml"] as? String == "toml")
-                let files = try #require(request.json["files"] as? [[String: Any]])
-                #expect(files.first?["path"] as? String == "store/icon.png" && files.first?["size"] as? Int == 3)
+                let art = try #require(request.json["art"] as? [[String: Any]])
+                #expect(art.count == 2)
+                #expect(art[0]["path"] as? String == "store/icon.png" && art[0]["size"] as? Int == 3)
+                #expect(art[1]["path"] as? String == "store/cover.jpg" && art[1]["reuse"] as? Bool == true)
+                return .json(201, #"{"build": 9, "version": "0.2.0-dev.9", "tag": "v0.2.0-dev.9", "status": "reserved", "part_size": 4, "upload_token": "gzu_secret", "missing_art": [], "expires_at": "2026-12-08T09:30:00Z"}"#)
+            case ("PUT", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds/9/packages"):
+                #expect(request.headers["Authorization"] == "Bearer gzu_secret")
                 let packages = try #require(request.json["packages"] as? [[String: Any]])
                 #expect(packages.first?["target"] as? String == "aarch64-unknown-linux-gnu" && packages.first?["tier"] as? String == "lite")
-                return .json(201, #"{"build": 9, "version": "0.2.0-dev.9", "tag": "v0.2.0-dev.9", "status": "uploading", "part_size": 4, "missing": [{"sha256": "\#(String(repeating: "a", count: 64))", "size": 6, "parts": 2}], "expires_at": "2026-12-08T09:30:00Z"}"#)
-            case ("PUT", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/blobs/\(String(repeating: "a", count: 64))/1"):
+                return .json(200, #"{"build": 9, "status": "uploading", "part_size": 4, "missing": [{"sha256": "\#(sha)", "size": 6, "parts": 2}]}"#)
+            case ("PUT", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds/9/blobs/\(sha)/1"):
+                #expect(request.headers["Authorization"] == "Bearer gzu_secret")
                 #expect(request.headers["Content-Type"] == "application/octet-stream")
                 #expect(request.headers["Content-Length"] == "4")
                 return RouteProtocol.Answer(status: 204)
-            case ("PUT", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/blobs/\(String(repeating: "a", count: 64))/2"):
-                return .json(201, #"{"sha256": "aaaa", "size": 6}"#)
+            case ("PUT", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds/9/blobs/\(sha)/2"):
+                #expect(request.headers["Authorization"] == "Bearer gzu_secret")
+                return .json(201, #"{"sha256": "\#(sha)", "size": 6}"#)
             case ("POST", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds/9/submit"):
-                return .json(202, #"{"build": 9, "tag": "v0.2.0-dev.9", "status": "checking", "status_url": "https://gizlet.io/api/v1/gizlets/gizlet.io/idy/rocket-snail/releases/v0.2.0-dev.9", "share_url": "https://gizlet.io/idy/rocket-snail"}"#)
+                #expect(request.headers["Authorization"] == "Bearer gzu_secret")
+                return .json(202, #"{"build": 9, "tag": "v0.2.0-dev.9", "version": "0.2.0-dev.9", "status": "checking", "status_url": "https://gizlet.io/api/v1/gizlets/gizlet.io/idy/rocket-snail/releases/v0.2.0-dev.9", "share_url": "https://gizlet.io/idy/rocket-snail"}"#)
             default:
                 return .error(404, "not_found")
             }
         }
-        let opened = try await client.openBuild(snail, gizletToml: "toml", files: [BuildFile(path: "store/icon.png", size: 3, sha256: "b")],
-                                                packages: [BuildPackage(target: "aarch64-unknown-linux-gnu", tier: "lite", size: 6, sha256: "a")])
-        #expect(opened.build == 9 && opened.partSize == 4 && opened.missing.first?.parts == 2)
-        let sha = String(repeating: "a", count: 64)
-        #expect(try await client.uploadPart(snail, sha256: sha, part: 1, data: Data("1234".utf8)) == .stored)
-        #expect(try await client.uploadPart(snail, sha256: sha, part: 2, data: Data("56".utf8)) == .whole)
-        let submitted = try await client.submit(snail, build: 9)
+        let opened = try await client.openBuild(snail, gizletToml: "toml", art: [.file(path: "store/icon.png", size: 3, sha256: "b"), .reuse(path: "store/cover.jpg")])
+        #expect(opened.build == 9 && opened.partSize == 4 && opened.uploadToken == "gzu_secret")
+        let registered = try await client.registerPackages(snail, build: 9, packages: [BuildPackage(target: "aarch64-unknown-linux-gnu", tier: "lite", size: 6, sha256: sha)], uploadToken: opened.uploadToken)
+        #expect(registered.missing.first?.parts == 2)
+        #expect(try await client.uploadPart(snail, build: 9, sha256: sha, part: 1, data: Data("1234".utf8), uploadToken: opened.uploadToken) == .stored)
+        #expect(try await client.uploadPart(snail, build: 9, sha256: sha, part: 2, data: Data("56".utf8), uploadToken: opened.uploadToken) == .whole)
+        let submitted = try await client.submit(snail, build: 9, uploadToken: opened.uploadToken)
         #expect(submitted.status == "checking" && submitted.tag == "v0.2.0-dev.9")
-        let parts = RouteProtocol.requests(to: host).filter { $0.method == "PUT" }
-        #expect(parts.map(\.body) == [Data("1234".utf8), Data("56".utf8)])
+        let partRequests = RouteProtocol.requests(to: host).filter { $0.method == "PUT" && $0.path.contains("/blobs/") }
+        #expect(partRequests.map(\.body) == [Data("1234".utf8), Data("56".utf8)])
     }
 
-    @Test func publishesStableChangesTheVersionAndBindsRepositories() async throws {
+    @Test func setsStableSynchronouslyAndBindsRepositories() async throws {
         let host = testHost()
         let client = publishClient(host) { request in
             switch (request.method, request.path) {
             case ("POST", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/stable"):
-                #expect(request.json["build"] as? Int == 9)
-                return .json(202, #"{"tag": "v0.2.0", "status": "checking", "from": "v0.2.0-dev.9", "next_version": "0.2.1"}"#)
-            case ("PUT", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/version"):
-                #expect(request.json["version"] as? String == "0.3.0")
-                return .json(200, #"{"version": "0.3.0", "next_build": 10}"#)
+                #expect(request.json["tag"] as? String == "v0.2.0-dev.9")
+                return .json(200, #"{"stable": "v0.2.0-dev.9", "previous_stable": "v0.1.0", "version": "0.2.0-dev.9", "status": "ready"}"#)
             case ("PUT", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/github"):
                 #expect(request.json["repo"] as? String == "idy/rocket-snail")
                 return .json(200, #"{"repo": "github.com/idy/rocket-snail", "repository_id": 812345678, "private": true, "bound_by": "idy", "bound_at": "2026-12-07T10:00:00Z"}"#)
@@ -256,9 +309,8 @@ let stateJSON = """
                 return .error(404, "not_found")
             }
         }
-        let stable = try await client.publishStable(snail, build: 9)
-        #expect(stable == StableRelease(tag: "v0.2.0", status: "checking", from: "v0.2.0-dev.9", nextVersion: "0.2.1"))
-        #expect(try await client.setVersion(snail, version: "0.3.0") == HostedVersion(version: "0.3.0", nextBuild: 10))
+        let stable = try await client.setStable(snail, tag: "v0.2.0-dev.9")
+        #expect(stable == StableRelease(stable: "v0.2.0-dev.9", previousStable: "v0.1.0", version: "0.2.0-dev.9", status: "ready"))
         let bound = try await client.bindGitHub(snail, repo: "idy/rocket-snail")
         #expect(bound.repo == "github.com/idy/rocket-snail" && bound.isPrivate && bound.repositoryID == 812_345_678)
         try await client.unbindGitHub(snail)
@@ -293,9 +345,13 @@ let stateJSON = """
     }
 
     @Test func errorsCarryTheirExtraFields() async throws {
-        let incomplete = publishClient(testHost()) { _ in .error(409, "incomplete", #", "missing": ["aa", "bb"]"#) }
+        let incomplete = publishClient(testHost()) { _ in .error(409, "incomplete", #", "missing": [{"sha256": "aa", "size": 4, "parts": 1}, {"sha256": "bb", "size": 8, "parts": 2}]"#) }
         await #expect(throws: PublishAPIError(status: 409, code: "incomplete", message: "incomplete happened", missing: ["aa", "bb"])) {
             try await incomplete.submit(snail, build: 9)
+        }
+        let legacyIncomplete = publishClient(testHost()) { _ in .error(409, "incomplete", #", "missing": ["aa", "bb"]"#) }
+        await #expect(throws: PublishAPIError(status: 409, code: "incomplete", message: "incomplete happened", missing: ["aa", "bb"])) {
+            try await legacyIncomplete.submit(snail, build: 9)
         }
         let app = publishClient(testHost()) { _ in .error(403, "app_not_installed", #", "install_url": "https://github.com/apps/gizlet/installations/new""#) }
         await #expect(throws: PublishAPIError(status: 403, code: "app_not_installed", message: "app_not_installed happened",
@@ -323,9 +379,11 @@ let stateJSON = """
         }
     }
 
-    @Test func onlyHostedKeysAndAllowedSites() async {
+    @Test func hostedOnlyActionsRejectGitHubAndAllowedSites() async {
         let client = publishClient(testHost()) { _ in .json(200, "{}") }
-        await #expect(throws: PublishAPIError.self) { try await client.state(StoreRepo("github.com/idy/snail")!) }
+        await #expect(throws: PublishAPIError.self) { try await client.bindGitHub(ghSnail, repo: "idy/snail") }
+        await #expect(throws: PublishAPIError.self) { try await client.unbindGitHub(ghSnail) }
+        await #expect(throws: PublishAPIError.self) { try await client.delete(ghSnail, confirm: "rocket-snail") }
         let plain = PublishClient(api: URL(string: "http://\(testHost())/api")!, session: RouteProtocol.session(host: "unused.test") { _ in .json(200, "{}") })
         await #expect(throws: PublishAPIError.self) { try await plain.me() }
     }
@@ -389,7 +447,7 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         #expect(scan.packages[0].sha256 == sha256(of: try Data(contentsOf: newOS)))
         #expect(scan.files.map(\.path) == ["store/icon.png", "store/cover.jpg"])
         #expect(scan.files[0].sha256 == sha256(of: Data("icon".utf8)) && scan.files[0].size == 4)
-        #expect(scan.buildPackages.count == 4 && scan.buildFiles.count == 2)
+        #expect(scan.buildPackages.count == 4 && scan.buildArt.count == 2)
         #expect(scan.totalBytes == scan.packages.reduce(0) { $0 + $1.size } + 9)
         #expect(scan.file(for: scan.packages[1].sha256)?.lastPathComponent == windows.lastPathComponent)
         #expect(scan.platform(for: scan.files[0].sha256) == "files")
@@ -411,6 +469,12 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         #expect(!scan.isComplete)
         #expect(scan.missingPackages.map(\.platform) == ["windows", "macos", "web"])
         #expect(scan.missingFiles == ["store/cover.jpg", "../outside.png", "linked/secret.txt"])
+
+        // A missing local art path present in the previous ready release is reused instead of reported missing.
+        let reusedScan = try ProjectScanner().scan(folder: folder, gizletToml: "", inspect: snailInspect, reusableArt: ["store/cover.jpg"])
+        #expect(reusedScan.missingFiles.isEmpty)
+        #expect(reusedScan.reusedFiles == ["store/cover.jpg"])
+        #expect(reusedScan.buildArt.contains(.reuse(path: "store/cover.jpg")))
     }
 
     @Test func usesTheProjectFolderWithoutDist() throws {
@@ -543,8 +607,8 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         try data.write(to: file)
         let info = try #require(ProjectScanner.info(file))
         let blob = PendingUpload.Blob(sha256: sha256(of: data), size: 10, parts: 3, file: file.path, platform: "web", modified: info.modified, done: done)
-        return (PendingUpload(repo: snail.key, build: 9, tag: "v0.2.0-dev.9", version: "0.2.0-dev.9", partSize: 4, expiresAt: "2026-12-08T09:30:00Z",
-                              fingerprint: "f", totals: ["web": 10, "files": 5], blobs: [blob]), data)
+        return (PendingUpload(repo: snail.key, build: 9, tag: "v0.2.0-dev.9", version: "0.2.0-dev.9", partSize: 4, uploadToken: "gzu_tok",
+                              expiresAt: "2026-12-08T09:30:00Z", fingerprint: "f", totals: ["web": 10, "files": 5], blobs: [blob]), data)
     }
 
     final class Saved: @unchecked Sendable {
@@ -558,12 +622,14 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         let (upload, _) = try pending(try temporaryDirectory(), done: [1])
         let failures = Counter()
         let client = publishClient(host) { request in
+            #expect(request.headers["Authorization"] == "Bearer gzu_tok")
+            #expect(request.path.contains("/builds/9/blobs/"))
             if request.path.hasSuffix("/2"), failures.next() == 1 { return .error(503, "unavailable") }
             return request.path.hasSuffix("/3") ? .json(201, "{}") : RouteProtocol.Answer(status: 204)
         }
         let saved = Saved()
         let slept = Saved()
-        let uploader = BuildUploader(client: client, retryDelays: [0.01], sleep: { _ in slept.add(upload) })
+        let uploader = BuildUploader(client: client, maxConcurrency: 1, retryDelays: [0.01], sleep: { _ in slept.add(upload) })
         let finished = try await uploader.sendParts(upload, saved: { saved.add($0) })
         #expect(finished.isUploaded)
         #expect(finished.blobs[0].done == [1, 2, 3])
@@ -581,7 +647,7 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
             throw URLError(.notConnectedToInternet)
         }
         let saved = Saved()
-        let uploader = BuildUploader(client: client, retryDelays: [0, 0], sleep: { _ in })
+        let uploader = BuildUploader(client: client, maxConcurrency: 1, retryDelays: [0, 0], sleep: { _ in })
         await #expect(throws: PublishAPIError.offline) { try await uploader.sendParts(upload, saved: { saved.add($0) }) }
         #expect(saved.uploads.last?.blobs[0].done == [1])
         #expect(saved.uploads.last.map { $0.remainingBytes } == 6)
@@ -593,7 +659,7 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         let (upload, _) = try pending(try temporaryDirectory())
         let calls = Counter()
         let client = publishClient(testHost()) { _ in _ = calls.next(); return .error(404, "unknown_blob") }
-        let uploader = BuildUploader(client: client, retryDelays: [0, 0], sleep: { _ in })
+        let uploader = BuildUploader(client: client, maxConcurrency: 1, retryDelays: [0, 0], sleep: { _ in })
         await #expect(throws: PublishAPIError(status: 404, code: "unknown_blob", message: "unknown_blob happened")) { try await uploader.sendParts(upload) }
         #expect(calls.next() == 2)
     }
@@ -605,15 +671,58 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         let sha = sha256(of: data)
         let client = publishClient(host) { request in
             if request.path.hasSuffix("/submit") {
-                return submits.next() == 1 ? .error(409, "incomplete", #", "missing": ["\#(sha)"]"#)
+                return submits.next() == 1
+                    ? .error(409, "incomplete", #", "missing": [{"sha256": "\#(sha)", "size": 10, "parts": 3}]"#)
                     : .json(202, #"{"build": 9, "tag": "v0.2.0-dev.9", "status": "checking"}"#)
             }
             return RouteProtocol.Answer(status: request.path.hasSuffix("/3") ? 201 : 204)
         }
-        let (finished, submitted) = try await BuildUploader(client: client, sleep: { _ in }).finish(upload)
+        let (finished, submitted) = try await BuildUploader(client: client, maxConcurrency: 1, sleep: { _ in }).finish(upload)
         #expect(submitted.status == "checking")
         #expect(finished.submitted)
         #expect(RouteProtocol.requests(to: host).map { $0.url.lastPathComponent } == ["submit", "1", "2", "3", "submit"])
+    }
+
+    @Test func uploadsPatchedZipConcurrentlyWithThreeWorkers() async throws {
+        let folder = try makeProject(try temporaryDirectory())
+        let dist = folder.appendingPathComponent("dist")
+        let pkgURL = try writePackage(dist, "os.gzl", target: "aarch64-unknown-linux-gnu", tier: "lite", version: "0.1.0", age: 0)
+        let inspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket Snail", files: ["store/icon.png"],
+                                    packages: [.init(target: "aarch64-unknown-linux-gnu", tier: "lite", platform: "gizlet-os")])
+        let scan = try ProjectScanner().scan(folder: folder, gizletToml: "t", inspect: inspect)
+        let patched = try PatchedZip.open(url: pkgURL, targetVersion: "0.1.0-dev.4")
+        let partSize: UInt64 = max(1, (patched.size + 4) / 5)
+        let partCount = PartPlan.count(size: patched.size, partSize: partSize)
+        let opened = OpenedBuild(build: 4, version: "0.1.0-dev.4", tag: "v0.1.0-dev.4", partSize: partSize, uploadToken: "gzu_par")
+        let registered = RegisteredPackages(partSize: partSize, missing: [.init(sha256: patched.sha256, size: patched.size, parts: partCount)])
+        let upload = try PendingUpload(opened: opened, registered: registered, repo: snail.key, scan: scan,
+                                       patchedPackages: [(package: scan.packages[0], patched: patched)])
+
+        let host = testHost()
+        let lock = NSLock()
+        var received: [Int: Data] = [:]
+        let client = publishClient(host) { request in
+            #expect(request.headers["Authorization"] == "Bearer gzu_par")
+            if request.method == "PUT", let part = Int(request.url.lastPathComponent) {
+                lock.withLock { received[part] = request.body }
+                return part == partCount ? .json(201, "{}") : RouteProtocol.Answer(status: 204)
+            }
+            if request.path.hasSuffix("/submit") {
+                return .json(202, #"{"build": 4, "tag": "v0.1.0-dev.4", "status": "checking"}"#)
+            }
+            return .error(404, "not_found")
+        }
+        let uploader = BuildUploader(client: client, maxConcurrency: 3, sleep: { _ in })
+        let (done, submitted) = try await uploader.finish(upload, preloadedZips: [patched.sha256: patched])
+        #expect(done.isUploaded && done.submitted && submitted.tag == "v0.1.0-dev.4")
+
+        var reassembled = Data()
+        for p in 1...partCount { reassembled.append(try #require(received[p])) }
+        #expect(sha256(of: reassembled) == patched.sha256)
+        let outURL = try write(reassembled, to: folder, name: "reassembled.gzl")
+        let archive = try ZipArchive(url: outURL)
+        let manifest = try JSONDecoder().decode(Manifest.self, from: archive.read(#require(archive.entry(named: "manifest.json")), limit: 1 << 20))
+        #expect(manifest.version == "0.1.0-dev.4")
     }
 
     @Test func refusesAFileChangedSinceTheScan() async throws {
@@ -633,16 +742,22 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
                                     packages: [.init(target: "aarch64-unknown-linux-gnu", tier: "lite", platform: "gizlet-os")])
         let scan = try ProjectScanner().scan(folder: folder, gizletToml: "t", inspect: inspect)
         let package = scan.packages[0]
-        let opened = OpenedBuild(build: 4, version: "0.1.0-dev.4", tag: "v0.1.0-dev.4", partSize: 64 << 20,
-                                 missing: [.init(sha256: package.sha256, size: package.size, parts: 1)])
-        let upload = try PendingUpload(opened: opened, repo: snail.key, scan: scan)
+        let patched = try PatchedZip.open(url: package.url, targetVersion: "0.1.0-dev.4")
+        let opened = OpenedBuild(build: 4, version: "0.1.0-dev.4", tag: "v0.1.0-dev.4", partSize: 16 << 20, uploadToken: "gzu_scan")
+        let registered = RegisteredPackages(partSize: 16 << 20, missing: [.init(sha256: patched.sha256, size: patched.size, parts: 1)])
+        let upload = try PendingUpload(opened: opened, registered: registered, repo: snail.key, scan: scan,
+                                       patchedPackages: [(package: package, patched: patched)])
+        #expect(upload.uploadToken == "gzu_scan")
         #expect(upload.blobs.map(\.platform) == ["gizlet-os"])
         #expect(upload.blobs[0].file == package.url.path)
-        #expect(upload.totals == ["gizlet-os": package.size, "files": 4])
+        #expect(upload.blobs[0].targetVersion == "0.1.0-dev.4")
+        #expect(upload.totals == ["gizlet-os": patched.size, "files": 4])
         #expect(upload.fractions() == ["gizlet-os": 0, "files": 1])
         #expect(upload.fingerprint == scan.fingerprint)
-        let stranger = OpenedBuild(build: 4, version: "v", tag: "t", partSize: 4, missing: [.init(sha256: "ff", parts: 1)])
-        #expect(throws: PublishAPIError.self) { try PendingUpload(opened: stranger, repo: snail.key, scan: scan) }
+        let stranger = RegisteredPackages(partSize: 4, missing: [.init(sha256: "ff", parts: 1)])
+        #expect(throws: PublishAPIError.self) {
+            try PendingUpload(opened: opened, registered: stranger, repo: snail.key, scan: scan, patchedPackages: [(package: package, patched: patched)])
+        }
     }
 
     /// A store file changed to other bytes of the same size after the scan is refused, not sent under its old hash.
@@ -653,8 +768,9 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         let inspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket Snail", files: ["store/icon.png"])
         let scan = try ProjectScanner().scan(folder: folder, gizletToml: "t", inspect: inspect)
         try Data("ICON".utf8).write(to: icon)
-        let opened = OpenedBuild(build: 4, version: "0.1.0-dev.4", tag: "v0.1.0-dev.4", partSize: 4, missing: [.init(sha256: scan.files[0].sha256, size: 4, parts: 1)])
-        let upload = try PendingUpload(opened: opened, repo: snail.key, scan: scan)
+        let opened = OpenedBuild(build: 4, version: "0.1.0-dev.4", tag: "v0.1.0-dev.4", partSize: 4, uploadToken: "gzu_file")
+        let registered = RegisteredPackages(partSize: 4, missing: [.init(sha256: scan.files[0].sha256, size: 4, parts: 1)])
+        let upload = try PendingUpload(opened: opened, registered: registered, repo: snail.key, scan: scan, patchedPackages: [])
         #expect(upload.blobs[0].platform == "files")
         let client = publishClient(testHost()) { _ in RouteProtocol.Answer(status: 201) }
         await #expect(throws: PublishProjectError.fileChanged("icon.png")) { try await BuildUploader(client: client).sendParts(upload) }

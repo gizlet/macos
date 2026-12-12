@@ -189,21 +189,27 @@ public struct ProjectScan: Equatable, Sendable {
     public var gizletToml: String
     public var inspect: HostedInspect
     public var files: [ProjectFile]
+    /// Store art paths absent locally that will be reused from the previous ready release.
+    public var reusedFiles: [String]
     public var packages: [ProjectPackage]
     public var missingPackages: [HostedInspect.Package]
     public var missingFiles: [String]
 
-    /// Whether everything `gizlet.toml` lists is there, so it can be uploaded.
+    /// Whether everything `gizlet.toml` lists is there (or reusable from the previous release), so it can be uploaded.
     public var isComplete: Bool { missingPackages.isEmpty && missingFiles.isEmpty }
     public var totalBytes: UInt64 { files.reduce(0) { $0 + $1.size } + packages.reduce(0) { $0 + $1.size } }
 
-    public var buildFiles: [BuildFile] { files.map { BuildFile(path: $0.path, size: $0.size, sha256: $0.sha256) } }
+    public var buildArt: [BuildArt] {
+        files.map { BuildArt.file(path: $0.path, size: $0.size, sha256: $0.sha256) }
+            + reusedFiles.map { BuildArt.reuse(path: $0) }
+    }
     public var buildPackages: [BuildPackage] { packages.map { BuildPackage(target: $0.target, tier: $0.tier, size: $0.size, sha256: $0.sha256) } }
 
     /// Names what would be uploaded: equal fingerprints mean nothing changed since that build.
     public var fingerprint: String {
         let lines = ["toml \(sha256(of: Data(gizletToml.utf8)))"]
             + files.map { "file \($0.path) \($0.sha256)" }.sorted()
+            + reusedFiles.map { "reuse \($0)" }.sorted()
             + packages.map { "package \($0.target) \($0.tier) \($0.sha256)" }.sorted()
         return sha256(of: Data(lines.joined(separator: "\n").utf8))
     }
@@ -255,22 +261,31 @@ public final class ProjectScanner: @unchecked Sendable {
         return newest.values.sorted { ($0.target, $0.tier) < ($1.target, $1.tier) }
     }
 
-    /// Scans `folder` against what `inspect` read from its `gizlet.toml`, hashing
-    /// each file and package. `hashed` reports the bytes hashed so far.
-    public func scan(folder: URL, gizletToml: String, inspect: HostedInspect, hashed: (@Sendable (UInt64) -> Void)? = nil) throws -> ProjectScan {
+    /// Scans `folder` against what `inspect` read from its `gizlet.toml`, reading only the exact
+    /// store art paths named in `gizlet.toml` (reusing any missing path listed in `reusableArt`)
+    /// and the `.gzl` files in `dist/` (or `folder`). Never recursively walks the project folder.
+    public func scan(folder: URL, gizletToml: String, inspect: HostedInspect, reusableArt: Set<String> = [],
+                     hashed: (@Sendable (UInt64) -> Void)? = nil) throws -> ProjectScan {
         var done: UInt64 = 0
         var files: [ProjectFile] = []
+        var reusedFiles: [String] = []
         var missingFiles: [String] = []
         // A store file is public once uploaded: one reached through a link out of the project is not taken.
         let base = folder.resolvingSymlinksInPath().path + "/"
         for path in inspect.files {
             let url = folder.appendingPathComponent(path)
-            guard relativePathProblem(path) == nil, url.resolvingSymlinksInPath().path.hasPrefix(base), let info = Self.info(url) else {
+            guard relativePathProblem(path) == nil else {
                 missingFiles.append(path)
                 continue
             }
-            let sha = try hash(url, size: info.size, modified: info.modified) { done += $0; hashed?(done) }
-            files.append(ProjectFile(path: path, url: url, size: info.size, sha256: sha, modified: info.modified))
+            if url.resolvingSymlinksInPath().path.hasPrefix(base), let info = Self.info(url) {
+                let sha = try hash(url, size: info.size, modified: info.modified) { done += $0; hashed?(done) }
+                files.append(ProjectFile(path: path, url: url, size: info.size, sha256: sha, modified: info.modified))
+            } else if reusableArt.contains(path) {
+                reusedFiles.append(path)
+            } else {
+                missingFiles.append(path)
+            }
         }
         let packageFolder = Self.packageFolder(in: folder)
         let found = Self.newestPackages(in: packageFolder)
@@ -286,7 +301,7 @@ public final class ProjectScanner: @unchecked Sendable {
                                            size: package.size, sha256: sha, modified: package.modified))
         }
         return ProjectScan(folder: folder, packageFolder: packageFolder, gizletToml: gizletToml, inspect: inspect, files: files,
-                           packages: packages, missingPackages: missingPackages, missingFiles: missingFiles)
+                           reusedFiles: reusedFiles, packages: packages, missingPackages: missingPackages, missingFiles: missingFiles)
     }
 
     static func info(_ url: URL) -> (size: UInt64, modified: Date)? {
