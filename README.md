@@ -110,7 +110,8 @@ The end-to-end tests of the card helper run a real `gizlet-card` (`GIZLET_CARD_T
 
 | Path | Holds |
 | --- | --- |
-| `device/packages/apps/<id>/` | An installed package, shared by every profile |
+| `device/packages/apps/<id>/` | An installed package, `GIZLET_APP_DIR`, shared by every profile |
+| `device/shared/<id>/` | An app's writable content, `GIZLET_SHARED_DIR`, shared by every profile |
 | `device/packages/apps/<id>/` extended attribute `io.gizlet.store-origin` | Where the installed copy came from: the source repository and GitHub repository id used to match Store updates, and the update channel, `"channel": "stable"` or `"dev"` (none is stable). Older installs fall back to their entry in `device/store/origins.json`, with the same fields; switching the channel of one writes its record here. Rewriting a record keeps the fields this version does not know, and Launchers from before channels ignore `channel`. |
 | `device/current-profile` | The profile in use |
 | `device/settings/site.json`, `mirrors.txt`, `site-location.json` | Device-wide Gizlet site preferences (region and official mirror), cached `sites.gizlet.io` mirror table, and cached IP region detection |
@@ -126,7 +127,9 @@ The end-to-end tests of the card helper run a real `gizlet-card` (`GIZLET_CARD_T
 | `profiles/<id>/launcher/input.json` | Its key and controller mapping, only while it differs from the defaults |
 | `profiles/<id>/apps/<app-id>/` | An app's saves, `GIZLET_SAVE_DIR`; kept when the app is uninstalled |
 
-Installing checks the package as Gizlet OS does: a zip of stored or deflated entries with canonical relative names, no links, devices, setuid files, encryption or ZIP64, names that do not collide by case or Unicode form, and every file matching `CHECKSUMS`. Its `manifest.json` must be an app for this Mac's target and tier, and its entry a Mach-O executable of that CPU (or a script). It is unpacked beside the installed version and swapped in whole. An app runs with its folder as the working directory and `GIZLET_APP_ID`, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR`, `GIZLET_LANG`, `GIZLET_SWAP_AB=0` and `GIZLET_PROFILE_ID`, and with `GIZLET_INPUT_CONFIG`, the path of the profile's `input.json`, when it has one.
+Installing checks the package as Gizlet OS does: a zip of stored or deflated entries with canonical relative names, no links, devices, setuid files, encryption or ZIP64, names that do not collide by case or Unicode form, and every file matching `CHECKSUMS`. Its `manifest.json` must be an app for this Mac's target and tier, and its entry a Mach-O executable of that CPU (or a script). It is unpacked beside the installed version and swapped in whole. An app runs with its folder as the working directory and `GIZLET_APP_ID`, `GIZLET_APP_DIR`, `GIZLET_SHARED_DIR`, `GIZLET_SAVE_DIR`, `GIZLET_LANG`, `GIZLET_SWAP_AB=0` and `GIZLET_PROFILE_ID`, and with `GIZLET_INPUT_CONFIG`, the path of the profile's `input.json`, when it has one.
+
+Before launch, the Launcher creates the app's shared and save folders. Apps can download books, audio and other reusable content into `GIZLET_SHARED_DIR` once for all profiles under the same data root. Keep personal progress and settings in `GIZLET_SAVE_DIR`. Switching or deleting a profile, updating an app, changing its channel or uninstalling it leaves the shared folder intact. Apps handle their own downloads on macOS.
 
 ## TF cards
 

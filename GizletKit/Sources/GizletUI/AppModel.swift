@@ -310,17 +310,19 @@ public final class AppModel {
     }
 
     /// Opens an app with its folder as the working directory and the Gizlet
-    /// environment: its ID and folder, its saves in the current profile, the
-    /// language, the profile's key and controller mapping when it has one, and
-    /// the A/B layout a keyboard uses. Not while it is being updated.
+    /// environment: its ID, package and shared content, its saves in the current
+    /// profile, the language, the profile's key and controller mapping when it
+    /// has one, and the A/B layout a keyboard uses. Not while it is being updated.
     public func launch(_ app: InstalledApp) {
         guard !runningApps.isRunning(app.id) else { return }
-        let saves = profileStore.saveDirectory(for: app.id)
         do {
+            let shared = try root.prepareSharedDirectory(for: app.id)
+            let saves = profileStore.saveDirectory(for: app.id)
             try FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
             var environment = ProcessInfo.processInfo.environment
             environment["GIZLET_APP_ID"] = app.id
             environment["GIZLET_APP_DIR"] = app.directory.path
+            environment["GIZLET_SHARED_DIR"] = shared.path
             environment["GIZLET_SAVE_DIR"] = saves.path
             environment["GIZLET_LANG"] = l.tag
             environment["GIZLET_SWAP_AB"] = "0"

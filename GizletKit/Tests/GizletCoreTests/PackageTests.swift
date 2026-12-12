@@ -200,14 +200,17 @@ import Testing
         #expect(try FileManager.default.contentsOfDirectory(atPath: library.root.apps.path).isEmpty)
     }
 
-    @Test func updatesInPlaceAndUninstallKeepsEveryProfilesSaves() throws {
+    @Test func updatesAndUninstallKeepSharedContentAndEveryProfilesSaves() throws {
         let directory = try temporaryDirectory()
         let root = DataRoot(url: directory.appendingPathComponent("data"))
         let library = AppLibrary(root: root)
         let profiles = Profiles(root: root)
         let first = try profiles.current()
         let second = try profiles.create(name: "Second")
-        try library.install(write(makePackage(), to: directory))
+        let installed = try library.install(write(makePackage(), to: directory))
+        let shared = try root.prepareSharedDirectory(for: installed.id)
+        let book = shared.appendingPathComponent("book.pdf")
+        try Data("shared".utf8).write(to: book)
         for profile in [first, second] {
             let saves = ProfileStore(directory: profiles.directory(profile.id)).saveDirectory(for: "dev.example.hello")
             try FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
@@ -220,6 +223,7 @@ import Testing
         #expect(updated.manifest.version == "2.0.0")
         try library.uninstall("dev.example.hello")
         #expect(library.app("dev.example.hello") == nil)
+        #expect(try Data(contentsOf: book) == Data("shared".utf8))
         for profile in [first, second] {
             let save = ProfileStore(directory: profiles.directory(profile.id)).saveDirectory(for: "dev.example.hello").appendingPathComponent("save.dat")
             #expect(try Data(contentsOf: save) == Data(profile.id.utf8))

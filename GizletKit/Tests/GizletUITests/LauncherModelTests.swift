@@ -87,6 +87,45 @@ func launcherLog(_ root: DataRoot) -> String {
     }
 }
 
+@MainActor @Test func launchSharesContentAcrossProfilesAndKeepsSavesSeparate() async throws {
+    let root = try scratchRoot()
+    let model = englishModel(root)
+    let first = model.profile
+    let second = try model.profiles.create(name: "Second")
+    let id = "dev.example.reader"
+    let package = root.apps.appendingPathComponent(id, isDirectory: true)
+    try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+    let manifest = #"{"schema":1,"id":"\#(id)","name":"Reader","version":"1.0.0","target":"\#(model.platform.primaryTarget)","tier":"lite","entry":"read"}"#
+    try Data(manifest.utf8).write(to: package.appendingPathComponent("manifest.json"))
+    let script = """
+        #!/bin/sh
+        set -eu
+        test -d "$GIZLET_SHARED_DIR"
+        printf '%s' "$GIZLET_SHARED_DIR" > "$GIZLET_SAVE_DIR/path"
+        printf '%s' "$GIZLET_PROFILE_ID" >> "$GIZLET_SHARED_DIR/readers"
+        """
+    let entry = package.appendingPathComponent("read")
+    try Data(script.utf8).write(to: entry)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: entry.path)
+    let app = try #require(model.library.app(id))
+    let shared = root.device.appendingPathComponent("shared/\(id)", isDirectory: true)
+    for profile in [first, second] {
+        model.switchProfile(profile.id)
+        model.launch(app)
+        try #require(model.notice == nil)
+        for _ in 0..<200 {
+            if !model.runningApps.isRunning(id) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(!model.runningApps.isRunning(id))
+        let saves = root.profiles.appendingPathComponent("\(profile.id)/apps/\(id)/path")
+        #expect(try String(contentsOf: saves, encoding: .utf8) == shared.path)
+    }
+    model.deleteProfile(first.id)
+    #expect(!FileManager.default.fileExists(atPath: model.profiles.directory(first.id).path))
+    #expect(try String(contentsOf: shared.appendingPathComponent("readers"), encoding: .utf8) == first.id + second.id)
+}
+
 @Suite(.serialized) @MainActor struct UpdateSystemRequestTests {
     /// "Update System…" is never a silent no-op: a request that cannot start says why, and logs it.
     @Test func aCardThatIsNotGizletOSSaysSo() throws {
