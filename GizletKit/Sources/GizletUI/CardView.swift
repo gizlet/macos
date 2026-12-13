@@ -1555,30 +1555,47 @@ struct CardDoneView: View {
     @Environment(\.l) private var l
     let done: CardModel.Done
 
+    // Keep short results centered. Neither a long app list nor a verbose eject
+    // error should push the title or the action buttons out of the window.
+    private func scrollIfNeeded<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        ViewThatFits(in: .vertical) {
+            content()
+            ScrollView { content() }
+        }
+        .frame(maxWidth: 460)
+    }
+
     var body: some View {
         let card = model.cardModel!
         VStack(spacing: 14) {
             Image(systemName: "checkmark.circle.fill").font(.system(size: 54)).foregroundStyle(.green)
-            Text(done.title).font(.title3.bold()).multilineTextAlignment(.center)
-            if !done.apps.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(done.apps) { result in CardAppResultRow(result: result) }
+            VStack(spacing: 4) {
+                Text(done.title).font(.title3.bold()).multilineTextAlignment(.center)
+                let count = done.apps.count
+                if count > 1 {
+                    Text(l("\(count) changes", "\(count) 项更改", "\(count) 件の変更", "\(count) 項更改")).foregroundStyle(.secondary)
                 }
-                .padding(12)
-                .frame(maxWidth: 460, alignment: .leading)
+            }
+            if !done.apps.isEmpty {
+                scrollIfNeeded {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(done.apps) { result in CardAppResultRow(result: result) }
+                    }
+                    .padding(12)
+                }
                 .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            Text(done.detail).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 460)
             if let problem = done.ejectProblem {
-                // Written and checked; only the eject failed.
-                Label(l("The card could not be ejected: \(problem). Eject it again, or eject it in Finder, before taking it out.",
-                        "这张卡没能推出：\(problem)。取出前请再推出一次，或在访达里推出。",
-                        "カードを取り出せませんでした：\(problem)。抜く前にもう一度取り出すか、Finder で取り出してください。",
-                        "這張卡沒能推出：\(problem)。取出前請再推出一次，或在 Finder 裡推出。"), systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 460)
-                    .textSelection(.enabled)
+                // The normal detail can say the card is safe to remove. Wait for a successful eject.
+                scrollIfNeeded {
+                    Label(l("The card could not be ejected: \(problem). Eject it again, or eject it in Finder, before taking it out.",
+                            "这张卡没能推出：\(problem)。取出前请再推出一次，或在访达里推出。",
+                            "カードを取り出せませんでした：\(problem)。抜く前にもう一度取り出すか、Finder で取り出してください。",
+                            "這張卡沒能推出：\(problem)。取出前請再推出一次，或在 Finder 裡推出。"), systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .multilineTextAlignment(.center)
+                        .textSelection(.enabled)
+                }
                 HStack(spacing: 10) {
                     Button(l("Done", "完成", "完了", "完成")) { card.dismissResult() }
                         .disabled(card.isEjectingAgain)
@@ -1590,6 +1607,7 @@ struct CardDoneView: View {
                 }
                 .padding(.top, 6)
             } else {
+                Text(done.detail).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 460)
                 Button(l("Done", "完成", "完了", "完成")) { card.dismissResult() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
