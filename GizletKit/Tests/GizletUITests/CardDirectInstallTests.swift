@@ -952,4 +952,23 @@ func handheldGZL(id: String, name: String, version: String, kind: String? = nil,
         let afterRT = try #require(card.writeSizeBreakdown(forFavorite: "io.gizlet.lovegame2", onCard: installedContents))
         #expect(afterRT.appBytes == gameSizes[1] && afterRT.runtimeBytes == 0 && afterRT.runtimeCount == 0)
     }
+
+    @Test func describesCardVerifyErrorInAllLanguages() {
+        let withOffset = CardToolError(code: "verify", message: "mismatch at byte 17397972992", offset: 17_397_972_992)
+        let withoutOffset = CardToolError(code: "verify", message: "mismatch")
+        for (language, needle) in [
+            (ProfileSettings.Language.english, "fake capacity"),
+            (.chinese, "扩容卡"),
+            (.japanese, "容量偽装カード"),
+            (.traditionalChinese, "擴容卡"),
+        ] {
+            let l = Localizer(language: language)
+            let formatted = l.bytes(17_397_972_992)
+            let textWithOffset = l.describe(withOffset)
+            #expect(textWithOffset.contains(needle), "\(language): \(textWithOffset)")
+            #expect(textWithOffset.contains(formatted), "\(language): \(textWithOffset)")
+            let textWithoutOffset = l.describe(withoutOffset)
+            #expect(textWithoutOffset.contains(needle), "\(language): \(textWithoutOffset)")
+        }
+    }
 }

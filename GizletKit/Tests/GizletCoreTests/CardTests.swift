@@ -1254,13 +1254,21 @@ final class FakeCardTool: CardToolTransport, @unchecked Sendable {
 
     @Test func throwsTheHelpersErrors() async throws {
         let tool = FakeCardTool { request, id in
-            request["op"] as? String == "put"
-                ? [#"{"id":\#(id),"ok":false,"error":{"code":"no_space","message":"no space","needed":2000,"free":1000}}"#]
-                : []
+            switch request["op"] as? String {
+            case "put":
+                [#"{"id":\#(id),"ok":false,"error":{"code":"no_space","message":"no space","needed":2000,"free":1000}}"#]
+            case "info":
+                [#"{"id":\#(id),"ok":false,"error":{"code":"verify","message":"mismatch","offset":17397972992}}"#]
+            default:
+                []
+            }
         }
         let client = CardToolClient(transport: tool)
         await #expect(throws: CardToolError(code: "no_space", message: "no space", needed: 2000, free: 1000)) {
             try await client.put(URL(fileURLWithPath: "/tmp/x"), into: "profiles/0123456789abcdef/home")
+        }
+        await #expect(throws: CardToolError(code: "verify", message: "mismatch", offset: 17397972992)) {
+            try await client.info()
         }
         // The helper ended without answering.
         await #expect(throws: CardToolError.self) { try await client.check() }
