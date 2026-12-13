@@ -188,6 +188,40 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         return (folder, package)
     }
 
+    @Test func replacingACancelledRowAwaitsTheSharedStateRead() async throws {
+        let root = try scratchRoot()
+        let gate = FakePublishServer()
+        gate["waiting"] = "yes"
+        defer { gate["waiting"] = nil }
+        let (model, host) = try publishModel(root) { request in
+            switch request.path {
+            case "/api/v1/me": return (200, #"{"user":{"handle":"idy"}}"#)
+            case "/api/v1/me/gizlets": return (200, snailList)
+            case "/api/v1/gizlets/\(snailKey)/manage":
+                gate["started"] = "yes"
+                let deadline = Date().addingTimeInterval(5)
+                while gate["waiting"] != nil && Date() < deadline { usleep(5_000) }
+                return (200, state(next: 5, stable: "v0.1.0"))
+            default: return (404, notFound)
+            }
+        }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(5, "the list") { publish.gizletsLoaded }
+        let first = Task { await publish.loadRow(snailKey) }
+        try await eventually(5, "the pending row") { gate["started"] != nil }
+        await publish.refresh()
+        first.cancel()
+        let replacement = Task { await publish.loadRow(snailKey) }
+        await Task.yield()
+        gate["waiting"] = nil
+        await replacement.value
+        await first.value
+        #expect(publish.states[snailKey]?.stableTag == "v0.1.0")
+        #expect(publish.stateProblems[snailKey] == nil && publish.scans.isEmpty)
+        #expect(PublishSiteProtocol.requests(to: host).filter { $0.path.hasSuffix("/manage") }.count == 1)
+    }
+
     @Test func listsBothSourcesAndOnlyInspectsTheChosenUpload() async throws {
         let root = try scratchRoot()
         let (folder, _) = try project(root)

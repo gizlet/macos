@@ -123,7 +123,7 @@ public final class PublishModel {
     public private(set) var listRevision = 0
     private var listRequest = 0
     private var stateRequests: [String: Int] = [:]
-    private var loadingState: Set<String> = []
+    private var stateReads: [String: Task<Void, Never>] = [:]
     public private(set) var states: [String: HostedState] = [:]
     public private(set) var stateProblems: [String: String] = [:]
     public private(set) var settings: PublishSettings
@@ -289,7 +289,8 @@ public final class PublishModel {
         listProblem = nil
         stateProblems = [:]
         stateRequests = [:]
-        loadingState = []
+        for task in stateReads.values { task.cancel() }
+        stateReads = [:]
         repoProblems = [:]
         dismissed = []
         announced = []
@@ -368,22 +369,34 @@ public final class PublishModel {
         scan(key)
     }
 
-    /// A visible row can use a read already started by an upload, the watcher or an action.
+    /// Resolving the row belongs to the model. A new view task can join a read even
+    /// when SwiftUI just cancelled the previous view task during refresh or filtering.
     func loadRow(_ key: String) async {
-        guard !loadingState.contains(key), !Task.isCancelled else { return }
-        await loadState(key)
+        guard !Task.isCancelled else { return }
+        if let read = stateReads[key] {
+            await read.value
+        } else {
+            await loadState(key)
+        }
     }
 
-    /// Reads a gizlet's state, and announces builds and stable releases that finished since.
+    /// An explicit read after a mutation supersedes any older request for this project.
     public func loadState(_ key: String) async {
         guard let repo = StoreRepo(key), token != nil else { return }
         stateRequests[key, default: 0] += 1
-        let request = stateRequests[key]
-        loadingState.insert(key)
+        let request = stateRequests[key]!
         let caller = currentCaller()
-        defer {
-            if isCurrent(caller), stateRequests[key] == request { loadingState.remove(key) }
+        let read = Task { [weak self] in
+            guard let self, isCurrent(caller), stateRequests[key] == request else { return }
+            await readState(repo, request: request, caller: caller)
+            if isCurrent(caller), stateRequests[key] == request { stateReads[key] = nil }
         }
+        stateReads[key] = read
+        await read.value
+    }
+
+    private func readState(_ repo: StoreRepo, request: Int, caller: Caller) async {
+        let key = repo.key
         do {
             let state = try await caller.client.state(repo)
             guard isCurrent(caller), stateRequests[key] == request, state.repo == key else { return }
@@ -1098,7 +1111,7 @@ public final class PublishModel {
             states[key] = nil
             scans[key] = nil
             stateRequests[key, default: 0] += 1
-            loadingState.remove(key)
+            stateReads.removeValue(forKey: key)?.cancel()
             scanGenerations[key, default: 0] += 1
             app?.log.record("Publish: deleted \(key).")
             say(.info, l("Deleted \(key).", "已删除 \(key)。", "\(key) を削除しました。", "已刪除 \(key)。"))
