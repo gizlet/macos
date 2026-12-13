@@ -8,6 +8,7 @@ final class PublishSiteProtocol: URLProtocol {
     struct Seen: Sendable {
         var method: String
         var path: String
+        var url: URL? = nil
         var headers: [String: String]
         var body: Data
     }
@@ -43,7 +44,7 @@ final class PublishSiteProtocol: URLProtocol {
             }
             stream.close()
         }
-        let request = Seen(method: request.httpMethod ?? "GET", path: request.url?.path ?? "", headers: request.allHTTPHeaderFields ?? [:], body: body)
+        let request = Seen(method: request.httpMethod ?? "GET", path: request.url?.path ?? "", url: request.url, headers: request.allHTTPHeaderFields ?? [:], body: body)
         let handler = Self.lock.withLock { () -> Handler? in
             Self.seen[host, default: []].append(request)
             return Self.handlers[host]
@@ -1201,13 +1202,16 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(model.storeModel.selectedPlatform(on: .games) == .portmaster)
         #expect(model.storeModel.selectedPlatform(on: .apps) == .nes)
         try await eventually(5, "platform slices loaded") {
-            model.storeModel.loadingPlatform(on: .games) == nil && model.storeModel.loadingPlatform(on: .apps) == nil
+            model.storeModel.loadingPlatform(on: .games) == nil
+                && model.storeModel.loadingPlatform(on: .apps) == nil
+                && model.storeModel.platformItems[.games]?[.portmaster] != nil
+                && model.storeModel.platformItems[.apps]?[.nes] != nil
         }
         #expect(model.storeModel.items(on: .games, for: .portmaster).map(\.repo) == ["github.com/gizlet/pm-game"])
         #expect(model.storeModel.items(on: .apps, for: .nes).map(\.repo) == ["github.com/gizlet/nes-app"])
 
         // Type badge shows App for native app, platform name for non-native app, Native Game for native game.
-        let l = Localizer(tag: "en")
+        let l = Localizer(language: .english)
         #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: nil) == "App")
         #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: "native") == "App")
         #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: "nes") == "NES")
