@@ -279,7 +279,7 @@ private struct ProjectRow: View {
                             Button(l("Try Again", "重试", "再試行", "重試")) { Task { await publish.loadState(key) } }
                         }
                     } else if let state {
-                        ProjectDetails(state: state).disabled(!state.canManage)
+                        ProjectDetails(state: state, compact: compact).disabled(!state.canManage)
                     } else {
                         ProgressView().controlSize(.small)
                     }
@@ -547,6 +547,13 @@ private struct PlatformChips: View {
     let platforms: [String]
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            chips.fixedSize()
+            Text(ListFormatter.localizedString(byJoining: platforms.map(l.platform))).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var chips: some View {
         HStack(spacing: 5) {
             ForEach(platforms, id: \.self) { platform in
                 HStack(spacing: 4) {
@@ -571,12 +578,13 @@ private struct ProjectDetails: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
     let state: HostedState
+    let compact: Bool
     @State private var promoting: HostedBuild?
 
     var body: some View {
         let publish = model.publishModel!
         VStack(alignment: .leading, spacing: 14) {
-            BuildsList(state: state, promoting: $promoting)
+            BuildsList(state: state, compact: compact, promoting: $promoting)
             Text(state.repo).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             if state.builds.contains(where: \.isReady) {
                 HStack(spacing: 12) {
@@ -1095,6 +1103,7 @@ private struct InsetList<Content: View>: View {
 
 /// One build or stable release: its channel's icon, tag and state, where it came from, its platforms and its actions.
 private struct BuildRow<Actions: View>: View {
+    let compact: Bool
     let symbol: String
     let tone: Tone
     let tag: String
@@ -1106,29 +1115,33 @@ private struct BuildRow<Actions: View>: View {
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
-        HStack(alignment: .center, spacing: 14) {
-            Group {
+        let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+                             : AnyLayout(HStackLayout(spacing: 14))
+        layout {
+            HStack(alignment: .top, spacing: 12) {
                 if busy {
                     ProgressView().controlSize(.small).frame(width: 36, height: 36)
-                        .background(Tone.busy.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                } else {
+                } else if !compact {
                     IconTile(symbol: symbol, tint: tone.color, size: 36)
                 }
-            }
-            .frame(maxHeight: .infinity, alignment: .top)
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                    Text(tag).font(.system(.body, design: .monospaced).weight(.semibold)).textSelection(.enabled)
-                    StatusPill(text: status, tone: tone)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text(tag).font(.system(.body, design: .monospaced).weight(.semibold)).textSelection(.enabled)
+                        StatusPill(text: status, tone: tone).fixedSize()
+                    }
+                    Text(meta).font(.caption).foregroundStyle(.secondary)
+                    if !platforms.isEmpty { PlatformChips(platforms: orderedPlatforms(platforms)).padding(.top, 1) }
+                    if let failure {
+                        NoticeBox(text: failure, symbol: "xmark.octagon.fill", tint: .red).padding(.top, 3)
+                    }
                 }
-                Text(meta).font(.caption).foregroundStyle(.secondary)
-                if !platforms.isEmpty { PlatformChips(platforms: orderedPlatforms(platforms)).padding(.top, 1) }
-                if let failure {
-                    NoticeBox(text: failure, symbol: "xmark.octagon.fill", tint: .red).padding(.top, 3)
-                }
             }
-            Spacer(minLength: 0)
-            VStack(alignment: .trailing, spacing: 6) { actions() }.controlSize(.small)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            ViewThatFits(in: .horizontal) {
+                if compact { HStack(spacing: 6) { actions() }.fixedSize() }
+                VStack(alignment: compact ? .leading : .trailing, spacing: 6) { actions() }
+            }
+            .controlSize(.small)
         }
         .padding(.horizontal, 16).padding(.vertical, 13)
     }
@@ -1177,6 +1190,7 @@ private struct BuildsList: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
     let state: HostedState
+    let compact: Bool
     @Binding var promoting: HostedBuild?
 
     var body: some View {
@@ -1197,7 +1211,7 @@ private struct BuildsList: View {
     }
 
     @ViewBuilder private func row(_ build: HostedBuild, publish: PublishModel, key: String) -> some View {
-        BuildRow(symbol: build.symbol, tone: build.tone, tag: build.tag, status: l.role(build), platforms: build.platforms, meta: meta(build),
+        BuildRow(compact: compact, symbol: build.symbol, tone: build.tone, tag: build.tag, status: l.role(build), platforms: build.platforms, meta: meta(build),
                  busy: build.isPending, failure: build.isFailed ? l.buildFailure(build) : nil) {
             if build.isFailed {
                 Button(l("OK", "知道了", "OK", "知道了")) { publish.dismiss(build, of: key) }
