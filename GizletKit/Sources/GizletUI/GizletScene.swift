@@ -6,6 +6,22 @@ public final class GizletAppDelegate: NSObject, NSApplicationDelegate {
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard AppModel.shared.flashModel.isWriting else { return .terminateNow }
+        let l = AppModel.shared.l
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = l("A TF card is being written", "正在写入 TF 卡", "TFカードに書き込み中です", "正在寫入 TF 卡")
+        alert.informativeText = l("Wait for writing to finish, or click Stop on the TF Card page before quitting.",
+                                  "请等待写入完成，或在 TF 卡页面点击停止后再退出。",
+                                  "書き込みが終わるまで待つか、TFカードページで停止してから終了してください。",
+                                  "請等待寫入完成，或在 TF 卡頁面點擊停止後再結束。")
+        alert.addButton(withTitle: l("OK", "好", "OK", "好"))
+        sender.activate()
+        alert.runModal()
+        return .terminateCancel
+    }
 }
 
 /// The launcher's window and menus, shared by the Xcode app and the SwiftPM development build.

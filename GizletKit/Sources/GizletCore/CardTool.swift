@@ -3,20 +3,24 @@ import Foundation
 
 /// An error `gizlet-card` answered with, or one talking to it. The codes it
 /// sends are `forbidden`, `not_found`, `exists`, `no_space`, `interrupted`,
-/// `fs_errors`, `unsupported`, `checksum`, `invalid` and `io`; this side adds
-/// `protocol` (an answer it cannot read), `exited` (the helper ended) and `missing`.
+/// `fs_errors`, `unsupported`, `checksum`, `verify`, `invalid` and `io`; this
+/// side adds `protocol` (an answer it cannot read), `exited` (the helper ended)
+/// and `missing`.
 public struct CardToolError: Error, LocalizedError, Equatable, Sendable {
     public var code: String
     public var message: String
     /// With `no_space`: the bytes needed and the bytes free.
     public var needed: UInt64?
     public var free: UInt64?
+    /// With `verify`: the byte offset on the card where read-back differed.
+    public var offset: UInt64?
 
-    public init(code: String, message: String, needed: UInt64? = nil, free: UInt64? = nil) {
+    public init(code: String, message: String, needed: UInt64? = nil, free: UInt64? = nil, offset: UInt64? = nil) {
         self.code = code
         self.message = message
         self.needed = needed
         self.free = free
+        self.offset = offset
     }
 
     public var errorDescription: String? { message }
@@ -408,8 +412,10 @@ public final class CardToolClient: @unchecked Sendable {
         }
         guard ok else {
             let error = event["error"] as? [String: Any] ?? [:]
+            let offset = (error["offset"] as? NSNumber).flatMap { $0.int64Value >= 0 ? UInt64($0.int64Value) : nil }
             throw CardToolError(code: error["code"] as? String ?? "io", message: error["message"] as? String ?? "gizlet-card failed",
-                                needed: (error["needed"] as? NSNumber)?.uint64Value, free: (error["free"] as? NSNumber)?.uint64Value)
+                                needed: (error["needed"] as? NSNumber)?.uint64Value, free: (error["free"] as? NSNumber)?.uint64Value,
+                                offset: offset)
         }
         let result = event["result"] ?? [String: Any]()
         do {

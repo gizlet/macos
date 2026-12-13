@@ -116,6 +116,17 @@ extension Localizer {
                 return self("Not found on the card: \(error.message)", "卡上没有找到：\(error.message)", "カードに見つかりません：\(error.message)", "卡上沒有找到：\(error.message)")
             case "checksum":
                 return self("A file changed or was damaged while it was copied; nothing was changed. Try again. (\(error.message))", "文件在拷贝时变了或损坏了，没有做任何更改，请重试。（\(error.message)）", "コピー中にファイルが変わったか破損したため、何も変更していません。もう一度お試しください。（\(error.message)）", "檔案在拷貝時變了或損壞了，沒有做任何更改，請重試。（\(error.message)）")
+            case "verify":
+                if let offset = error.offset {
+                    return self("The card did not keep what was written at \(bytes(offset)); it may be failing or have fake capacity. Try another card.",
+                                "卡片在 \(bytes(offset)) 处写入后读回不一致，可能是扩容卡或已损坏。请换一张卡。",
+                                "カードの \(bytes(offset)) 付近で書き込んだ内容が正しく読み戻せませんでした。容量偽装カードか故障の可能性があります。別のカードをお試しください。",
+                                "卡片在 \(bytes(offset)) 處寫入後讀回不一致，可能是擴容卡或已損壞。請換一張卡。")
+                }
+                return self("The card did not keep what was written; it may be failing or have fake capacity. Try another card.",
+                            "卡片写入后读回不一致，可能是扩容卡或已损坏。请换一张卡。",
+                            "書き込んだ内容が正しく読み戻せませんでした。容量偽装カードか故障の可能性があります。別のカードをお試しください。",
+                            "卡片寫入後讀回不一致，可能是擴容卡或已損壞。請換一張卡。")
             case "unsupported":
                 return self("This card's data partition uses features gizlet-card does not support: \(error.message)", "这张卡的数据分区用了 gizlet-card 不支持的功能：\(error.message)", "このカードのデータパーティションは gizlet-card が対応していない機能を使っています：\(error.message)", "這張卡的資料分割區用了 gizlet-card 不支援的功能：\(error.message)")
             case "target":
