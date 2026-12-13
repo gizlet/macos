@@ -87,6 +87,43 @@ func launcherLog(_ root: DataRoot) -> String {
     }
 }
 
+@MainActor @Test func uninstallRefreshesStoreAndLibraryAndKeepsTheStoreFavorite() throws {
+    let root = try scratchRoot()
+    let model = englishModel(root)
+    let summary = try JSONDecoder().decode(StoreSummary.self, from: Data(#"{"repo":"github.com/dev/snail","id":"dev.example.snail","name":"Snail"}"#.utf8))
+    let manifest = #"{"id":"\#(summary.appID)","name":"Snail","version":"1.0.0","target":"\#(model.platform.primaryTarget)","tier":"lite","entry":"bin/snail"}"#
+    let package = uiTestPackage(manifest: manifest)
+    let file = root.url.appendingPathComponent("snail.gzl")
+    try package.write(to: file)
+    let origin = StoreOrigin(repo: summary.repo, repositoryID: 7, version: "1.0.0", tag: "v1.0.0", sha256: sha256(of: package))
+    let app = try model.library.install(file, expectedID: summary.appID, origin: origin, isRunning: { _ in false })
+    model.refreshApps()
+    model.update { $0.favorites = [app.id] }
+    let save = model.profileStore.saveDirectory(for: app.id).appendingPathComponent("progress")
+    try writeAtomically(Data([17]), to: save)
+    #expect(model.storeModel.installed(summary) == app)
+    #expect(model.visibleApps == [app])
+
+    model.uninstall(app.id)
+
+    #expect(model.notice == nil)
+    #expect(model.storeModel.installed(summary) == nil)
+    #expect(model.visibleApps.isEmpty)
+    #expect(model.origin(of: app.id) == nil)
+    #expect(!FileManager.default.fileExists(atPath: app.directory.path))
+    #expect(try Data(contentsOf: save) == Data([17]))
+    #expect(model.isFavorite(app.id))
+    #expect(model.handheldModel.records[app.id]?.repo == summary.repo)
+
+    model.importPackage(file)
+    #expect(model.storeModel.installed(summary)?.id == app.id)
+    #expect(model.origin(of: app.id) == nil)
+    model.uninstall(app.id)
+    #expect(model.notice == nil)
+    #expect(model.isFavorite(app.id))
+    #expect(model.handheldModel.records[app.id]?.repo == summary.repo)
+}
+
 @MainActor @Test func launchSharesContentAcrossProfilesAndKeepsSavesSeparate() async throws {
     let root = try scratchRoot()
     let model = englishModel(root)

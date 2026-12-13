@@ -47,10 +47,9 @@ struct LibraryView: View {
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 240, maximum: 340), spacing: 22)], alignment: .leading, spacing: 26) {
                     ForEach(visible) { app in
-                        LibraryTile(app: app, selected: selection == app.id)
+                        LibraryTile(app: app, selected: selection == app.id) { menu(for: app) }
                             .onTapGesture(count: 2) { model.launch(app) }
                             .simultaneousGesture(TapGesture().onEnded { selection = app.id; focused = true })
-                            .contextMenu { menu(for: app) }
                     }
                 }
                 .focusable()
@@ -80,12 +79,7 @@ struct LibraryView: View {
             await model.checkAppUpdates()
             await model.storeModel.refreshInstalledDetails()
         }
-        .confirmationDialog(l("Uninstall \(uninstalling?.manifest.name(for: l.tag) ?? "")?", "卸载\(uninstalling?.manifest.name(for: l.tag) ?? "")？", "\(uninstalling?.manifest.name(for: l.tag) ?? "")をアンインストールしますか？", "解除安裝\(uninstalling?.manifest.name(for: l.tag) ?? "")？"),
-                            isPresented: Binding(get: { uninstalling != nil }, set: { if !$0 { uninstalling = nil } }), presenting: uninstalling) { app in
-            Button(l("Uninstall", "卸载", "アンインストール", "解除安裝"), role: .destructive) { model.uninstall(app.id) }
-        } message: { _ in
-            Text(l("Every profile keeps its saves of it, for when it is installed again.", "每个 Profile 都会保留它的存档，重新安装后可以继续使用。", "各プロフィールのセーブデータは保持され、再インストール後に使えます。", "每個 Profile 都會保留它的存檔，重新安裝後可以繼續使用。"))
-        }
+        .modifier(UninstallConfirmation(uninstalling: $uninstalling))
     }
 
     @ViewBuilder private func menu(for app: InstalledApp) -> some View {
@@ -109,7 +103,7 @@ struct LibraryView: View {
             NSWorkspace.shared.activateFileViewerSelecting([saves])
         }
         Divider()
-        Button(l("Uninstall…", "卸载…", "アンインストール…", "解除安裝…"), role: .destructive) { uninstalling = app }
+        UninstallButton(app: app, uninstalling: $uninstalling)
     }
 
     private func move(_ key: KeyEquivalent) {
@@ -121,6 +115,45 @@ struct LibraryView: View {
         }
         let step = key == .leftArrow ? -1 : key == .rightArrow ? 1 : key == .upArrow ? -3 : 3
         selection = apps[max(0, min(apps.count - 1, current + step))].id
+    }
+}
+
+struct UninstallButton: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    let app: InstalledApp
+    @Binding var uninstalling: InstalledApp?
+
+    var body: some View {
+        let name = app.manifest.name(for: l.tag)
+        let title = l("Uninstall…", "卸载…", "アンインストール…", "解除安裝…")
+        let running = model.isRunning(app.id)
+        let busy = model.busyApps.contains(app.id)
+        Button(role: .destructive) { uninstalling = app } label: {
+            Label(title, systemImage: "trash")
+        }
+        .disabled(running || busy)
+        .help(running ? l.describe(RunningApps.Refusal.running(name)) : busy ? l.describe(RunningApps.Refusal.busy(name)) : title)
+    }
+}
+
+struct UninstallConfirmation: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    @Binding var uninstalling: InstalledApp?
+
+    func body(content: Content) -> some View {
+        let name = uninstalling?.manifest.name(for: l.tag) ?? ""
+        content.confirmationDialog(l("Uninstall \(name)?", "卸载\(name)？", "\(name)をアンインストールしますか？", "解除安裝\(name)？"),
+                                   isPresented: Binding(get: { uninstalling != nil }, set: { if !$0 { uninstalling = nil } }),
+                                   titleVisibility: .visible, presenting: uninstalling) { app in
+            Button(l("Uninstall", "卸载", "アンインストール", "解除安裝"), role: .destructive) { model.uninstall(app.id) }
+        } message: { _ in
+            Text(l("This removes the app from this Mac for all profiles. Each profile keeps its saves.",
+                   "将从这台 Mac 上卸载该应用，所有 Profile 的存档都会保留。",
+                   "このMacのすべてのプロフィールからアプリを削除します。各プロフィールのセーブデータは保持されます。",
+                   "將從這台 Mac 上解除安裝此應用，所有 Profile 的存檔都會保留。"))
+        }
     }
 }
 
@@ -268,11 +301,12 @@ extension StoreUpdateStatus {
 
 /// An installed game: its cover (or icon on its color), a play button under
 /// the pointer, its favorite star, and DEV when it updates from the development channel.
-struct LibraryTile: View {
+struct LibraryTile<Actions: View>: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
     let app: InstalledApp
     let selected: Bool
+    @ViewBuilder let actions: () -> Actions
     @State private var hovering = false
 
     var body: some View {
@@ -331,9 +365,13 @@ struct LibraryTile: View {
                 .buttonStyle(.borderless)
                 .help(model.isFavorite(app.id) ? l("Remove from Favorites", "取消收藏", "お気に入りから削除", "取消收藏") : l("Add to Favorites", "收藏", "お気に入りに追加", "收藏"))
                 .accessibilityLabel(model.isFavorite(app.id) ? l("Remove from Favorites", "取消收藏", "お気に入りから削除", "取消收藏") : l("Add to Favorites", "收藏", "お気に入りに追加", "收藏"))
+                Menu(content: actions) { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel(l("More for \(name)", "\(name) 的更多操作", "\(name)のその他の操作", "\(name) 的更多操作"))
             }
         }
         .contentShape(Rectangle())
+        .contextMenu(menuItems: actions)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(name)
         .accessibilityAction(named: l("Play", "开始", "プレイ", "開始")) { model.launch(app) }

@@ -393,16 +393,10 @@ public final class AppModel {
 
     public func uninstall(_ id: String) {
         do {
-            // A Store gizlet keeps its star in every profile, which also puts it on
-            // cards, so while any profile stars it, its repository, channel, name
-            // and icon are kept before the install that holds them goes, whichever
-            // profile uninstalls it; one from a file loses its star.
-            let keepsStar = storeOrigins[id] != nil
             if let installed = apps.first(where: { $0.id == id }), let origin = storeOrigins[id] {
                 handheldModel.remember(installed, origin: origin)
             }
             try replacing(id) { try store.uninstall(id, isRunning: liveRunning) }
-            if !keepsStar, isFavorite(id) { setFavorite(id, false) }
             appUpdates.removeValue(forKey: id)
             refreshApps()
         } catch {
@@ -452,7 +446,8 @@ public final class AppModel {
             guard source === store, check == appUpdateCheck else { return }
             // An answer for the channel an app had before it was switched is left for the next check.
             let offered = statuses.filter { status in
-                status.hasUpdate && (status.channel == nil || channel(of: status.appID).map { $0 == status.channel } ?? true)
+                guard let origin = storeOrigins[status.appID] else { return false }
+                return status.hasUpdate && (status.channel == nil || status.channel == origin.channel)
             }
             appUpdates = Dictionary(offered.map { ($0.appID, $0) }, uniquingKeysWith: { $1 })
         } catch {
