@@ -4,13 +4,16 @@ import Observation
 import SwiftUI
 import UserNotifications
 
-/// The publish console of hosted gizlets (`gizlet.io/<owner>/<slug>`): signing
-/// in to gizlet.io with the device flow, the account's hosted gizlets, each one's
-/// project folder on this Mac, uploads, stable releases, the next version and
-/// the bound GitHub repository. It belongs to the app, not the window, so
-/// uploads and checks go on with the window closed; the menu bar shows them and
-/// a system notification says when a build is ready or failed, or a stable
-/// release is live.
+extension HostedState {
+    /// The API groups releases by role. The first entry may be an older stable release.
+    var recentBuild: HostedBuild? {
+        builds.max { left, right in
+            (left.createdAt ?? "", left.build ?? 0) < (right.createdAt ?? "", right.build ?? 0)
+        }
+    }
+}
+
+/// Uploads and checks belong to the app, independent of which project is expanded or on screen.
 @MainActor @Observable
 public final class PublishModel {
     public enum Account: Equatable {
@@ -20,11 +23,6 @@ public final class PublishModel {
         /// Waiting for the code to be allowed in the browser.
         case authorizing(DeviceCode)
         case signedIn(GizletAccount)
-    }
-
-    public enum Tab: String, CaseIterable, Identifiable {
-        case builds, github, settings
-        public var id: String { rawValue }
     }
 
     /// What a hosted gizlet's project folder holds for its next build.
@@ -122,8 +120,10 @@ public final class PublishModel {
     public private(set) var gizlets: [HostedGizlet] = []
     public private(set) var gizletsLoaded = false
     public private(set) var listProblem: String?
-    public private(set) var selected: String?
-    public var tab: Tab = .builds
+    public private(set) var listRevision = 0
+    private var listRequest = 0
+    private var stateRequests: [String: Int] = [:]
+    private var stateReads: [String: Task<Void, Never>] = [:]
     public private(set) var states: [String: HostedState] = [:]
     public private(set) var stateProblems: [String: String] = [:]
     public private(set) var settings: PublishSettings
@@ -286,7 +286,14 @@ public final class PublishModel {
         repos = [:]
         readFailures = [:]
         refused = []
-        selected = nil
+        listProblem = nil
+        stateProblems = [:]
+        stateRequests = [:]
+        for task in stateReads.values { task.cancel() }
+        stateReads = [:]
+        repoProblems = [:]
+        dismissed = []
+        announced = []
         draft = nil
         banner = nil
         app?.remoteModel?.accountChanged()
@@ -318,59 +325,81 @@ public final class PublishModel {
 
     /// Reads the account's gizlets. Once they are known, an upload of one of them kept from
     /// before (the Launcher quit, a sign-out or the connection dropped) goes on.
-    public func loadGizlets(select key: String? = nil) async {
+    public func loadGizlets() async {
         guard token != nil else { return }
+        listRequest += 1
+        let request = listRequest
         let caller = currentCaller()
         do {
             let list = try await caller.client.managedGizlets()
-            guard isCurrent(caller) else { return }
-            gizlets = list
+            guard isCurrent(caller), request == listRequest else { return }
+            gizlets = list.sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
             gizletsLoaded = true
             listProblem = nil
-            let wanted = key ?? selected ?? settings.selected
-            let choice = gizlets.first { $0.repo == wanted }?.repo ?? gizlets.first?.repo
-            if let choice { await select(choice) } else { selected = nil }
-            guard isCurrent(caller) else { return }
+            listRevision += 1
             resumePending()
         } catch {
-            guard isCurrent(caller) else { return }
+            guard isCurrent(caller), request == listRequest, !Task.isCancelled else { return }
             if failed(error) { return }
             listProblem = l.publishError(error)
         }
     }
 
-    public var current: HostedGizlet? { gizlets.first { $0.repo == selected } }
-    public var currentState: HostedState? { selected.flatMap { states[$0] } }
-
-    public func select(_ key: String) async {
-        let changed = selected != key
-        selected = key
-        if settings.selected != key {
-            settings.selected = key
-            saveSettings()
-        }
-        if changed { tab = .builds }
-        let generation = accountGeneration
-        await loadState(key)
-        guard generation == accountGeneration else { return }
-        if scans[key] == nil || scans[key] == .noFolder { scan(key) }
+    func projects(matching query: String) -> [HostedGizlet] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return gizlets }
+        return gizlets.filter { $0.name.localizedCaseInsensitiveContains(term) || $0.repo.localizedCaseInsensitiveContains(term) }
     }
 
-    /// Loads the page again: the list, the state and the project.
     public func refresh() async {
         if case .unknown = account { return }
         if accountInfo?.handle == nil, token != nil { await refreshAccount(); return }
         await loadGizlets()
-        if let selected { scan(selected) }
     }
 
-    /// Reads a gizlet's state, and announces builds and stable releases that finished since.
+    /// Called by the upload sheet. Browsing and expanding rows never inspect local files.
+    func prepareUpload(_ key: String) async {
+        guard gizlets.contains(where: { $0.repo == key }), upload?.repo != key else { return }
+        let caller = currentCaller()
+        scans[key] = nil
+        scanGenerations[key, default: 0] += 1
+        await loadState(key)
+        guard isCurrent(caller), !Task.isCancelled, upload?.repo != key,
+              states[key]?.canManage == true, stateProblems[key] == nil else { return }
+        scan(key)
+    }
+
+    /// Resolving the row belongs to the model. A new view task can join a read even
+    /// when SwiftUI just cancelled the previous view task during refresh or filtering.
+    func loadRow(_ key: String) async {
+        guard !Task.isCancelled else { return }
+        if let read = stateReads[key] {
+            await read.value
+        } else {
+            await loadState(key)
+        }
+    }
+
+    /// An explicit read after a mutation supersedes any older request for this project.
     public func loadState(_ key: String) async {
         guard let repo = StoreRepo(key), token != nil else { return }
+        stateRequests[key, default: 0] += 1
+        let request = stateRequests[key]!
         let caller = currentCaller()
+        let read = Task { [weak self] in
+            guard let self, isCurrent(caller), stateRequests[key] == request else { return }
+            await readState(repo, request: request, caller: caller)
+            if isCurrent(caller), stateRequests[key] == request { stateReads[key] = nil }
+        }
+        stateReads[key] = read
+        await read.value
+    }
+
+    private func readState(_ repo: StoreRepo, request: Int, caller: Caller) async {
+        let key = repo.key
         do {
             let state = try await caller.client.state(repo)
-            guard isCurrent(caller) else { return }
+            guard isCurrent(caller), stateRequests[key] == request, state.repo == key else { return }
             let before = states[key]
             states[key] = state
             stateProblems[key] = nil
@@ -378,7 +407,7 @@ public final class PublishModel {
             readFailures[key] = nil
             // A submitted upload whose build is no longer listed (dropped or cleaned up) makes way for the next.
             if let upload, upload.repo == key, upload.phase == .checking, let build = upload.build,
-               !state.builds.contains(where: { $0.build == build }) {
+               !state.builds.contains(where: { $0.tag == upload.tag }) {
                 if settings.uploads[key]?.build == build {
                     settings.uploads[key] = nil
                     saveSettings()
@@ -386,12 +415,9 @@ public final class PublishModel {
                 self.upload = nil
                 resumePending()
             }
-            if gizlets.contains(where: { $0.repo == key }) == false, state.repo == key, selected == key {
-                await loadGizlets(select: key)
-            }
             watch()
         } catch {
-            guard isCurrent(caller) else { return }
+            guard isCurrent(caller), stateRequests[key] == request, !Task.isCancelled else { return }
             if failed(error) { return }
             stateProblems[key] = l.publishError(error)
             readFailures[key, default: 0] += 1
@@ -464,7 +490,9 @@ public final class PublishModel {
         for build in state.builds where build.isReady || build.isFailed {
             let id = "\(key) \(build.id) \(build.status)"
             guard !announced.contains(id) else { continue }
-            let mine = upload?.repo == key && build.build != nil && upload?.build == build.build
+            let mine = upload?.repo == key && upload?.tag == build.tag
+            // A row refresh can see a finished release before the submit response arrives.
+            if mine && upload?.phase != .checking { continue }
             let wasChecking = before?.builds.first { $0.id == build.id }.map { $0.isPending || $0.role == "pending" } ?? false
             guard mine || wasChecking else { continue }
             announced.insert(id)
@@ -486,7 +514,13 @@ public final class PublishModel {
             }
         }
         // The next gizlet's upload goes on once this one's build is checked.
-        if freed { resumePending() }
+        if freed {
+            resumePending()
+            if let index = gizlets.firstIndex(where: { $0.repo == key }), index > 0 {
+                let updated = gizlets.remove(at: index)
+                gizlets.insert(updated, at: 0)
+            }
+        }
     }
 
     func say(_ kind: Banner.Kind, _ text: String, notify: Bool = false, page: URL? = nil, installLink: String? = nil) {
@@ -591,13 +625,16 @@ public final class PublishModel {
 
     public func folder(for key: String) -> URL? { settings.folder(for: key) }
 
-    /// Remembers `folder` as the project of `key` on this Mac, and scans it.
-    public func setFolder(_ folder: URL, for key: String) {
+    /// Only folder changes made inside the upload sheet start a scan.
+    public func setFolder(_ folder: URL, for key: String, scanNow: Bool = true) {
+        guard gizlets.contains(where: { $0.repo == key }), upload?.repo != key else { return }
         var project = settings.projects[key] ?? PublishSettings.Project(folder: folder.path)
         project.folder = folder.standardizedFileURL.path
         settings.projects[key] = project
         saveSettings()
-        scan(key)
+        scanGenerations[key, default: 0] += 1
+        scans[key] = nil
+        if scanNow { scan(key) }
     }
 
     /// Scans `key`'s project folder: its `gizlet.toml` through `inspect`, then each file's sha256.
@@ -669,7 +706,8 @@ public final class PublishModel {
             resumePending()
             return
         }
-        guard case .ready(let scan) = scans[key], scan.isComplete else { return }
+        guard states[key]?.canManage == true, gizlets.contains(where: { $0.repo == key }),
+              case .ready(let scan) = scans[key], scan.isComplete, unchangedBuild(key, scan) == nil else { return }
         let caller = currentCaller()
         upload = Upload(repo: key, phase: .opening)
         banner = nil
@@ -834,7 +872,7 @@ public final class PublishModel {
         let name = states[key]?.name ?? gizlets.first { $0.repo == key }?.name
         say(.failure, l.publishError(displayError, build: build, name: name, key: key), notify: build != nil)
         Task { [weak self] in await self?.loadState(key) }
-        if case PublishProjectError.fileChanged = displayError { scan(key) }
+        if case PublishProjectError.fileChanged = displayError { scans[key] = nil }
         resumePending()
     }
 
@@ -1072,7 +1110,9 @@ public final class PublishModel {
             saveSettings()
             states[key] = nil
             scans[key] = nil
-            selected = nil
+            stateRequests[key, default: 0] += 1
+            stateReads.removeValue(forKey: key)?.cancel()
+            scanGenerations[key, default: 0] += 1
             app?.log.record("Publish: deleted \(key).")
             say(.info, l("Deleted \(key).", "已删除 \(key)。", "\(key) を削除しました。", "已刪除 \(key)。"))
             await loadGizlets()
@@ -1134,8 +1174,8 @@ public final class PublishModel {
     public func useDraftFolderForExisting() async {
         guard let draft, let folder = draft.folder, let key = draft.existing else { return }
         self.draft = nil
-        setFolder(folder, for: key)
-        await select(key)
+        setFolder(folder, for: key, scanNow: false)
+        await loadState(key)
     }
 
     public func createFromDraft() async {
@@ -1151,7 +1191,6 @@ public final class PublishModel {
             let key = state.repo
             states[key] = state
             settings.projects[key] = PublishSettings.Project(folder: folder.path)
-            settings.selected = key
             saveSettings()
             var wrote = false
             var problem: String?
@@ -1165,7 +1204,7 @@ public final class PublishModel {
             }
             app?.log.record("Publish: created \(key)\(wrote ? " and wrote hosted into gizlet.toml" : "").")
             self.draft = nil
-            await loadGizlets(select: key)
+            await loadGizlets()
             guard isCurrent(caller) else { return }
             if let problem {
                 say(.failure, l("Created \(key), but gizlet.toml could not be changed: \(problem)", "已建立 \(key)，但改不了 gizlet.toml：\(problem)",

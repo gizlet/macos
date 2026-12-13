@@ -97,6 +97,7 @@ public struct HostedGizlet: Decodable, Equatable, Identifiable, Sendable {
     public var iconURL: URL?
     public var version: String?
     public var nextBuild: Int?
+    public var updatedAt: Date?
     public var stable: String?
     public var dev: String?
     public var github: String?
@@ -110,6 +111,8 @@ public struct HostedGizlet: Decodable, Equatable, Identifiable, Sendable {
         case appID = "id"
         case iconURL = "icon_url"
         case deviceIconURL = "device_icon_url"
+        case updatedAt = "updated_at"
+        case stableTag = "stable_tag"
         case nextBuild = "next_build"
         case shareURL = "share_url"
         case boundGitHub = "bound_github"
@@ -160,7 +163,8 @@ public struct HostedGizlet: Decodable, Equatable, Identifiable, Sendable {
             ?? (try? container.decodeIfPresent(URL.self, forKey: .deviceIconURL))
         version = try container.decodeIfPresent(String.self, forKey: .version)
         nextBuild = try container.decodeIfPresent(Int.self, forKey: .nextBuild)
-        stable = try container.decodeIfPresent(String.self, forKey: .stable)
+        updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt).flatMap(parseServerDate)
+        stable = try container.decodeIfPresent(String.self, forKey: .stableTag) ?? container.decodeIfPresent(String.self, forKey: .stable)
         dev = try container.decodeIfPresent(String.self, forKey: .dev)
         github = (try? container.decodeIfPresent(String.self, forKey: .github))
             ?? (try? container.decodeIfPresent(String.self, forKey: .boundGitHub))

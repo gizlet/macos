@@ -10,7 +10,7 @@ extension Page {
         case .library: l("Library", "游戏库", "ライブラリ", "遊戲庫")
         case .updates: l("Updates", "更新", "更新", "更新")
         case .card: l("TF Card", "TF 卡", "TF カード", "TF 卡")
-        case .publish: l("Gizlets", "我的作品", "マイ作品", "我的作品")
+        case .publish: l("My Gizlets", "我的 Gizlets", "マイ Gizlets", "我的 Gizlets")
         case .logs: l("Logs", "日志", "ログ", "日誌")
         case .handhelds: l.handheldsTitle
         case .settings: l("Settings", "设置", "設定", "設定")
@@ -122,6 +122,9 @@ struct Sidebar: View {
             }
             SwiftUI.Section(l("On This Mac", "本机", "このMac", "本機")) {
                 ForEach(Page.device) { row($0) }
+            }
+            SwiftUI.Section(l("Developer", "开发者", "開発者", "開發者")) {
+                ForEach(Page.developer) { row($0) }
             }
             SwiftUI.Section(l.handheldsTitle) {
                 if model.publishModel.isSignedIn {
