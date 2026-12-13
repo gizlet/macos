@@ -532,6 +532,7 @@ struct StoreDetailView: View {
     let summary: StoreSummary
     /// The channel Get installs from, chosen on this page before installing.
     @State private var newChannel: StoreChannel?
+    @State private var uninstalling: InstalledApp?
 
     var body: some View {
         let detail = model.storeModel.details[summary.repo]
@@ -567,7 +568,13 @@ struct StoreDetailView: View {
 
                 HandheldNote(item: info, detail: detail)
 
-                channelRow(info)
+                HStack(spacing: 12) {
+                    channelRow(info)
+                    if let installed = model.storeModel.installed(info) {
+                        Spacer(minLength: 0)
+                        UninstallButton(app: installed, uninstalling: $uninstalling)
+                    }
+                }
 
                 if let description = summary.description(for: l.tag) {
                     Text(description).font(.title3).textSelection(.enabled).frame(maxWidth: 760, alignment: .leading)
@@ -626,6 +633,7 @@ struct StoreDetailView: View {
             .frame(maxWidth: .infinity)
         }
         .navigationTitle(summary.name(for: l.tag))
+        .modifier(UninstallConfirmation(uninstalling: $uninstalling))
         .task(id: model.storeModel.siteGeneration) {
             let store = model.storeModel!
             await store.detail(summary.repo)
