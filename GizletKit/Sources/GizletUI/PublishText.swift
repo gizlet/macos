@@ -40,11 +40,12 @@ extension Localizer {
     func gizletTypeBadge(kind: String?, category: String?, platform: String?) -> String {
         if kind == "runtime" { return self("Runtime", "Runtime", "ランタイム", "Runtime") }
         if kind == "service" { return self("Service", "服务", "サービス", "服務") }
+        let p = (platform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? "native"
         if category == "game" {
-            let p = (platform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? "native"
             if p == "native" { return self("Native Game", "原生游戏", "ネイティブゲーム", "原生遊戲") }
             return gamePlatform(p)
         }
+        if p != "native" { return gamePlatform(p) }
         return self("App", "应用", "アプリ", "應用")
     }
 

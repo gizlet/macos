@@ -1141,6 +1141,32 @@ let snailKey = "gizlet.io/idy/rocket-snail"
                     ]}
                     """)
             case "/api/v1/gizlets":
+                let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
+                let category = query.first(where: { $0.name == "category" })?.value
+                let platform = query.first(where: { $0.name == "platform" })?.value
+                if category == "app" {
+                    if platform == "nes" {
+                        return (200, """
+                            {"gizlets":[
+                              {"repo":"github.com/gizlet/nes-app","id":"io.gizlet.nesapp","name":"NES Tracker","kind":"app","category":"app","platform":"nes"}
+                            ]}
+                            """)
+                    }
+                    return (200, """
+                        {"gizlets":[
+                          {"repo":"github.com/gizlet/plain-app","id":"io.gizlet.plain","name":"Plain App","kind":"app","category":"app","platform":null},
+                          {"repo":"github.com/gizlet/nes-app","id":"io.gizlet.nesapp","name":"NES Tracker","kind":"app","category":"app","platform":"nes"},
+                          {"repo":"github.com/gizlet/rt","id":"io.gizlet.rt","name":"RT","kind":"runtime","category":"app"}
+                        ]}
+                        """)
+                }
+                if platform == "portmaster" {
+                    return (200, """
+                        {"gizlets":[
+                          {"repo":"github.com/gizlet/pm-game","id":"io.gizlet.pm","name":"PM","kind":"app","category":"game","platform":"portmaster"}
+                        ]}
+                        """)
+                }
                 return (200, """
                     {"gizlets":[
                       {"repo":"github.com/gizlet/legacy-game","id":"io.gizlet.legacy","name":"Legacy","kind":"app","category":"game","platform":null},
@@ -1159,11 +1185,36 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(model.storeModel.featured?.hero.map(\.repo) == ["github.com/gizlet/hero-game"])
         #expect(model.storeModel.featured?.sections.first?.gizlets.map(\.repo) == ["github.com/gizlet/hero-game"])
         #expect(model.storeModel.shelves[.games]?.map(\.repo) == ["github.com/gizlet/legacy-game", "github.com/gizlet/pm-game"])
+        #expect(model.storeModel.shelves[.apps]?.map(\.repo) == ["github.com/gizlet/plain-app", "github.com/gizlet/nes-app"])
 
-        // Local fallback maps platform == nil games to "native".
+        // Local fallback maps platform == nil games and apps to "native" independently per shelf.
         #expect(model.storeModel.games(for: .native).map(\.repo) == ["github.com/gizlet/legacy-game"])
         #expect(model.storeModel.games(for: .portmaster).map(\.repo) == ["github.com/gizlet/pm-game"])
         #expect(model.storeModel.games(for: .psp).isEmpty)
+        #expect(model.storeModel.apps(for: .native).map(\.repo) == ["github.com/gizlet/plain-app"])
+        #expect(model.storeModel.apps(for: .nes).map(\.repo) == ["github.com/gizlet/nes-app"])
+        #expect(model.storeModel.apps(for: .portmaster).isEmpty)
+
+        // Independent per-shelf platform selections do not overwrite each other.
+        model.storeModel.selectPlatform(.portmaster, on: .games)
+        model.storeModel.selectPlatform(.nes, on: .apps)
+        #expect(model.storeModel.selectedPlatform(on: .games) == .portmaster)
+        #expect(model.storeModel.selectedPlatform(on: .apps) == .nes)
+        try await eventually(5, "platform slices loaded") {
+            model.storeModel.loadingPlatform(on: .games) == nil && model.storeModel.loadingPlatform(on: .apps) == nil
+        }
+        #expect(model.storeModel.items(on: .games, for: .portmaster).map(\.repo) == ["github.com/gizlet/pm-game"])
+        #expect(model.storeModel.items(on: .apps, for: .nes).map(\.repo) == ["github.com/gizlet/nes-app"])
+
+        // Type badge shows App for native app, platform name for non-native app, Native Game for native game.
+        let l = Localizer(tag: "en")
+        #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: nil) == "App")
+        #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: "native") == "App")
+        #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: "nes") == "NES")
+        #expect(l.gizletTypeBadge(kind: "app", category: "game", platform: nil) == "Native Game")
+        #expect(l.gizletTypeBadge(kind: "app", category: "game", platform: "portmaster") == "PortMaster")
+        #expect(l.gizletTypeBadge(kind: "service", category: nil, platform: nil) == "Service")
+        #expect(l.gizletTypeBadge(kind: "runtime", category: nil, platform: nil) == "Runtime")
     }
 }
 

@@ -92,18 +92,22 @@ struct ShelfPage: View {
     var body: some View {
         let store = model.storeModel!
         let allItems = store.shelves[shelf]
-        let items = shelf == .games ? store.games(for: store.selectedGamePlatform) : (allItems ?? [])
+        let selected = store.selectedPlatform(on: shelf)
+        let items = store.items(on: shelf, for: selected)
         StoreLoading(ready: allItems != nil) {
             PageScroll(title: shelf == .games ? l("Games", "游戏", "ゲーム", "遊戲") : l("Apps", "应用", "アプリ", "應用")) {
-                if shelf == .games {
-                    GamePlatformFilterBar()
-                }
+                PlatformFilterBar(shelf: shelf)
                 if items.isEmpty {
-                    if shelf == .games, let selected = store.selectedGamePlatform {
-                        EmptyState(symbol: "gamecontroller",
-                                   title: l("No \(l.gamePlatform(selected)) games yet", "还没有 \(l.gamePlatform(selected)) 游戏", "\(l.gamePlatform(selected)) ゲームはまだありません", "還沒有 \(l.gamePlatform(selected)) 遊戲"),
-                                   message: l("Try another platform or view all games.", "切换其他平台，或查看全部游戏。", "別のプラットフォームを選ぶか、すべてのゲームを表示してください。", "切換其他平台，或查看全部遊戲。")) {
-                            Button(l("All Platforms", "全部平台", "すべて", "全部平台")) { store.selectGamePlatform(nil) }
+                    if let selected {
+                        let plat = l.gamePlatform(selected)
+                        EmptyState(symbol: shelf == .games ? "gamecontroller" : "square.grid.2x2",
+                                   title: shelf == .games
+                                       ? l("No \(plat) games yet", "还没有 \(plat) 游戏", "\(plat) ゲームはまだありません", "還沒有 \(plat) 遊戲")
+                                       : l("No \(plat) apps yet", "还没有 \(plat) 应用", "\(plat) アプリはまだありません", "還沒有 \(plat) 應用"),
+                                   message: shelf == .games
+                                       ? l("Try another platform or view all games.", "切换其他平台，或查看全部游戏。", "別のプラットフォームを選ぶか、すべてのゲームを表示してください。", "切換其他平台，或查看全部遊戲。")
+                                       : l("Try another platform or view all apps.", "切换其他平台，或查看全部应用。", "別のプラットフォームを選ぶか、すべてのアプリを表示してください。", "切換其他平台，或查看全部應用。")) {
+                            Button(l("All Platforms", "全部平台", "すべて", "全部平台")) { store.selectPlatform(nil, on: shelf) }
                         }
                     } else {
                         EmptyState(symbol: shelf == .games ? "gamecontroller" : "square.grid.2x2", title: l("Nothing here yet", "这里还没有内容", "まだ何もありません", "這裡還沒有內容"),
@@ -114,11 +118,15 @@ struct ShelfPage: View {
                         HeroCard(item: top, eyebrow: shelf == .games ? l("Top game", "热门游戏", "人気のゲーム", "熱門遊戲") : l("Top app", "热门应用", "人気のアプリ", "熱門應用"))
                     }
                     let headerTitle: String = {
-                        if shelf != .games { return l("All Apps", "全部应用", "すべてのアプリ", "全部應用") }
-                        if let p = store.selectedGamePlatform {
-                            return l("\(l.gamePlatform(p)) Games", "\(l.gamePlatform(p)) 游戏", "\(l.gamePlatform(p)) ゲーム", "\(l.gamePlatform(p)) 遊戲")
+                        if let p = selected {
+                            let plat = l.gamePlatform(p)
+                            return shelf == .games
+                                ? l("\(plat) Games", "\(plat) 游戏", "\(plat) ゲーム", "\(plat) 遊戲")
+                                : l("\(plat) Apps", "\(plat) 应用", "\(plat) アプリ", "\(plat) 應用")
                         }
-                        return l("All Games", "全部游戏", "すべてのゲーム", "全部遊戲")
+                        return shelf == .games
+                            ? l("All Games", "全部游戏", "すべてのゲーム", "全部遊戲")
+                            : l("All Apps", "全部应用", "すべてのアプリ", "全部應用")
                     }()
                     ShelfHeader(title: headerTitle)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 250, maximum: 380), spacing: 22)], alignment: .leading, spacing: 26) {
@@ -130,24 +138,26 @@ struct ShelfPage: View {
     }
 }
 
-/// Horizontal platform filter pills shown on the Games shelf.
-private struct GamePlatformFilterBar: View {
+/// Horizontal platform filter pills shown on the Games and Apps shelves.
+private struct PlatformFilterBar: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
+    let shelf: StoreModel.Shelf
 
     var body: some View {
         let store = model.storeModel!
+        let selected = store.selectedPlatform(on: shelf)
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                chip(title: l("All", "全部", "すべて", "全部"), selected: store.selectedGamePlatform == nil) {
-                    store.selectGamePlatform(nil)
+                chip(title: l("All", "全部", "すべて", "全部"), selected: selected == nil) {
+                    store.selectPlatform(nil, on: shelf)
                 }
                 ForEach(StoreGamePlatform.allCases) { platform in
-                    chip(title: l.gamePlatform(platform), selected: store.selectedGamePlatform == platform) {
-                        store.selectGamePlatform(platform)
+                    chip(title: l.gamePlatform(platform), selected: selected == platform) {
+                        store.selectPlatform(platform, on: shelf)
                     }
                 }
-                if store.loadingPlatform != nil {
+                if store.loadingPlatform(on: shelf) != nil {
                     ProgressView().controlSize(.small).padding(.leading, 4)
                 }
             }

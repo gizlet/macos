@@ -709,14 +709,18 @@ private struct TypeConfigurationCard: View {
     private var symbol: String {
         if isRuntime { return "cube.box.fill" }
         if isService { return "gearshape.2.fill" }
-        if isRunnerBackedGame { return "gamecontroller.fill" }
+        if isRunnerBackedGame { return state.category == "game" ? "gamecontroller.fill" : "app.badge.checkmark" }
         return "app.badge.checkmark"
     }
 
     private var title: String {
         if isRuntime { return l("Shared Runtime Package", "共享运行时包", "共有ランタイムパッケージ", "共用執行時期套件") }
         if isService { return l("Background Service", "后台服务", "バックグラウンドサービス", "背景服務") }
-        if isRunnerBackedGame { return l("Runner / Emulator Game", "模拟器 / PortMaster 游戏", "エミュレータ / PortMaster ゲーム", "模擬器 / PortMaster 遊戲") }
+        if isRunnerBackedGame {
+            return state.category == "game"
+                ? l("Runner / Emulator Game", "模拟器 / PortMaster 游戏", "エミュレータ / PortMaster ゲーム", "模擬器 / PortMaster 遊戲")
+                : l("Runner / Emulator App", "模拟器 / PortMaster 应用", "エミュレータ / PortMaster アプリ", "模擬器 / PortMaster 應用")
+        }
         return state.category == "game"
             ? l("Native Game", "原生游戏", "ネイティブゲーム", "原生遊戲")
             : l("Native App", "原生应用", "ネイティブアプリ", "原生應用")

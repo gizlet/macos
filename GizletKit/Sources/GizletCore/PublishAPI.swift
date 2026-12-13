@@ -176,7 +176,7 @@ public struct HostedGizlet: Decodable, Equatable, Identifiable, Sendable {
     }
 
     public var effectiveGamePlatform: String? {
-        guard category == "game" && kind != "runtime" else { return nil }
+        guard kind != "service" && kind != "runtime" else { return nil }
         let normalized = platform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return (normalized?.isEmpty == false) ? normalized : StoreGamePlatform.native.rawValue
     }
@@ -464,7 +464,7 @@ public struct HostedState: Decodable, Equatable, Sendable {
     public var isHosted: Bool { kind != "github" && (key?.isHosted ?? true) }
     public var effectiveGizletKind: String { gizletKind ?? "app" }
     public var effectiveGamePlatform: String? {
-        guard category == "game" && effectiveGizletKind != "runtime" else { return nil }
+        guard effectiveGizletKind != "service" && effectiveGizletKind != "runtime" else { return nil }
         let normalized = platform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return (normalized?.isEmpty == false) ? normalized : StoreGamePlatform.native.rawValue
     }

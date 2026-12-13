@@ -856,5 +856,25 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         let saved = try await client.setLink(snail, id: "Free-ID")
         #expect(saved.id == "free-id" && saved.repo == snail.key)
         try await client.removeLink(snail)
+
+        // Category = "app" also resolves effectiveGamePlatform (defaulting to native or preserving explicit platform); services and runtimes return nil.
+        let nesAppState = try JSONDecoder().decode(HostedState.self, from: Data("""
+            {"kind": "hosted", "can_manage": true, "repo": "gizlet.io/idy/nes-tracker", "owner": "idy", "slug": "nes-tracker",
+             "id": "io.gizlet.nes-tracker", "name": "NES Tracker", "gizlet_kind": "app", "category": "app", "platform": "nes",
+             "version": "1.0.0", "next_build": 1, "latest_art": [], "builds": []}
+            """.utf8))
+        #expect(nesAppState.effectiveGamePlatform == "nes")
+        let nativeAppSummary = try JSONDecoder().decode(HostedGizletSummary.self, from: Data("""
+            {"repo": "gizlet.io/idy/plain-app", "id": "io.gizlet.plain", "name": "Plain", "kind": "app", "category": "app", "platform": null}
+            """.utf8))
+        #expect(nativeAppSummary.effectiveGamePlatform == "native")
+        let serviceSummary = try JSONDecoder().decode(HostedGizletSummary.self, from: Data("""
+            {"repo": "gizlet.io/idy/bg-svc", "id": "io.gizlet.svc", "name": "Svc", "kind": "service", "category": null, "platform": null}
+            """.utf8))
+        #expect(serviceSummary.effectiveGamePlatform == nil)
+        let runtimeSummary = try JSONDecoder().decode(HostedGizletSummary.self, from: Data("""
+            {"repo": "gizlet.io/idy/rt", "id": "io.gizlet.rt", "name": "RT", "kind": "runtime", "category": null, "platform": null}
+            """.utf8))
+        #expect(runtimeSummary.effectiveGamePlatform == nil)
     }
 }
