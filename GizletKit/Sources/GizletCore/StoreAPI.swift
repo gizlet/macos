@@ -43,7 +43,7 @@ public struct StoreChannels: Codable, Hashable, Sendable {
     }
 }
 
-/// Supported Games platforms in Store Schema 3. Legacy games with `platform == nil` default to `.native`.
+/// Supported runtime platforms for `kind = "app"` (games and apps) in Store Schema 3. Legacy apps with `platform == nil` default to `.native`.
 public enum StoreGamePlatform: String, Codable, CaseIterable, Hashable, Identifiable, Sendable {
     case native, portmaster, nes, snes, gb, gba, pce, wswan, psp
     public var id: String { rawValue }
@@ -89,9 +89,9 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
     /// Whether this gizlet is a shared runtime package (hidden from normal Store browsing).
     public var isRuntime: Bool { kind == "runtime" }
 
-    /// Effective platform string for games; legacy games with `nil` default to `"native"`.
+    /// Effective platform string for foreground apps (`kind = "app"`, both games and apps); legacy items with `nil` default to `"native"`.
     public var effectiveGamePlatform: String? {
-        guard category == "game" && !isRuntime else { return nil }
+        guard kind != "service" && !isRuntime else { return nil }
         let normalized = platform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return (normalized?.isEmpty == false) ? normalized : StoreGamePlatform.native.rawValue
     }

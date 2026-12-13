@@ -14,9 +14,9 @@ public final class StoreModel {
 
     public private(set) var featured: StoreFeatured?
     public private(set) var shelves: [Shelf: [StoreSummary]] = [:]
-    public var selectedGamePlatform: StoreGamePlatform? = nil
-    public private(set) var platformGames: [StoreGamePlatform: [StoreSummary]] = [:]
-    public private(set) var loadingPlatform: StoreGamePlatform? = nil
+    public var selectedPlatform: [Shelf: StoreGamePlatform] = [:]
+    public private(set) var platformItems: [Shelf: [StoreGamePlatform: [StoreSummary]]] = [:]
+    public private(set) var loadingPlatform: [Shelf: StoreGamePlatform] = [:]
     public private(set) var results: [StoreSummary]?
     public private(set) var loading = false
     public private(set) var error: String?
@@ -32,7 +32,7 @@ public final class StoreModel {
     public private(set) var detailErrors: [String: String] = [:]
     public private(set) var installing: [String: Double] = [:]
     private var searchTask: Task<Void, Never>?
-    private var platformTask: Task<Void, Never>?
+    private var platformTasks: [Shelf: Task<Void, Never>] = [:]
     /// When each gizlet's page last loaded, so installed gizlets' channel versions stay recent.
     private var detailLoaded: [String: Date] = [:]
     /// Whether a gizlet's newer development release has a package for this Mac,
@@ -52,13 +52,13 @@ public final class StoreModel {
         loadTask = nil
         searchTask?.cancel()
         searchTask = nil
-        platformTask?.cancel()
-        platformTask = nil
+        for task in platformTasks.values { task.cancel() }
+        platformTasks = [:]
         loading = false
-        loadingPlatform = nil
+        loadingPlatform = [:]
         featured = nil
         shelves = [:]
-        platformGames = [:]
+        platformItems = [:]
         results = nil
         details = [:]
         detailLoaded = [:]
@@ -110,10 +110,10 @@ public final class StoreModel {
                 self.featured = Self.withoutRuntimes(loaded.0)
                 shelves[.games] = loaded.1.filter { !$0.isRuntime }
                 shelves[.apps] = loaded.2.filter { !$0.isRuntime }
-                platformGames = [:]
+                platformItems = [:]
                 error = nil
-                if let active = selectedGamePlatform {
-                    selectGamePlatform(active)
+                for (shelf, active) in selectedPlatform {
+                    selectPlatform(active, on: shelf)
                 }
             } catch is CancellationError {
             } catch {
@@ -135,37 +135,53 @@ public final class StoreModel {
         queryChanged()
     }
 
-    /// Games shown on the Games shelf for `platform` (nil = All platforms). Uses server-filtered results
-    /// when loaded, falling back to local filtering (mapping `platform == nil` games to `"native"`).
-    public func games(for platform: StoreGamePlatform?) -> [StoreSummary] {
-        guard let platform else { return shelves[.games] ?? [] }
-        if let loaded = platformGames[platform] { return loaded }
-        return (shelves[.games] ?? []).filter { $0.effectiveGamePlatform == platform.rawValue }
+    public func selectedPlatform(on shelf: Shelf) -> StoreGamePlatform? {
+        selectedPlatform[shelf]
     }
 
-    /// Selects a Games platform filter and refreshes that platform's slice from the Store API.
-    public func selectGamePlatform(_ platform: StoreGamePlatform?) {
-        selectedGamePlatform = platform
-        platformTask?.cancel()
-        platformTask = nil
-        loadingPlatform = nil
+    public func loadingPlatform(on shelf: Shelf) -> StoreGamePlatform? {
+        loadingPlatform[shelf]
+    }
+
+    /// Items shown on `shelf` (`.games` or `.apps`) for `platform` (nil = All platforms). Uses server-filtered
+    /// results when loaded, falling back to local filtering (mapping `platform == nil` foreground apps to `"native"`).
+    public func items(on shelf: Shelf, for platform: StoreGamePlatform?) -> [StoreSummary] {
+        guard let platform else { return shelves[shelf] ?? [] }
+        if let loaded = platformItems[shelf]?[platform] { return loaded }
+        return (shelves[shelf] ?? []).filter { $0.effectiveGamePlatform == platform.rawValue }
+    }
+
+    public func games(for platform: StoreGamePlatform?) -> [StoreSummary] {
+        items(on: .games, for: platform)
+    }
+
+    public func apps(for platform: StoreGamePlatform?) -> [StoreSummary] {
+        items(on: .apps, for: platform)
+    }
+
+    /// Selects a platform filter for `shelf` (`.games` or `.apps`) and refreshes that slice from the Store API.
+    public func selectPlatform(_ platform: StoreGamePlatform?, on shelf: Shelf) {
+        selectedPlatform[shelf] = platform
+        platformTasks[shelf]?.cancel()
+        platformTasks[shelf] = nil
+        loadingPlatform[shelf] = nil
         guard let platform else { return }
         let generation = siteGeneration
-        loadingPlatform = platform
-        platformTask = Task {
+        loadingPlatform[shelf] = platform
+        platformTasks[shelf] = Task {
             await app.ensureSiteReady()
             guard !Task.isCancelled, siteGeneration == generation else { return }
             let client = self.client
             do {
-                let loaded = try await client.browse(category: Shelf.games.rawValue, platform: platform.rawValue)
+                let loaded = try await client.browse(category: shelf.rawValue, platform: platform.rawValue)
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                platformGames[platform] = loaded.filter { !$0.isRuntime }
+                platformItems[shelf, default: [:]][platform] = loaded.filter { !$0.isRuntime }
             } catch is CancellationError {
             } catch {
                 // Keep local fallback slice if offline or transient failure.
             }
-            if siteGeneration == generation, loadingPlatform == platform {
-                loadingPlatform = nil
+            if siteGeneration == generation, loadingPlatform[shelf] == platform {
+                loadingPlatform[shelf] = nil
             }
         }
     }
