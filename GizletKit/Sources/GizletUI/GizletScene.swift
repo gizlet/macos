@@ -184,7 +184,7 @@ struct GizletCommands: Commands {
                 .keyboardShortcut("o", modifiers: .command)
         }
         CommandMenu(l("Go", "前往", "移動", "前往")) {
-            ForEach(Array((Page.store + Page.device).enumerated()), id: \.element) { index, page in
+            ForEach(Array(Page.shortcuts.enumerated()), id: \.element) { index, page in
                 Button(page.title(l)) { go(page) }
                     .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
             }

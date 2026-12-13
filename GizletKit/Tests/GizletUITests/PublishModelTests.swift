@@ -188,6 +188,57 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         return (folder, package)
     }
 
+    @Test func listsBothSourcesAndOnlyInspectsTheChosenUpload() async throws {
+        let root = try scratchRoot()
+        let (folder, _) = try project(root)
+        try PublishSettings(projects: [snailKey: .init(folder: folder.path)], selected: snailKey).save(to: root)
+        let other = "github.com/space/moon-garden"
+        let (model, host) = try publishModel(root) { request in
+            switch request.path {
+            case "/api/v1/me": return (200, #"{"user":{"handle":"idy"}}"#)
+            case "/api/v1/me/gizlets":
+                return (200, """
+                    {"gizlets":[{"repo":"\(snailKey)","name":"Rocket Snail","updated_at":"2026-12-11T07:45:00Z"},
+                    {"repo":"\(other)","name":"Moon Garden","updated_at":"2026-12-12T08:00:00.000Z"},
+                    {"repo":"github.com/space/not-mine","can_manage":false}]}
+                    """)
+            case "/api/v1/gizlets/\(snailKey)/manage": return (200, state(next: 50, builds: devBuild(7, status: "ready", role: "latest")))
+            case "/api/v1/gizlets/\(other)/manage":
+                return (200, state(next: 1, slug: "moon-garden").replacingOccurrences(of: "gizlet.io/idy/moon-garden", with: other))
+            case "/api/v1/hosted/inspect": return (200, snailInspect)
+            default: return (404, notFound)
+            }
+        }
+        let publish = model.publishModel!
+        publish.start()
+        try await eventually(5, "the list") { publish.gizletsLoaded }
+        #expect(publish.projects(matching: "").map(\.repo) == [other, snailKey])
+        #expect(publish.projects(matching: "  rocKeT s  ").map(\.repo) == [snailKey])
+        #expect(publish.projects(matching: "SPACE/").map(\.repo) == [other])
+        #expect(publish.projects(matching: "missing").isEmpty)
+        #expect(publish.states.isEmpty && publish.scans.isEmpty)
+        await publish.loadState(snailKey)
+        #expect(publish.states[snailKey]?.recentBuild?.build == 7)
+        await publish.refresh()
+        #expect(publish.scans.isEmpty)
+        await publish.prepareUpload(other)
+        #expect(publish.scans[other] == .noFolder && publish.scans[snailKey] == nil)
+        #expect(!PublishSiteProtocol.requests(to: host).contains { $0.path.hasSuffix("/inspect") })
+        await publish.prepareUpload(snailKey)
+        try await eventually(5, "the selected folder") { if case .ready = publish.scans[snailKey] { true } else { false } }
+        #expect(publish.scans[other] == .noFolder)
+        #expect(PublishSiteProtocol.requests(to: host).filter { $0.path.hasSuffix("/inspect") }.count == 1)
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("dist/rocket-snail-os.gzl"))
+        await publish.prepareUpload(snailKey)
+        try await eventually(5, "the missing package on reopening") {
+            if case .ready(let scan) = publish.scans[snailKey] { !scan.isComplete } else { false }
+        }
+        publish.startUpload(snailKey)
+        #expect(publish.upload == nil)
+        publish.signOut()
+        #expect(publish.scans.isEmpty && publish.states.isEmpty && publish.gizlets.isEmpty)
+    }
+
     @Test func signsInWithTheDeviceFlowAndOut() async throws {
         let root = try scratchRoot()
         let (model, host) = try publishModel(root, token: nil) { request in
@@ -280,6 +331,8 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         }
         let publish = model.publishModel!
         publish.start()
+        try await eventually(5, "the list") { publish.gizletsLoaded }
+        await publish.prepareUpload(snailKey)
         try await eventually(10, "the scan") { if case .ready = publish.scans[snailKey] { true } else { false } }
         guard case .ready(let scan) = publish.scans[snailKey] else { return }
         #expect(scan.fingerprint == expected.fingerprint)
@@ -313,7 +366,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         }
         let publish = model.publishModel!
         publish.start()
-        try await eventually(5, "the state") { publish.states[snailKey] != nil }
+        try await eventually(5, "the list") { publish.gizletsLoaded }
         #expect(publish.upload == nil)
         #expect(PublishSettings.load(from: root).uploads == [pending.repo: pending])
         #expect(!PublishSiteProtocol.requests(to: host).contains { $0.path.contains("moon-garden") })
@@ -396,7 +449,8 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         publish.start()
         try await eventually(20, "both builds to be checked") { publish.upload == nil && notices.count == 2 }
         #expect(notices == ["Build #2 is ready: v0.1.0-dev.2.", "Build #7 is ready: v0.1.0-dev.7."])
-        #expect(publish.selected == snailKey)
+        #expect(publish.gizlets.first?.repo == snailKey)
+        #expect(publish.scans.isEmpty)
         #expect(server["fail-moon-garden"] == nil)
         let requests = PublishSiteProtocol.requests(to: host)
         let submitted = try #require(requests.firstIndex { $0.path.hasSuffix("/moon-garden/builds/2/submit") })
@@ -436,7 +490,9 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         var notices: [String] = []
         publish.notify = { _, body in notices.append(body) }
         publish.start()
-        try await eventually(5, "the state") { publish.states[snailKey]?.builds.count == 2 }
+        try await eventually(5, "the list") { publish.gizletsLoaded }
+        await publish.loadState(snailKey)
+        #expect(publish.states[snailKey]?.builds.count == 2)
         let build4 = try #require(publish.states[snailKey]?.builds.first { $0.tag == "v0.1.0-dev.4" })
         await publish.publishStable(build4, of: snailKey)
         #expect(notices.last == "Stable channel now points to v0.1.0-dev.4.")
@@ -537,7 +593,8 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         }
         let publish = model.publishModel!
         publish.start()
-        try await eventually(5, "ready") { publish.selected == snailKey && publish.states[snailKey] != nil }
+        try await eventually(5, "the list") { publish.gizletsLoaded }
+        await publish.prepareUpload(snailKey)
         publish.setFolder(folder, for: snailKey)
         try await eventually(10, "scan") { if case .ready = publish.scans[snailKey] { true } else { false } }
 
@@ -631,7 +688,8 @@ let snailKey = "gizlet.io/idy/rocket-snail"
             let name = "\(method) \(path)"
             server["next"] = "a"
             publish.signIn()
-            try await eventually(10, "signing in as idy") { publish.accountInfo?.handle == "idy" && publish.states[snailKey] != nil }
+            try await eventually(10, "signing in as idy") { publish.accountInfo?.handle == "idy" && publish.gizletsLoaded }
+            await publish.loadState(snailKey)
             server["hold"] = "1"
             let before = PublishSiteProtocol.requests(to: host).count
             let task = Task { await action(publish) }
@@ -649,7 +707,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
             #expect(publish.accountInfo?.handle == "maya", "\(name)")
             #expect(publish.tokens.read() == "tok-b", "\(name)")
             #expect(publish.banner?.text == "Signed in as Maya.", "\(name)")
-            #expect(publish.statusLine == nil && publish.states.isEmpty && publish.selected == nil, "\(name)")
+            #expect(publish.statusLine == nil && publish.states.isEmpty && publish.scans.isEmpty, "\(name)")
             #expect(!PublishSiteProtocol.requests(to: host).dropFirst(switched).contains { $0.path.contains("rocket-snail") }, "\(name)")
             publish.signOut()
         }
@@ -693,7 +751,9 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         var notices: [String] = []
         publish.notify = { _, body in notices.append(body) }
         publish.start()
-        try await eventually(5, "the gizlets") { publish.selected == snailKey && publish.states[snailKey] != nil }
+        try await eventually(5, "the gizlets") { publish.gizletsLoaded }
+        #expect(publish.scans.isEmpty)
+        await publish.prepareUpload(snailKey)
         try await eventually(5, "no folder yet") { publish.scans[snailKey] == .noFolder }
 
         publish.setFolder(folder, for: snailKey)
@@ -709,8 +769,10 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(notices == ["Build #4 is ready: v0.1.0-dev.4."])
         #expect(publish.banner?.installLink == "https://\(host)/k3x9")
         #expect(publish.statusLine == nil)
-
+        #expect(publish.states[snailKey]?.recentBuild?.tag == "v0.1.0-dev.4")
+        #expect(publish.states[snailKey]?.stableTag == nil)
         let requests = PublishSiteProtocol.requests(to: host)
+        #expect(!requests.contains { $0.path.hasSuffix("/stable") })
         let opened = try #require(requests.first { $0.method == "POST" && $0.path.hasSuffix("/builds") })
         let openBody = try #require(try JSONSerialization.jsonObject(with: opened.body) as? [String: Any])
         #expect((openBody["gizlet_toml"] as? String)?.hasPrefix("id = \"io.gizlet.rocket-snail\"") == true)
@@ -808,7 +870,8 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(publish.draft?.writeHosted == true)
         await publish.createFromDraft()
         #expect(publish.draft == nil)
-        #expect(publish.selected == snailKey)
+        #expect(publish.gizlets.first?.repo == snailKey)
+        #expect(publish.scans.isEmpty)
         #expect(try GizletToml.read(in: folder).hasPrefix("id = \"io.gizlet.rocket-snail\"\nname = \"Rocket Snail\"\nversion = \"0.1.0\"\nhosted = \"gizlet.io/idy/rocket-snail\"\n\n[[packages]]"))
         #expect(PublishSettings.load(from: root).folder(for: snailKey)?.path == folder.standardizedFileURL.path)
         #expect(publish.banner?.text == "Created gizlet.io/idy/rocket-snail and wrote hosted into gizlet.toml.")
@@ -855,7 +918,8 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         }
         let publish = model.publishModel!
         publish.start()
-        try await eventually(5, "the state") { publish.states[snailKey] != nil }
+        try await eventually(5, "the list") { publish.gizletsLoaded }
+        await publish.prepareUpload(snailKey)
         publish.setFolder(folder, for: snailKey)
         try await eventually(5, "the scan") { publish.scans[snailKey] == .failed(.idMismatch("io.gizlet.moon-garden")) }
     }
@@ -894,10 +958,12 @@ let snailKey = "gizlet.io/idy/rocket-snail"
     }
 
     @Test func thePublishPageIsInTheSidebar() {
-        #expect(Page.device == [.library, .updates, .card, .publish, .logs])
+        #expect(Page.device == [.library, .updates, .card, .logs])
+        #expect(Page.developer == [.publish])
+        #expect(Page.shortcuts[6] == .publish && Page.shortcuts[7] == .logs)
         #expect(Page(name: "publish") == .publish)
-        #expect(Page.publish.title(Localizer(language: .english)) == "Gizlets")
-        #expect(Page.publish.title(Localizer(language: .chinese)) == "我的作品")
+        #expect(Page.publish.title(Localizer(language: .english)) == "My Gizlets")
+        #expect(Page.publish.title(Localizer(language: .chinese)) == "我的 Gizlets")
     }
 
     /// Cancelling sign-in while `/me` is in flight must not keep the token in the keychain.
@@ -932,8 +998,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         try await eventually(5, "signed out on restart") { second.publishModel!.account == .signedOut }
     }
 
-    /// A submitted build stays in `publish.json` until its checks finish, so restarting while another
-    /// gizlet is selected still watches and announces it.
+    /// A legacy stable tag may share a build number with the development upload being checked.
     @Test func aSubmittedBuildIsKeptUntilCheckedAcrossRestart() async throws {
         let root = try scratchRoot()
         let server = FakePublishServer()
@@ -950,7 +1015,10 @@ let snailKey = "gizlet.io/idy/rocket-snail"
             case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/manage"): return (200, state(next: 1))
             case ("GET", "/api/v1/gizlets/gizlet.io/idy/moon-garden/manage"):
                 let status = server["done"] == nil ? "checking" : "ready"
-                return (200, state(next: 5, builds: devBuild(4, status: status, role: status == "ready" ? "latest" : "pending"), slug: "moon-garden"))
+                let stable = devBuild(4, status: "ready", role: "stable", isStable: true)
+                    .replacingOccurrences(of: "0.1.0-dev.4", with: "0.1.0")
+                let dev = devBuild(4, status: status, role: status == "ready" ? "latest" : "pending")
+                return (200, state(next: 5, stable: "v0.1.0", builds: "\(stable), \(dev)", slug: "moon-garden"))
             default: return (404, #"{"error":{"code":"not_found","message":"no"}}"#)
             }
         }
@@ -958,11 +1026,15 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         var notices: [String] = []
         publish.notify = { (_: String, body: String) in notices.append(body) }
         publish.start()
-        try await eventually(10, "watching moon-garden") { publish.upload?.repo == moonKey && publish.upload?.phase == .checking }
+        try await eventually(10, "watching moon-garden") { publish.states[moonKey]?.builds.count == 2 }
+        #expect(publish.upload?.repo == moonKey && publish.upload?.phase == .checking)
+        #expect(notices.isEmpty)
         // Still persisted while checking.
         #expect(PublishSettings.load(from: root).uploads[moonKey]?.submitted == true)
         server["done"] = "1"
         try await eventually(10, "moon-garden ready") { publish.upload == nil && notices == ["Build #4 is ready: v0.1.0-dev.4."] }
+        #expect(publish.states[moonKey]?.stableTag == "v0.1.0")
+        #expect(publish.gizlets.first?.repo == moonKey)
         #expect(PublishSettings.load(from: root).uploads.isEmpty)
     }
 
@@ -997,7 +1069,9 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         }
         let publish = model.publishModel!
         publish.start()
-        try await eventually(10, "state loaded") { publish.states[snailKey]?.gizletID == "old-id" }
+        try await eventually(10, "the list") { publish.gizletsLoaded }
+        await publish.loadState(snailKey)
+        #expect(publish.states[snailKey]?.gizletID == "old-id")
 
         #expect(await publish.checkLink("new-id", for: snailKey) == .available)
         // Local validation blocks too-short IDs before sending a network request.

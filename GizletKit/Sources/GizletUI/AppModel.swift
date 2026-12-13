@@ -12,9 +12,11 @@ public enum Page: String, CaseIterable, Identifiable, Hashable {
     case discover, games, apps, library, updates, card, publish, logs, handhelds, settings
     public var id: String { rawValue }
 
-    /// The pages in the sidebar, in its two groups.
     static let store: [Page] = [.discover, .games, .apps]
-    static let device: [Page] = [.library, .updates, .card, .publish, .logs]
+    static let device: [Page] = [.library, .updates, .card, .logs]
+    static let developer: [Page] = [.publish]
+    // Keep the existing Go shortcuts (⌘7 for My Gizlets, ⌘8 for Logs).
+    static let shortcuts: [Page] = store + [.library, .updates, .card, .publish, .logs]
 
     /// A page by name, as `GIZLET_PAGE` gives it; `flash` is the TF card page's earlier name.
     public init?(name: String) {
