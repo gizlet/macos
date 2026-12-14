@@ -1129,22 +1129,19 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         let model = AppModel(root: root, tokens: MemoryTokenStore(nil))
         let session = PublishSiteProtocol.serve(host) { request in
             switch request.path {
-            case "/api/v1/featured":
-                return (200, """
-                    {"hero":[
-                      {"repo":"github.com/gizlet/rt","id":"io.gizlet.rt","name":"RT","kind":"runtime","category":"app"},
-                      {"repo":"github.com/gizlet/hero-game","id":"io.gizlet.hero","name":"Hero","kind":"app","category":"game"}
-                    ],"sections":[
-                      {"id":"games","title":"Games","gizlets":[
-                        {"repo":"github.com/gizlet/rt","id":"io.gizlet.rt","name":"RT","kind":"runtime","category":"app"},
-                        {"repo":"github.com/gizlet/hero-game","id":"io.gizlet.hero","name":"Hero","kind":"app","category":"game"}
-                      ]}
-                    ]}
-                    """)
             case "/api/v1/gizlets":
                 let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
+                let mark = query.first(where: { $0.name == "mark" })?.value
                 let category = query.first(where: { $0.name == "category" })?.value
                 let platform = query.first(where: { $0.name == "platform" })?.value
+                if mark == "awesome" {
+                    return (200, """
+                        {"gizlets":[
+                          {"repo":"github.com/gizlet/rt","id":"io.gizlet.rt","name":"RT","kind":"runtime","category":"app"},
+                          {"repo":"github.com/gizlet/hero-game","id":"io.gizlet.hero","name":"Hero","kind":"app","category":"game"}
+                        ]}
+                        """)
+                }
                 if category == "app" {
                     if platform == "nes" {
                         return (200, """
@@ -1182,7 +1179,8 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         model.storeModel.client = StoreClient(site: model.site, platform: model.platform, session: session)
         await model.storeModel.reload()
 
-        // Runtimes are stripped defensively from hero, sections, and shelves.
+        // Runtimes are stripped defensively from hero, sections, and shelves, and Discover never calls /v1/featured.
+        #expect(!PublishSiteProtocol.requests(to: host).contains { $0.path == "/api/v1/featured" })
         #expect(model.storeModel.featured?.hero.map(\.repo) == ["github.com/gizlet/hero-game"])
         #expect(model.storeModel.featured?.sections.first?.gizlets.map(\.repo) == ["github.com/gizlet/hero-game"])
         #expect(model.storeModel.shelves[.games]?.map(\.repo) == ["github.com/gizlet/legacy-game", "github.com/gizlet/pm-game"])

@@ -102,14 +102,17 @@ public final class StoreModel {
                 }
             }
             do {
-                async let featured = client.featured()
+                async let awesome = client.awesome()
                 async let games = client.browse(category: Shelf.games.rawValue)
                 async let apps = client.browse(category: Shelf.apps.rawValue)
-                let loaded = try await (featured, games, apps)
+                let loaded = try await (awesome, games, apps)
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                self.featured = Self.withoutRuntimes(loaded.0)
-                shelves[.games] = loaded.1.filter { !$0.isRuntime }
-                shelves[.apps] = loaded.2.filter { !$0.isRuntime }
+                let awesomeItems = loaded.0.filter { !$0.isRuntime }
+                let gameItems = loaded.1.filter { !$0.isRuntime }
+                let appItems = loaded.2.filter { !$0.isRuntime }
+                self.featured = Self.makeDiscover(awesome: awesomeItems, games: gameItems, apps: appItems)
+                shelves[.games] = gameItems
+                shelves[.apps] = appItems
                 platformItems = [:]
                 error = nil
                 for (shelf, active) in selectedPlatform {
@@ -186,15 +189,40 @@ public final class StoreModel {
         }
     }
 
-    private static func withoutRuntimes(_ featured: StoreFeatured) -> StoreFeatured {
-        var copy = featured
-        copy.hero = copy.hero.filter { !$0.isRuntime }
-        copy.sections = copy.sections.compactMap { section in
-            var s = section
-            s.gizlets = s.gizlets.filter { !$0.isRuntime }
-            return s.gizlets.isEmpty ? nil : s
+    private static func makeDiscover(awesome: [StoreSummary], games: [StoreSummary], apps: [StoreSummary]) -> StoreFeatured {
+        var fallback: [StoreSummary] = []
+        var seen = Set<String>()
+        for item in games + apps where seen.insert(item.repo.lowercased()).inserted {
+            fallback.append(item)
+            if fallback.count == 3 { break }
         }
-        return copy
+        let hero = awesome.isEmpty ? fallback : awesome
+        var sections: [StoreSection] = []
+        if !awesome.isEmpty {
+            sections.append(StoreSection(
+                id: "staff-picks",
+                title: "Awesome",
+                titles: ["zh-CN": "编辑精选", "zh-TW": "編輯精選", "ja": "編集部のおすすめ"],
+                gizlets: awesome
+            ))
+        }
+        if !games.isEmpty {
+            sections.append(StoreSection(
+                id: "games",
+                title: "Games",
+                titles: ["zh-CN": "游戏", "zh-TW": "遊戲", "ja": "ゲーム"],
+                gizlets: Array(games.prefix(12))
+            ))
+        }
+        if !apps.isEmpty {
+            sections.append(StoreSection(
+                id: "apps",
+                title: "Apps & tools",
+                titles: ["zh-CN": "应用", "zh-TW": "應用", "ja": "アプリ"],
+                gizlets: Array(apps.prefix(12))
+            ))
+        }
+        return StoreFeatured(hero: hero, sections: sections)
     }
 
     private func queryChanged() {

@@ -208,6 +208,13 @@ public struct StoreSection: Codable, Identifiable, Hashable, Sendable {
     public var titles: [String: String]?
     public var gizlets: [StoreSummary]
 
+    public init(id: String, title: String, titles: [String: String]? = nil, gizlets: [StoreSummary]) {
+        self.id = id
+        self.title = title
+        self.titles = titles
+        self.gizlets = gizlets
+    }
+
     public func title(for language: String) -> String { localized(titles ?? [:], language) ?? title }
 }
 
@@ -449,14 +456,20 @@ public struct StoreClient: Sendable {
         rewrite(try await get("/v1/featured", catalogQuery))
     }
 
-    /// Listed gizlets, optionally of one category (`game` or `app`), game platform, and matching words.
-    /// Leave sorting to the Store (Fame) unless a caller requests a different order.
-    public func browse(category: String? = nil, platform: String? = nil, words: String? = nil, sort: String? = nil) async throws -> [StoreSummary] {
+    /// Listed gizlets marked `awesome` by curators, in the Store's unified `default` order.
+    public func awesome() async throws -> [StoreSummary] {
+        try await browse(mark: "awesome")
+    }
+
+    /// Listed gizlets, optionally of one category (`game` or `app`), game platform, mark (`awesome`), and matching words.
+    /// Leave sorting to the Store (`default`) unless a caller requests a different order.
+    public func browse(category: String? = nil, platform: String? = nil, mark: String? = nil, words: String? = nil, sort: String? = nil) async throws -> [StoreSummary] {
         struct Page: Decodable { var gizlets: [StoreSummary] }
         var query = catalogQuery + [URLQueryItem(name: "limit", value: "48")]
         if let sort { query.append(URLQueryItem(name: "sort", value: sort)) }
         if let category { query.append(URLQueryItem(name: "category", value: category)) }
         if let platform { query.append(URLQueryItem(name: "platform", value: platform)) }
+        if let mark { query.append(URLQueryItem(name: "mark", value: mark)) }
         if let words = words?.trimmingCharacters(in: .whitespacesAndNewlines), !words.isEmpty {
             query.append(URLQueryItem(name: "q", value: words))
         }
