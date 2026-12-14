@@ -876,13 +876,13 @@ public final class RemoteModel {
     /// Sends the newest release's Runtime and Launcher, as the handheld's own update would install them.
     public func updateSystem(_ id: String) async {
         guard let bundle = systemUpdate(for: id) else { return }
-        let runningRuntime = infos[id]?.system?.runtime
+        let system = infos[id]?.system
         await run(id, "system") { link, turn in
             self.show(turn, Transfer(title: self.l("Downloading Gizlet OS \(bundle.tag)", "正在下载质子 OS \(bundle.tag)", "Gizlet OS \(bundle.tag) をダウンロード中", "正在下載質子 OS \(bundle.tag)"), fraction: nil))
             defer { self.show(turn, nil) }
             let folder = try await self.verifiedSystemBundle(bundle.tag)
             let uploads = try await self.uploadsFolder(link, turn)
-            if runningRuntime != bundle.tag {
+            if system?.needsRuntimeUpdate(bundleTag: bundle.tag, bundleRuntimeSHA256: bundle.runtime.sha256) ?? true {
                 self.show(turn, Transfer(title: "Runtime \(bundle.tag)", fraction: 0))
                 _ = try await link.updateSystem(.runtime, file: folder.appendingPathComponent(bundle.runtime.path), uploads: uploads, progress: self.reporter(id))
             }

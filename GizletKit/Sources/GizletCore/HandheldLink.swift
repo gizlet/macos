@@ -318,6 +318,7 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
         public var base: String?
         public var launcher: String?
         public var runtime: String?
+        public var runtimeSHA256: String?
         public var channel: String?
         public var os: String?
         public var model: String?
@@ -328,14 +329,16 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
 
         enum CodingKeys: String, CodingKey {
             case base, launcher, runtime, channel, os, model, kernel, storage, battery
+            case runtimeSHA256 = "runtime_sha256"
             case gizletOS = "gizlet_os"
         }
 
-        public init(base: String? = nil, launcher: String? = nil, runtime: String? = nil, channel: String? = nil, os: String? = nil,
+        public init(base: String? = nil, launcher: String? = nil, runtime: String? = nil, runtimeSHA256: String? = nil, channel: String? = nil, os: String? = nil,
                     model: String? = nil, kernel: String? = nil, gizletOS: Bool = true, storage: [Storage] = [], battery: Battery? = nil) {
             self.base = base
             self.launcher = launcher
             self.runtime = runtime
+            self.runtimeSHA256 = runtimeSHA256
             self.channel = channel
             self.os = os
             self.model = model
@@ -350,6 +353,7 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
             base = try container.decodeIfPresent(String.self, forKey: .base)
             launcher = try container.decodeIfPresent(String.self, forKey: .launcher)
             runtime = try container.decodeIfPresent(String.self, forKey: .runtime)
+            runtimeSHA256 = try container.decodeIfPresent(String.self, forKey: .runtimeSHA256)
             channel = try container.decodeIfPresent(String.self, forKey: .channel)
             os = try container.decodeIfPresent(String.self, forKey: .os)
             model = try container.decodeIfPresent(String.self, forKey: .model)
@@ -358,6 +362,16 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
             storage = try container.decodeIfPresent([Storage].self, forKey: .storage) ?? []
             // A battery it cannot read is no battery, not a handheld it cannot show.
             battery = (try? container.decodeIfPresent(Battery.self, forKey: .battery)) ?? nil
+        }
+
+        /// Whether a release bundle carries a different Runtime image than the handheld is running.
+        /// Prefers SHA-256 comparison (for content-addressed `r1-<hex>` IDs) and falls back to
+        /// comparing the legacy release tag on older handhelds that omit `runtime_sha256`.
+        public func needsRuntimeUpdate(bundleTag: String, bundleRuntimeSHA256: String) -> Bool {
+            if let sha = runtimeSHA256?.trimmingCharacters(in: .whitespacesAndNewlines), !sha.isEmpty {
+                return sha.caseInsensitiveCompare(bundleRuntimeSHA256) != .orderedSame
+            }
+            return runtime != bundleTag
         }
     }
 

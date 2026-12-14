@@ -450,4 +450,27 @@ private let keyPEM = """
         }
         await #expect(throws: HandheldError.mismatch(expected: keyOther, presented: keyA)) { try await link.connect() }
     }
+
+    @Test func runtimeUpdateDecisionPrefersRuntimeSHA256AndFallsBackToLegacyTag() throws {
+        let shaA = String(repeating: "a", count: 64)
+        let shaB = String(repeating: "b", count: 64)
+
+        let modern = try JSONDecoder().decode(
+            HandheldInfo.System.self,
+            from: Data(#"{"launcher": "v0.13.0", "runtime": "r1-7a9c4e12", "runtime_sha256": "\#(shaA)", "gizlet_os": true, "storage": []}"#.utf8)
+        )
+        #expect(modern.runtime == "r1-7a9c4e12")
+        #expect(modern.runtimeSHA256 == shaA)
+        #expect(!modern.needsRuntimeUpdate(bundleTag: "v0.13.1", bundleRuntimeSHA256: shaA))
+        #expect(!modern.needsRuntimeUpdate(bundleTag: "v0.13.1", bundleRuntimeSHA256: shaA.uppercased()))
+        #expect(modern.needsRuntimeUpdate(bundleTag: "v0.13.1", bundleRuntimeSHA256: shaB))
+
+        let legacy = try JSONDecoder().decode(
+            HandheldInfo.System.self,
+            from: Data(#"{"launcher": "v0.12.2", "runtime": "v0.12.2", "gizlet_os": true, "storage": []}"#.utf8)
+        )
+        #expect(legacy.runtimeSHA256 == nil)
+        #expect(!legacy.needsRuntimeUpdate(bundleTag: "v0.12.2", bundleRuntimeSHA256: shaB))
+        #expect(legacy.needsRuntimeUpdate(bundleTag: "v0.13.0", bundleRuntimeSHA256: shaA))
+    }
 }
