@@ -13,7 +13,7 @@ import Observation
 /// opened, after authorization, and against the opened device itself.
 @MainActor @Observable
 public final class FlashModel {
-    public enum Source: Equatable {
+    public enum Source: Equatable, Hashable {
         case cached(OSBoard)
         case file(URL)
     }
@@ -54,6 +54,8 @@ public final class FlashModel {
     }
     /// The boot partition `features` of each image read, by SHA-256.
     private var cachedFeatures: [String: Set<String>] = [:]
+    /// The boot partition `dtbs/boards.json` catalog of each image read, by SHA-256.
+    private var cachedBoardCatalogs: [String: BoardCatalog?] = [:]
     public var selection: String?
     private var started = false
     private var releaseCheck: Task<Void, Never>?
@@ -491,6 +493,28 @@ public final class FlashModel {
         }.value
         cachedFeatures[image.sha256] = features
         return features
+    }
+
+    /// Reads `dtbs/boards.json` from an uncompressed disk image file when `dtbs/selection.txt` exists.
+    func boardCatalog(ofFile url: URL) async -> BoardCatalog? {
+        await Task.detached(priority: .userInitiated) { () -> BoardCatalog? in
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? handle.close() }
+            let read: (UInt64, Int) throws -> Data = { offset, count in
+                try handle.seek(toOffset: offset)
+                return try handle.read(upToCount: count) ?? Data()
+            }
+            guard let layout = try? CardLayout.read(read) else { return nil }
+            return try? FATRootReader.boardCatalog(partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, read: read)
+        }.value
+    }
+
+    /// The boot partition `dtbs/boards.json` catalog of a prepared image, cached by SHA-256.
+    func boardCatalog(of image: PreparedImage) async -> BoardCatalog? {
+        if let known = cachedBoardCatalogs[image.sha256] { return known }
+        let catalog = await boardCatalog(ofFile: image.url)
+        cachedBoardCatalogs[image.sha256] = catalog
+        return catalog
     }
 
     // MARK: Cards

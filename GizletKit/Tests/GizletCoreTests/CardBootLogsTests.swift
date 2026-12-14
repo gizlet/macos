@@ -312,38 +312,44 @@ import Testing
         let vol = try makeVolumeDir("GIZLETBOOT")
         let fm = FileManager.default
 
-        // Place both clearable logs and protected OS boot files
+        // Place both clearable logs and protected OS boot files (including dtbs/)
         for name in ["uboot.log", "gizlet.log", "gizlet-late.log", "emmc-0.dtb", "emmc-boot.txt"] {
             try Data("log".utf8).write(to: vol.mountPoint.appendingPathComponent(name))
         }
-        for keep in ["Image", "boot.scr", "g80c.dtb", "features", "setup.ini"] {
+        for keep in ["Image", "boot.scr", "features", "setup.ini"] {
             try Data("os".utf8).write(to: vol.mountPoint.appendingPathComponent(keep))
         }
+        let dtbsDir = vol.mountPoint.appendingPathComponent("dtbs", isDirectory: true)
+        try fm.createDirectory(at: dtbsDir, withIntermediateDirectories: true)
+        try Data("auto\n".utf8).write(to: dtbsDir.appendingPathComponent("selection.txt"))
+        try Data("dtb".utf8).write(to: dtbsDir.appendingPathComponent("g80c.dtb"))
+        try Data("dtb".utf8).write(to: dtbsDir.appendingPathComponent("r36s-v20.dtb"))
 
         // Toggle diag-safe
         try CardBootLogs.setDiagSafe(true, on: vol)
         #expect(CardBootLogs.readDiagnosticOptions(volume: vol).diagSafe)
         #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
 
-        // Set force-g80c then replace with force-r36s-v20
-        try CardBootLogs.setForceBoard(.g80c, on: vol)
-        #expect(CardBootLogs.readDiagnosticOptions(volume: vol).forceBoard == .g80c)
-        try CardBootLogs.setForceBoard(.r36sV20, on: vol)
-        #expect(CardBootLogs.readDiagnosticOptions(volume: vol).forceBoard == .r36sV20)
-        #expect(!fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("force-g80c").path))
-        #expect(CardBootLogs.inspect(volumes: [vol]).summary.contains("overrides=diag-safe,force-r36s-v20"))
+        // Set dtbs/selection.txt to g80c.dtb then replace with r36s-v20.dtb
+        try CardBootLogs.setBoardSelection(.dtb("g80c.dtb"), on: vol)
+        #expect(CardBootLogs.readDiagnosticOptions(volume: vol).boardSelection == "g80c.dtb")
+        try CardBootLogs.setBoardSelection(.dtb("r36s-v20.dtb"), on: vol)
+        #expect(CardBootLogs.readDiagnosticOptions(volume: vol).boardSelection == "r36s-v20.dtb")
+        let summary = CardBootLogs.inspect(volumes: [vol]).summary
+        #expect(summary.contains("overrides=diag-safe"))
+        #expect(summary.contains("board_selection=r36s-v20.dtb"))
 
-        // Clear old logs: deletes only log/emmc dump files, keeps OS files and active flags
+        // Clear old logs: deletes only log/emmc dump files, keeps OS files, dtbs/, and active flags
         let removed = try CardBootLogs.clearOldLogs(on: vol)
         #expect(Set(removed) == ["uboot.log", "gizlet.log", "gizlet-late.log", "emmc-0.dtb", "emmc-boot.txt"])
-        for keep in ["Image", "boot.scr", "g80c.dtb", "features", "setup.ini", "diag-safe", "force-r36s-v20"] {
+        for keep in ["Image", "boot.scr", "features", "setup.ini", "diag-safe", "dtbs/selection.txt", "dtbs/g80c.dtb"] {
             #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent(keep).path))
         }
 
-        // Turn off diag-safe & force board
+        // Turn off diag-safe & reset selection to auto
         try CardBootLogs.setDiagSafe(false, on: vol)
-        try CardBootLogs.setForceBoard(nil, on: vol)
-        #expect(CardBootLogs.readDiagnosticOptions(volume: vol) == DiagnosticOptions())
+        try CardBootLogs.setBoardSelection(.auto, on: vol)
+        #expect(CardBootLogs.readDiagnosticOptions(volume: vol) == DiagnosticOptions(diagSafe: false, boardSelection: "auto"))
     }
 
     @Test func refusesAnyWriteOrDeleteOnStockCardVolumes() throws {
@@ -355,7 +361,7 @@ import Testing
             try CardBootLogs.setDiagSafe(true, on: stockVol)
         }
         #expect(throws: BootLogsError.readOnlyVolume("BOOT")) {
-            try CardBootLogs.setForceBoard(.g80c, on: stockVol)
+            try CardBootLogs.setBoardSelection(.dtb("g80c.dtb"), on: stockVol)
         }
         #expect(throws: BootLogsError.readOnlyVolume("BOOT")) {
             try CardBootLogs.clearOldLogs(on: stockVol)
@@ -607,7 +613,7 @@ import Testing
             try CardBootLogs.setDiagSafe(true, on: primary)
         }
         #expect(throws: BootLogsError.readOnlyVolume("GIZLETBOOT")) {
-            try CardBootLogs.setForceBoard(.g80c, on: primary)
+            try CardBootLogs.setBoardSelection(.dtb("g80c.dtb"), on: primary)
         }
         #expect(throws: BootLogsError.readOnlyVolume("GIZLETBOOT")) {
             try CardBootLogs.clearOldLogs(on: primary)
@@ -668,7 +674,9 @@ import Testing
         let fm = FileManager.default
         try Data("u".utf8).write(to: vol.mountPoint.appendingPathComponent("uboot.log"))
         try Data("g".utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet.log"))
-        try Data("f".utf8).write(to: vol.mountPoint.appendingPathComponent("force-g80c"))
+        let dtbsDir = vol.mountPoint.appendingPathComponent("dtbs", isDirectory: true)
+        try fm.createDirectory(at: dtbsDir, withIntermediateDirectories: true)
+        try Data("g80c.dtb\n".utf8).write(to: dtbsDir.appendingPathComponent("selection.txt"))
 
         // Mismatched expected partition BSD device must be rejected via fstatfs(dirfd) without touching any file.
         let wrongDeviceVol = BootLogVolume(
@@ -683,13 +691,13 @@ import Testing
             try CardBootLogs.setDiagSafe(true, on: wrongDeviceVol)
         }
         #expect(throws: BootLogsError.cardChanged("GIZLETBOOT")) {
-            try CardBootLogs.setForceBoard(.r36sV20, on: wrongDeviceVol)
+            try CardBootLogs.setBoardSelection(.dtb("r36s-v20.dtb"), on: wrongDeviceVol)
         }
         #expect(throws: BootLogsError.cardChanged("GIZLETBOOT")) {
             try CardBootLogs.clearOldLogs(on: wrongDeviceVol)
         }
         #expect(!fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
-        #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("force-g80c").path))
+        #expect(try String(contentsOf: dtbsDir.appendingPathComponent("selection.txt"), encoding: .utf8) == "g80c.dtb\n")
         #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("uboot.log").path))
 
         // Failed live identity check after opening dirfd must also reject without modifying files.
@@ -714,13 +722,12 @@ import Testing
         // Validated single-dirfd path succeeds when identity check passes (checking verifyIdentity invoked once per mutation).
         var checks = 0
         try CardBootLogs.setDiagSafe(true, on: vol, verifyIdentity: { checks += 1; return true })
-        try CardBootLogs.setForceBoard(.r36sV20, on: vol, verifyIdentity: { checks += 1; return true })
+        try CardBootLogs.setBoardSelection(.dtb("r36s-v20.dtb"), on: vol, verifyIdentity: { checks += 1; return true })
         let removed = try CardBootLogs.clearOldLogs(on: vol, verifyIdentity: { checks += 1; return true })
         #expect(checks == 3)
         #expect(Set(removed) == ["uboot.log", "gizlet.log"])
         #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
-        #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("force-r36s-v20").path))
-        #expect(!fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("force-g80c").path))
+        #expect(try String(contentsOf: dtbsDir.appendingPathComponent("selection.txt"), encoding: .utf8) == "r36s-v20.dtb\n")
     }
 
     // MARK: - Rule-Based Discovery, Exclusions, Budget, Tail Truncation & Late Merge
@@ -1031,5 +1038,53 @@ import Testing
         #expect(!inspectWithSymDir.files.contains(where: { $0.displayName.contains("keep.log") }))
         _ = try CardBootLogs.clearOldLogs(on: vol)
         #expect(try String(contentsOf: outsideSnap, encoding: .utf8) == "OUTSIDE_KEEP")
+    }
+
+    @Test func readsAndWritesBoardConfigSafelyAndHidesOnOlderCards() throws {
+        let fm = FileManager.default
+        let oldCard = try makeVolumeDir("GIZLETBOOT")
+        try Data("card-inbox\n".utf8).write(to: oldCard.mountPoint.appendingPathComponent("features"))
+        #expect(CardBootLogs.readBoardConfig(volume: oldCard) == nil)
+
+        let vol = try makeVolumeDir("GIZLETBOOT")
+        let dtbs = vol.mountPoint.appendingPathComponent("dtbs", isDirectory: true)
+        try fm.createDirectory(at: dtbs, withIntermediateDirectories: true)
+        let manifest = """
+        {
+          "schema_version": 1,
+          "default_dtb": "r36s-v30.dtb",
+          "boards": [
+            {"id": "r36s-v30", "dtb": "r36s-v30.dtb", "name": "R36S / V30", "hint": {"en": "Panel 0 & Panel 4", "zh-CN": "原版与 V30"}, "root": "PARTUUID=36335030-02"},
+            {"id": "r36-g80ca", "dtb": "g80c.dtb", "name": "R36S Clone (G80C)", "hint": {"en": "G80CA-MB"}, "root": "PARTUUID=36335030-02"}
+          ]
+        }
+        """
+        try Data(manifest.utf8).write(to: dtbs.appendingPathComponent("boards.json"))
+        try Data("\u{FEFF}# comment\r\n  G80C.DTB \r\n".utf8).write(to: dtbs.appendingPathComponent("selection.txt"))
+        try Data("dtb".utf8).write(to: dtbs.appendingPathComponent("r36s-v30.dtb"))
+        try Data("dtb".utf8).write(to: dtbs.appendingPathComponent("g80c.dtb"))
+        try Data("dtb".utf8).write(to: dtbs.appendingPathComponent("my-custom.dtb"))
+
+        let config = try #require(CardBootLogs.readBoardConfig(volume: vol))
+        #expect(config.selection == .dtb("g80c.dtb"))
+        #expect(config.invalidToken == nil)
+        #expect(config.catalog?.boards.count == 2)
+        #expect(config.availableDTBs == ["g80c.dtb", "my-custom.dtb", "r36s-v30.dtb"])
+
+        // Invalid filename rejected before opening files
+        #expect(throws: BootLogsError.unsafePath("../evil.dtb")) {
+            try CardBootLogs.setBoardSelection(.dtb("../evil.dtb"), on: vol)
+        }
+
+        // Symlinked dtbs/selection.txt must be refused without modifying outside target
+        let outside = try temporaryDirectory("sel-outside")
+        let victim = outside.appendingPathComponent("victim.txt")
+        try Data("UNTOUCHED".utf8).write(to: victim)
+        try fm.removeItem(at: dtbs.appendingPathComponent("selection.txt"))
+        try fm.createSymbolicLink(at: dtbs.appendingPathComponent("selection.txt"), withDestinationURL: victim)
+        #expect(throws: BootLogsError.unsafePath("dtbs/selection.txt")) {
+            try CardBootLogs.setBoardSelection(.dtb("g80c.dtb"), on: vol)
+        }
+        #expect(try String(contentsOf: victim, encoding: .utf8) == "UNTOUCHED")
     }
 }

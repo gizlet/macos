@@ -223,6 +223,11 @@ public final class CardModel {
     private var writingFiles: Set<URL> = []
     /// What the boot partitions of the cards in the list said, read while they were mounted.
     private var previews: [DiskIdentity: BootInfo] = [:]
+    /// Board selection state read from each card's `GIZLETBOOT/dtbs/`.
+    private var boardConfigs: [DiskIdentity: CardBoardConfig] = [:]
+    public private(set) var boardSelectionSaving = false
+    public private(set) var boardSelectionError: String?
+    public private(set) var boardSelectionSavedDisk: DiskIdentity?
 
     // App changes
     /// The changes on the page, in the order they were made.
@@ -247,6 +252,8 @@ public final class CardModel {
     public var uncheckedFavorites: Set<String> = []
     public var checkedServices: Set<String> = []
     public private(set) var eraseImageFeatures: Set<String>?
+    public private(set) var eraseBoardCatalog: BoardCatalog?
+    public var eraseBoardSelection: BoardSelection = .auto
 
     // Files
     public private(set) var profileID: String?
@@ -288,14 +295,107 @@ public final class CardModel {
     /// A Gizlet OS card has the `GIZLETBOOT` boot partition.
     public func isGizletCard(_ disk: DiskInfo) -> Bool { disk.volumeNames.contains("GIZLETBOOT") }
 
+    /// One option shown in the card's Start board picker (catalog entry, custom `.dtb`, or missing target).
+    public struct BoardChoice: Equatable, Hashable, Identifiable {
+        public var selection: BoardSelection
+        public var name: String
+        public var hint: String?
+        public var isCustom: Bool = false
+        public var isMissing: Bool = false
+
+        public var id: BoardSelection { selection }
+
+        public func label(_ l: Localizer) -> String {
+            if isMissing {
+                return l("\(name) (not found in dtbs/)", "\(name)（dtbs/ 中未找到）", "\(name)（dtbs/ に見つかりません）", "\(name)（dtbs/ 中找不到）")
+            }
+            if isCustom {
+                return l("\(name) (custom DTB)", "\(name)（自定义 DTB）", "\(name)（カスタム DTB）", "\(name)（自訂 DTB）")
+            }
+            if let hint, !hint.isEmpty {
+                return "\(name) — \(hint)"
+            }
+            return name
+        }
+    }
+
     /// The model and last start of a Gizlet OS card, from its mounted boot partition.
     public func preview(_ disk: DiskInfo) -> BootInfo? { previews[disk.identity] }
 
+    /// The `dtbs/` board selection state of a mounted Gizlet OS card (`nil` for older OS cards).
+    public func boardConfig(_ disk: DiskInfo) -> CardBoardConfig? { boardConfigs[disk.identity] }
+
+    /// Choices shown in the "This Card" Start board picker (excluding the leading Auto-detect option).
+    public func boardChoices(for config: CardBoardConfig) -> [BoardChoice] {
+        var choices: [BoardChoice] = []
+        var known = Set<String>()
+        let availableSet = Set(config.availableDTBs.map { $0.lowercased() })
+        if let catalog = config.catalog {
+            for board in catalog.boards {
+                let lower = board.dtb.lowercased()
+                guard availableSet.isEmpty || availableSet.contains(lower) else { continue }
+                known.insert(lower)
+                choices.append(BoardChoice(
+                    selection: .dtb(lower),
+                    name: board.name,
+                    hint: board.localizedHint(for: l.tag)
+                ))
+            }
+        }
+        for dtb in config.availableDTBs {
+            let lower = dtb.lowercased()
+            guard !known.contains(lower) else { continue }
+            known.insert(lower)
+            choices.append(BoardChoice(selection: .dtb(lower), name: lower, hint: nil, isCustom: true))
+        }
+        if case .dtb(let selected) = config.selection, !known.contains(selected.lowercased()) {
+            choices.append(BoardChoice(selection: .dtb(selected.lowercased()), name: selected.lowercased(), hint: nil, isMissing: true))
+        }
+        return choices
+    }
+
     func loadPreview(_ disk: DiskInfo) async {
-        guard isGizletCard(disk), previews[disk.identity] == nil,
+        guard isGizletCard(disk),
               let volume = disk.volumes.first(where: { $0.name == "GIZLETBOOT" })?.mountPoint else { return }
-        let info = await Task.detached(priority: .userInitiated) { BootInfo.read(volume: volume) }.value
-        previews[disk.identity] = info
+        if previews[disk.identity] == nil {
+            let info = await Task.detached(priority: .userInitiated) { BootInfo.read(volume: volume) }.value
+            previews[disk.identity] = info
+        }
+        let config = await Task.detached(priority: .userInitiated) { CardBootLogs.readBoardConfig(disk: disk) }.value
+        boardConfigs[disk.identity] = config
+        if boardSelectionSavedDisk != disk.identity {
+            boardSelectionError = nil
+        }
+    }
+
+    /// Writes `GIZLETBOOT/dtbs/selection.txt` on a mounted Gizlet OS card without admin authorization.
+    public func setBoardSelection(_ selection: BoardSelection, on disk: DiskInfo) async {
+        guard !isBusy, !boardSelectionSaving, disk.isWritable else { return }
+        guard let liveDisk = flash.disks.first(where: { $0.identity == disk.identity }),
+              let gizletVol = CardBootLogs.volumes(of: liveDisk).first(where: \.isGizletBoot) else {
+            boardSelectionError = app.l.describe(FlashError.cardChanged)
+            return
+        }
+        if boardConfigs[disk.identity]?.selection == selection && boardConfigs[disk.identity]?.invalidToken == nil {
+            return
+        }
+        boardSelectionSaving = true
+        boardSelectionError = nil
+        defer { boardSelectionSaving = false }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try CardBootLogs.setBoardSelection(selection, on: gizletVol)
+            }.value
+            let reloaded = await Task.detached(priority: .userInitiated) {
+                CardBootLogs.readBoardConfig(volume: gizletVol)
+            }.value
+            boardConfigs[disk.identity] = reloaded
+            boardSelectionSavedDisk = disk.identity
+            app.log.record("Card: set dtbs/selection.txt on \(disk.bsdName) to \(selection.rawValue).")
+        } catch {
+            boardSelectionError = app.l.describe(error)
+            app.log.record("Card: could not set dtbs/selection.txt on \(disk.bsdName)", error: error)
+        }
     }
 
     func disksChanged() {
@@ -1933,13 +2033,33 @@ public final class CardModel {
         return runtimePackages + userPackages
     }
 
-    /// The image's features, read once the page shows it.
-    func loadEraseImageFeatures() async {
-        guard let image = flash.cachedImage ?? flash.prepared else {
-            eraseImageFeatures = nil
-            return
+    /// Key identifying the currently selected Erase and Write image for loading metadata.
+    var eraseImageTaskKey: String {
+        switch flash.source {
+        case .cached(let board):
+            return "cached:\(board.id):\(flash.installed[board]?.sha256 ?? "none")"
+        case .file(let url):
+            return "file:\(url.path):\(flash.prepared?.sha256 ?? "raw")"
         }
-        eraseImageFeatures = await flash.features(of: image)
+    }
+
+    /// The image's features and board catalog, read once the page shows it.
+    func loadEraseImageFeatures() async {
+        let image = flash.cachedImage ?? flash.prepared
+        if let image {
+            eraseImageFeatures = await flash.features(of: image)
+            eraseBoardCatalog = await flash.boardCatalog(of: image)
+        } else if case .file(let url) = flash.source {
+            eraseImageFeatures = nil
+            eraseBoardCatalog = await flash.boardCatalog(ofFile: url)
+        } else {
+            eraseImageFeatures = nil
+            eraseBoardCatalog = nil
+        }
+        if case .dtb(let selected) = eraseBoardSelection {
+            let valid = eraseBoardCatalog?.boards.contains(where: { $0.dtb.caseInsensitiveCompare(selected) == .orderedSame }) == true
+            if !valid { eraseBoardSelection = .auto }
+        }
     }
 
     /// Whether the chosen image can take apps on a new card.
@@ -1957,6 +2077,8 @@ public final class CardModel {
     func eraseAndWrite(_ chosen: DiskInfo) async {
         var packages = includeFavorites && eraseCanIncludeApps ? erasePackages : []
         previews[chosen.identity] = nil
+        boardConfigs[chosen.identity] = nil
+        let selectedBoard: BoardSelection? = eraseBoardCatalog != nil ? eraseBoardSelection : nil
         let name = chosen.displayName
         // The image's features decide how the apps go on; until it is read again, as the page read them.
         var direct = Self.newCardAppsDirect(features: eraseImageFeatures ?? [BootInfo.cardInstall])
@@ -2010,7 +2132,7 @@ public final class CardModel {
             let runtimeText = runtimes > 0 ? ", \(runtimes) runtimes" : ""
             let route = direct ? "\(apps) apps\(runtimeText) to install, \(services) services for the inbox"
                                : "\(packages.count) packages for the inbox, as the image's system does not take stars on a card with no profile"
-            app.log.record("Card: erasing \(chosen.bsdName) with \(image.releaseTag ?? "a local image") (\(image.size) bytes), \(route).")
+            app.log.record("Card: erasing \(chosen.bsdName) with \(image.releaseTag ?? "a local image") (\(image.size) bytes), board=\(selectedBoard?.rawValue ?? "default"), \(route).")
             let opened = try await flash.authorize(chosen.identity)
             fd = opened.descriptor
             try stop.checkpoint()
@@ -2026,7 +2148,7 @@ public final class CardModel {
                 }
             }
             try await Task.detached(priority: .userInitiated) {
-                try writer.write(image, to: descriptor, blockSize: disk.blockSize, capacity: disk.size) { phase, done, total in
+                try writer.write(image, to: descriptor, blockSize: disk.blockSize, capacity: disk.size, boardSelection: selectedBoard) { phase, done, total in
                     reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
                 }
             }.value
@@ -2275,6 +2397,7 @@ public final class CardModel {
     private func updateImageOnly(_ chosen: DiskInfo) async {
         let name = chosen.displayName
         previews[chosen.identity] = nil
+        boardConfigs[chosen.identity] = nil
         let stop = beginRun()
         phase = .running(Run(title: l("Updating “\(name)”", "正在更新「\(name)」", "「\(name)」を更新中", "正在更新「\(name)」"),
                              steps: [l("Check the image", "校验镜像", "イメージを検証", "驗證映像檔"), l("Update the boot and system areas", "更新启动和系统区域", "起動領域とシステム領域を更新", "更新啟動和系統區域"),

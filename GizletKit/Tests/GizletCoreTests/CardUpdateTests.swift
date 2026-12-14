@@ -109,4 +109,157 @@ import Testing
         }
         return try Data(contentsOf: cardURL)
     }
+
+    /// Builds a minimal FAT16 layout inside `bootOffset` containing `dtbs/` with LFN entries
+    /// for `selection.txt` and `boards.json` (plus an optional root `force-*` flag).
+    private func imageWithDtbs(selection: String? = "auto\n", boardsJSON: String? = nil, legacyForceFlag: String? = nil) -> Data {
+        var img = image()
+        // FAT16 geometry in `image()`: sectorSize=512, reserved=1, fatCount=2, fatSectors=1, rootEntries=16
+        // -> clusterSectors = 1 (512B clusters), fat1=boot+512, fat2=boot+1024, root=boot+1536 (512B), data=boot+2048
+        img[bootOffset + 13] = 1
+        let fat1 = bootOffset + 512
+        let root = bootOffset + 1536
+        let dataStart = bootOffset + 2048
+        // FAT header entries 0, 1
+        setInteger(0xFFF8, at: fat1, in: &img, bytes: 2)
+        setInteger(0xFFFF, at: fat1 + 2, in: &img, bytes: 2)
+
+        func writeLFN(name: String, short83: [UInt8], attr: UInt8, cluster: Int, size: Int, at offset: inout Int) {
+            let utf16 = Array(name.utf16)
+            let chunks = (utf16.count + 12) / 13
+            // Checksum of 11-byte short name
+            var sum: UInt8 = 0
+            for b in short83 { sum = ((sum & 1) << 7) &+ (sum >> 1) &+ b }
+            let nameOffsets = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+            for seq in stride(from: chunks, through: 1, by: -1) {
+                let base = offset
+                img[base] = UInt8(seq) | (seq == chunks ? 0x40 : 0)
+                img[base + 11] = 0x0F
+                img[base + 13] = sum
+                let startChar = (seq - 1) * 13
+                for idx in 0..<13 {
+                    let pos = startChar + idx
+                    let code: UInt16
+                    if pos < utf16.count { code = utf16[pos] }
+                    else if pos == utf16.count { code = 0x0000 }
+                    else { code = 0xFFFF }
+                    setInteger(Int(code), at: base + nameOffsets[idx], in: &img, bytes: 2)
+                }
+                offset += 32
+            }
+            img.replaceSubrange(offset..<(offset + 11), with: short83)
+            img[offset + 11] = attr
+            setInteger(cluster, at: offset + 26, in: &img, bytes: 2)
+            setInteger(size, at: offset + 28, in: &img, bytes: 4)
+            offset += 32
+        }
+
+        var rootPos = root
+        if selection != nil || boardsJSON != nil {
+            // Root entry for directory "DTBS" at cluster 2
+            img.replaceSubrange(rootPos..<(rootPos + 11), with: Array("DTBS       ".utf8))
+            img[rootPos + 11] = 0x10
+            setInteger(2, at: rootPos + 26, in: &img, bytes: 2)
+            setInteger(0xFFFF, at: fat1 + 2 * 2, in: &img, bytes: 2)
+            rootPos += 32
+
+            var dtbsPos = dataStart // cluster 2
+            var nextCluster = 3
+            if let selection {
+                let bytes = Array(selection.utf8)
+                writeLFN(name: "selection.txt", short83: Array("SELECT~1TXT".utf8), attr: 0x20,
+                         cluster: nextCluster, size: bytes.count, at: &dtbsPos)
+                setInteger(0xFFFF, at: fat1 + nextCluster * 2, in: &img, bytes: 2)
+                let off = dataStart + (nextCluster - 2) * 512
+                img.replaceSubrange(off..<(off + bytes.count), with: bytes)
+                nextCluster += 1
+            }
+            if let boardsJSON {
+                let bytes = Array(boardsJSON.utf8)
+                writeLFN(name: "boards.json", short83: Array("BOARDS~1JSO".utf8), attr: 0x20,
+                         cluster: nextCluster, size: bytes.count, at: &dtbsPos)
+                setInteger(0xFFFF, at: fat1 + nextCluster * 2, in: &img, bytes: 2)
+                let off = dataStart + (nextCluster - 2) * 512
+                img.replaceSubrange(off..<(off + bytes.count), with: bytes)
+                nextCluster += 1
+            }
+        }
+        if let legacyForceFlag {
+            writeLFN(name: legacyForceFlag, short83: Array("FORCE-~1   ".utf8), attr: 0x20,
+                     cluster: 0, size: 0, at: &rootPos)
+        }
+        return img
+    }
+
+    @Test func parsesBoardSelectionRulesMatchingUBoot() {
+        #expect(BoardSelection.parse("auto\n") == .auto)
+        #expect(BoardSelection.parse("\u{FEFF}# comment\r\n  AUTO \r\n") == .auto)
+        #expect(BoardSelection.parse("") == .auto)
+        #expect(BoardSelection.parse("G80C.DTB\r\n") == .dtb("g80c.dtb"))
+        #expect(BoardSelection.parse("# pick\n\t r36max-1024.dtb \n") == .dtb("r36max-1024.dtb"))
+        #expect(BoardSelection.parse("../etc/passwd.dtb") == nil)
+        #expect(BoardSelection.parse("sub/g80c.dtb") == nil)
+        #expect(BoardSelection.parse("g80c.txt") == nil)
+        #expect(BoardSelection.parse(".hidden.dtb") == nil)
+        #expect(BoardSelection.parse("a..b.dtb") == nil)
+    }
+
+    @Test func readsDtbsCatalogAndPatchesSelectionOnEraseAndVerify() throws {
+        let directory = try temporaryDirectory()
+        let catalogJSON = #"{"schema_version":1,"default_dtb":"r36s-v30.dtb","boards":[{"id":"r36-g80ca","dtb":"g80c.dtb","name":"R36S Clone (G80C)","hint":{"en":"G80CA"},"root":"PARTUUID=36335030-02"}]}"#
+        let raw = imageWithDtbs(selection: "auto\n", boardsJSON: catalogJSON)
+        let readRaw: (UInt64, Int) throws -> Data = { off, cnt in
+            Data(raw[Int(off)..<min(raw.count, Int(off) + cnt)])
+        }
+        let layout = try CardLayout.read(readRaw)
+        let catalog = try #require(try FATRootReader.boardCatalog(partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, read: readRaw))
+        #expect(catalog.boards.count == 1)
+        #expect(catalog.boards[0].dtb == "g80c.dtb")
+
+        let imageURL = try write(raw, to: directory, name: "new.img")
+        let cardURL = try write(Data(count: raw.count), to: directory, name: "card.img")
+        let prepared = PreparedImage(url: imageURL, size: UInt64(raw.count), sha256: sha256(of: raw), isGizletR36S: true, releaseTag: "v0.13.0")
+        let fd = open(cardURL.path, O_RDWR)
+        #expect(fd >= 0)
+        defer { close(fd) }
+        try CardWriter().write(prepared, to: fd, blockSize: 512, capacity: UInt64(raw.count),
+                               boardSelection: .dtb("g80c.dtb")) { _, _, _ in }
+
+        let written = try Data(contentsOf: cardURL)
+        let readWritten: (UInt64, Int) throws -> Data = { off, cnt in
+            Data(written[Int(off)..<min(written.count, Int(off) + cnt)])
+        }
+        let selData = try #require(try FATRootReader.file("dtbs/selection.txt", partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, read: readWritten))
+        #expect(String(decoding: selData, as: UTF8.self) == "g80c.dtb\n")
+        // Verify source image on disk was not mutated
+        #expect(try Data(contentsOf: imageURL) == raw)
+    }
+
+    @Test func keepDataUpdatePreservesSelectionAndMigratesLegacyForceFlag() throws {
+        let directory = try temporaryDirectory()
+        let newImg = imageWithDtbs(selection: "auto\n")
+
+        // 1. Existing card has dtbs/selection.txt = r36s-v20.dtb -> preserved across update
+        let cardWithSel = imageWithDtbs(selection: "r36s-v20.dtb\n")
+        let updated1 = try update(newImg, card: cardWithSel, in: directory)
+        let read1: (UInt64, Int) throws -> Data = { off, cnt in Data(updated1[Int(off)..<min(updated1.count, Int(off) + cnt)]) }
+        let layout1 = try CardLayout.read(read1)
+        let sel1 = try #require(try FATRootReader.file("dtbs/selection.txt", partitionStart: layout1.bootStart, partitionBytes: layout1.bootBytes, read: read1))
+        #expect(String(decoding: sel1, as: UTF8.self) == "r36s-v20.dtb\n")
+
+        // 2. Older card has legacy force-g80c without dtbs/ -> migrated to g80c.dtb
+        let legacyCard = imageWithDtbs(selection: nil, boardsJSON: nil, legacyForceFlag: "force-g80c")
+        let updated2 = try update(newImg, card: legacyCard, in: directory)
+        let read2: (UInt64, Int) throws -> Data = { off, cnt in Data(updated2[Int(off)..<min(updated2.count, Int(off) + cnt)]) }
+        let layout2 = try CardLayout.read(read2)
+        let sel2 = try #require(try FATRootReader.file("dtbs/selection.txt", partitionStart: layout2.bootStart, partitionBytes: layout2.bootBytes, read: read2))
+        #expect(String(decoding: sel2, as: UTF8.self) == "g80c.dtb\n")
+
+        // 3. Flashing an older image without dtbs/selection.txt skips patching cleanly
+        let oldImg = imageWithDtbs(selection: nil, boardsJSON: nil)
+        let updated3 = try update(oldImg, card: cardWithSel, in: directory)
+        let read3: (UInt64, Int) throws -> Data = { off, cnt in Data(updated3[Int(off)..<min(updated3.count, Int(off) + cnt)]) }
+        let layout3 = try CardLayout.read(read3)
+        #expect(try FATRootReader.file("dtbs/selection.txt", partitionStart: layout3.bootStart, partitionBytes: layout3.bootBytes, read: read3) == nil)
+    }
 }

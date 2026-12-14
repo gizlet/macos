@@ -30,6 +30,7 @@ public final class CardWriter: @unchecked Sendable {
 
     /// `descriptor` is the open raw disk of `capacity` bytes; it is not closed here.
     public func write(_ image: PreparedImage, to descriptor: Int32, blockSize: Int, capacity: UInt64, keepData: Bool = false,
+                      boardSelection: BoardSelection? = nil,
                       progress: (WritePhase, UInt64, UInt64) -> Void) throws {
         guard blockSize > 0, Self.chunk % blockSize == 0 else { throw FlashError.write("The card reports an unusual sector size (\(blockSize))") }
         let padded = (image.size + UInt64(blockSize) - 1) / UInt64(blockSize) * UInt64(blockSize)
@@ -63,12 +64,18 @@ public final class CardWriter: @unchecked Sendable {
             guard hasher.finalize().hex == image.sha256 else {
                 throw FlashError.image("The image file changed since it was checked; nothing was written")
             }
-            let update = try CardUpdate(image: snapshot, size: image.size, capacity: capacity) { offset, count in
-                try transfer(count, at: offset) { pread(descriptor, readBack.advanced(by: $0), $1, off_t($2)) }
-                return Data(bytes: readBack, count: count)
+            let update = try CardUpdate(image: snapshot, size: image.size, capacity: capacity, boardSelection: boardSelection) { offset, count in
+                try readBytes(descriptor, at: offset, count: count, sector: blockSize)
             }
             try writeUpdate(update, source: snapshot, to: descriptor, buffer: buffer, readBack: readBack, progress: progress)
             return
+        }
+
+        let selectionPatch: FAT16SelectionPatch? = try boardSelection.flatMap { selection in
+            try FAT16SelectionPatch.locate(inImage: { offset, count in
+                try source.seek(toOffset: offset)
+                return try source.read(upToCount: count) ?? Data()
+            }, selection: selection)
         }
 
         var offset: UInt64 = 0
@@ -78,6 +85,7 @@ public final class CardWriter: @unchecked Sendable {
             hasher.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: length))
             let rounded = (length + blockSize - 1) / blockSize * blockSize
             if rounded > length { buffer.advanced(by: length).initializeMemory(as: UInt8.self, repeating: 0, count: rounded - length) }
+            selectionPatch?.apply(to: buffer, chunkOffset: offset, length: rounded)
             try transfer(rounded, at: offset) { pwrite(descriptor, buffer.advanced(by: $0), $1, off_t($2)) }
             offset += UInt64(length)
             progress(.writing, offset, image.size)
@@ -92,6 +100,8 @@ public final class CardWriter: @unchecked Sendable {
             if isCancelled { throw FlashError.cancelled }
             let length = try fill(buffer, from: source, at: offset, size: image.size)
             let rounded = (length + blockSize - 1) / blockSize * blockSize
+            if rounded > length { buffer.advanced(by: length).initializeMemory(as: UInt8.self, repeating: 0, count: rounded - length) }
+            selectionPatch?.apply(to: buffer, chunkOffset: offset, length: rounded)
             try transfer(rounded, at: offset) { pread(descriptor, readBack.advanced(by: $0), $1, off_t($2)) }
             guard memcmp(buffer, readBack, length) == 0 else {
                 throw FlashError.verify("The card returned different data at byte \(offset); it may be failing. Try another card.")
@@ -122,6 +132,7 @@ public final class CardWriter: @unchecked Sendable {
             while offset < update.end {
                 if isCancelled { throw FlashError.cancelled }
                 let length = try fill(buffer, from: source, at: offset, size: update.end)
+                update.selectionPatch?.apply(to: buffer, chunkOffset: offset, length: length)
                 if phase == .writing {
                     try transfer(length, at: offset) { pwrite(descriptor, buffer.advanced(by: $0), $1, off_t($2)) }
                 } else {

@@ -283,34 +283,18 @@ struct BootLogsSheet: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Toggle(isOn: Binding(
-                        get: { report.diagnosticOptions.diagSafe },
-                        set: { enabled in Task { await setDiagSafe(enabled) } }
-                    )) {
-                        Text(l("Enable safe diagnostic boot (diag-safe: disables cpufreq + locks TF1 to 3.3V)",
-                               "启用安全诊断启动（diag-safe：禁调频 + 锁 TF1 3.3V）",
-                               "セーフ診断起動を有効化（diag-safe：cpufreq 無効化 + TF1 を 3.3V 固定）",
-                               "啟用安全診斷開機（diag-safe：停用調頻 + 鎖定 TF1 3.3V）"))
-                            .font(.callout)
-                    }
-                    .toggleStyle(.checkbox)
-                    .disabled(!writable)
-
                     HStack(spacing: 10) {
-                        Picker(
-                            l("Temporary force board:", "临时强制板型：", "一時的なボード固定：", "暫時強制板型："),
-                            selection: Binding<DiagnosticForceBoard?>(
-                                get: { report.diagnosticOptions.forceBoard },
-                                set: { board in Task { await setForceBoard(board) } }
-                            )
-                        ) {
-                            Text(l("Auto-detect (default)", "自动探测（默认）", "自動判定（既定）", "自動偵測（預設）"))
-                                .tag(Optional<DiagnosticForceBoard>.none)
-                            Text("force-g80c (G80C / Type 2)").tag(Optional(DiagnosticForceBoard.g80c))
-                            Text("force-r36s-v20 (V20 / Type 1)").tag(Optional(DiagnosticForceBoard.r36sV20))
-                            Text("force-r36s (R36S / V30)").tag(Optional(DiagnosticForceBoard.r36s))
-                            Text("force-r36max-1024 (R36MAX2)").tag(Optional(DiagnosticForceBoard.r36max1024))
+                        Toggle(isOn: Binding(
+                            get: { report.diagnosticOptions.diagSafe },
+                            set: { enabled in Task { await setDiagSafe(enabled) } }
+                        )) {
+                            Text(l("Enable safe diagnostic boot (diag-safe: disables cpufreq + locks TF1 to 3.3V)",
+                                   "启用安全诊断启动（diag-safe：禁调频 + 锁 TF1 3.3V）",
+                                   "セーフ診断起動を有効化（diag-safe：cpufreq 無効化 + TF1 を 3.3V 固定）",
+                                   "啟用安全診斷開機（diag-safe：停用調頻 + 鎖定 TF1 3.3V）"))
+                                .font(.callout)
                         }
+                        .toggleStyle(.checkbox)
                         .disabled(!writable)
 
                         Spacer()
@@ -319,10 +303,10 @@ struct BootLogsSheet: View {
                             Task { await clearOldLogs() }
                         }
                         .controlSize(.small)
-                        .help(l("Removes old root logs, eMMC dumps, and files in diagnostics/ while keeping setup.ini and boot flags.",
-                                "删除根目录旧日志、eMMC 提取文件与 diagnostics/ 中的诊断快照，保留 setup.ini 与启动标志。",
-                                "ルート上の古いログ・eMMC ダンプ・diagnostics/ 内のスナップショットを消去します（setup.ini や起動フラグは保持）。",
-                                "刪除根目錄舊日誌、eMMC 擷取檔案與 diagnostics/ 中的診斷快照，保留 setup.ini 與開機旗標。"))
+                        .help(l("Removes old root logs, eMMC dumps, and files in diagnostics/ while keeping setup.ini, dtbs/, and boot flags.",
+                                "删除根目录旧日志、eMMC 提取文件与 diagnostics/ 中的诊断快照，保留 setup.ini、dtbs/ 与启动标志。",
+                                "ルート上の古いログ・eMMC ダンプ・diagnostics/ 内のスナップショットを消去します（setup.ini・dtbs/・起動フラグは保持）。",
+                                "刪除根目錄舊日誌、eMMC 擷取檔案與 diagnostics/ 中的診斷快照，保留 setup.ini、dtbs/ 與開機旗標。"))
                         .disabled(!writable || report.files.isEmpty)
                     }
                 }
@@ -463,22 +447,6 @@ struct BootLogsSheet: View {
         do {
             try await Task.detached(priority: .userInitiated) {
                 try CardBootLogs.setDiagSafe(enabled, on: volume)
-            }.value
-            await reload()
-        } catch {
-            errorMessage = l.describe(error)
-        }
-    }
-
-    private func setForceBoard(_ board: DiagnosticForceBoard?) async {
-        guard !isWorking, board != report?.diagnosticOptions.forceBoard, let volume = writableGizletVolume else { return }
-        isWorking = true
-        errorMessage = nil
-        feedback = nil
-        defer { isWorking = false }
-        do {
-            try await Task.detached(priority: .userInitiated) {
-                try CardBootLogs.setForceBoard(board, on: volume)
             }.value
             await reload()
         } catch {
