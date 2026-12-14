@@ -383,6 +383,40 @@ struct CardPickView: View {
                     LabeledContent(l("Handheld", "型号", "機種", "型號"), value: preview?.model ?? "—")
                     LabeledContent(l("Last started", "上次开机", "前回の起動", "上次開機"),
                                    value: preview?.lastBoot.map { $0.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(l.locale)) } ?? "—")
+                    if let config = card.boardConfig(disk), config.supportsSelection {
+                        Picker(l("Start board", "启动主板", "起動ボード", "啟動主機板"), selection: Binding<BoardSelection>(
+                            get: { config.selection },
+                            set: { selection in Task { await card.setBoardSelection(selection, on: disk) } }
+                        )) {
+                            Text(l("Auto-detect (recommended)", "自动识别（推荐）", "自動判定（推奨）", "自動偵測（推薦）"))
+                                .tag(BoardSelection.auto)
+                            ForEach(card.boardChoices(for: config)) { choice in
+                                Text(choice.label(l)).tag(choice.selection)
+                            }
+                        }
+                        .disabled(card.isBusy || card.boardSelectionSaving || !disk.isWritable)
+                        if let invalid = config.invalidToken {
+                            Label(l("dtbs/selection.txt had an unrecognized value (“\(invalid)”); U-Boot falls back to auto-detect. Pick an option to repair it.",
+                                    "dtbs/selection.txt 中的内容无法识别（“\(invalid)”），开机时会回退到自动识别。重新选择即可修复。",
+                                    "dtbs/selection.txt の内容（“\(invalid)”）が認識できないため自動判定にフォールバックします。選び直すと修復されます。",
+                                    "dtbs/selection.txt 中的內容無法辨識（「\(invalid)」），開機時會回退到自動偵測。重新選擇即可修復。"),
+                                  systemImage: "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        } else {
+                            Text(l("Writes GIZLETBOOT/dtbs/selection.txt immediately without re-flashing or an administrator password.",
+                                   "立即修改 GIZLETBOOT/dtbs/selection.txt，无需重刷卡，也无需管理员密码。",
+                                   "再書き込みや管理者パスワードなしで GIZLETBOOT/dtbs/selection.txt をすぐ更新します。",
+                                   "立即修改 GIZLETBOOT/dtbs/selection.txt，無需重刷卡，也無需管理員密碼。"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let error = card.boardSelectionError {
+                            Label(error, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
                     Text(card.hasTool
                          ? l("Open it to see and change the apps on it. That asks for an administrator password once; it is not asked again until the card is ejected.",
                              "打开后可以查看和修改卡上的应用。需要输一次管理员密码，推出这张卡之前不会再问。",
@@ -478,7 +512,7 @@ struct CardEraseView: View {
                 flash.source = .file(url)
             }
         }
-        .task(id: flash.cachedImage?.sha256) { await card.loadEraseImageFeatures() }
+        .task(id: card.eraseImageTaskKey) { await card.loadEraseImageFeatures() }
         .task { await flash.refreshCardImage(reason: "Erase and Write") }
     }
 }
@@ -524,6 +558,30 @@ struct CardImageSection: View {
                     Label(l("This image does not look like Gizlet OS for the R36S or R36MAX2.", "这个镜像看起来不是 R36S 或 R36MAX2 的质子 OS。", "このイメージはR36S・R36MAX2用のGizlet OSではない可能性があります。", "這個映像檔看起來不是 R36S 或 R36MAX2 的質子 OS。"), systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
                 }
+            }
+            if let catalog = model.cardModel.eraseBoardCatalog, !catalog.boards.isEmpty {
+                @Bindable var card = model.cardModel!
+                Picker(l("Start board", "启动主板", "起動ボード", "啟動主機板"), selection: $card.eraseBoardSelection) {
+                    Text(l("Auto-detect (recommended)", "自动识别（推荐）", "自動判定（推奨）", "自動偵測（推薦）"))
+                        .tag(BoardSelection.auto)
+                    ForEach(catalog.boards) { board in
+                        let hint = board.localizedHint(for: l.tag)
+                        Text(hint.isEmpty ? board.name : "\(board.name) — \(hint)")
+                            .tag(BoardSelection.dtb(board.dtb.lowercased()))
+                    }
+                }
+                .disabled(flash.isBusy)
+                Text(card.eraseBoardSelection == .auto
+                     ? l("U-Boot detects the board automatically at startup. You can change this anytime without re-flashing.",
+                         "开机时由 U-Boot 自动探测主板型号。刷完后也可在插卡界面随时切换，无需重刷。",
+                         "起動時に U-Boot がボードを自動判定します。書き込み後も再書き込みなしで変更できます。",
+                         "開機時由 U-Boot 自動偵測主機板型號。刷完後也可在插卡介面隨時切換，無需重刷。")
+                     : l("Writes “\(card.eraseBoardSelection.rawValue)” to GIZLETBOOT/dtbs/selection.txt during flashing.",
+                         "写入镜像时会把 “\(card.eraseBoardSelection.rawValue)” 写入 GIZLETBOOT/dtbs/selection.txt。",
+                         "書き込み時に GIZLETBOOT/dtbs/selection.txt へ「\(card.eraseBoardSelection.rawValue)」を設定します。",
+                         "寫入映像檔時會把「\(card.eraseBoardSelection.rawValue)」寫入 GIZLETBOOT/dtbs/selection.txt。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }

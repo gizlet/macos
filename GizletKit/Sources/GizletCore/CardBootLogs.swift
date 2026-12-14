@@ -68,33 +68,21 @@ public enum BootLogStage: String, Equatable, Hashable, Sendable {
     case stockCard = "STOCK_CARD"
 }
 
-/// Supported `force-*` DTB override flags written to `GIZLETBOOT`.
-public enum DiagnosticForceBoard: String, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
-    case g80c = "force-g80c"
-    case r36sV20 = "force-r36s-v20"
-    case r36s = "force-r36s"
-    case r36max1024 = "force-r36max-1024"
-
-    public var id: String { rawValue }
-}
-
-/// Active diagnostic override flag files present in `GIZLETBOOT`.
+/// Active diagnostic override flags and board selection present on `GIZLETBOOT`.
 public struct DiagnosticOptions: Equatable, Sendable {
     public var diagSafe: Bool
-    public var forceBoard: DiagnosticForceBoard?
-    public var otherForceFlags: [String]
+    /// Normalized value of `dtbs/selection.txt` (`"auto"`, `"<board>.dtb"`, or `"invalid:<token>"`),
+    /// or `nil` on older OS cards that do not ship `dtbs/`.
+    public var boardSelection: String?
 
-    public init(diagSafe: Bool = false, forceBoard: DiagnosticForceBoard? = nil, otherForceFlags: [String] = []) {
+    public init(diagSafe: Bool = false, boardSelection: String? = nil) {
         self.diagSafe = diagSafe
-        self.forceBoard = forceBoard
-        self.otherForceFlags = otherForceFlags
+        self.boardSelection = boardSelection
     }
 
     public var activeOverrides: [String] {
         var list: [String] = []
         if diagSafe { list.append(CardBootLogs.diagSafeFileName) }
-        if let forceBoard { list.append(forceBoard.rawValue) }
-        list.append(contentsOf: otherForceFlags.sorted())
         return list
     }
 }
@@ -159,6 +147,8 @@ public struct UBootLogInfo: Equatable, Sendable {
     public var dtbName: String? { topLevel["dtb_name"] }
     public var gizletEMMC: String? { topLevel["gizlet_emmc"] }
     public var gizletLCDRst: String? { topLevel["gizlet_lcd_rst"] }
+    public var gizletSelectMode: String? { topLevel["gizlet_select_mode"] }
+    public var gizletSelectFile: String? { topLevel["gizlet_select_file"] }
     public var gizletSelection: String? { topLevel["gizlet_selection"] }
     public var gizletDTB: String? { topLevel["gizlet_dtb"] }
     public var gizletDiag: String? { topLevel["gizlet_diag"] }
@@ -373,6 +363,9 @@ public enum BootLogRedactor {
 public enum CardBootLogs {
     public static let gizletBootVolumeName = "GIZLETBOOT"
     public static let diagSafeFileName = "diag-safe"
+    public static let dtbsDirName = "dtbs"
+    public static let selectionFileName = "selection.txt"
+    public static let boardsManifestFileName = "boards.json"
     public static let summaryHeader = "--- GIZLET BOOT LOG v2 ---"
     public static let summaryFooter = "--- END GIZLET BOOT LOG ---"
     public static let maxSummaryLength = 4_000
@@ -769,26 +762,94 @@ public enum CardBootLogs {
         )
     }
 
-    // MARK: - Diagnostic Flag Helpers (GIZLETBOOT Only)
+    // MARK: - Diagnostic Flag & Board Selection Helpers (GIZLETBOOT Only)
 
-    /// Reads active diagnostic override flags (`diag-safe`, `force-*`) from a volume.
+    /// Reads active diagnostic override flags (`diag-safe`) and `dtbs/selection.txt` from a volume.
     public static func readDiagnosticOptions(volume: BootLogVolume) -> DiagnosticOptions {
         guard volume.isGizletBoot else { return DiagnosticOptions() }
         let fs = SafeVolumeFS(volume: volume)
         let diagSafe = fs.locateRegularFile(relativePath: diagSafeFileName) != nil
+        let boardSelection: String? = readBoardConfig(volume: volume).map { config in
+            if let invalid = config.invalidToken {
+                return "invalid:\(invalid)"
+            }
+            return config.selection.rawValue
+        }
+        return DiagnosticOptions(diagSafe: diagSafe, boardSelection: boardSelection)
+    }
 
-        var knownForce: DiagnosticForceBoard?
-        var otherForce: [String] = []
-        for entry in fs.listRootRegularFiles() {
-            let lower = entry.relativePath.lowercased()
-            guard lower.hasPrefix("force-") else { continue }
-            if let board = DiagnosticForceBoard(rawValue: lower) {
-                if knownForce == nil { knownForce = board }
+    /// Reads the `GIZLETBOOT/dtbs/` board catalog, available `.dtb` files, and `selection.txt`
+    /// from a mounted volume without privilege elevation. Returns `nil` for older OS cards
+    /// that do not have a `dtbs/` directory.
+    public static func readBoardConfig(volume: BootLogVolume) -> CardBoardConfig? {
+        guard volume.isGizletBoot else { return nil }
+        let fs = SafeVolumeFS(volume: volume)
+        guard fs.hasSubdirectory(named: dtbsDirName) else { return nil }
+
+        let dtbFiles = fs.listRegularFiles(inSubdirectory: dtbsDirName, suffix: ".dtb")
+            .map { ($0.relativePath as NSString).lastPathComponent.lowercased() }
+            .filter { BoardSelection.isValidDTBFileName($0) }
+        let availableDTBs = Array(Set(dtbFiles)).sorted()
+
+        let catalog: BoardCatalog? = {
+            guard let data = try? fs.readRegularFile(relativePath: "\(dtbsDirName)/\(boardsManifestFileName)", limit: 256 << 10) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(BoardCatalog.self, from: data)
+        }()
+
+        let selectionPath = "\(dtbsDirName)/\(selectionFileName)"
+        let hasSelectionFile = fs.locateRegularFile(relativePath: selectionPath) != nil
+        var selection: BoardSelection = .auto
+        var invalidToken: String? = nil
+        if hasSelectionFile,
+           let data = try? fs.readRegularFile(relativePath: selectionPath, limit: 4096, truncate: true) {
+            let text = String(decoding: data.prefix(512), as: UTF8.self)
+            if let parsed = BoardSelection.parse(text) {
+                selection = parsed
             } else {
-                otherForce.append(entry.relativePath)
+                selection = .auto
+                invalidToken = BoardSelection.firstActiveToken(text) ?? "bad"
             }
         }
-        return DiagnosticOptions(diagSafe: diagSafe, forceBoard: knownForce, otherForceFlags: otherForce.sorted())
+
+        let config = CardBoardConfig(
+            selection: selection,
+            invalidToken: invalidToken,
+            catalog: catalog,
+            availableDTBs: availableDTBs,
+            hasSelectionFile: hasSelectionFile
+        )
+        return config.supportsSelection ? config : nil
+    }
+
+    /// Reads the `GIZLETBOOT/dtbs/` board config for a mounted `DiskInfo`, or `nil` if absent.
+    public static func readBoardConfig(disk: DiskInfo) -> CardBoardConfig? {
+        guard let gizletVol = volumes(of: disk).first(where: \.isGizletBoot) else { return nil }
+        return readBoardConfig(volume: gizletVol)
+    }
+
+    /// Writes `GIZLETBOOT/dtbs/selection.txt` (`"auto\n"` or `"<file>.dtb\n"`) on a writable
+    /// `GIZLETBOOT` volume without privilege elevation.
+    public static func setBoardSelection(_ selection: BoardSelection, on volume: BootLogVolume) throws {
+        try setBoardSelection(selection, on: volume, verifyIdentity: nil)
+    }
+
+    static func setBoardSelection(_ selection: BoardSelection, on volume: BootLogVolume, verifyIdentity: (() -> Bool)?) throws {
+        guard volume.isGizletBoot, volume.isWritable else { throw BootLogsError.readOnlyVolume(volume.name) }
+        if case .dtb(let name) = selection, !BoardSelection.isValidDTBFileName(name) {
+            throw BootLogsError.unsafePath(name)
+        }
+        let payload = Data(selection.fileContent.utf8)
+        let fs = SafeVolumeFS(volume: volume)
+        try fs.withValidatedWritableRoot(verifyIdentity: verifyIdentity) { dirFD in
+            try fs.writeRegularFileInSubdirectory(
+                dirName: dtbsDirName,
+                fileName: selectionFileName,
+                data: payload,
+                in: dirFD
+            )
+        }
     }
 
     /// Creates or removes the empty `diag-safe` flag file on a writable `GIZLETBOOT` volume.
@@ -808,30 +869,11 @@ public enum CardBootLogs {
         }
     }
 
-    /// Sets a single `force-<dtb>` flag (or clears all known `force-*` flags when `nil`) on a writable `GIZLETBOOT`.
-    public static func setForceBoard(_ board: DiagnosticForceBoard?, on volume: BootLogVolume) throws {
-        try setForceBoard(board, on: volume, verifyIdentity: nil)
-    }
-
-    static func setForceBoard(_ board: DiagnosticForceBoard?, on volume: BootLogVolume, verifyIdentity: (() -> Bool)?) throws {
-        guard volume.isGizletBoot, volume.isWritable else { throw BootLogsError.readOnlyVolume(volume.name) }
-        let fs = SafeVolumeFS(volume: volume)
-        try fs.withValidatedWritableRoot(verifyIdentity: verifyIdentity) { dirFD in
-            let entries = try fs.listRootEntryNames(in: dirFD)
-            for option in DiagnosticForceBoard.allCases {
-                try fs.deleteRootFileIfPresent(named: option.rawValue, in: dirFD, rootEntries: entries)
-            }
-            if let board {
-                try fs.createEmptyRootFile(named: board.rawValue, in: dirFD)
-            }
-        }
-    }
-
     /// Deletes old diagnostic log/dump files (root `*.log`, `emmc-*.dtb`, `emmc-boot.txt`, and
     /// regular files inside `diagnostics/`) from a writable `GIZLETBOOT` and returns the removed paths.
     ///
     /// Never follows symlinks or deletes excluded/system files (`setup.ini`, `authorized_keys`,
-    /// `*.key`, `*.pem`, `features`, `diag-safe`, `force-*`, `Image`, `boot.scr`, or shipped `*.dtb`).
+    /// `*.key`, `*.pem`, `features`, `diag-safe`, `Image`, `boot.scr`, or `dtbs/`).
     @discardableResult
     public static func clearOldLogs(on volume: BootLogVolume) throws -> [String] {
         try clearOldLogs(on: volume, verifyIdentity: nil)
@@ -1432,8 +1474,11 @@ public enum CardBootLogs {
             "kind=gizlet-os",
             "stage=\(stage.rawValue)",
             "overrides=\(overrides)",
-            "files=\(fileList)",
         ]
+        if let boardSelection = options.boardSelection {
+            headerLines.append("board_selection=\(boardSelection)")
+        }
+        headerLines.append("files=\(fileList)")
 
         var ubootLines = buildUBootSummaryLines(uboot: uboot, emmcDTBs: emmcDTBs)
         var linuxLines = buildLinuxSummaryLines(stage: stage, uboot: uboot, linux: linux)
@@ -1511,6 +1556,8 @@ public enum CardBootLogs {
         if !line1.isEmpty { lines.append(line1) }
 
         let line2 = [
+            uboot.gizletSelectMode.map { "gizlet_select_mode=\($0)" },
+            uboot.gizletSelectFile.map { "gizlet_select_file=\($0)" },
             uboot.gizletSelection.map { "gizlet_selection=\($0)" },
             uboot.gizletDTB.map { "gizlet_dtb=\($0)" },
             uboot.dtbName.map { "dtb_name=\($0)" },
@@ -1789,6 +1836,17 @@ private struct SafeVolumeFS {
         listRegularFiles(inSubdirectory: "", suffix: nil)
     }
 
+    func hasSubdirectory(named name: String) -> Bool {
+        guard isSafeRootFileName(name),
+              let entries = try? FileManager.default.contentsOfDirectory(atPath: canonicalRoot.path),
+              let match = entries.first(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) else {
+            return false
+        }
+        let next = canonicalRoot.appendingPathComponent(match, isDirectory: true)
+        var st = stat()
+        return lstat(next.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR && isStrictlyInsideRoot(next)
+    }
+
     func listRegularFiles(inSubdirectory sub: String, suffix: String?) -> [FileMeta] {
         let fm = FileManager.default
         let dirURL: URL
@@ -2013,6 +2071,62 @@ private struct SafeVolumeFS {
             throw BootLogsError.io("Cannot write \(name): \(String(cString: strerror(errno)))")
         }
         close(fd)
+    }
+
+    func writeRegularFileInSubdirectory(dirName: String, fileName: String, data: Data, in dirFD: Int32) throws {
+        guard isSafeRootFileName(dirName) else { throw BootLogsError.unsafePath(dirName) }
+        guard isSafeRootFileName(fileName) else { throw BootLogsError.unsafePath(fileName) }
+        let entries = try listRootEntryNames(in: dirFD)
+        guard let matchedDir = entries.first(where: { $0.caseInsensitiveCompare(dirName) == .orderedSame }) else {
+            throw BootLogsError.io("Missing \(dirName)/ directory on \(volume.name)")
+        }
+        var dirSt = stat()
+        guard fstatat(dirFD, matchedDir, &dirSt, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw BootLogsError.io("Cannot inspect \(matchedDir): \(String(cString: strerror(errno)))")
+        }
+        guard (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+            throw BootLogsError.unsafePath(matchedDir)
+        }
+        let subFD = openat(dirFD, matchedDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard subFD >= 0 else {
+            if errno == ELOOP || errno == ENOTDIR { throw BootLogsError.unsafePath(matchedDir) }
+            throw BootLogsError.io("Cannot open \(matchedDir): \(String(cString: strerror(errno)))")
+        }
+        defer { close(subFD) }
+
+        let subEntries = try listRootEntryNames(in: subFD)
+        let targetName = subEntries.first(where: { $0.caseInsensitiveCompare(fileName) == .orderedSame }) ?? fileName
+        var fileSt = stat()
+        if fstatat(subFD, targetName, &fileSt, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard (fileSt.st_mode & S_IFMT) == S_IFREG else {
+                throw BootLogsError.unsafePath("\(matchedDir)/\(targetName)")
+            }
+        }
+        let fd = openat(subFD, targetName, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+        guard fd >= 0 else {
+            if errno == ELOOP { throw BootLogsError.unsafePath("\(matchedDir)/\(targetName)") }
+            if errno == EROFS { throw BootLogsError.readOnlyVolume(volume.name) }
+            throw BootLogsError.io("Cannot write \(matchedDir)/\(targetName): \(String(cString: strerror(errno)))")
+        }
+        defer { close(fd) }
+
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    if errno == EROFS { throw BootLogsError.readOnlyVolume(volume.name) }
+                    throw BootLogsError.io("Cannot write \(matchedDir)/\(targetName): \(String(cString: strerror(errno)))")
+                }
+                guard n > 0 else {
+                    throw BootLogsError.io("Short write on \(matchedDir)/\(targetName)")
+                }
+                written += n
+            }
+        }
+        _ = fsync(fd)
     }
 
     @discardableResult

@@ -33,16 +33,275 @@ public struct CardLayout: Equatable, Sendable {
     }
 }
 
-/// Reads files from the root folder of a FAT16 partition, as the card's boot
-/// partition is, without mounting it: `features` and `gizlet.log`.
+/// One supported RK3326 board profile described in `GIZLETBOOT/dtbs/boards.json`.
+public struct BoardOption: Equatable, Hashable, Sendable, Codable, Identifiable {
+    public var id: String
+    public var dtb: String
+    public var name: String
+    public var hint: [String: String]
+    public var root: String
+
+    public init(id: String, dtb: String, name: String, hint: [String: String] = [:], root: String = "") {
+        self.id = id
+        self.dtb = dtb
+        self.name = name
+        self.hint = hint
+        self.root = root
+    }
+
+    /// Returns the localized silkscreen/panel hint for `languageTag` (`en`, `zh-CN`, `zh-TW`, `ja`).
+    public func localizedHint(for languageTag: String) -> String {
+        hint[languageTag] ?? hint["en"] ?? hint.values.sorted().first ?? ""
+    }
+}
+
+/// Board catalog parsed from `GIZLETBOOT/dtbs/boards.json`.
+public struct BoardCatalog: Equatable, Sendable, Codable {
+    public var schemaVersion: Int
+    public var defaultDTB: String
+    public var boards: [BoardOption]
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case defaultDTB = "default_dtb"
+        case boards
+    }
+
+    public init(schemaVersion: Int = 1, defaultDTB: String, boards: [BoardOption]) {
+        self.schemaVersion = schemaVersion
+        self.defaultDTB = defaultDTB
+        self.boards = boards
+    }
+}
+
+/// Board boot selection stored in `GIZLETBOOT/dtbs/selection.txt`.
+public enum BoardSelection: Equatable, Hashable, Sendable {
+    case auto
+    case dtb(String)
+
+    public static let maxFileNameLength = 64
+
+    /// Normalized value written to `dtbs/selection.txt` without newline.
+    public var rawValue: String {
+        switch self {
+        case .auto: "auto"
+        case .dtb(let name): name.lowercased()
+        }
+    }
+
+    /// UTF-8 file contents written to `dtbs/selection.txt`.
+    public var fileContent: String { rawValue + "\n" }
+
+    /// Whether `name` is a safe single-segment `*.dtb` filename matching U-Boot `gizlet_select`.
+    public static func isValidDTBFileName(_ name: String) -> Bool {
+        let bytes = Array(name.utf8)
+        guard bytes.count >= 5, bytes.count <= maxFileNameLength, bytes.first != UInt8(ascii: ".") else {
+            return false
+        }
+        var prevDot = false
+        for b in bytes {
+            let allowed = (b >= UInt8(ascii: "a") && b <= UInt8(ascii: "z"))
+                || (b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z"))
+                || (b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9"))
+                || b == UInt8(ascii: ".") || b == UInt8(ascii: "_") || b == UInt8(ascii: "-")
+            if !allowed { return false }
+            if b == UInt8(ascii: ".") {
+                if prevDot { return false }
+                prevDot = true
+            } else {
+                prevDot = false
+            }
+        }
+        return name.lowercased().hasSuffix(".dtb")
+    }
+
+    /// Parses `dtbs/selection.txt` using the same rules as U-Boot `gizlet_parse_selection`.
+    /// Returns `nil` when the first non-comment line is invalid.
+    public static func parse(_ text: String) -> BoardSelection? {
+        var content = text
+        if content.hasPrefix("\u{FEFF}") {
+            content.removeFirst()
+        }
+        for rawLine in content.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) {
+            let trimmed = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            if trimmed.caseInsensitiveCompare("auto") == .orderedSame {
+                return .auto
+            }
+            if isValidDTBFileName(trimmed) {
+                return .dtb(trimmed.lowercased())
+            }
+            return nil
+        }
+        return .auto
+    }
+
+    /// First non-blank, non-comment line (trimmed), useful for reporting invalid values.
+    public static func firstActiveToken(_ text: String) -> String? {
+        var content = text
+        if content.hasPrefix("\u{FEFF}") {
+            content.removeFirst()
+        }
+        for rawLine in content.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) {
+            let trimmed = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            return trimmed
+        }
+        return nil
+    }
+
+    /// Parses `dtbs/selection.txt` data, falling back to `.auto` when absent or invalid.
+    public static func parseOrAuto(_ data: Data?) -> BoardSelection {
+        guard let data, !data.isEmpty else { return .auto }
+        let text = String(decoding: data.prefix(512), as: UTF8.self)
+        return parse(text) ?? .auto
+    }
+}
+
+/// Board selection state read from a mounted `GIZLETBOOT` volume's `dtbs/` directory.
+public struct CardBoardConfig: Equatable, Sendable {
+    public var selection: BoardSelection
+    /// Present when `dtbs/selection.txt` held an invalid token that U-Boot falls back from.
+    public var invalidToken: String?
+    public var catalog: BoardCatalog?
+    /// Lowercase `*.dtb` filenames present in `GIZLETBOOT/dtbs/`.
+    public var availableDTBs: [String]
+    public var hasSelectionFile: Bool
+
+    public init(selection: BoardSelection = .auto, invalidToken: String? = nil,
+                catalog: BoardCatalog? = nil, availableDTBs: [String] = [], hasSelectionFile: Bool = false) {
+        self.selection = selection
+        self.invalidToken = invalidToken
+        self.catalog = catalog
+        self.availableDTBs = availableDTBs
+        self.hasSelectionFile = hasSelectionFile
+    }
+
+    /// `true` for Gizlet OS >= v0.13.0 cards that carry `GIZLETBOOT/dtbs/`.
+    public var supportsSelection: Bool {
+        hasSelectionFile || catalog != nil || !availableDTBs.isEmpty
+    }
+}
+
+/// Deterministic byte overlay that updates `GIZLETBOOT/dtbs/selection.txt` in-place inside a
+/// raw image stream without modifying FAT tables or allocating clusters.
+public struct FAT16SelectionPatch: Equatable, Sendable {
+    public let dirEntrySizeOffset: UInt64
+    public let dataSectorOffset: UInt64
+    public let payload: Data
+
+    public init(dirEntrySizeOffset: UInt64, dataSectorOffset: UInt64, payload: Data) {
+        self.dirEntrySizeOffset = dirEntrySizeOffset
+        self.dataSectorOffset = dataSectorOffset
+        self.payload = payload
+    }
+
+    /// Locates `dtbs/selection.txt` in `image` via `read(offset, count)` and constructs the
+    /// 2-sector patch for `selection`. Returns `nil` for non-Gizlet images or older images
+    /// that do not ship `dtbs/selection.txt`.
+    public static func locate(inImage read: (UInt64, Int) throws -> Data, selection: BoardSelection) throws -> FAT16SelectionPatch? {
+        guard let layout = try? CardLayout.read(read) else { return nil }
+        let payload = Data(selection.fileContent.utf8)
+        guard payload.count <= 128 else {
+            throw FlashError.write("Invalid board selection payload")
+        }
+        guard let volume = try FATRootReader.parseVolume(partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, read: read),
+              let entry = try FATRootReader.locateEntry(path: "dtbs/selection.txt", in: volume, read: read) else {
+            return nil
+        }
+        guard !entry.isDirectory,
+              volume.clusterBytes >= 512,
+              entry.firstCluster >= 2,
+              entry.firstCluster < 0xFFF0,
+              entry.size <= 512,
+              entry.dataOffset % 512 == 0,
+              (entry.dirEntryOffset % 512) + 32 <= 512,
+              entry.dataOffset + 512 <= layout.bootStart + layout.bootBytes else {
+            throw FlashError.write("The image's dtbs/selection.txt layout cannot be patched safely")
+        }
+        let fatEntry = try read(volume.fatEntryOffset(for: entry.firstCluster), 2)
+        guard fatEntry.count == 2, fatEntry.u16(0) >= 0xFFF8 else {
+            throw FlashError.write("The image's dtbs/selection.txt spans multiple clusters")
+        }
+        return FAT16SelectionPatch(
+            dirEntrySizeOffset: entry.dirEntryOffset + 28,
+            dataSectorOffset: entry.dataOffset,
+            payload: payload
+        )
+    }
+
+    /// Applies the 4-byte `file_size` update and the 512-byte zero-padded data sector into
+    /// `buffer` for the chunk covering `[chunkOffset, chunkOffset + length)`.
+    public func apply(to buffer: UnsafeMutableRawPointer, chunkOffset: UInt64, length: Int) {
+        guard length > 0 else { return }
+        let chunkEnd = chunkOffset + UInt64(length)
+        let bytes = buffer.assumingMemoryBound(to: UInt8.self)
+
+        let sizeVal = UInt32(payload.count)
+        let sizeBytes: [UInt8] = [
+            UInt8(truncatingIfNeeded: sizeVal),
+            UInt8(truncatingIfNeeded: sizeVal >> 8),
+            UInt8(truncatingIfNeeded: sizeVal >> 16),
+            UInt8(truncatingIfNeeded: sizeVal >> 24),
+        ]
+        for i in 0..<4 {
+            let pos = dirEntrySizeOffset + UInt64(i)
+            if pos >= chunkOffset && pos < chunkEnd {
+                bytes[Int(pos - chunkOffset)] = sizeBytes[i]
+            }
+        }
+
+        let sectorEnd = dataSectorOffset + 512
+        let overlapStart = max(chunkOffset, dataSectorOffset)
+        let overlapEnd = min(chunkEnd, sectorEnd)
+        if overlapStart < overlapEnd {
+            let payloadCount = payload.count
+            for pos in overlapStart..<overlapEnd {
+                let rel = Int(pos - dataSectorOffset)
+                bytes[Int(pos - chunkOffset)] = rel < payloadCount ? payload[payload.startIndex + rel] : 0
+            }
+        }
+    }
+}
+
+/// Reads files from the root folder (or a 1-level subdirectory such as `dtbs/`) of a FAT16
+/// partition, as the card's boot partition is, without mounting it.
 public enum FATRootReader {
-    /// The contents of the root-folder file `name` (matched without case), at
-    /// most `limit` bytes; nil when there is no such file.
-    public static func file(_ name: String, partitionStart: UInt64, partitionBytes: UInt64, limit: Int = 4 << 20,
-                            read: (UInt64, Int) throws -> Data) throws -> Data? {
-        let bad = FlashError.disk("The boot partition cannot be read")
+    struct Volume {
+        let partitionStart: UInt64
+        let partitionBytes: UInt64
+        let sectorSize: Int
+        let clusterSectors: Int
+        let reserved: Int
+        let fatCount: Int
+        let rootEntries: Int
+        let fatSectors: Int
+        let rootStart: UInt64
+        let rootBytes: Int
+        let dataStart: UInt64
+        let clusterBytes: Int
+
+        func clusterOffset(_ cluster: Int) -> UInt64 {
+            partitionStart + dataStart + UInt64(cluster - 2) * UInt64(clusterBytes)
+        }
+
+        func fatEntryOffset(for cluster: Int) -> UInt64 {
+            partitionStart + UInt64(reserved * sectorSize + cluster * 2)
+        }
+    }
+
+    struct Entry {
+        let isDirectory: Bool
+        let size: Int
+        let firstCluster: Int
+        let dirEntryOffset: UInt64
+        let dataOffset: UInt64
+    }
+
+    static func parseVolume(partitionStart: UInt64, partitionBytes: UInt64,
+                            read: (UInt64, Int) throws -> Data) throws -> Volume? {
         let boot = try read(partitionStart, 512)
-        guard boot.count == 512 else { throw bad }
+        guard boot.count == 512 else { return nil }
         let sectorSize = Int(boot.u16(11))
         let clusterSectors = Int(boot[boot.startIndex + 13])
         let reserved = Int(boot.u16(14))
@@ -50,55 +309,157 @@ public enum FATRootReader {
         let rootEntries = Int(boot.u16(17))
         let fatSectors = Int(boot.u16(22))
         guard [512, 1024, 2048, 4096].contains(sectorSize), clusterSectors > 0, clusterSectors.nonzeroBitCount == 1,
-              reserved > 0, fatCount > 0, rootEntries > 0, fatSectors > 0 else { throw bad }
+              reserved > 0, fatCount > 0, rootEntries > 0, fatSectors > 0 else { return nil }
         let rootStart = UInt64((reserved + fatCount * fatSectors) * sectorSize)
         let rootBytes = (rootEntries * 32 + sectorSize - 1) / sectorSize * sectorSize
         let dataStart = rootStart + UInt64(rootBytes)
         let clusterBytes = clusterSectors * sectorSize
-        guard dataStart < partitionBytes else { throw bad }
-        let root = try read(partitionStart + rootStart, rootBytes)
-        guard root.count == rootBytes else { throw bad }
+        guard dataStart < partitionBytes else { return nil }
+        return Volume(
+            partitionStart: partitionStart, partitionBytes: partitionBytes,
+            sectorSize: sectorSize, clusterSectors: clusterSectors,
+            reserved: reserved, fatCount: fatCount, rootEntries: rootEntries, fatSectors: fatSectors,
+            rootStart: rootStart, rootBytes: rootBytes, dataStart: dataStart, clusterBytes: clusterBytes
+        )
+    }
 
+    static func locateEntry(path: String, in volume: Volume,
+                            read: (UInt64, Int) throws -> Data) throws -> Entry? {
+        let parts = path.split(separator: "/").map(String.init)
+        guard parts.count == 1 || parts.count == 2 else { return nil }
+        let bad = FlashError.disk("The boot partition cannot be read")
+
+        let root = try read(volume.partitionStart + volume.rootStart, volume.rootBytes)
+        guard root.count == volume.rootBytes else { throw bad }
+
+        if parts.count == 1 {
+            return scanEntries(in: root, baseOffset: volume.partitionStart + volume.rootStart,
+                               wanted: parts[0].lowercased(), wantDirectory: false, volume: volume)
+        }
+
+        guard let dir = scanEntries(in: root, baseOffset: volume.partitionStart + volume.rootStart,
+                                    wanted: parts[0].lowercased(), wantDirectory: true, volume: volume),
+              dir.firstCluster >= 2, dir.firstCluster < 0xFFF0 else {
+            return nil
+        }
+
+        var cluster = dir.firstCluster
+        var visited = 0
         var longName = ""
+        let targetName = parts[1].lowercased()
+        while cluster >= 2, cluster < 0xFFF0, visited < 1 << 12 {
+            visited += 1
+            let relOffset = volume.dataStart + UInt64(cluster - 2) * UInt64(volume.clusterBytes)
+            guard relOffset + UInt64(volume.clusterBytes) <= volume.partitionBytes else { throw bad }
+            let blockOffset = volume.partitionStart + relOffset
+            let block = try read(blockOffset, volume.clusterBytes)
+            guard block.count == volume.clusterBytes else { throw bad }
+            switch scanEntriesStep(in: block, baseOffset: blockOffset, wanted: targetName,
+                                   wantDirectory: false, volume: volume, longName: &longName) {
+            case .found(let entry): return entry
+            case .endOfDirectory: return nil
+            case .continueNext: break
+            }
+            let fatEntry = try read(volume.fatEntryOffset(for: cluster), 2)
+            guard fatEntry.count == 2 else { throw bad }
+            cluster = Int(fatEntry.u16(0))
+        }
+        return nil
+    }
+
+    private enum ScanStep {
+        case found(Entry)
+        case endOfDirectory
+        case continueNext
+    }
+
+    private static func scanEntries(in block: Data, baseOffset: UInt64, wanted: String,
+                                    wantDirectory: Bool, volume: Volume) -> Entry? {
+        var longName = ""
+        if case .found(let entry) = scanEntriesStep(in: block, baseOffset: baseOffset, wanted: wanted,
+                                                    wantDirectory: wantDirectory, volume: volume, longName: &longName) {
+            return entry
+        }
+        return nil
+    }
+
+    private static func scanEntriesStep(in block: Data, baseOffset: UInt64, wanted: String,
+                                        wantDirectory: Bool, volume: Volume, longName: inout String) -> ScanStep {
         let nameOffsets = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
-        let wanted = name.lowercased()
-        for entry in stride(from: 0, to: rootBytes, by: 32) {
-            let first = root[root.startIndex + entry]
-            if first == 0 { break }
+        for entry in stride(from: 0, to: block.count - (block.count % 32), by: 32) {
+            let first = block[block.startIndex + entry]
+            if first == 0 { return .endOfDirectory }
             if first == 0xE5 { longName = ""; continue }
-            let attributes = root[root.startIndex + entry + 11]
+            let attributes = block[block.startIndex + entry + 11]
             if attributes == 0x0F {
                 if first & 0x40 != 0 { longName = "" }
                 if longName.utf16.count < 260 {
-                    let fragment = nameOffsets.map { root.u16(entry + $0) }.prefix { $0 != 0 && $0 != 0xFFFF }
+                    let fragment = nameOffsets.map { block.u16(entry + $0) }.prefix { $0 != 0 && $0 != 0xFFFF }
                     longName = String(decoding: fragment, as: UTF16.self) + longName
                 }
                 continue
             }
             defer { longName = "" }
-            guard attributes & 0x18 == 0 else { continue }  // volume labels and folders
-            let base = String(decoding: root[(root.startIndex + entry)..<(root.startIndex + entry + 8)], as: UTF8.self).trimmingCharacters(in: .whitespaces)
-            let ext = String(decoding: root[(root.startIndex + entry + 8)..<(root.startIndex + entry + 11)], as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            guard attributes & 0x08 == 0 else { continue } // volume label
+            let isDir = (attributes & 0x10) != 0
+            guard isDir == wantDirectory else { continue }
+            let base = String(decoding: block[(block.startIndex + entry)..<(block.startIndex + entry + 8)], as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            let ext = String(decoding: block[(block.startIndex + entry + 8)..<(block.startIndex + entry + 11)], as: UTF8.self).trimmingCharacters(in: .whitespaces)
             let shortName = ext.isEmpty ? base : "\(base).\(ext)"
-            guard longName.lowercased() == wanted || (longName.isEmpty && shortName.lowercased() == wanted) else { continue }
-            let size = Int(root.u32(entry + 28))
-            var cluster = Int(root.u16(entry + 26))
-            var contents = Data()
-            let wantedBytes = min(size, limit)
-            var visited = 0
-            while contents.count < wantedBytes {
-                guard cluster >= 2, cluster < 0xFFF0, visited < 1 << 16 else { break }
-                visited += 1
-                let offset = dataStart + UInt64(cluster - 2) * UInt64(clusterBytes)
-                guard offset + UInt64(clusterBytes) <= partitionBytes else { throw bad }
-                contents.append(try read(partitionStart + offset, min(clusterBytes, wantedBytes - contents.count)))
-                let fatEntry = try read(partitionStart + UInt64(reserved * sectorSize + cluster * 2), 2)
-                guard fatEntry.count == 2 else { throw bad }
-                cluster = Int(fatEntry.u16(0))
-            }
-            return contents
+            let matched = (!longName.isEmpty && longName.lowercased() == wanted)
+                || (longName.isEmpty && shortName.lowercased() == wanted)
+            guard matched else { continue }
+            let size = Int(block.u32(entry + 28))
+            let cluster = Int(block.u16(entry + 26))
+            let dataOffset = cluster >= 2 ? volume.clusterOffset(cluster) : 0
+            return .found(Entry(isDirectory: isDir, size: size, firstCluster: cluster,
+                                dirEntryOffset: baseOffset + UInt64(entry), dataOffset: dataOffset))
         }
-        return nil
+        return .continueNext
+    }
+
+    private static func readEntry(_ entry: Entry, in volume: Volume, limit: Int,
+                                  read: (UInt64, Int) throws -> Data) throws -> Data {
+        let bad = FlashError.disk("The boot partition cannot be read")
+        var cluster = entry.firstCluster
+        var contents = Data()
+        let wantedBytes = min(entry.size, limit)
+        var visited = 0
+        while contents.count < wantedBytes {
+            guard cluster >= 2, cluster < 0xFFF0, visited < 1 << 16 else { break }
+            visited += 1
+            let offset = volume.dataStart + UInt64(cluster - 2) * UInt64(volume.clusterBytes)
+            guard offset + UInt64(volume.clusterBytes) <= volume.partitionBytes else { throw bad }
+            contents.append(try read(volume.partitionStart + offset, min(volume.clusterBytes, wantedBytes - contents.count)))
+            let fatEntry = try read(volume.fatEntryOffset(for: cluster), 2)
+            guard fatEntry.count == 2 else { throw bad }
+            cluster = Int(fatEntry.u16(0))
+        }
+        return contents
+    }
+
+    /// The contents of the file `name` (root file or `"dir/file"`, matched without case), at
+    /// most `limit` bytes; nil when there is no such file.
+    public static func file(_ name: String, partitionStart: UInt64, partitionBytes: UInt64, limit: Int = 4 << 20,
+                            read: (UInt64, Int) throws -> Data) throws -> Data? {
+        let bad = FlashError.disk("The boot partition cannot be read")
+        guard let volume = try parseVolume(partitionStart: partitionStart, partitionBytes: partitionBytes, read: read) else {
+            throw bad
+        }
+        guard let entry = try locateEntry(path: name, in: volume, read: read) else { return nil }
+        return try readEntry(entry, in: volume, limit: limit, read: read)
+    }
+
+    /// Reads `dtbs/boards.json` from a FAT16 boot partition when `dtbs/selection.txt` is also present.
+    public static func boardCatalog(partitionStart: UInt64, partitionBytes: UInt64,
+                                    read: (UInt64, Int) throws -> Data) throws -> BoardCatalog? {
+        guard let volume = try parseVolume(partitionStart: partitionStart, partitionBytes: partitionBytes, read: read),
+              try locateEntry(path: "dtbs/selection.txt", in: volume, read: read) != nil,
+              let jsonEntry = try locateEntry(path: "dtbs/boards.json", in: volume, read: read) else {
+            return nil
+        }
+        let data = try readEntry(jsonEntry, in: volume, limit: 256 << 10, read: read)
+        return try? JSONDecoder().decode(BoardCatalog.self, from: data)
     }
 }
 
