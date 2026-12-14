@@ -122,7 +122,7 @@ public enum BoardSelection: Equatable, Hashable, Sendable {
         if content.hasPrefix("\u{FEFF}") {
             content.removeFirst()
         }
-        for rawLine in content.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+        for rawLine in content.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) {
             let trimmed = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
             if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
             if trimmed.caseInsensitiveCompare("auto") == .orderedSame {
@@ -142,7 +142,7 @@ public enum BoardSelection: Equatable, Hashable, Sendable {
         if content.hasPrefix("\u{FEFF}") {
             content.removeFirst()
         }
-        for rawLine in content.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+        for rawLine in content.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) {
             let trimmed = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
             if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
             return trimmed
