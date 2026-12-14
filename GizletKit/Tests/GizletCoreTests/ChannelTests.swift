@@ -178,6 +178,10 @@ private func query(_ request: URLRequest?) -> [String: String] {
         let client = StoreClient(api: api, session: session)
         let featured = try await client.featured()
         #expect(query(lastRequest("/v1/featured"))["channel"] == "dev")
+        _ = try await client.awesome()
+        #expect(query(lastRequest("/v1/gizlets"))["mark"] == "awesome")
+        #expect(query(lastRequest("/v1/gizlets"))["channel"] == "dev")
+        #expect(query(lastRequest("/v1/gizlets"))["sort"] == nil)
         _ = try await client.browse(category: "game")
         #expect(query(lastRequest("/v1/gizlets"))["channel"] == "dev")
         let found = try await client.search("snail")
@@ -203,7 +207,7 @@ private func query(_ request: URLRequest?) -> [String: String] {
         #expect(results.map(\.appID) == games.map(\.appID))
         #expect(query(lastRequest("/v1/gizlets"))["sort"] == nil)
         #expect(query(lastRequest("/v1/gizlets"))["q"] == "game")
-        for sort in ["updated", "score", "fame"] {
+        for sort in ["default", "updated", "score", "fame"] {
             _ = try await client.browse(sort: sort)
             #expect(query(lastRequest("/v1/gizlets"))["sort"] == sort)
         }
