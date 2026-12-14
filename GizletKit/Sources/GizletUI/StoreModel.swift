@@ -102,15 +102,15 @@ public final class StoreModel {
                 }
             }
             do {
-                async let awesome = client.awesome()
+                async let top = client.browse()
                 async let games = client.browse(category: Shelf.games.rawValue)
                 async let apps = client.browse(category: Shelf.apps.rawValue)
-                let loaded = try await (awesome, games, apps)
+                let loaded = try await (top, games, apps)
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                let awesomeItems = loaded.0.filter { !$0.isRuntime }
+                let topItems = loaded.0.filter { !$0.isRuntime }
                 let gameItems = loaded.1.filter { !$0.isRuntime }
                 let appItems = loaded.2.filter { !$0.isRuntime }
-                self.featured = Self.makeDiscover(awesome: awesomeItems, games: gameItems, apps: appItems)
+                self.featured = Self.makeDiscover(featured: topItems, games: gameItems, apps: appItems)
                 shelves[.games] = gameItems
                 shelves[.apps] = appItems
                 platformItems = [:]
@@ -189,23 +189,14 @@ public final class StoreModel {
         }
     }
 
-    private static func makeDiscover(awesome: [StoreSummary], games: [StoreSummary], apps: [StoreSummary]) -> StoreFeatured {
-        var fallback: [StoreSummary] = []
+    static func makeDiscover(featured: [StoreSummary], games: [StoreSummary], apps: [StoreSummary]) -> StoreFeatured {
+        var hero: [StoreSummary] = []
         var seen = Set<String>()
-        for item in games + apps where seen.insert(item.repo.lowercased()).inserted {
-            fallback.append(item)
-            if fallback.count == 3 { break }
+        for item in (featured.isEmpty ? games + apps : featured) where seen.insert(item.repo.lowercased()).inserted {
+            hero.append(item)
+            if hero.count == 3 { break }
         }
-        let hero = awesome.isEmpty ? fallback : awesome
         var sections: [StoreSection] = []
-        if !awesome.isEmpty {
-            sections.append(StoreSection(
-                id: "staff-picks",
-                title: "Awesome",
-                titles: ["zh-CN": "编辑精选", "zh-TW": "編輯精選", "ja": "編集部のおすすめ"],
-                gizlets: awesome
-            ))
-        }
         if !games.isEmpty {
             sections.append(StoreSection(
                 id: "games",

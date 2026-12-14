@@ -456,12 +456,7 @@ public struct StoreClient: Sendable {
         rewrite(try await get("/v1/featured", catalogQuery))
     }
 
-    /// Listed gizlets marked `awesome` by curators, in the Store's unified `default` order.
-    public func awesome() async throws -> [StoreSummary] {
-        try await browse(mark: "awesome")
-    }
-
-    /// Listed gizlets, optionally of one category (`game` or `app`), game platform, mark (`awesome`), and matching words.
+    /// Listed gizlets, optionally of one category (`game` or `app`), game platform, mark (such as `scanned`), and matching words.
     /// Leave sorting to the Store (`default`) unless a caller requests a different order.
     public func browse(category: String? = nil, platform: String? = nil, mark: String? = nil, words: String? = nil, sort: String? = nil) async throws -> [StoreSummary] {
         struct Page: Decodable { var gizlets: [StoreSummary] }

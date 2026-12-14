@@ -1131,10 +1131,9 @@ let snailKey = "gizlet.io/idy/rocket-snail"
             switch request.path {
             case "/api/v1/gizlets":
                 let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
-                let mark = query.first(where: { $0.name == "mark" })?.value
                 let category = query.first(where: { $0.name == "category" })?.value
                 let platform = query.first(where: { $0.name == "platform" })?.value
-                if mark == "awesome" {
+                if category == nil {
                     return (200, """
                         {"gizlets":[
                           {"repo":"github.com/gizlet/rt","id":"io.gizlet.rt","name":"RT","kind":"runtime","category":"app"},
@@ -1179,10 +1178,17 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         model.storeModel.client = StoreClient(site: model.site, platform: model.platform, session: session)
         await model.storeModel.reload()
 
-        // Runtimes are stripped defensively from hero, sections, and shelves, and Discover never calls /v1/featured.
-        #expect(!PublishSiteProtocol.requests(to: host).contains { $0.path == "/api/v1/featured" })
+        // Runtimes are stripped defensively from hero, sections, and shelves; Discover never calls /v1/featured or passes mark=.
+        let requests = PublishSiteProtocol.requests(to: host)
+        #expect(!requests.contains { $0.path == "/api/v1/featured" })
+        #expect(!requests.contains { req in
+            let items = req.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
+            return items.contains { $0.name == "mark" }
+        })
         #expect(model.storeModel.featured?.hero.map(\.repo) == ["github.com/gizlet/hero-game"])
-        #expect(model.storeModel.featured?.sections.first?.gizlets.map(\.repo) == ["github.com/gizlet/hero-game"])
+        #expect(model.storeModel.featured?.sections.map(\.id) == ["games", "apps"])
+        #expect(model.storeModel.featured?.sections.first?.gizlets.map(\.repo) == ["github.com/gizlet/legacy-game", "github.com/gizlet/pm-game"])
+        #expect(model.storeModel.featured?.sections.last?.gizlets.map(\.repo) == ["github.com/gizlet/plain-app", "github.com/gizlet/nes-app"])
         #expect(model.storeModel.shelves[.games]?.map(\.repo) == ["github.com/gizlet/legacy-game", "github.com/gizlet/pm-game"])
         #expect(model.storeModel.shelves[.apps]?.map(\.repo) == ["github.com/gizlet/plain-app", "github.com/gizlet/nes-app"])
 
@@ -1217,6 +1223,41 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(l.gizletTypeBadge(kind: "app", category: "game", platform: "portmaster") == "PortMaster")
         #expect(l.gizletTypeBadge(kind: "service", category: nil, platform: nil) == "Service")
         #expect(l.gizletTypeBadge(kind: "runtime", category: nil, platform: nil) == "Runtime")
+    }
+
+    @Test func makeDiscoverUsesTopThreeAndOmitsStaffPicks() throws {
+        func summary(_ repo: String, id: String, category: String) throws -> StoreSummary {
+            try JSONDecoder().decode(
+                StoreSummary.self,
+                from: Data(#"{"repo":"\#(repo)","id":"\#(id)","name":"\#(id)","kind":"app","category":"\#(category)"}"#.utf8)
+            )
+        }
+        let top = [
+            try summary("github.com/gizlet/one", id: "io.gizlet.one", category: "game"),
+            try summary("github.com/gizlet/two", id: "io.gizlet.two", category: "app"),
+            try summary("github.com/gizlet/three", id: "io.gizlet.three", category: "game"),
+            try summary("github.com/gizlet/four", id: "io.gizlet.four", category: "app"),
+        ]
+        let games = [
+            try summary("github.com/gizlet/one", id: "io.gizlet.one", category: "game"),
+            try summary("github.com/gizlet/three", id: "io.gizlet.three", category: "game"),
+        ]
+        let apps = [
+            try summary("github.com/gizlet/ONE", id: "io.gizlet.one", category: "app"),
+            try summary("github.com/gizlet/two", id: "io.gizlet.two", category: "app"),
+            try summary("github.com/gizlet/four", id: "io.gizlet.four", category: "app"),
+        ]
+
+        let discover = StoreModel.makeDiscover(featured: top, games: games, apps: apps)
+        #expect(discover.hero.map(\.repo) == ["github.com/gizlet/one", "github.com/gizlet/two", "github.com/gizlet/three"])
+        #expect(discover.sections.map(\.id) == ["games", "apps"])
+        #expect(discover.sections[0].gizlets.map(\.repo) == ["github.com/gizlet/one", "github.com/gizlet/three"])
+        #expect(discover.sections[1].gizlets.map(\.repo) == ["github.com/gizlet/ONE", "github.com/gizlet/two", "github.com/gizlet/four"])
+
+        // When top browse is empty, hero falls back to the top 3 deduplicated items from games + apps.
+        let fallback = StoreModel.makeDiscover(featured: [], games: games, apps: apps)
+        #expect(fallback.hero.map(\.repo) == ["github.com/gizlet/one", "github.com/gizlet/three", "github.com/gizlet/two"])
+        #expect(fallback.sections.map(\.id) == ["games", "apps"])
     }
 }
 
