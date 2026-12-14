@@ -126,7 +126,7 @@ import Testing
         let checksum = URLRequest(gizletDownload: URL(string: "https://gizlet.cc" + path)!)
         #expect(checksum.value(forHTTPHeaderField: header) == "1")
         for address in [
-            "https://gizlet.io" + path, "https://gizlet.gizway.com" + path, "https://gizlet.cc.example.org" + path,
+            "https://gizlet.io" + path, "https://dl.gizway.com" + path, "https://gizlet.cc.example.org" + path,
             "http://gizlet.cc" + path, "https://gizlet.cc:8443" + path, "https://user@gizlet.cc" + path,
             "https://gizlet.cc" + path + "?key=value", "https://gizlet.cc/assets/releases/latest/manifest.json",
             "https://gizlet.cc/assets/releases/v1.2.3/", "https://gizlet.cc/assets/releases/v1.2.3/../x",
