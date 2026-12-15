@@ -125,6 +125,7 @@
 				47822EE6DED50BEA7F8D3C5C /* Embed Frameworks */,
 				768181DBF5C4C109EF99DDFB /* Embed the hosted game player */,
 				A85D634716730F599FC35B45 /* Embed gizlet-card */,
+				38821B971D1739C85E58CF2D /* Embed gizlet-lan */,
 			);
 			buildRules = (
 			);
@@ -191,6 +192,28 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		38821B971D1739C85E58CF2D /* Embed gizlet-lan */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/build/lan/gizlet-lan",
+				"$(SRCROOT)/App/LaunchDaemons/io.gizlet.lan.plist",
+			);
+			name = "Embed gizlet-lan";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/gizlet-lan",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchDaemons/io.gizlet.lan.plist",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\ninstall -m 755 \"$SCRIPT_INPUT_FILE_0\" \"$SCRIPT_OUTPUT_FILE_0\"\ncodesign --force --options runtime --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" \"$SCRIPT_OUTPUT_FILE_0\"\nmkdir -p \"$(dirname \"$SCRIPT_OUTPUT_FILE_1\")\"\ninstall -m 644 \"$SCRIPT_INPUT_FILE_1\" \"$SCRIPT_OUTPUT_FILE_1\"\n";
+		};
 		768181DBF5C4C109EF99DDFB /* Embed the hosted game player */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;

@@ -10,6 +10,7 @@ version=${GIZLET_VERSION:-0.0.0}
 "${root}/scripts/fetch-sdl.sh" >/dev/null
 bash "${root}/scripts/fetch-game-host.sh"
 bash "${root}/scripts/fetch-card-tool.sh"
+bash "${root}/scripts/fetch-lan.sh"
 cd "${root}/GizletKit"
 swift build -c debug --product GizletDev
 binary=$(swift build -c debug --show-bin-path)/GizletDev
@@ -22,6 +23,10 @@ install -m 755 "${root}/build/game-host/gizlet-game-host" "${app}/Contents/MacOS
 install -m 755 "${root}/build/card-tool/gizlet-card" "${app}/Contents/MacOS/gizlet-card"
 # Its release is signed only by the linker, for arm64; signed here like the Xcode build does.
 codesign --force --options runtime --sign - "${app}/Contents/MacOS/gizlet-card"
+install -m 755 "${root}/build/lan/gizlet-lan" "${app}/Contents/MacOS/gizlet-lan"
+codesign --force --options runtime --sign - "${app}/Contents/MacOS/gizlet-lan"
+mkdir -p "${app}/Contents/Library/LaunchDaemons"
+install -m 644 "${root}/App/LaunchDaemons/io.gizlet.lan.plist" "${app}/Contents/Library/LaunchDaemons/io.gizlet.lan.plist"
 mkdir -p "${app}/Contents/Frameworks"
 ditto "${root}/build/sdl/SDL3.framework" "${app}/Contents/Frameworks/SDL3.framework"
 iconset=$(mktemp -d)/Gizlet.iconset

@@ -9,14 +9,14 @@ import SwiftUI
 /// of hosted gizlets, the account's handhelds over Wi-Fi, and Settings (from the
 /// profile button or ⌘,).
 public enum Page: String, CaseIterable, Identifiable, Hashable {
-    case discover, games, apps, library, updates, card, publish, logs, handhelds, settings
+    case discover, games, apps, library, updates, card, lan, publish, logs, handhelds, settings
     public var id: String { rawValue }
 
     static let store: [Page] = [.discover, .games, .apps]
-    static let device: [Page] = [.library, .updates, .card, .logs]
+    static let device: [Page] = [.library, .updates, .card, .lan, .logs]
     static let developer: [Page] = [.publish]
-    // Keep the existing Go shortcuts (⌘7 for My Gizlets, ⌘8 for Logs).
-    static let shortcuts: [Page] = store + [.library, .updates, .card, .publish, .logs]
+    // Keep the existing Go shortcuts (⌘7 for My Gizlets, ⌘8 for Logs, ⌘9 for Virtual LAN).
+    static let shortcuts: [Page] = store + [.library, .updates, .card, .publish, .logs, .lan]
 
     /// A page by name, as `GIZLET_PAGE` gives it; `flash` is the TF card page's earlier name.
     public init?(name: String) {
@@ -129,6 +129,7 @@ public final class AppModel {
     public var updateModel: UpdateModel!
     public var publishModel: PublishModel!
     public var remoteModel: RemoteModel!
+    public var lanModel: LanModel!
 
     public var l: Localizer { Localizer.resolve(settings.language) }
 
@@ -177,6 +178,7 @@ public final class AppModel {
         updateModel = UpdateModel(app: self)
         publishModel = PublishModel(app: self, tokens: tokens)
         remoteModel = RemoteModel(app: self)
+        lanModel = LanModel(app: self)
         log.record("Gizlet Launcher \(updateModel.currentVersion) on \(ProcessInfo.processInfo.operatingSystemVersionString) (\(platform.targets.joined(separator: ", "))).")
     }
 
@@ -553,6 +555,7 @@ public final class AppModel {
         flashModel.start()
         remoteModel.start()
         publishModel.start()
+        lanModel.start()
         startNetworkMonitoring()
         if let existing = initialSiteTask {
             Task {
@@ -668,6 +671,7 @@ public final class AppModel {
         appUpdates = [:]
         updateModel.siteDidChange()
         flashModel.siteDidChange()
+        lanModel.siteDidChange()
         Task { await checkAppUpdates() }
     }
 

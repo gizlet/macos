@@ -10,6 +10,7 @@ extension Page {
         case .library: l("Library", "游戏库", "ライブラリ", "遊戲庫")
         case .updates: l("Updates", "更新", "更新", "更新")
         case .card: l("TF Card", "TF 卡", "TF カード", "TF 卡")
+        case .lan: l("Virtual LAN", "虚拟局域网", "仮想 LAN", "虛擬區域網路")
         case .publish: l("My Gizlets", "我的 Gizlets", "マイ Gizlets", "我的 Gizlets")
         case .logs: l("Logs", "日志", "ログ", "日誌")
         case .handhelds: l.handheldsTitle
@@ -25,6 +26,7 @@ extension Page {
         case .library: "books.vertical"
         case .updates: "arrow.down.app"
         case .card: "sdcard"
+        case .lan: "network"
         case .publish: "shippingbox"
         case .logs: "doc.text"
         case .handhelds: "dot.radiowaves.left.and.right"
@@ -74,6 +76,7 @@ struct RootView: View {
             case .library: LibraryView()
             case .updates: UpdatesView()
             case .card: CardView()
+            case .lan: LanView()
             case .publish: PublishView()
             case .logs: LogsView()
             case .handhelds: HandheldsView()

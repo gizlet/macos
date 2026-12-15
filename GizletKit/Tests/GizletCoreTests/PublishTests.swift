@@ -124,7 +124,7 @@ let stateJSON = """
             return .json(200, #"{"user": {"id": "u1", "name": "Idy", "handle": "idy", "image": "https://avatars.example/idy.png", "email": "x@y"}}"#)
         }
         let account = try await client.me()
-        #expect(account == GizletAccount(name: "Idy", handle: "idy", image: URL(string: "https://avatars.example/idy.png")))
+        #expect(account == GizletAccount(id: "u1", name: "Idy", handle: "idy", image: URL(string: "https://avatars.example/idy.png")))
         #expect(account.displayName == "Idy")
         #expect(GizletAccount(name: " ", handle: "idy").displayName == "idy")
     }

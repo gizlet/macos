@@ -3,6 +3,7 @@ import Security
 
 /// The gizlet.io account the Launcher is signed in to, from `GET /api/v1/me`.
 public struct GizletAccount: Decodable, Equatable, Sendable {
+    public var id: String?
     public var name: String?
     public var handle: String?
     public var image: URL?
@@ -10,11 +11,12 @@ public struct GizletAccount: Decodable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey { case user }
     enum UserKeys: String, CodingKey {
-        case name, handle, image
+        case id, name, handle, image
         case linkMinLength = "link_min_length"
     }
 
-    public init(name: String?, handle: String?, image: URL? = nil, linkMinLength: Int? = nil) {
+    public init(id: String? = nil, name: String?, handle: String?, image: URL? = nil, linkMinLength: Int? = nil) {
+        self.id = id
         self.name = name
         self.handle = handle
         self.image = image
@@ -23,6 +25,7 @@ public struct GizletAccount: Decodable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let user = try decoder.container(keyedBy: CodingKeys.self).nestedContainer(keyedBy: UserKeys.self, forKey: .user)
+        id = try user.decodeIfPresent(String.self, forKey: .id)
         name = try user.decodeIfPresent(String.self, forKey: .name)
         handle = try user.decodeIfPresent(String.self, forKey: .handle)
         image = try? user.decodeIfPresent(URL.self, forKey: .image)

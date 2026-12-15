@@ -357,6 +357,22 @@ public final class RemoteModel {
         probeTask = Task { [weak self] in await self?.search(generation: generation) }
     }
 
+    /// Handhelds discovered via the active Virtual LAN (`lan_key` -> `10.199.0.x`), pushed by `LanModel`.
+    private var virtualLanAddresses: [String: String] = [:]
+
+    /// Updates Virtual LAN peer `(lan_key -> 10.199.0.x)` addresses and triggers a re-probe when changed.
+    func updateVirtualLanPeers(_ peers: [String: String]) {
+        guard peers != virtualLanAddresses else { return }
+        virtualLanAddresses = peers
+        guard started, isSignedIn else { return }
+        if searching {
+            searchAgain = true
+        } else {
+            let gen = generation
+            probeTask = Task { await search(generation: gen) }
+        }
+    }
+
     private func countOthers() {
         let prefixes = Set(devices.compactMap { $0.lan.map { LANKey.prefix($0.key) } })
         others = Set(services.filter { service in service.keyPrefix.map { !prefixes.contains($0) } ?? false }.map(\.name)).count
@@ -392,7 +408,8 @@ public final class RemoteModel {
                 unique([usb.ipv4, usb.preferredAddress].compactMap { $0 })
             } ?? []
             let advertised = services.filter { $0.keyPrefix == prefix }.compactMap { resolved[$0] }
-            let addresses = unique(usbAddresses + advertised + lan.addresses + (found[device.id].map { [$0] } ?? []))
+            let virtualLan = virtualLanAddresses[lan.key].map { [$0] } ?? []
+            let addresses = unique(usbAddresses + advertised + lan.addresses + virtualLan + (found[device.id].map { [$0] } ?? []))
             var confirmed: String?
             var other: (address: String, key: String)?
             await withTaskGroup(of: (String, HandheldProbe.Answer).self) { group in

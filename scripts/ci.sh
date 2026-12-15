@@ -16,6 +16,7 @@ xcodebuild -version
 scripts/fetch-sdl.sh
 bash scripts/fetch-game-host.sh
 GIZLET_CARD_TOOL= bash scripts/fetch-card-tool.sh
+GIZLET_LAN_BIN= bash scripts/fetch-lan.sh
 
 # e2fsprogs makes, checks and reads the card images of the gizlet-card end-to-end tests.
 command -v brew >/dev/null || { echo 'error: Homebrew is needed to install e2fsprogs for the end-to-end tests' >&2; exit 1; }
@@ -77,6 +78,12 @@ test -x "${app}/Contents/MacOS/gizlet-card"
 codesign --verify --strict "${app}/Contents/MacOS/gizlet-card"
 card_archs=$(lipo -archs "${app}/Contents/MacOS/gizlet-card")
 [[ " ${card_archs} " == *" arm64 "* && " ${card_archs} " == *" x86_64 "* ]] || { echo "error: gizlet-card is not universal: ${card_archs}" >&2; exit 1; }
+test -x "${app}/Contents/MacOS/gizlet-lan"
+codesign --verify --strict "${app}/Contents/MacOS/gizlet-lan"
+lan_archs=$(lipo -archs "${app}/Contents/MacOS/gizlet-lan")
+[[ " ${lan_archs} " == *" arm64 "* && " ${lan_archs} " == *" x86_64 "* ]] || { echo "error: gizlet-lan is not universal: ${lan_archs}" >&2; exit 1; }
+test -f "${app}/Contents/Library/LaunchDaemons/io.gizlet.lan.plist"
+plutil -lint "${app}/Contents/Library/LaunchDaemons/io.gizlet.lan.plist" >/dev/null
 
 # Release tooling.
 for script in scripts/*.sh; do bash -n "${script}"; done

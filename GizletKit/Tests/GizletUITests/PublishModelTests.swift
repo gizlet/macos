@@ -993,7 +993,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
     }
 
     @Test func thePublishPageIsInTheSidebar() {
-        #expect(Page.device == [.library, .updates, .card, .logs])
+        #expect(Page.device == [.library, .updates, .card, .lan, .logs])
         #expect(Page.developer == [.publish])
         #expect(Page.shortcuts[6] == .publish && Page.shortcuts[7] == .logs)
         #expect(Page(name: "publish") == .publish)

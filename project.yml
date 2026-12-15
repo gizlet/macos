@@ -36,6 +36,20 @@ targets:
           set -eu
           install -m 755 "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
           codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" "$SCRIPT_OUTPUT_FILE_0"
+      # The Virtual LAN daemon for the LAN page; scripts/fetch-lan.sh puts the pinned release here.
+      - name: Embed gizlet-lan
+        inputFiles:
+          - $(SRCROOT)/build/lan/gizlet-lan
+          - $(SRCROOT)/App/LaunchDaemons/io.gizlet.lan.plist
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/gizlet-lan
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchDaemons/io.gizlet.lan.plist
+        script: |
+          set -eu
+          install -m 755 "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
+          codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" "$SCRIPT_OUTPUT_FILE_0"
+          mkdir -p "$(dirname "$SCRIPT_OUTPUT_FILE_1")"
+          install -m 644 "$SCRIPT_INPUT_FILE_1" "$SCRIPT_OUTPUT_FILE_1"
     dependencies:
       - package: GizletKit
         product: GizletUI

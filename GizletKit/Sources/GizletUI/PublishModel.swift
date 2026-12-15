@@ -176,6 +176,8 @@ public final class PublishModel {
 
     public var accountInfo: GizletAccount? { if case .signedIn(let info) = account { info } else { nil } }
 
+    var sessionToken: String? { token }
+
     // MARK: Start
 
     /// Reads the sign-in from the keychain, then the account's gizlets, and goes on with an upload cut short.
@@ -203,6 +205,7 @@ public final class PublishModel {
             account = .signedIn(info)
             // The same sign-in read again (after being offline) keeps the handhelds' connections.
             if wasSignedIn { app?.remoteModel?.accountConfirmed() } else { app?.remoteModel?.accountChanged() }
+            app?.lanModel?.accountDidChange()
             await loadGizlets()
         } catch let error as PublishAPIError where error.status == 401 {
             guard isCurrent(caller) else { return }
@@ -213,6 +216,7 @@ public final class PublishModel {
             if case .unknown = account {
                 account = .signedIn(GizletAccount(name: nil, handle: nil))
                 app?.remoteModel?.accountChanged()
+                app?.lanModel?.accountDidChange()
             }
             listProblem = l.publishError(error)
         }
@@ -243,6 +247,7 @@ public final class PublishModel {
                 self.token = token
                 account = .signedIn(info)
                 app?.remoteModel?.accountChanged()
+                app?.lanModel?.accountDidChange()
                 app?.log.record("Signed in to gizlet.io as \(info.handle ?? "?").")
                 banner = Banner(kind: .success, text: l("Signed in as \(info.displayName).", "已登录 \(info.displayName)。", "\(info.displayName) としてサインインしました。", "已登入 \(info.displayName)。"))
                 // Its gizlets, and an upload of one of them kept from before, which goes on.
@@ -297,6 +302,7 @@ public final class PublishModel {
         draft = nil
         banner = nil
         app?.remoteModel?.accountChanged()
+        app?.lanModel?.accountDidChange()
         app?.log.record("Signed out of gizlet.io.")
     }
 
