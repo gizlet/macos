@@ -136,7 +136,7 @@ struct LanModelTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let app = AppModel(root: DataRoot(base: dir), tokens: MemoryTokenStore())
+        let app = AppModel(root: DataRoot(url: dir), tokens: MemoryTokenStore())
         #expect(!app.lanModel.daemonReachable)
         #expect(app.lanModel.dashboardURL == nil)
         #expect(app.lanModel.status.mode == "idle")
@@ -152,7 +152,7 @@ struct LanModelTests {
         let daemon = try MockLanDaemon()
         defer { daemon.stop() }
 
-        let app = AppModel(root: DataRoot(base: dir), tokens: MemoryTokenStore())
+        let app = AppModel(root: DataRoot(url: dir), tokens: MemoryTokenStore())
         let sock = daemon.socketPath
         app.lanModel.makeClient = { LanClient(socketPath: sock, timeoutSeconds: 3) }
         app.lanModel.readRegistration = { .enabled }
@@ -184,7 +184,7 @@ struct LanModelTests {
         let daemon = try MockLanDaemon()
         defer { daemon.stop() }
 
-        let app = AppModel(root: DataRoot(base: dir), tokens: MemoryTokenStore())
+        let app = AppModel(root: DataRoot(url: dir), tokens: MemoryTokenStore())
         app.section = .lan
         app.lanModel.readRegistration = { .requiresApproval }
         app.lanModel.makeClient = { LanClient(socketPath: "/tmp/gizlet-lan-nonexistent-\(UUID().uuidString.prefix(6)).sock", timeoutSeconds: 1) }
@@ -215,7 +215,7 @@ struct LanModelTests {
 
         let host = "lan\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(10)).test"
         setenv("GIZLET_MIRROR", "https://\(host)", 1)
-        let app = AppModel(root: DataRoot(base: dir), tokens: MemoryTokenStore("old-session-token"))
+        let app = AppModel(root: DataRoot(url: dir), tokens: MemoryTokenStore("old-session-token"))
         unsetenv("GIZLET_MIRROR")
         app.publishModel.session = PublishSiteProtocol.serve(host) { req in
             if req.path == "/api/v1/me" {
