@@ -116,7 +116,7 @@ private final class MockLanDaemon: @unchecked Sendable {
     }
 }
 
-@Suite("LanModel")
+@Suite("LanModel", .serialized)
 struct LanModelTests {
     @MainActor
     @Test("Page.lan is wired cleanly into sidebar and shortcuts")
@@ -175,6 +175,35 @@ struct LanModelTests {
     }
 
     @MainActor
+    @Test("mints a dashboard URL automatically when polling detects daemon recovery while page is open")
+    func mintsDashboardURLOnRecovery() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-lan-recover-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let daemon = try MockLanDaemon()
+        defer { daemon.stop() }
+
+        let app = AppModel(root: DataRoot(base: dir), tokens: MemoryTokenStore())
+        app.section = .lan
+        app.lanModel.readRegistration = { .requiresApproval }
+        app.lanModel.makeClient = { LanClient(socketPath: "/tmp/gizlet-lan-nonexistent-\(UUID().uuidString.prefix(6)).sock", timeoutSeconds: 1) }
+
+        await app.lanModel.refreshOnce()
+        #expect(!app.lanModel.daemonReachable)
+        #expect(app.lanModel.dashboardURL == nil)
+
+        // User approves background service in System Settings; next poll sees daemon come online.
+        let sock = daemon.socketPath
+        app.lanModel.readRegistration = { .enabled }
+        app.lanModel.makeClient = { LanClient(socketPath: sock, timeoutSeconds: 3) }
+        await app.lanModel.refreshOnce()
+
+        #expect(app.lanModel.daemonReachable)
+        #expect(app.lanModel.dashboardURL != nil)
+    }
+
+    @MainActor
     @Test("serializes delayed auth_sync across sign-out so daemon ends signed out")
     func serializesAuthSyncAcrossSignOut() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-lan-race-\(UUID().uuidString)")
@@ -184,21 +213,31 @@ struct LanModelTests {
         let daemon = try MockLanDaemon(delayFirstAuthSync: true)
         defer { daemon.stop() }
 
-        let tokens = MemoryTokenStore()
-        try tokens.save("old-session-token")
-        let app = AppModel(root: DataRoot(base: dir), tokens: tokens)
+        let host = "lan\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(10)).test"
+        setenv("GIZLET_MIRROR", "https://\(host)", 1)
+        let app = AppModel(root: DataRoot(base: dir), tokens: MemoryTokenStore("old-session-token"))
+        unsetenv("GIZLET_MIRROR")
+        app.publishModel.session = PublishSiteProtocol.serve(host) { req in
+            if req.path == "/api/v1/me" {
+                return (200, #"{"user":{"id":"u_1","name":"Alice","handle":"alice"}}"#)
+            }
+            return (200, #"{"gizlets":[]}"#)
+        }
         let sock = daemon.socketPath
         app.lanModel.makeClient = { LanClient(socketPath: sock, timeoutSeconds: 3) }
         app.lanModel.readRegistration = { .enabled }
+        app.publishModel.start()
+        #expect(app.publishModel.sessionToken == "old-session-token")
 
         // Start a refresh while signed in; the mock daemon holds auth_sync in flight.
         let firstRefresh = Task { await app.lanModel.refreshOnce() }
         let entered = await Task.detached { daemon.authSyncEntered.wait(timeout: .now() + 3) == .success }.value
         #expect(entered)
 
-        // Sign out while auth_sync is still in flight; accountDidChange queues a reconciling refresh.
-        try tokens.clear()
-        app.lanModel.accountDidChange()
+        // Sign out through PublishModel while auth_sync is still in flight; signOut notifies
+        // LanModel.accountDidChange(), queueing a reconciling refresh behind the in-flight sync.
+        app.publishModel.signOut()
+        #expect(app.publishModel.sessionToken == nil)
 
         // Release the delayed auth_sync and wait for reconciliation to complete.
         daemon.authSyncRelease.signal()

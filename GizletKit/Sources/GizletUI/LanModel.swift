@@ -195,6 +195,9 @@ public final class LanModel {
             lastSyncedSignature = sig
             status = nextStatus
             app.remoteModel?.updateVirtualLanPeers(nextStatus.peerAddressesByLanKey)
+            if app.section == .lan && dashboardURL == nil {
+                await reloadDashboard()
+            }
         } catch {
             daemonReachable = false
             dashboardURL = nil
