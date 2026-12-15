@@ -21,7 +21,8 @@ public enum DownloadError: Error, LocalizedError, Equatable {
 
 extension URLRequest {
     /// Only anonymous, versioned OS files on gizlet.cc opt into its temporary CDN redirect.
-    /// URLSession follows 307 responses, including when the download resumes with Range.
+    /// URLSession follows 307 responses (including signed CDN query parameters), including
+    /// when the download resumes with Range.
     init(gizletDownload url: URL, cachePolicy: CachePolicy = .useProtocolCachePolicy) {
         self.init(url: url, cachePolicy: cachePolicy)
         guard let origin = GizletSite.Origin(url: url),
@@ -87,7 +88,7 @@ public struct Downloader: Sendable {
     /// Appends the bytes from `offset` to `part`; true once the server sent the whole rest.
     private func fetch(_ url: URL, into part: URL, from offset: UInt64, size: UInt64?, limit: UInt64,
                        progress: @Sendable (UInt64, UInt64?) -> Void) async throws -> Bool {
-        var request = URLRequest(gizletDownload: url)
+        var request = URLRequest(gizletDownload: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.timeoutInterval = 60
         if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
         let (bytes, response) = try await session.bytes(for: request)
