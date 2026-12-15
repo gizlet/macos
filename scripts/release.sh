@@ -76,6 +76,7 @@ notary=(--key "${private}/notary.p8" --key-id "$(secret NOTARY_KEY_ID)" --issuer
 scripts/fetch-sdl.sh
 bash scripts/fetch-game-host.sh
 GIZLET_CARD_TOOL= bash scripts/fetch-card-tool.sh
+GIZLET_LAN_BIN= bash scripts/fetch-lan.sh
 log "Archiving Gizlet ${version} (${build_number})"
 set +e
 xcodebuild archive \
@@ -102,10 +103,11 @@ grep -q '^Timestamp=' <<< "${details}" || { echo 'error: the signature has no se
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${app}/Contents/Info.plist")" = "${version}" ]
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${app}/Contents/Info.plist")" = io.gizlet.macos ]
 lipo -archs "${app}/Contents/MacOS/Gizlet"
-for helper in gizlet-game-host gizlet-card; do
+for helper in gizlet-game-host gizlet-card gizlet-lan; do
     codesign --verify --strict "${app}/Contents/MacOS/${helper}"
     grep -q "^TeamIdentifier=${team}$" <<< "$(codesign -dvv "${app}/Contents/MacOS/${helper}" 2>&1)" || { echo "error: ${helper} is not signed by ${team}" >&2; exit 1; }
 done
+test -f "${app}/Contents/Library/LaunchDaemons/io.gizlet.lan.plist"
 
 # notarize FILE: submits FILE to Apple and waits; fails unless it is accepted.
 notarize() {
