@@ -28,6 +28,9 @@ public final class LanModel {
     private var started = false
     private var pollTask: Task<Void, Never>?
     private var lastSyncedSignature: String?
+    private var refreshInFlight = false
+    private var refreshQueued = false
+    private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(app: AppModel) {
         self.app = app
@@ -48,9 +51,12 @@ public final class LanModel {
     }
 
     public func pageOpened() {
+        // Leaving Virtual LAN tears down the WKWebView and its nonPersistent cookie store, so
+        // always discard any previously consumed launch URL and mint a fresh one-time token.
+        dashboardURL = nil
         Task {
             await refreshOnce()
-            if daemonReachable && dashboardURL == nil {
+            if daemonReachable {
                 await reloadDashboard()
             }
         }
@@ -58,13 +64,13 @@ public final class LanModel {
 
     func accountDidChange() {
         lastSyncedSignature = nil
-        guard started else { return }
+        guard started || refreshInFlight else { return }
         Task { await refreshOnce() }
     }
 
     func siteDidChange() {
         lastSyncedSignature = nil
-        guard started else { return }
+        guard started || refreshInFlight else { return }
         Task { await refreshOnce() }
     }
 
@@ -140,6 +146,30 @@ public final class LanModel {
     }
 
     public func refreshOnce() async {
+        if refreshInFlight {
+            refreshQueued = true
+            await withCheckedContinuation { continuation in
+                refreshWaiters.append(continuation)
+            }
+            return
+        }
+        refreshInFlight = true
+        defer {
+            refreshInFlight = false
+            let waiters = refreshWaiters
+            refreshWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+
+        repeat {
+            refreshQueued = false
+            await performRefreshStep()
+        } while refreshQueued
+    }
+
+    private func performRefreshStep() async {
         let readReg = readRegistration
         registration = await Task.detached { readReg() }.value
 

@@ -20,10 +20,12 @@ struct LanClientTests {
 
     @Test("talks NDJSON over a Unix domain socket and maps peer lan_key -> IPv4")
     func talksOverUnixSocket() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-lan-test-\(UUID().uuidString)")
+        // Keep socket path well under Darwin's 104-byte sockaddr_un.sun_path limit.
+        let dir = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("gl-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let sockPath = dir.appendingPathComponent("lan.sock").path
+        let sockPath = dir.appendingPathComponent("l.sock").path
 
         let srv = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         #expect(srv >= 0)
@@ -32,6 +34,9 @@ struct LanClientTests {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(sockPath.utf8)
+        let maxSunPath = MemoryLayout.size(ofValue: addr.sun_path) - 1
+        #expect(bytes.count <= maxSunPath)
+        guard bytes.count <= maxSunPath else { return }
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
             for (i, b) in bytes.enumerated() { raw[i] = b }
             raw[bytes.count] = 0
