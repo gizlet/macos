@@ -88,6 +88,157 @@ import Testing
         }
     }
 
+    @Test func optsIntoRedirectsForSignedOSAssetsAndResumedImages() async throws {
+        let api = "https://gizlet.cc/api/v1/os/releases/latest"
+        let base = "https://gizlet.cc/assets/releases/v0.4.6/"
+        let origin = "https://gizlet.io/assets/releases/v0.4.6/manifest.json"
+        let image = base + "boards/gameconsole/r36s/gizlet-os-r36s.img.gz"
+        let bytes = Data("Gizlet image".utf8)
+        let manifest = Self.osManifest(sha256: sha256(of: bytes), bytes: UInt64(bytes.count))
+        let (key, signature) = try sshSign(manifest, namespace: TrustedKeys.osReleaseNamespace)
+        let session = StubProtocol.session([
+            api: .init(status: 200, body: Data(#"{"tag":"v0.4.6","manifest_url":"\#(origin)","signature_url":"\#(origin).sig"}"#.utf8)),
+            base + "manifest.json": .init(status: 200, body: manifest),
+            base + "manifest.json.sig": .init(status: 200, body: Data(signature.utf8)),
+            image: .init(status: 200, body: bytes),
+        ])
+        let feed = try OSReleaseFeed(latestURL: URL(string: api)!, key: key, session: session)
+        let release = try await feed.latest()
+        let file = try temporaryDirectory().appendingPathComponent(release.fileName)
+        try bytes.prefix(3).write(to: file.appendingPathExtension("part"))
+        try await Downloader(session: session).download(release.image, to: file, size: release.bytes, sha256: release.sha256)
+        #expect(try Data(contentsOf: file) == bytes)
+
+        let header = "X-Gizlet-Download-Redirect"
+        let latest = try #require(StubProtocol.requests.last { $0.url?.absoluteString == api })
+        #expect(latest.value(forHTTPHeaderField: header) == nil)
+        for url in [base + "manifest.json", base + "manifest.json.sig", image] {
+            let request = try #require(StubProtocol.requests.last { $0.url?.absoluteString == url })
+            #expect(request.httpMethod == "GET")
+            #expect(request.value(forHTTPHeaderField: header) == "1")
+            #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+            if url == image { #expect(request.value(forHTTPHeaderField: "Range") == "bytes=3-") }
+        }
+    }
+
+    @Test func followsSignedCDNRedirectsForOSReleaseAndResumedImage() async throws {
+        final class SignedRedirectProtocol: URLProtocol {
+            nonisolated(unsafe) static var handler: (@Sendable (URLRequest) -> (status: Int, headers: [String: String], body: Data))?
+            nonisolated(unsafe) static var seen: [URLRequest] = []
+            static let lock = NSLock()
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let responseData = Self.lock.withLock { () -> (status: Int, headers: [String: String], body: Data)? in
+                    Self.seen.append(request)
+                    return Self.handler?(request)
+                }
+                guard let responseData, let url = request.url else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                    return
+                }
+                let httpResponse = HTTPURLResponse(url: url, statusCode: responseData.status, httpVersion: "HTTP/1.1", headerFields: responseData.headers)!
+                if responseData.status == 307, let location = responseData.headers["Location"], let nextURL = URL(string: location) {
+                    var redirected = request
+                    redirected.url = nextURL
+                    client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: httpResponse)
+                    return
+                }
+                client?.urlProtocol(self, didReceive: httpResponse, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: responseData.body)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        let api = "https://gizlet.cc/api/v1/os/releases/latest"
+        let base = "https://gizlet.cc/assets/releases/v0.4.6/"
+        let origin = "https://gizlet.io/assets/releases/v0.4.6/manifest.json"
+        let image = base + "boards/gameconsole/r36s/gizlet-os-r36s.img.gz"
+        let bytes = Data("Gizlet signed CDN image".utf8)
+        let manifest = Self.osManifest(sha256: sha256(of: bytes), bytes: UInt64(bytes.count))
+        let (key, signature) = try sshSign(manifest, namespace: TrustedKeys.osReleaseNamespace)
+        let tokenQuery = "token=1797242700-rand-0-0123456789abcdef"
+        let cdnBase = "https://dl.gizway.com/assets/releases/v0.4.6/"
+        let cdnManifest = cdnBase + "manifest.json?" + tokenQuery
+        let cdnSignature = cdnBase + "manifest.json.sig?t=1797242700&sign=AbC_123"
+        let cdnImage = cdnBase + "boards/gameconsole/r36s/gizlet-os-r36s.img.gz?" + tokenQuery
+
+        SignedRedirectProtocol.lock.withLock {
+            SignedRedirectProtocol.seen = []
+            SignedRedirectProtocol.handler = { request in
+                let url = request.url?.absoluteString ?? ""
+                switch url {
+                case api:
+                    return (200, [:], Data(#"{"tag":"v0.4.6","manifest_url":"\#(origin)","signature_url":"\#(origin).sig"}"#.utf8))
+                case base + "manifest.json":
+                    return (307, ["Location": cdnManifest, "Cache-Control": "private, no-store"], Data())
+                case base + "manifest.json.sig":
+                    return (307, ["Location": cdnSignature, "Cache-Control": "private, no-store"], Data())
+                case image:
+                    return (307, ["Location": cdnImage, "Cache-Control": "private, no-store"], Data())
+                case cdnManifest:
+                    return (200, [:], manifest)
+                case cdnSignature:
+                    return (200, [:], Data(signature.utf8))
+                case cdnImage:
+                    if request.value(forHTTPHeaderField: "Range") == "bytes=4-" {
+                        let tail = bytes.subdata(in: 4..<bytes.count)
+                        return (206, ["Content-Range": "bytes 4-\(bytes.count - 1)/\(bytes.count)"], tail)
+                    }
+                    return (200, [:], bytes)
+                default:
+                    return (404, [:], Data())
+                }
+            }
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SignedRedirectProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer {
+            session.invalidateAndCancel()
+            SignedRedirectProtocol.lock.withLock {
+                SignedRedirectProtocol.handler = nil
+                SignedRedirectProtocol.seen = []
+            }
+        }
+
+        let feed = try OSReleaseFeed(latestURL: URL(string: api)!, key: key, session: session)
+        let release = try await feed.latest()
+        let file = try temporaryDirectory().appendingPathComponent(release.fileName)
+        try bytes.prefix(4).write(to: file.appendingPathExtension("part"))
+        try await Downloader(session: session).download(release.image, to: file, size: release.bytes, sha256: release.sha256)
+        #expect(try Data(contentsOf: file) == bytes)
+
+        let seen = SignedRedirectProtocol.lock.withLock { SignedRedirectProtocol.seen }
+        let seenURLs = seen.compactMap { $0.url?.absoluteString }
+        #expect(seenURLs.contains(cdnManifest))
+        #expect(seenURLs.contains(cdnSignature))
+        #expect(seenURLs.contains(cdnImage))
+        let cdnImageRequest = try #require(seen.last { $0.url?.absoluteString == cdnImage })
+        #expect(cdnImageRequest.value(forHTTPHeaderField: "Range") == "bytes=4-")
+    }
+
+    @Test func downloadRedirectOptInIsScopedToTheMirrorAndVersionedOSPath() throws {
+        let header = "X-Gizlet-Download-Redirect"
+        let path = "/assets/releases/v1.2.3/boards/gameconsole/r36s/SHA256SUMS"
+        let checksum = URLRequest(gizletDownload: URL(string: "https://gizlet.cc" + path)!)
+        #expect(checksum.value(forHTTPHeaderField: header) == "1")
+        for address in [
+            "https://gizlet.io" + path, "https://dl.gizway.com" + path, "https://gizlet.cc.example.org" + path,
+            "http://gizlet.cc" + path, "https://gizlet.cc:8443" + path, "https://user@gizlet.cc" + path,
+            "https://gizlet.cc" + path + "?key=value", "https://gizlet.cc/assets/releases/latest/manifest.json",
+            "https://gizlet.cc/assets/releases/v1.2.3/", "https://gizlet.cc/assets/releases/v1.2.3/../x",
+            "https://gizlet.cc/assets/macos/releases/v1.2.3/Gizlet.zip", "https://gizlet.cc/assets/github.com/u/r/v1.2.3/a.gzl",
+        ] {
+            let request = URLRequest(gizletDownload: try #require(URL(string: address)))
+            #expect(request.value(forHTTPHeaderField: header) == nil, "\(address)")
+        }
+    }
+
     @Test func osReleaseFeedAllowsHTTPOnlyWithMatchingMirrorOverride() async throws {
         let manifest = Self.osManifest()
         let (key, signature) = try sshSign(manifest, namespace: TrustedKeys.osReleaseNamespace)

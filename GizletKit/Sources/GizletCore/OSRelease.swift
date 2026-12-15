@@ -116,17 +116,7 @@ public struct OSReleaseFeed: Sendable {
             throw FlashError.release("the release is not on \(latestURL.host ?? "the Gizlet site")")
         }
         let base = siteOriginURL.appendingPathComponent("assets/releases/\(latest.tag)", isDirectory: true)
-        let manifestURL = base.appendingPathComponent("manifest.json")
-        let signatureURL = base.appendingPathComponent("manifest.json.sig")
-        let (manifest, manifestResponse) = try await session.data(for: URLRequest(url: manifestURL, cachePolicy: .reloadIgnoringLocalCacheData))
-        guard (manifestResponse as? HTTPURLResponse)?.statusCode == 200 else {
-            throw FlashError.release("the release manifest cannot be downloaded")
-        }
-        let (signature, signatureResponse) = try await session.data(for: URLRequest(url: signatureURL, cachePolicy: .reloadIgnoringLocalCacheData))
-        guard (signatureResponse as? HTTPURLResponse)?.statusCode == 200 else {
-            throw FlashError.release("the release manifest's signature cannot be downloaded")
-        }
-        let text = String(decoding: signature, as: UTF8.self)
+        let (manifest, text) = try await signedManifest(at: base)
         let images = try images(manifest: manifest, signature: text, base: base)
         return (images, try? system(manifest: manifest, signature: text, base: base))
     }
@@ -137,11 +127,22 @@ public struct OSReleaseFeed: Sendable {
             throw FlashError.release("invalid release \(tag)")
         }
         let base = origin.appendingPathComponent("assets/releases/\(tag)", isDirectory: true)
-        let (manifest, manifestResponse) = try await session.data(for: URLRequest(url: base.appendingPathComponent("manifest.json"), cachePolicy: .reloadIgnoringLocalCacheData))
-        guard (manifestResponse as? HTTPURLResponse)?.statusCode == 200 else { throw FlashError.release("the release manifest cannot be downloaded") }
-        let (signature, signatureResponse) = try await session.data(for: URLRequest(url: base.appendingPathComponent("manifest.json.sig"), cachePolicy: .reloadIgnoringLocalCacheData))
-        guard (signatureResponse as? HTTPURLResponse)?.statusCode == 200 else { throw FlashError.release("the release manifest's signature cannot be downloaded") }
-        return try system(manifest: manifest, signature: String(decoding: signature, as: UTF8.self), base: base)
+        let (manifest, text) = try await signedManifest(at: base)
+        return try system(manifest: manifest, signature: text, base: base)
+    }
+
+    private func signedManifest(at base: URL) async throws -> (Data, String) {
+        let manifestURL = base.appendingPathComponent("manifest.json")
+        let signatureURL = base.appendingPathComponent("manifest.json.sig")
+        let (manifest, manifestResponse) = try await session.data(for: URLRequest(gizletDownload: manifestURL, cachePolicy: .reloadIgnoringLocalCacheData))
+        guard (manifestResponse as? HTTPURLResponse)?.statusCode == 200 else {
+            throw FlashError.release("the release manifest cannot be downloaded")
+        }
+        let (signature, signatureResponse) = try await session.data(for: URLRequest(gizletDownload: signatureURL, cachePolicy: .reloadIgnoringLocalCacheData))
+        guard (signatureResponse as? HTTPURLResponse)?.statusCode == 200 else {
+            throw FlashError.release("the release manifest's signature cannot be downloaded")
+        }
+        return (manifest, String(decoding: signature, as: UTF8.self))
     }
 
     /// Checks the signature and reads `ota.runtime` and `ota.launcher`: the files

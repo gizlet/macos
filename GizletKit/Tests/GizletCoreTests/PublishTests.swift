@@ -391,7 +391,15 @@ let stateJSON = """
     @Test func requestsGoToTheCurrentSite() async throws {
         let mirrors = try #require(SiteMirrorTable.parse("cn: gizlet.cc"))
         let site = GizletSite.resolve(mirrors: mirrors, preferences: SitePreferences(region: "cn"), location: nil, environment: [:])
-        #expect(PublishClient(site: site).api.absoluteString == "https://gizlet.cc/api")
+        let endpoint = "https://gizlet.cc/api/v1/auth/device/code"
+        let device = #"{"device_code":"d","user_code":"ABCD-EFGH","verification_uri":"https://gizlet.cc/device","verification_uri_complete":"https://gizlet.cc/device?user_code=ABCD-EFGH","expires_in":600}"#
+        let session = StubProtocol.session([endpoint: .init(status: 200, body: Data(device.utf8))])
+        let client = PublishClient(site: site, session: session)
+        #expect(client.api.absoluteString == "https://gizlet.cc/api")
+        let code = try await client.deviceCode()
+        #expect(code.browserURL.absoluteString == "https://gizlet.cc/device?user_code=ABCD-EFGH")
+        let request = try #require(StubProtocol.requests.last { $0.url?.absoluteString == endpoint })
+        #expect(request.value(forHTTPHeaderField: "X-Gizlet-Download-Redirect") == nil)
     }
 }
 
