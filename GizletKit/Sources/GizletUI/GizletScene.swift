@@ -8,7 +8,15 @@ public final class GizletAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard AppModel.shared.flashModel.isWriting else { return .terminateNow }
+        guard AppModel.shared.flashModel.isWriting else {
+            // LANs this computer hosts stop with the Launcher; give them a moment to leave gizlet.io.
+            guard let lan = AppModel.shared.lanModel, lan.isHostingAny else { return .terminateNow }
+            Task { @MainActor in
+                await lan.stopAllHosting(waitingUpTo: 3)
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
         let l = AppModel.shared.l
         let alert = NSAlert()
         alert.alertStyle = .informational
