@@ -102,7 +102,7 @@ public final class PublishModel {
     weak var app: AppModel?
     let tokens: AccountTokenStore
     let scanner = ProjectScanner()
-    var session: URLSession = .shared
+    var session: URLSession = GizletHTTP.session
     /// Opens a page in the default browser.
     var openInBrowser: @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
     /// Posts a system notification.

@@ -44,7 +44,7 @@ extension URLRequest {
 public struct Downloader: Sendable {
     var session: URLSession
 
-    public init(session: URLSession = .shared) {
+    public init(session: URLSession = GizletHTTP.session) {
         self.session = session
     }
 

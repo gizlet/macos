@@ -427,14 +427,14 @@ public struct StoreClient: Sendable {
     public var platform: Platform
     var session: URLSession
 
-    public init(site: GizletSite = .default, platform: Platform = .current, session: URLSession = .shared) {
+    public init(site: GizletSite = .default, platform: Platform = .current, session: URLSession = GizletHTTP.session) {
         self.site = site
         self.api = site.storeAPI
         self.platform = platform
         self.session = session
     }
 
-    public init(api: URL, site: GizletSite = .default, platform: Platform = .current, session: URLSession = .shared) {
+    public init(api: URL, site: GizletSite = .default, platform: Platform = .current, session: URLSession = GizletHTTP.session) {
         self.site = site
         self.api = api
         self.platform = platform

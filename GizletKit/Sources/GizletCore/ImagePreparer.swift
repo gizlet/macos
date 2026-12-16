@@ -33,7 +33,7 @@ public struct ImagePreparer: Sendable {
     public var cache: URL
     var session: URLSession
 
-    public init(cache: URL, session: URLSession = .shared) {
+    public init(cache: URL, session: URLSession = GizletHTTP.session) {
         self.cache = cache
         self.session = session
     }

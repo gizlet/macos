@@ -17,7 +17,7 @@ public struct OSImageCache: Sendable {
     let root: URL
     let session: URLSession
 
-    public init(root: URL, session: URLSession = .shared) {
+    public init(root: URL, session: URLSession = GizletHTTP.session) {
         self.root = root
         self.session = session
     }
