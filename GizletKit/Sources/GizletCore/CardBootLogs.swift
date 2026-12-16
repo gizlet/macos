@@ -94,6 +94,7 @@ public enum BootLogFileKind: Equatable, Hashable, Sendable {
     case emmcBootConfig
     case linuxBootLog
     case linuxLateLog
+    case linuxShutdownLog
     case otherLog
     case diagnosticSnapshot
     case stockDTB
@@ -168,7 +169,7 @@ public struct UBootLogInfo: Equatable, Sendable {
     }
 }
 
-/// Parsed summary extracted from `gizlet.log` and `gizlet-late.log`.
+/// Parsed summary extracted from `gizlet.log`, `gizlet-late.log`, and `gizlet-shutdown.log`.
 public struct LinuxBootLogInfo: Equatable, Sendable {
     public var diagSummaryLines: [String]
     public var osVersion: String?
@@ -274,13 +275,13 @@ public enum BootLogRedactor {
         pattern: #"(?i)\b(e?ssid|network_name)(\s*[:=]\s*)[^\r\n]*"#
     )
     private static let connectedNetworkRegex = try! NSRegularExpression(
-        pattern: #"(?i)(Connected network\s*:\s*)[^\r\n]*"#
+        pattern: #"(?i)(Connected network(?>[ \t]*:[ \t]*|[ \t]+))[^\r\n]+"#
     )
     private static let macUserPathRegex = try! NSRegularExpression(
-        pattern: #"/Users/[^/\s"'`,;:\)\]]+"#
+        pattern: #"/Users/(?!\[REDACTED\](?=[/\s"'`,;:\)\]]|$))[^/\s"'`,;:\)\]]+"#
     )
     private static let winUserPathRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b[A-Z]:\\Users\\[^\\\s"'`,;:\)\]]+"#
+        pattern: #"(?i)\b[A-Z]:\\Users\\(?!\[REDACTED\](?=[\\\s"'`,;:\)\]]|$))[^\\\s"'`,;:\)\]]+"#
     )
     private static let macAddressRegex = try! NSRegularExpression(
         pattern: #"(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2})(?![0-9A-Fa-f:])"#
@@ -293,7 +294,8 @@ public enum BootLogRedactor {
         pattern: #"(?<![0-9A-Za-z:_])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9._-]+)?(?:/\d{1,3})?(?![0-9A-Za-z:_])"#
     )
 
-    /// Redacts credentials, SSIDs, local user paths, MAC addresses, IPv4, and IPv6 addresses.
+    /// Redacts credentials, SSIDs, local user paths, MAC addresses, public IPv4, and IPv6 addresses
+    /// while preserving private/local IPv4 ranges for LAN and Mesh debugging.
     public static func redact(_ text: String) -> String {
         var result = text
         result = replace(result, regex: passphraseRegex, template: "$1 [REDACTED]")
@@ -310,7 +312,7 @@ public enum BootLogRedactor {
         result = replace(result, regex: macUserPathRegex, template: "/Users/[REDACTED]")
         result = replace(result, regex: winUserPathRegex, template: #"C:\\Users\\[REDACTED]"#)
         result = replace(result, regex: macAddressRegex, template: "[REDACTED_MAC]")
-        result = replace(result, regex: ipv4Regex, template: "[REDACTED_IP]")
+        result = redactPublicIPv4(result)
         result = redactIPv6(result)
         return result
     }
@@ -318,6 +320,40 @@ public enum BootLogRedactor {
     private static func replace(_ input: String, regex: NSRegularExpression, template: String) -> String {
         let range = NSRange(input.startIndex..<input.endIndex, in: input)
         return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: template)
+    }
+
+    private static func redactPublicIPv4(_ input: String) -> String {
+        let ns = input as NSString
+        let matches = ipv4Regex.matches(in: input, options: [], range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return input }
+
+        let mutable = NSMutableString(string: input)
+        for match in matches.reversed() {
+            let token = ns.substring(with: match.range)
+            if !isPrivateOrLocalIPv4(token) {
+                mutable.replaceCharacters(in: match.range, with: "[REDACTED_IP]")
+            }
+        }
+        return mutable as String
+    }
+
+    private static func isPrivateOrLocalIPv4(_ token: String) -> Bool {
+        let addrPart = token.split(separator: "/", maxSplits: 1).first ?? Substring(token)
+        let parts = addrPart.split(separator: ".")
+        guard parts.count == 4,
+              let a = UInt8(parts[0]),
+              let b = UInt8(parts[1]),
+              let c = UInt8(parts[2]),
+              let d = UInt8(parts[3]) else {
+            return false
+        }
+        return (a == 0 && b == 0 && c == 0 && d == 0)
+            || a == 10
+            || (a == 100 && (64...127).contains(b))
+            || a == 127
+            || (a == 169 && b == 254)
+            || (a == 172 && (16...31).contains(b))
+            || (a == 192 && b == 168)
     }
 
     private static func redactIPv6(_ input: String) -> String {
@@ -554,6 +590,9 @@ public enum CardBootLogs {
         let gizletLateFile = findFile("gizlet-late.log", kind: .linuxLateLog, openable: true)
         if let gizletLateFile { files.append(gizletLateFile) }
 
+        let gizletShutdownFile = findFile("gizlet-shutdown.log", kind: .linuxShutdownLog, openable: true)
+        if let gizletShutdownFile { files.append(gizletShutdownFile) }
+
         if let emmcBoot = findFile("emmc-boot.txt", kind: .emmcBootConfig, openable: true) {
             files.append(emmcBoot)
         }
@@ -606,7 +645,7 @@ public enum CardBootLogs {
             return parseUBootLog(data)
         }
 
-        // Parse gizlet.log & gizlet-late.log
+        // Parse gizlet.log, gizlet-late.log & gizlet-shutdown.log
         let gizletLogText: String? = gizletLogFile.flatMap { file in
             guard let data = try? fs.readRegularFile(relativePath: file.relativePath, limit: maxLogParseBytes, truncate: true) else { return nil }
             return decodeText(data)
@@ -615,8 +654,12 @@ public enum CardBootLogs {
             guard let data = try? fs.readRegularFile(relativePath: file.relativePath, limit: maxLogParseBytes, truncate: true) else { return nil }
             return decodeText(data)
         }
-        let linuxInfo: LinuxBootLogInfo? = (gizletLogText != nil || gizletLateText != nil)
-            ? parseLinuxLogs(bootLog: gizletLogText, lateLog: gizletLateText)
+        let gizletShutdownText: String? = gizletShutdownFile.flatMap { file in
+            guard let data = try? fs.readRegularFile(relativePath: file.relativePath, limit: maxLogParseBytes, truncate: true) else { return nil }
+            return decodeText(data)
+        }
+        let linuxInfo: LinuxBootLogInfo? = (gizletLogText != nil || gizletLateText != nil || gizletShutdownText != nil)
+            ? parseLinuxLogs(bootLog: gizletLogText, lateLog: gizletLateText, shutdownLog: gizletShutdownText)
             : nil
 
         // Inspect emmc-*.dtb via FDTInspector
@@ -926,7 +969,7 @@ public enum CardBootLogs {
             let fs = SafeVolumeFS(volume: file.volume)
             let isTextFile: Bool
             switch file.kind {
-            case .ubootLog, .linuxBootLog, .linuxLateLog, .emmcBootConfig, .stockBootConfig, .otherLog, .diagnosticSnapshot:
+            case .ubootLog, .linuxBootLog, .linuxLateLog, .linuxShutdownLog, .emmcBootConfig, .stockBootConfig, .otherLog, .diagnosticSnapshot:
                 isTextFile = true
             case .emmcDTB, .stockDTB:
                 isTextFile = false
@@ -1102,11 +1145,12 @@ public enum CardBootLogs {
         )
     }
 
-    /// Parses `gizlet.log` and optional `gizlet-late.log` into structured fields and key dmesg lines.
-    public static func parseLinuxLogs(bootLog: String?, lateLog: String?) -> LinuxBootLogInfo {
+    /// Parses `gizlet.log`, optional `gizlet-late.log`, and optional `gizlet-shutdown.log` into structured fields and key dmesg lines.
+    public static func parseLinuxLogs(bootLog: String?, lateLog: String?, shutdownLog: String? = nil) -> LinuxBootLogInfo {
         var info = LinuxBootLogInfo()
         var bootDmesgLines: [String] = []
         var lateDmesgLines: [String] = []
+        var shutdownDmesgLines: [String] = []
 
         if let bootLog {
             let sections = splitEqualsSections(bootLog)
@@ -1172,8 +1216,24 @@ public enum CardBootLogs {
             }
         }
 
-        // Prefer gizlet-late.log dmesg (captures post-boot USB / Wi-Fi / firmware events), falling back to gizlet.log.
-        let dmesgSourceLines = !lateDmesgLines.isEmpty ? lateDmesgLines : bootDmesgLines
+        if let shutdownLog {
+            let sections = splitEqualsSections(shutdownLog)
+            for (header, lines) in sections {
+                let lower = header.lowercased()
+                if lower.contains("unit logs") {
+                    parseIwdUnitErrors(lines, into: &info)
+                } else if lower.contains("failed units") {
+                    parseFailedUnits(lines, into: &info)
+                } else if lower == "dmesg" {
+                    shutdownDmesgLines = lines
+                }
+            }
+        }
+
+        // Prefer gizlet-late.log dmesg (captures post-boot USB / Wi-Fi / firmware events), falling back to gizlet.log or gizlet-shutdown.log.
+        let dmesgSourceLines = !lateDmesgLines.isEmpty
+            ? lateDmesgLines
+            : (!bootDmesgLines.isEmpty ? bootDmesgLines : shutdownDmesgLines)
 
         // Extract Machine model, panel DSI probe, and up to 20 high-signal dmesg lines.
         // Fall back to boot dmesg for early boot markers (Machine model / display ID) if late dmesg rolled past them.

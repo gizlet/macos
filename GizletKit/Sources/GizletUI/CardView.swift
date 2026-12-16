@@ -328,7 +328,7 @@ struct DiskRow: View {
             .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
 
             if showReadOnlyLogs, let onInspectBootLogs {
-                Button(l("Boot Logs…", "启动日志…", "起動ログ…", "啟動日誌…")) {
+                Button(l("Diagnostic Logs…", "诊断日志…", "診断ログ…", "診斷日誌…")) {
                     onInspectBootLogs(disk)
                 }
                 .controlSize(.small)
@@ -440,7 +440,7 @@ struct CardPickView: View {
                     }
                 }
                 HStack {
-                    Button(l("Boot Logs…", "启动日志…", "起動ログ…", "啟動日誌…")) {
+                    Button(l("Diagnostic Logs…", "诊断日志…", "診断ログ…", "診斷日誌…")) {
                         bootLogsDisk = bootLogsTarget
                     }
                     .disabled(card.isBusy || bootLogsTarget == nil)
