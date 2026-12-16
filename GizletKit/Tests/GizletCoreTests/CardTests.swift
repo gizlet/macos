@@ -1498,6 +1498,23 @@ final class Seen: @unchecked Sendable {
         // Two staged files (`sky.gzl` + `common.gzla`) take 2 × 4096-byte blocks; reused `audio` takes 0 stage bytes.
         let inboxSpace = CardSpace.estimate(free: contents.freeBytes, changes: [.install(splitStaged)], inbox: [], appsDirect: false)
         #expect(inboxSpace.fits && inboxSpace.stageBytes == 8192)
+
+        // Regression: an unchanged 1 GiB asset compressed to 1 MiB with unknown unpacked size must NOT credit ~1 GiB as freed space.
+        let bigReusedAsset = StagedAsset(name: "common", mount: "assets", file: "io.gizlet.big-assets-common.gzla",
+                                         size: 1 << 20, sha256: shaAsset, unpackedBytes: 1 << 20,
+                                         unpackedKnown: false, source: nil, reuse: true)
+        let bigUpdate = StagedPackage(id: "io.gizlet.big", version: "1.1.0", kind: .app, file: "big.gzl",
+                                      size: 1 << 20, sha256: shaCode, unpackedBytes: 2 << 20, source: codeURL,
+                                      store: nil, favorite: false, assets: [bigReusedAsset])
+        let secondApp = StagedPackage(id: "io.gizlet.second", version: "1.0.0", kind: .app, file: "second.gzl",
+                                      size: 1 << 20, sha256: shaCode, unpackedBytes: 512 << 20, source: codeURL,
+                                      store: nil, favorite: false)
+        let installedSizes: [String: UInt64] = ["io.gizlet.big": 1 << 30]
+        // Standalone code-only update (1 MiB net unpacked + 16 MiB reserve) fits in 32 MiB free.
+        #expect(CardSpace.estimate(free: 32 << 20, changes: [.install(bigUpdate)], inbox: [], installed: installedSizes, appsDirect: true).fits)
+        // Updating `big` + installing a 512 MiB app must NOT fit in 32 MiB free (neither direct nor inbox).
+        #expect(!CardSpace.estimate(free: 32 << 20, changes: [.install(bigUpdate), .install(secondApp)], inbox: [], installed: installedSizes, appsDirect: true).fits)
+        #expect(!CardSpace.estimate(free: 32 << 20, changes: [.install(bigUpdate), .install(secondApp)], inbox: [], installed: installedSizes, appsDirect: false).fits)
     }
 
     @Test func inspectsSplitHandheldBundleAndCachesAssetsByHash() async throws {

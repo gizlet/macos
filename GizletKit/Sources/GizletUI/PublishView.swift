@@ -815,6 +815,7 @@ private struct UploadProject: View {
     @Environment(\.l) private var l
     let state: HostedState
     @State private var choosing = false
+    @State private var choosingAsset = false
     @State private var pickingAsset: String?
 
     var body: some View {
@@ -826,8 +827,7 @@ private struct UploadProject: View {
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
             if case .success(let folder) = result { publish.setFolder(folder, for: state.repo) }
         }
-        .fileImporter(isPresented: Binding(get: { pickingAsset != nil }, set: { if !$0 { pickingAsset = nil } }),
-                      allowedContentTypes: [.zip, .data]) { result in
+        .fileImporter(isPresented: $choosingAsset, allowedContentTypes: [.zip, .data]) { result in
             let slot = pickingAsset
             pickingAsset = nil
             if let slot, case .success(let file) = result {
@@ -1071,6 +1071,7 @@ private struct UploadProject: View {
                     }
                     Button(l("Choose .gzla…", "选择 .gzla…", ".gzla を選択…", "選擇 .gzla…")) {
                         pickingAsset = wanted.name
+                        choosingAsset = true
                     }
                     .controlSize(.small)
                     Image(systemName: missing ? "xmark.circle.fill" : "checkmark.circle.fill")

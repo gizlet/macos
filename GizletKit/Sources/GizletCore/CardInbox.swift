@@ -502,6 +502,8 @@ public struct StagedAsset: Equatable, Hashable, Sendable {
     public var sha256: String
     /// What its files take once unpacked, in 4 KiB blocks.
     public var unpackedBytes: UInt64
+    /// Whether `unpackedBytes` came from inspecting the archive (vs. a compressed-size fallback).
+    public var unpackedKnown: Bool
     /// Local `.gzla` file on this Mac; nil when already in `device/inbox/` or reusing on-card.
     public var source: URL?
     /// Reuse the already-installed verified copy on the card (0 B transfer).
@@ -510,13 +512,14 @@ public struct StagedAsset: Equatable, Hashable, Sendable {
     public var downloadURL: URL?
 
     public init(name: String, mount: String = "", file: String, size: UInt64, sha256: String, unpackedBytes: UInt64,
-                source: URL?, reuse: Bool = false, downloadURL: URL? = nil) {
+                unpackedKnown: Bool = true, source: URL?, reuse: Bool = false, downloadURL: URL? = nil) {
         self.name = name
         self.mount = mount
         self.file = file
         self.size = size
         self.sha256 = sha256
         self.unpackedBytes = unpackedBytes
+        self.unpackedKnown = unpackedKnown
         self.source = source
         self.reuse = reuse
         self.downloadURL = downloadURL
@@ -855,13 +858,17 @@ public enum CardPlan {
                         let reuse = pa.reuse == true
                         if let assetFile = pa.file {
                             guard present[assetFile] == pa.size else { return nil }
+                            let known = unpackedSizes[pa.sha256] != nil || entries[assetFile]?.unpackedEstimate != nil
                             let assetUnpacked = unpackedSizes[pa.sha256] ?? entries[assetFile]?.unpackedEstimate ?? roundUpToBlock(pa.size)
                             stagedAssets.append(StagedAsset(name: pa.name, mount: pa.mount, file: assetFile, size: pa.size,
-                                                            sha256: pa.sha256, unpackedBytes: assetUnpacked, source: nil, reuse: reuse))
+                                                            sha256: pa.sha256, unpackedBytes: assetUnpacked,
+                                                            unpackedKnown: known, source: nil, reuse: reuse))
                         } else if reuse {
+                            let known = unpackedSizes[pa.sha256] != nil
                             let assetUnpacked = unpackedSizes[pa.sha256] ?? roundUpToBlock(pa.size)
                             stagedAssets.append(StagedAsset(name: pa.name, mount: pa.mount, file: assetPackFileName(id: id, name: pa.name),
-                                                            size: pa.size, sha256: pa.sha256, unpackedBytes: assetUnpacked, source: nil, reuse: true))
+                                                            size: pa.size, sha256: pa.sha256, unpackedBytes: assetUnpacked,
+                                                            unpackedKnown: known, source: nil, reuse: true))
                         } else {
                             return nil
                         }
@@ -1056,10 +1063,13 @@ public struct CardSpace: Equatable, Sendable {
         // This Mac: apps uninstalled, then installed one at a time beside the version each replaces.
         for case .uninstall(let id, _) in direct { available += Int64(installed[id] ?? 0) }
         for case .install(let package) in direct {
-            let reused = package.assets.filter(\.reuse).reduce(UInt64(0)) { $0 + $1.unpackedBytes }
+            let reusedAssets = package.assets.filter(\.reuse)
+            let reused = reusedAssets.reduce(UInt64(0)) { $0 + $1.unpackedBytes }
             let neededUnpacked = package.unpackedBytes > reused ? package.unpackedBytes - reused : 0
             let oldBytes = installed[package.id] ?? 0
-            let freedOld = oldBytes > reused ? oldBytes - reused : 0
+            // When any reused asset's unpacked disk size is unknown (e.g. skipped on host), do not
+            // credit `oldBytes - reused` as freed space, since the retained asset still occupies disk.
+            let freedOld = reusedAssets.allSatisfy(\.unpackedKnown) ? (oldBytes > reused ? oldBytes - reused : 0) : 0
             shortfall = max(shortfall, Int64(neededUnpacked + margin) - available)
             available += Int64(freedOld) - Int64(neededUnpacked)
         }
@@ -1077,10 +1087,11 @@ public struct CardSpace: Equatable, Sendable {
         for change in handheld {
             switch change {
             case .install(let package):
-                let reused = package.assets.filter(\.reuse).reduce(UInt64(0)) { $0 + $1.unpackedBytes }
+                let reusedAssets = package.assets.filter(\.reuse)
+                let reused = reusedAssets.reduce(UInt64(0)) { $0 + $1.unpackedBytes }
                 let neededUnpacked = package.unpackedBytes > reused ? package.unpackedBytes - reused : 0
                 let oldBytes = installed[package.id] ?? 0
-                let freedOld = oldBytes > reused ? oldBytes - reused : 0
+                let freedOld = reusedAssets.allSatisfy(\.unpackedKnown) ? (oldBytes > reused ? oldBytes - reused : 0) : 0
                 let stagedArchiveBytes = roundUpToBlock(package.size)
                     + package.assets.filter { !$0.reuse }.reduce(UInt64(0)) { $0 + roundUpToBlock($1.size) }
                 shortfall = max(shortfall, Int64(neededUnpacked + margin) - available)

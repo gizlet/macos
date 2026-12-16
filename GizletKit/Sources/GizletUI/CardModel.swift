@@ -751,9 +751,10 @@ public final class CardModel {
                         changed = true
                     }
                 }
-                for index in package.assets.indices where package.assets[index].sha256 == sha256 && package.assets[index].unpackedBytes != bytes {
+                for index in package.assets.indices where package.assets[index].sha256 == sha256 && (package.assets[index].unpackedBytes != bytes || !package.assets[index].unpackedKnown) {
                     let oldAssetBytes = package.assets[index].unpackedBytes
                     package.assets[index].unpackedBytes = bytes
+                    package.assets[index].unpackedKnown = true
                     package.unpackedBytes = (package.unpackedBytes >= oldAssetBytes ? package.unpackedBytes - oldAssetBytes : 0) + bytes
                     changed = true
                 }
@@ -971,10 +972,12 @@ public final class CardModel {
             let assetURL = handheld.cache.cachedAssetURL(for: asset)
             let reusable = Self.canReuseAssetOnCard(appID: cached.id, asset: asset.manifestAsset, in: cardContents)
             if assetURL == nil && !reusable { return nil }
-            let assetUnpacked = handheld.inspectedAssets[asset.sha256]?.unpackedBytes ?? roundUpToBlock(asset.size)
+            let inspectedAsset = handheld.inspectedAssets[asset.sha256]
+            let assetUnpacked = inspectedAsset?.unpackedBytes ?? roundUpToBlock(asset.size)
             totalUnpacked += assetUnpacked
             stagedAssets.append(StagedAsset(name: asset.name, mount: asset.mount, file: asset.file, size: asset.size,
-                                            sha256: asset.sha256, unpackedBytes: assetUnpacked, source: assetURL,
+                                            sha256: asset.sha256, unpackedBytes: assetUnpacked,
+                                            unpackedKnown: inspectedAsset != nil, source: assetURL,
                                             reuse: reusable, downloadURL: asset.url))
         }
         return StagedPackage(id: cached.id, version: cached.version, kind: cached.packageKind, file: url.lastPathComponent, size: cached.size,
@@ -1206,7 +1209,7 @@ public final class CardModel {
                             totalUnpacked += estimate
                             stagedAssets.append(StagedAsset(name: declared.name, mount: declared.mount, file: fileName,
                                                             size: declared.size, sha256: declared.sha256,
-                                                            unpackedBytes: estimate, source: nil, reuse: true))
+                                                            unpackedBytes: estimate, unpackedKnown: false, source: nil, reuse: true))
                         } else {
                             throw HandheldPackageProblem.invalid("missing asset pack \(fileName)")
                         }

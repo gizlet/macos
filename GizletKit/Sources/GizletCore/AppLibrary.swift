@@ -482,6 +482,7 @@ public final class AppLibrary: @unchecked Sendable {
 
         let fm = FileManager.default
         let destRoot = destination.standardizedFileURL.path + "/"
+        var explicitDirs = Set<String>()
         for entry in zip.entries {
             if entry.name == "asset.json" || entry.name == "CHECKSUMS" { continue }
             let mounted = joinAssetMount(declared.mount, entry.name)
@@ -490,6 +491,7 @@ public final class AppLibrary: @unchecked Sendable {
                 throw PackageError.invalid("\(mounted) is outside the package")
             }
             if entry.isDirectory {
+                explicitDirs.insert(entry.name)
                 try fm.createDirectory(at: path, withIntermediateDirectories: true)
                 continue
             }
@@ -515,7 +517,9 @@ public final class AppLibrary: @unchecked Sendable {
             }
         }
 
-        try writeArchivedAssetChecksums(checksumsBytes, name: declared.name, into: destination)
+        let sortedDirs = explicitDirs.sorted()
+        let dirsBytes = Data((sortedDirs.isEmpty ? "" : sortedDirs.joined(separator: "\n") + "\n").utf8)
+        try writeArchivedAssetChecksums(checksumsBytes, dirs: dirsBytes, name: declared.name, into: destination)
         totalEntries = nextEntries
         totalUnpacked = nextUnpacked
     }
@@ -526,7 +530,9 @@ public final class AppLibrary: @unchecked Sendable {
             var isExecutable: Bool
         }
         var checksumsBytes: Data
+        var dirsBytes: Data
         var files: [FileEntry]
+        var directories: [String]
         var entryCount: Int
         var totalBytes: UInt64
     }
@@ -622,6 +628,44 @@ public final class AppLibrary: @unchecked Sendable {
             files.append(.init(mounted: mounted, isExecutable: verified.isExecutable))
         }
 
+        // Read and verify explicit directory entries persisted alongside CHECKSUMS in `.gizlet/assets/<name>.DIRS`,
+        // so empty asset directories (e.g. `cache/`) are preserved across code-only updates.
+        let dirsURL = assetsDir.appendingPathComponent("\(declared.name).DIRS")
+        let dirsBytes: Data
+        do {
+            dirsBytes = try readRegularFileNoFollow(dirsURL, limit: Self.maxChecksumsBytes)
+        } catch {
+            throw fail("missing or unreadable .gizlet/assets/\(declared.name).DIRS")
+        }
+        guard let dirsText = String(data: dirsBytes, encoding: .utf8) else {
+            throw fail(".gizlet/assets/\(declared.name).DIRS is not valid UTF-8")
+        }
+        var directories: [String] = []
+        var seenDirs = Set<String>()
+        for rawLine in dirsText.split(whereSeparator: \.isNewline) {
+            let rel = String(rawLine)
+            if rel.isEmpty { continue }
+            guard relativePathProblem(rel) == nil else {
+                throw fail("invalid directory entry \(rel) in \(declared.name).DIRS")
+            }
+            let mounted = joinAssetMount(declared.mount, rel)
+            if isGizletReservedPath(mounted) || hasManifestBasename(mounted) {
+                throw fail("forbidden mounted directory \(mounted) in \(declared.name).DIRS")
+            }
+            guard seenDirs.insert(foldPackagePath(mounted)).inserted else { continue }
+            var current = oldDir
+            for component in mounted.split(separator: "/").map(String.init) {
+                current = current.appendingPathComponent(component, isDirectory: true)
+                guard isRealDirectory(current) else {
+                    throw fail("missing or non-directory \(mounted)")
+                }
+            }
+            guard files.count + directories.count < Manifest.maxCombinedEntries else {
+                throw fail("reused asset exceeds \(Manifest.maxCombinedEntries) entries")
+            }
+            directories.append(mounted)
+        }
+
         // When this asset owns a non-empty mount without an ancestor or equal sibling mount,
         // reject any unexpected extra files or symlinks under `<oldDir>/<mount>` (allowing files
         // owned by code `.gzl` CHECKSUMS and strict child mounts of other declared assets).
@@ -672,8 +716,9 @@ public final class AppLibrary: @unchecked Sendable {
             }
         }
 
-        return VerifiedReusableAsset(checksumsBytes: checksumsBytes, files: files,
-                                     entryCount: files.count + 2, totalBytes: totalBytes)
+        return VerifiedReusableAsset(checksumsBytes: checksumsBytes, dirsBytes: dirsBytes,
+                                     files: files, directories: directories,
+                                     entryCount: files.count + directories.count + 2, totalBytes: totalBytes)
     }
 
     private func checkNoExtraUnderMount(_ directory: URL, relativePrefix: String, allowedFiles: Set<String>,
@@ -727,6 +772,9 @@ public final class AppLibrary: @unchecked Sendable {
         guard !overflow, nextUnpacked <= Manifest.maxSplitUnpackedBytes else {
             throw PackageError.invalid("combined package unpacks to more than 4 GiB")
         }
+        for dir in verified.directories {
+            try claims.claim(dir, isDirectory: true)
+        }
         for file in verified.files {
             try claims.claim(file.mounted, isDirectory: false)
         }
@@ -734,6 +782,13 @@ public final class AppLibrary: @unchecked Sendable {
         let oldDir = root.apps.appendingPathComponent(appID, isDirectory: true)
         let fm = FileManager.default
         let destRoot = destination.standardizedFileURL.path + "/"
+        for dir in verified.directories {
+            let dstDir = destination.appendingPathComponent(dir, isDirectory: true)
+            guard dstDir.standardizedFileURL.path.hasPrefix(destRoot) else {
+                throw PackageError.invalid("\(dir) is outside the package")
+            }
+            try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        }
         for file in verified.files {
             let src = oldDir.appendingPathComponent(file.mounted)
             let dst = destination.appendingPathComponent(file.mounted)
@@ -743,17 +798,20 @@ public final class AppLibrary: @unchecked Sendable {
             try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
             try cloneOrCopyRegularFile(from: src, to: dst, isExecutable: file.isExecutable)
         }
-        try writeArchivedAssetChecksums(verified.checksumsBytes, name: declared.name, into: destination)
+        try writeArchivedAssetChecksums(verified.checksumsBytes, dirs: verified.dirsBytes, name: declared.name, into: destination)
         totalEntries = nextEntries
         totalUnpacked = nextUnpacked
     }
 
-    private func writeArchivedAssetChecksums(_ data: Data, name: String, into destination: URL) throws {
+    private func writeArchivedAssetChecksums(_ data: Data, dirs: Data, name: String, into destination: URL) throws {
         let dir = destination.appendingPathComponent(".gizlet/assets", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let path = dir.appendingPathComponent("\(name).CHECKSUMS")
-        try data.write(to: path, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path.path)
+        let sumsPath = dir.appendingPathComponent("\(name).CHECKSUMS")
+        try data.write(to: sumsPath, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: sumsPath.path)
+        let dirsPath = dir.appendingPathComponent("\(name).DIRS")
+        try dirs.write(to: dirsPath, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: dirsPath.path)
     }
 }
 

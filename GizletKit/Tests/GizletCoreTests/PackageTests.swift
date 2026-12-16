@@ -305,7 +305,8 @@ import Testing
 
         let commonData = makeAssetPack(id: "dev.example.split", name: "common", mount: "assets",
                                        files: [ZipFile(name: "bg.png", data: Data("v1-bg".utf8)),
-                                               ZipFile(name: "sub/sfx.wav", data: Data("wav".utf8))])
+                                               ZipFile(name: "sub/sfx.wav", data: Data("wav".utf8)),
+                                               ZipFile(name: "cache/", data: Data(), mode: 0o040755)])
         let hdData = makeAssetPack(id: "dev.example.split", name: "hd", mount: "assets/hd",
                                    files: [ZipFile(name: "hi.png", data: Data("hd-bytes".utf8))])
         let commonAsset = manifestAsset(for: commonData, name: "common", mount: "assets")
@@ -341,6 +342,14 @@ import Testing
         #expect(installedV2.manifest.version == "1.1.0")
         #expect(try Data(contentsOf: installedV2.directory.appendingPathComponent("assets/bg.png")) == Data("v1-bg".utf8))
         #expect(try Data(contentsOf: installedV2.directory.appendingPathComponent("assets/hd/hi.png")) == Data("hd-bytes".utf8))
+        // Explicit empty directory (`cache/`) is preserved across code-only reuse updates, and deleting it invalidates reuse.
+        var isCacheDir: ObjCBool = false
+        let cacheDir = installedV2.directory.appendingPathComponent("assets/cache")
+        #expect(FileManager.default.fileExists(atPath: cacheDir.path, isDirectory: &isCacheDir) && isCacheDir.boolValue)
+        try FileManager.default.removeItem(at: cacheDir)
+        #expect(!library.canReuseAsset(id: "dev.example.split", asset: commonAsset))
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        #expect(library.canReuseAsset(id: "dev.example.split", asset: commonAsset))
 
         // 3. Tampering (extra file, modified file, or symlink under mount) invalidates reuse.
         let extraFile = installedV2.directory.appendingPathComponent("assets/intruder.txt")
