@@ -447,6 +447,12 @@ import Testing
             _ = try Manifest.parse(Data(s4BadJSON.utf8))
         }
 
+        // 2b. Schema 5 rejects `kind: "file"` with `download: true` (`.gzla` Schema 1 is strictly a directory archive).
+        let fileHostedJSON = #"{"schema": 5, "id": "dev.example.filehosted", "name": "Bad", "version": "1.0.0", "target": "\#(hostTarget)", "tier": "lite", "entry": "bin/hello", "assets": [{"name": "rom", "mount": "rom/game.gba", "kind": "file", "download": true, "required": true, "size": 128, "sha256": "\#(String(repeating: "a", count: 64))"}]}"#
+        #expect(throws: PackageError.self) {
+            _ = try Manifest.parse(Data(fileHostedJSON.utf8))
+        }
+
         // 3. Runner + entry pointing into a download=false slot without payload unpacks cleanly.
         let romSlot = ManifestAsset(name: "rom", mount: "roms/game.gba", kind: .file, download: false, required: true,
                                     title: "Game ROM", titles: ["zh-CN": "游戏 ROM"])

@@ -611,6 +611,9 @@ public struct Manifest: Codable, Equatable, Sendable {
                         throw PackageError.invalid("asset \(asset.name) has an invalid sha256")
                     }
                 } else {
+                    if asset.kind == .file && asset.download {
+                        throw PackageError.invalid("asset \(asset.name) with kind \"file\" must set download = false")
+                    }
                     if asset.kind == .file && asset.mount.isEmpty {
                         throw PackageError.invalid("asset \(asset.name) with kind \"file\" requires a non-empty mount")
                     }

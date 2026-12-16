@@ -432,4 +432,91 @@ import Testing
         #expect(try Data(contentsOf: appB.directory.appendingPathComponent("content/level.dat")) == Data("HOSTED-LEVEL-B".utf8))
         #expect(try Data(contentsOf: localDirB.appendingPathComponent("content/level.dat")) == Data("LOCAL-LEVEL-B".utf8))
     }
+
+    @Test("Regression P2 #1: APFS clone is invalidated when replacement archive is imported into the same slot path")
+    func apfsCloneInvalidatesWhenReplacementArchiveIsImported() throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let library = AppLibrary(root: root)
+        let store = LocalAssetStore(root: root)
+
+        let slot = ManifestAsset(name: "gamedata", mount: "assets/data", kind: .dir, download: false, required: true, title: "Game Data")
+        let pkgURL = try write(makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.cloneinv", version: "1.0.0", entry: "bin/hello", assets: [slot]),
+            files: [ZipFile(name: "bin/hello", data: helloScript, mode: 0o100755)]
+        ), to: dir, name: "cloneinv.gzl")
+        let app = try library.install(pkgURL, assets: [:])
+
+        let zipV1 = try write(makeZip([
+            ZipFile(name: "ver.txt", data: Data("v1".utf8)),
+            ZipFile(name: "only_v1.dat", data: Data("old".utf8)),
+        ]), to: dir, name: "v1.zip")
+        let zipV2 = try write(makeZip([
+            ZipFile(name: "ver.txt", data: Data("v2".utf8)),
+            ZipFile(name: "only_v2.dat", data: Data("new".utf8)),
+        ]), to: dir, name: "v2.zip")
+
+        // 1. Import v1 archive and launch -> creates APFS clone (or symlink) pointing at user-assets/<id>/gamedata.
+        let b1 = try store.importArchive(appID: app.id, slot: slot, archiveURL: zipV1)
+        _ = try AssetMounter.prepareLaunch(app: app, store: store, installedHostedAssets: [], language: "en")
+        #expect(try Data(contentsOf: app.directory.appendingPathComponent("assets/data/ver.txt")) == Data("v1".utf8))
+        #expect(FileManager.default.fileExists(atPath: app.directory.appendingPathComponent("assets/data/only_v1.dat").path))
+
+        // 2. Import replacement v2 archive at the EXACT same `user-assets/<id>/gamedata` path (without passing packageDir).
+        let b2 = try store.importArchive(appID: app.id, slot: slot, archiveURL: zipV2)
+        #expect(b1.path == b2.path)
+
+        // 3. Next launch MUST detect the replaced source stamp, tear down the old APFS clone, and expose v2!
+        _ = try AssetMounter.prepareLaunch(app: app, store: store, installedHostedAssets: [], language: "en")
+        #expect(try Data(contentsOf: app.directory.appendingPathComponent("assets/data/ver.txt")) == Data("v2".utf8))
+        #expect(FileManager.default.fileExists(atPath: app.directory.appendingPathComponent("assets/data/only_v2.dat").path))
+        #expect(!FileManager.default.fileExists(atPath: app.directory.appendingPathComponent("assets/data/only_v1.dat").path))
+    }
+
+    @Test("Regression P2 #2: volume UUID mismatch marks removable binding offline even when another card has the same path")
+    func volumeUUIDMismatchMarksRemovableBindingOffline() throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let library = AppLibrary(root: root)
+        let store = LocalAssetStore(root: root)
+
+        let romFile = dir.appendingPathComponent("game.gba")
+        try Data("GBA-CARD-A".utf8).write(to: romFile)
+
+        let slot = ManifestAsset(name: "rom", mount: "rom/game.gba", kind: .file, download: false, required: true, title: "GBA ROM")
+        let pkgURL = try write(makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.voluuid", version: "1.0.0", entry: "bin/hello", assets: [slot]),
+            files: [ZipFile(name: "bin/hello", data: helloScript, mode: 0o100755)]
+        ), to: dir, name: "voluuid.gzl")
+        let app = try library.install(pkgURL, assets: [:])
+
+        let realBinding = try store.setManualBinding(appID: app.id, slot: slot, url: romFile, homeDirectory: "/nonexistent-home")
+        #expect(LocalAssetStore.isBindingOnline(realBinding))
+        if case .manual = store.status(for: app.id, slot: slot, installedHostedAssets: []) {} else {
+            Issue.record("expected .manual with matching volume identity")
+        }
+
+        // Simulate swapping in a different TF card at the same path by changing the recorded volume UUID.
+        let wrongCardBinding = AssetBinding(
+            mode: .manual,
+            kind: .file,
+            volume: "uuid:00000000-0000-0000-0000-000000000000",
+            path: romFile.path
+        )
+        #expect(!LocalAssetStore.isBindingOnline(wrongCardBinding))
+        var bindings = store.loadBindings()
+        bindings.apps[app.id, default: [:]][slot.name] = wrongCardBinding
+        try store.saveBindings(bindings)
+
+        if case .offline = store.status(for: app.id, slot: slot, installedHostedAssets: []) {} else {
+            Issue.record("expected .offline when volume UUID mismatches")
+        }
+        #expect(throws: LocalAssetError.offlineRequired(appID: app.id, slot: "rom", title: "GBA ROM", path: romFile.path)) {
+            _ = try AssetMounter.prepareLaunch(app: app, store: store, installedHostedAssets: [], language: "en")
+        }
+
+        // `path:` fallback and `nil`-volume (`unpacked`) bindings remain online normally.
+        #expect(LocalAssetStore.isBindingOnline(AssetBinding(mode: .auto, kind: .file, volume: "path:\(dir.path)", path: romFile.path)))
+        #expect(LocalAssetStore.isBindingOnline(AssetBinding(mode: .unpacked, kind: .file, volume: nil, path: romFile.path)))
+    }
 }

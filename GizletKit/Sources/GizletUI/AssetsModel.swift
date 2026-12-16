@@ -214,7 +214,8 @@ public final class AssetsModel {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         do {
-            _ = try store.setManualBinding(appID: installedApp.id, slot: slot, url: url)
+            let pkgDir = app.isRunning(installedApp.id) ? nil : installedApp.directory
+            _ = try store.setManualBinding(appID: installedApp.id, slot: slot, url: url, packageDir: pkgDir)
             reload()
         } catch {
             let slotTitle = slot.displayTitle(for: app.l.tag)
@@ -235,9 +236,10 @@ public final class AssetsModel {
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         let storeRef = store
         let appID = installedApp.id
+        let pkgDir = app.isRunning(installedApp.id) ? nil : installedApp.directory
         do {
             _ = try await Task.detached(priority: .userInitiated) {
-                try storeRef.importArchive(appID: appID, slot: slot, archiveURL: url)
+                try storeRef.importArchive(appID: appID, slot: slot, archiveURL: url, packageDir: pkgDir)
             }.value
             reload()
         } catch {

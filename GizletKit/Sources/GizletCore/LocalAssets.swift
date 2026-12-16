@@ -622,12 +622,14 @@ public final class LocalAssetStore: @unchecked Sendable {
     // MARK: Manual Binding, Archive Import & Safe Unbind
 
     /// Explicitly binds `(appID, slot)` to a local folder, regular file, or `.zip` ROM (`mode = .manual`).
+    /// When `packageDir` is supplied, also invalidates any previous managed mount for `slot`.
     @discardableResult
     public func setManualBinding(
         appID: String,
         slot: ManifestAsset,
         url: URL,
         zipEntry: String? = nil,
+        packageDir: URL? = nil,
         homeDirectory: String = NSHomeDirectory()
     ) throws -> AssetBinding {
         guard isValidAppID(appID), isValidAssetName(slot.name) else {
@@ -685,16 +687,21 @@ public final class LocalAssetStore: @unchecked Sendable {
             bindings.apps[appID, default: [:]][slot.name] = binding
             try saveBindingsUnlocked(bindings)
         }
+        if let packageDir {
+            try? AssetMounter.unmountSlot(slotName: slot.name, in: packageDir)
+        }
         return binding
     }
 
     /// Imports a local `.zip` or `.gzla` archive into `device/user-assets/<appID>/<slot>/` (`mode = .unpacked`).
-    /// Never modifies `<pkg_dir>` or original files; enforces strict path safety, symlink refusal, and size limits.
+    /// Never modifies original files; when `packageDir` is supplied, invalidates any previous managed mount
+    /// so the next launch freshly mounts the newly imported contents.
     @discardableResult
     public func importArchive(
         appID: String,
         slot: ManifestAsset,
-        archiveURL: URL
+        archiveURL: URL,
+        packageDir: URL? = nil
     ) throws -> AssetBinding {
         guard isValidAppID(appID), isValidAssetName(slot.name) else {
             throw LocalAssetError.invalidArchive("invalid app ID or slot name")
@@ -793,6 +800,9 @@ public final class LocalAssetStore: @unchecked Sendable {
                 bindings.apps[appID, default: [:]][slot.name] = binding
                 try saveBindingsUnlocked(bindings)
             }
+            if let packageDir {
+                try? AssetMounter.unmountSlot(slotName: slot.name, in: packageDir)
+            }
             return binding
         }
 
@@ -838,6 +848,9 @@ public final class LocalAssetStore: @unchecked Sendable {
             bindings.apps[appID, default: [:]][slot.name] = binding
             try saveBindingsUnlocked(bindings)
         }
+        if let packageDir {
+            try? AssetMounter.unmountSlot(slotName: slot.name, in: packageDir)
+        }
         return binding
     }
 
@@ -871,14 +884,29 @@ public final class LocalAssetStore: @unchecked Sendable {
 
     // MARK: Status Resolution
 
-    /// Checks whether `binding`'s target currently exists on disk (using `lstat`, never following leaf symlinks).
+    /// Checks whether `binding`'s target currently exists on disk (using `lstat`, never following leaf symlinks)
+    /// and, when `binding.volume` records a volume UUID (`uuid:<UUID>`), verifies the mounted volume at that path
+    /// still has the exact recorded UUID so swapping another removable card at `/Volumes/EASYROMS` is marked offline.
     public static func isBindingOnline(_ binding: AssetBinding) -> Bool {
+        let targetURL: URL
         switch binding.kind {
         case .dir:
-            return AssetPathPolicy.isDirectoryNoFollow(binding.resolvedSourceURL)
+            targetURL = binding.resolvedSourceURL
+            guard AssetPathPolicy.isDirectoryNoFollow(targetURL) else { return false }
         case .file:
-            return AssetPathPolicy.isRegularFileNoFollow(URL(fileURLWithPath: binding.path))
+            targetURL = URL(fileURLWithPath: binding.path)
+            guard AssetPathPolicy.isRegularFileNoFollow(targetURL) else { return false }
         }
+        if let expectedVolume = binding.volume, expectedVolume.hasPrefix("uuid:") {
+            let expectedUUID = String(expectedVolume.dropFirst("uuid:".count))
+            guard !expectedUUID.isEmpty,
+                  let values = try? targetURL.resourceValues(forKeys: [.volumeUUIDStringKey]),
+                  let actualUUID = values.volumeUUIDString, !actualUUID.isEmpty,
+                  actualUUID.caseInsensitiveCompare(expectedUUID) == .orderedSame else {
+                return false
+            }
+        }
+        return true
     }
 
     /// Computes effective slot status for an installed app.
@@ -973,6 +1001,8 @@ public struct ManagedAssetMount: Codable, Equatable, Sendable {
     public var slot: String
     public var strategy: Strategy
     public var sourcePath: String
+    /// Device + inode + mtime stamp of `sourcePath` when cloned/mounted, so replacement imports at the same path invalidate stale APFS clones.
+    public var sourceStamp: String?
     /// Paths relative to `<pkg_dir>` created by this mount (single path for non-empty mount, or child entries for empty mount).
     public var mountedRelativePaths: [String]
 }
@@ -1183,8 +1213,9 @@ public enum AssetMounter {
     ) throws -> URL {
         let fm = FileManager.default
         let mountRecordURL = mountRecordFile(slotName: slot.name, in: packageDir)
+        let currentStamp = sourceStamp(for: sourceURL)
 
-        // Reuse existing managed mount if source path still matches and destination exists.
+        // Reuse existing managed mount only when source path (and for APFS clones, source inode/mtime stamp) still matches.
         if let existing = readMountRecord(at: mountRecordURL), existing.sourcePath == sourceURL.path {
             if !slot.mount.isEmpty {
                 let target = packageDir.appendingPathComponent(slot.mount)
@@ -1194,7 +1225,8 @@ public enum AssetMounter {
                        (try? fm.destinationOfSymbolicLink(atPath: target.path)) == sourceURL.path {
                         return target
                     }
-                    if existing.strategy == .clonefile, (st.st_mode & S_IFMT) == S_IFDIR {
+                    if existing.strategy == .clonefile, (st.st_mode & S_IFMT) == S_IFDIR,
+                       existing.sourceStamp != nil, existing.sourceStamp == currentStamp {
                         return target
                     }
                 }
@@ -1222,6 +1254,7 @@ public enum AssetMounter {
                 slot: slot.name,
                 strategy: useClone ? .clonefile : .symlink,
                 sourcePath: sourceURL.path,
+                sourceStamp: currentStamp,
                 mountedRelativePaths: mountedRel.sorted()
             )
             try writeMountRecord(record, to: mountRecordURL)
@@ -1251,6 +1284,7 @@ public enum AssetMounter {
                     slot: slot.name,
                     strategy: useClone ? .clonefile : .symlink,
                     sourcePath: sourceURL.path,
+                    sourceStamp: currentStamp,
                     mountedRelativePaths: mountedRel.sorted()
                 )
                 try writeMountRecord(record, to: mountRecordURL)
@@ -1277,10 +1311,19 @@ public enum AssetMounter {
             slot: slot.name,
             strategy: strategy,
             sourcePath: sourceURL.path,
+            sourceStamp: currentStamp,
             mountedRelativePaths: [slot.mount]
         )
         try writeMountRecord(record, to: mountRecordURL)
         return targetURL
+    }
+
+    /// Computes a lightweight `dev:ino:mtime` stamp via `lstat` so replaced imports or modified source folders
+    /// invalidate previously created independent APFS clones at the same path.
+    private static func sourceStamp(for url: URL) -> String? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        return "\(st.st_dev):\(st.st_ino):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
     }
 
     /// Recursively overlays non-colliding entries from `sourceDir` into `targetDir` without following symlinks
