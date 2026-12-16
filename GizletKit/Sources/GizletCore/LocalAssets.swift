@@ -1318,12 +1318,49 @@ public enum AssetMounter {
         return targetURL
     }
 
-    /// Computes a lightweight `dev:ino:mtime` stamp via `lstat` so replaced imports or modified source folders
-    /// invalidate previously created independent APFS clones at the same path.
+    /// Computes a deterministic recursive SHA-256 stamp over `url` (`relPath`, mode, dev, ino, size, mtime —
+    /// never following symlinks, safely bounded) so modifying ANY nested file in place or replacing an imported
+    /// archive at the same path invalidates previously created independent APFS clones.
     private static func sourceStamp(for url: URL) -> String? {
-        var st = stat()
-        guard lstat(url.path, &st) == 0 else { return nil }
-        return "\(st.st_dev):\(st.st_ino):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
+        var rootStat = stat()
+        guard lstat(url.path, &rootStat) == 0 else { return nil }
+        let rootMode = rootStat.st_mode & S_IFMT
+        if rootMode != S_IFDIR {
+            return "\(rootMode):\(rootStat.st_dev):\(rootStat.st_ino):\(rootStat.st_size):\(rootStat.st_mtimespec.tv_sec).\(rootStat.st_mtimespec.tv_nsec)"
+        }
+
+        // Bounded recursive metadata walk (never following symlinks).
+        // If a tree exceeds the bound, return nil so the caller conservatively refreshes the CoW clone.
+        let maxEntries = 50_000
+        let maxDepth = 32
+        var entries: [String] = [
+            ".\0\(rootMode)\0\(rootStat.st_dev):\(rootStat.st_ino):\(rootStat.st_size):\(rootStat.st_mtimespec.tv_sec).\(rootStat.st_mtimespec.tv_nsec)"
+        ]
+        var stack: [(url: URL, rel: String, depth: Int)] = [(url, "", 0)]
+        let fm = FileManager.default
+        while let current = stack.popLast() {
+            guard current.depth <= maxDepth else { return nil }
+            guard let names = try? fm.contentsOfDirectory(atPath: current.url.path) else { return nil }
+            for name in names.sorted() {
+                let childURL = current.url.appendingPathComponent(name)
+                let childRel = current.rel.isEmpty ? name : "\(current.rel)/\(name)"
+                var st = stat()
+                guard lstat(childURL.path, &st) == 0 else { return nil }
+                let mode = st.st_mode & S_IFMT
+                entries.append("\(childRel)\0\(mode)\0\(st.st_dev):\(st.st_ino):\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)")
+                guard entries.count <= maxEntries else { return nil }
+                if mode == S_IFDIR {
+                    stack.append((childURL, childRel, current.depth + 1))
+                }
+            }
+        }
+        entries.sort()
+        var hasher = SHA256()
+        for line in entries {
+            hasher.update(data: Data(line.utf8))
+            hasher.update(data: Data([0x0A]))
+        }
+        return "tree:\(hasher.finalize().hex)"
     }
 
     /// Recursively overlays non-colliding entries from `sourceDir` into `targetDir` without following symlinks

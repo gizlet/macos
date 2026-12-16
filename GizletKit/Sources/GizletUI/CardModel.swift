@@ -247,6 +247,7 @@ public final class CardModel {
     private var awaitingFavorite: Set<String> = []
     /// Optional hosted DLC slots currently downloading before staging onto the card.
     public private(set) var awaitingCardAssets: Set<String> = []
+    private var cardAssetTasks: [String: Task<Void, Never>] = [:]
     /// Optional hosted DLC slot names chosen per favorite app ID (for card install & erase-and-write).
     public var selectedOptionalAssets: [String: Set<String>] = [:]
     /// Apps or favorites whose runtime dependencies are downloading before staging.
@@ -554,6 +555,8 @@ public final class CardModel {
         awaitingUpdate = []
         awaitingFavorite = []
         awaitingCardAssets = []
+        for task in cardAssetTasks.values { task.cancel() }
+        cardAssetTasks = [:]
         awaitingDependencies = []
         for task in dependencyTasks.values { task.cancel() }
         dependencyTasks = [:]
@@ -816,10 +819,45 @@ public final class CardModel {
     }
 
     private func set(_ change: CardChange) {
+        if case .uninstall(let appID, _) = change {
+            cancelPendingCardAssets(for: appID)
+        }
         if let index = changes.firstIndex(where: { $0.key == change.key }) {
             changes[index] = change
         } else {
             changes.append(change)
+        }
+    }
+
+    private func isPendingUninstall(_ appID: String) -> Bool {
+        changes.contains {
+            if case .uninstall(let id, _) = $0 { return id == appID }
+            return false
+        }
+    }
+
+    /// Cancels any in-flight DLC downloads and clears pending `asset_add`/`asset_remove` changes for `appID`.
+    private func cancelPendingCardAssets(for appID: String) {
+        let prefix = "\(appID)\0asset:"
+        var removedAny = false
+        changes.removeAll { change in
+            switch change {
+            case .assetAdd(let id, _) where id == appID, .assetRemove(let id, _) where id == appID:
+                removedAny = true
+                return true
+            default:
+                return false
+            }
+        }
+        for key in Array(cardAssetTasks.keys) where key.hasPrefix(prefix) {
+            cardAssetTasks.removeValue(forKey: key)?.cancel()
+            awaitingCardAssets.remove(key)
+        }
+        for key in Array(awaitingCardAssets) where key.hasPrefix(prefix) {
+            awaitingCardAssets.remove(key)
+        }
+        if removedAny {
+            handheld.collectGarbage()
         }
     }
 
@@ -891,6 +929,7 @@ public final class CardModel {
 
     public func uninstall(_ package: CardPackage) {
         guard appsEditable else { return }
+        cancelPendingCardAssets(for: package.id)
         set(.uninstall(id: package.id, kind: package.kind))
     }
 
@@ -927,6 +966,37 @@ public final class CardModel {
         return version
     }
 
+    /// SHA-256 hashes of hosted asset packs currently installed on `package` on the card
+    /// (never skipping optional packs that were merely declared in `manifest.assets` without being installed).
+    static func installedCardAssetSHAs(for package: CardPackage, origin: CardOrigin?) -> Set<String> {
+        let installedNames = package.installedAssets.map(Set.init)
+        if let manifestAssets = package.manifest?.assets {
+            let active = manifestAssets.filter { asset in
+                guard asset.download else { return false }
+                if let installedNames {
+                    return installedNames.contains(asset.name)
+                }
+                if let originAssets = origin?.assets {
+                    return originAssets.contains(where: { $0.name == asset.name })
+                }
+                return asset.required
+            }
+            return Set(active.compactMap(\.sha256))
+        }
+        return Set((origin?.assets ?? []).compactMap(\.sha256))
+    }
+
+    /// Hosted asset slot names currently installed on `package` on the card.
+    static func installedCardAssetNames(for package: CardPackage, origin: CardOrigin?) -> Set<String> {
+        if let installed = package.installedAssets {
+            return Set(installed)
+        }
+        if let originAssets = origin?.assets {
+            return Set(originAssets.map(\.name))
+        }
+        return []
+    }
+
     /// Updates a card package from its downloaded package, or downloads it first.
     public func update(_ package: CardPackage) {
         guard appsEditable, let offer = update(for: package), let origin = session?.contents.origin(for: package.id) else { return }
@@ -936,8 +1006,8 @@ public final class CardModel {
             return
         }
         awaitingUpdate.insert(package.id)
-        let cardAssets = Set((package.manifest?.assets ?? origin.assets ?? []).compactMap(\.sha256))
-        let keepOptional = Set(package.installedAssets ?? [])
+        let cardAssets = Self.installedCardAssetSHAs(for: package, origin: origin)
+        let keepOptional = Self.installedCardAssetNames(for: package, origin: origin)
         handheld.start(package.id, repo: origin.repo, channel: origin.channel,
                        skipAssetSHAs: cardAssets, includeOptionalAssets: keepOptional)
     }
@@ -981,7 +1051,7 @@ public final class CardModel {
 
     /// Stages removing an optional hosted DLC slot from an installed card app.
     public func removeCardAsset(_ slotName: String, from package: CardPackage) {
-        guard appsEditable else { return }
+        guard appsEditable, !isPendingUninstall(package.id) else { return }
         let change = CardChange.assetRemove(appID: package.id, name: slotName)
         if !change.isDirect(appsDirect: appsDirect) && !supportsInboxV3 {
             notice = Notice(
@@ -995,7 +1065,8 @@ public final class CardModel {
 
     /// Downloads (if needed) and stages adding an optional hosted DLC slot onto an installed card app.
     public func addCardAsset(_ asset: ManifestAsset, to package: CardPackage) {
-        guard appsEditable, asset.download, let size = asset.size, let sha256 = asset.sha256, let session else { return }
+        guard appsEditable, !isPendingUninstall(package.id), asset.download,
+              let size = asset.size, let sha256 = asset.sha256, let session else { return }
         let key = CardChange.assetKey(appID: package.id, name: asset.name)
         let dummy = CardChange.assetAdd(appID: package.id, asset: StagedAsset(
             name: asset.name, mount: asset.mount, file: assetPackFileName(id: package.id, name: asset.name),
@@ -1013,9 +1084,13 @@ public final class CardModel {
         let generation = sessionGeneration
         let target = session.target
         let origin = session.contents.origin(for: package.id)
-        Task { [weak self] in
+        let urlSession = self.handheld.session
+        cardAssetTasks[key] = Task { [weak self] in
             guard let self else { return }
-            defer { self.awaitingCardAssets.remove(key) }
+            defer {
+                self.cardAssetTasks[key] = nil
+                self.awaitingCardAssets.remove(key)
+            }
             do {
                 let fileName = assetPackFileName(id: package.id, name: asset.name)
                 let cachedCandidate = self.handheld.cache.assetURL(sha256: sha256)
@@ -1032,7 +1107,7 @@ public final class CardModel {
                     downloadURL = favAsset.url
                 } else if let origin {
                     await self.app.ensureSiteReady()
-                    let client = StoreClient(site: self.app.site, platform: target.platform)
+                    let client = StoreClient(site: self.app.site, platform: target.platform, session: urlSession)
                     let offer = try await client.offer(origin.repo, channel: origin.channel)
                     guard let offered = offer.package.hostedAssets.first(where: { $0.name == asset.name }),
                           offered.sha256 == sha256, let rawURL = offered.url else {
@@ -1040,22 +1115,26 @@ public final class CardModel {
                     }
                     localURL = try await self.handheld.cache.downloadAsset(
                         name: asset.name, mount: asset.mount, size: size, sha256: sha256,
-                        rawURL: rawURL, expectedID: package.id, site: self.app.site
+                        rawURL: rawURL, expectedID: package.id, site: self.app.site, session: urlSession
                     )
                     downloadURL = self.app.site.assetURL(for: rawURL)
                 } else {
                     throw StoreInstallError.updateBaseGameForDLC(appName: package.name(for: self.l.tag), slotName: asset.displayTitle(for: self.l.tag))
                 }
+                try Task.checkCancellation()
                 let pack = try await Task.detached(priority: .userInitiated) {
                     try HandheldAssetPack.inspect(localURL, expected: asset, appID: package.id)
                 }.value
-                guard self.sessionGeneration == generation, self.appsEditable else { return }
+                guard !Task.isCancelled, self.sessionGeneration == generation, self.appsEditable,
+                      !self.isPendingUninstall(package.id) else { return }
                 let staged = StagedAsset(name: asset.name, mount: asset.mount, file: fileName, size: size,
                                          sha256: sha256, unpackedBytes: pack.unpackedBytes, unpackedKnown: true,
                                          source: localURL, reuse: false, downloadURL: downloadURL)
                 self.set(.assetAdd(appID: package.id, asset: staged))
+            } catch is CancellationError {
+            } catch let error as URLError where error.code == .cancelled {
             } catch {
-                guard self.sessionGeneration == generation else { return }
+                guard !Task.isCancelled, self.sessionGeneration == generation, !self.isPendingUninstall(package.id) else { return }
                 self.notice = Notice(
                     title: self.l("Cannot add \(asset.displayTitle(for: self.l.tag))", "无法添加 \(asset.displayTitle(for: self.l.tag))",
                                   "\(asset.displayTitle(for: self.l.tag)) を追加できません", "無法新增 \(asset.displayTitle(for: self.l.tag))"),
@@ -1101,6 +1180,10 @@ public final class CardModel {
         guard let contents, asset.download else { return false }
         if let pkg = contents.package(appID) {
             if let installed = pkg.installedAssets, !installed.contains(asset.name) {
+                return false
+            }
+            if pkg.installedAssets == nil, let originAssets = contents.origin(for: appID)?.assets,
+               !originAssets.contains(where: { $0.name == asset.name }) {
                 return false
             }
             if let manifestAssets = pkg.manifest?.assets {

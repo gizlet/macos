@@ -11,6 +11,8 @@ public final class HandheldModel {
     unowned let app: AppModel
     let cache: HandheldCache
     let favorites: FavoriteGizlets
+    /// URLSession used for Store offers and package/.gzla downloads (overridable in tests).
+    @ObservationIgnored var session: URLSession = GizletHTTP.session
 
     /// The cached handheld package of each gizlet, by ID.
     public private(set) var packages: [String: CachedHandheldPackage] = [:]
@@ -154,6 +156,7 @@ public final class HandheldModel {
         errors[id] = nil
         app.beginHandheldDownload(id, name: name)
         let cache = cache
+        let urlSession = session
         tasks[id] = Task {
             defer {
                 tasks[id] = nil
@@ -168,6 +171,7 @@ public final class HandheldModel {
             do {
                 await app.ensureSiteReady()
                 let package = try await cache.update(repo: source.repo, channel: source.channel, site: app.site,
+                                                     session: urlSession,
                                                      skipAssetSHAs: skipAssetSHAs,
                                                      includeOptionalAssets: includeOptionalAssets) { done, total in
                     guard let total, total > 0 else { return }
@@ -437,7 +441,8 @@ public final class HandheldModel {
         }
         await app.ensureSiteReady()
         return try await cache.downloadAsset(name: asset.name, mount: asset.mount, size: asset.size,
-                                             sha256: asset.sha256, rawURL: remoteURL, expectedID: appID, site: app.site)
+                                             sha256: asset.sha256, rawURL: remoteURL, expectedID: appID,
+                                             site: app.site, session: session)
     }
 
     /// Ensures an optional hosted `.gzla` asset pack is cached and inspected on this Mac.

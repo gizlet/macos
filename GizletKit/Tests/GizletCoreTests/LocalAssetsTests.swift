@@ -473,6 +473,44 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: app.directory.appendingPathComponent("assets/data/only_v1.dat").path))
     }
 
+    @Test("Regression P2: APFS clone refreshes when a nested file inside the source directory is modified in place")
+    func apfsCloneRefreshesWhenNestedFileIsModifiedInPlace() throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let library = AppLibrary(root: root)
+        let store = LocalAssetStore(root: root)
+
+        let sourceDir = dir.appendingPathComponent("LocalGame", isDirectory: true)
+        let nestedDir = sourceDir.appendingPathComponent("sub/deep", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        let nestedFile = nestedDir.appendingPathComponent("config.ini")
+        try Data("version=1".utf8).write(to: nestedFile)
+
+        let slot = ManifestAsset(name: "gamedata", mount: "assets/data", kind: .dir, download: false, required: true, title: "Game Data")
+        let pkgURL = try write(makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.nestedinv", version: "1.0.0", entry: "bin/hello", assets: [slot]),
+            files: [ZipFile(name: "bin/hello", data: helloScript, mode: 0o100755)]
+        ), to: dir, name: "nestedinv.gzl")
+        let app = try library.install(pkgURL, assets: [:])
+
+        _ = try store.setManualBinding(appID: app.id, slot: slot, url: sourceDir, homeDirectory: "/nonexistent-home")
+        _ = try AssetMounter.prepareLaunch(app: app, store: store, installedHostedAssets: [], language: "en")
+        let mountedNested = app.directory.appendingPathComponent("assets/data/sub/deep/config.ini")
+        #expect(try Data(contentsOf: mountedNested) == Data("version=1".utf8))
+
+        // Overwrite the nested file in place (same inode/size, bumping mtime strictly forward) without touching top-level `sourceDir`.
+        let handle = try FileHandle(forWritingTo: nestedFile)
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: Data("version=2".utf8))
+        try handle.close()
+        let futureDate = Date().addingTimeInterval(5)
+        try FileManager.default.setAttributes([.modificationDate: futureDate], ofItemAtPath: nestedFile.path)
+
+        // Next launch MUST detect the nested file modification via recursive sourceStamp and refresh the APFS clone!
+        _ = try AssetMounter.prepareLaunch(app: app, store: store, installedHostedAssets: [], language: "en")
+        #expect(try Data(contentsOf: mountedNested) == Data("version=2".utf8))
+    }
+
     @Test("Regression P2 #2: volume UUID mismatch marks removable binding offline even when another card has the same path")
     func volumeUUIDMismatchMarksRemovableBindingOffline() throws {
         let dir = try temporaryDirectory()
