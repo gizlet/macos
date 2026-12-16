@@ -353,6 +353,16 @@ public final class FlashModel {
         return OSBoard.sort(installed.keys).first
     }
 
+    /// Task identity for Erase and Write's automatic image refresh: includes the source kind
+    /// so switching from a local file back to a downloaded Gizlet OS image always triggers a
+    /// refresh even when `cardBoard` resolved to the same board while a local file was selected.
+    public var eraseRefreshTaskKey: String {
+        switch source {
+        case .cached(let board): return "cached:\(cardBoard?.id ?? board.id)"
+        case .file: return "file"
+        }
+    }
+
     public func cardImageStatus(for board: OSBoard?) -> CardImageStatus? {
         if let board, let transfer = transfers[board] {
             return .downloading(tag: transfer.tag ?? "", system: transfer.system, fraction: transfer.fraction)

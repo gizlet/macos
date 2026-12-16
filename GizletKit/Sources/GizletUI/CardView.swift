@@ -541,7 +541,7 @@ struct CardEraseView: View {
             }
         }
         .task(id: card.eraseImageTaskKey) { await card.loadEraseImageFeatures() }
-        .task(id: flash.cardBoard) {
+        .task(id: flash.eraseRefreshTaskKey) {
             if case .cached = flash.source {
                 await flash.refreshCardImage(reason: "Erase and Write")
             }
@@ -573,12 +573,12 @@ struct CardImageSection: View {
             switch flash.source {
             case .cached(let board):
                 let selected = boards.contains(board) ? board : (flash.cardBoard.flatMap { boards.contains($0) ? $0 : nil } ?? boards.first ?? board)
-                if boards.count == 1, let only = boards.first, let tag = flash.installed[only]?.releaseTag ?? flash.releases[only]?.tag {
+                if boards.count == 1, let only = boards.first, let tag = flash.installed[only]?.releaseTag ?? flash.releases[only]?.tag ?? flash.installedImage(for: only)?.releaseTag {
                     LabeledContent(l("Image", "镜像", "イメージ", "映像檔"), value: "\(only.displayName) · \(tag)")
                 } else if !boards.isEmpty {
                     Picker(l("Image", "镜像", "イメージ", "映像檔"), selection: Binding(get: { selected }, set: { flash.source = .cached($0) })) {
                         ForEach(boards, id: \.self) { option in
-                            let tag = flash.installed[option]?.releaseTag ?? flash.releases[option]?.tag ?? ""
+                            let tag = flash.installed[option]?.releaseTag ?? flash.releases[option]?.tag ?? flash.installedImage(for: option)?.releaseTag ?? ""
                             Text(tag.isEmpty ? option.displayName : "\(option.displayName) · \(tag)").tag(option)
                         }
                     }.disabled(flash.isBusy)

@@ -574,4 +574,34 @@ private struct MultiSoCFakeRelease {
         #expect(flash.sourceReady)
         #expect(flash.cachedImage == flash.installed[.r36])
     }
+
+    /// Regression test: switching Erase and Write from a local file back to a downloaded
+    /// Gizlet OS image changes `eraseRefreshTaskKey` even when `cardBoard` resolved to
+    /// RK3326 while the local file was selected, so SwiftUI restarts the refresh task.
+    @Test func switchingBackFromLocalFileChangesEraseRefreshTaskKey() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .a133, signature: CardLayout.a133DiskSignature, tag: "v0.17.1")
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        await flash.loadRelease()
+        #expect(flash.releases[.rk3326]?.tag == "v0.17.1")
+
+        model.cardModel.mode = .erase
+        flash.source = .cached(.a133)
+        let a133Key = flash.eraseRefreshTaskKey
+        #expect(a133Key == "cached:allwinner/a133")
+
+        // Choosing a local file makes cardBoard fall back to RK3326, but the task key reflects `.file`.
+        let localURL = root.url.appendingPathComponent("custom.img")
+        flash.source = .file(localURL)
+        #expect(flash.cardBoard == .rk3326)
+        let fileKey = flash.eraseRefreshTaskKey
+        #expect(fileKey == "file")
+
+        // Switching back to Downloaded selects RK3326; the key must differ from `fileKey` so refresh runs.
+        flash.source = .cached(.rk3326)
+        #expect(flash.cardBoard == .rk3326)
+        #expect(flash.eraseRefreshTaskKey == "cached:rockchip/rk3326")
+        #expect(flash.eraseRefreshTaskKey != fileKey)
+    }
 }
