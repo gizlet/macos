@@ -524,14 +524,15 @@ public struct HandheldOrigin: Encodable, Equatable, Sendable {
     public var sha256: String
     public var channel: StoreChannel
     public var category: String?
+    public var assets: [ManifestAsset]?
 
     enum CodingKeys: String, CodingKey {
-        case repo, version, tag, sha256, channel, category
+        case repo, version, tag, sha256, channel, category, assets
         case repositoryID = "repository_id"
     }
 
     public init(repo: String, repositoryID: UInt64?, version: String, tag: String? = nil, sha256: String,
-                channel: StoreChannel, category: String? = nil) {
+                channel: StoreChannel, category: String? = nil, assets: [ManifestAsset]? = nil) {
         self.repo = repo
         self.repositoryID = repositoryID
         self.version = version
@@ -539,12 +540,27 @@ public struct HandheldOrigin: Encodable, Equatable, Sendable {
         self.sha256 = sha256
         self.channel = channel
         self.category = category
+        self.assets = assets?.isEmpty == true ? nil : assets
     }
 
     /// The release a cached handheld package was downloaded as.
     public init(_ package: CachedHandheldPackage) {
+        let split = package.splitAssets.map(\.manifestAsset)
         self.init(repo: package.repo, repositoryID: package.repositoryID, version: package.version,
-                  sha256: package.sha256, channel: package.channel)
+                  sha256: package.sha256, channel: package.channel, assets: split.isEmpty ? nil : split)
+    }
+}
+
+/// A companion `.gzla` asset pack to upload alongside a Schema 4 `.gzl` into the same remote job folder.
+public struct HandheldAssetUpload: Equatable, Sendable {
+    /// Canonical `<id>-assets-<name>.gzla` filename on the handheld.
+    public var fileName: String
+    /// Local `.gzla` file on this Mac.
+    public var url: URL
+
+    public init(fileName: String, url: URL) {
+        self.fileName = fileName
+        self.url = url
     }
 }
 
@@ -933,19 +949,46 @@ public actor HandheldLink {
         return started.path ?? remotePath
     }
 
-    /// Uploads a `.gzl` into a folder of its own under `uploads` and installs it. It replaces whatever
-    /// the handheld has installed with its app ID, from another repository or a file too, and every
-    /// profile keeps its saves. With `origin`, the Store release it was downloaded as, the handheld
-    /// records where it came from, over any earlier record, so its Store updates it from there.
+    /// Uploads a `.gzl` (and any companion `.gzla` asset packs for Schema 4) into a folder of its
+    /// own under `uploads` and installs it. It replaces whatever the handheld has installed with
+    /// its app ID, from another repository or a file too, and every profile keeps its saves. With
+    /// `origin`, the Store release it was downloaded as, the handheld records where it came from,
+    /// over any earlier record, so its Store updates it from there.
     ///
-    /// `check` runs once the package is on the handheld, right before it is installed: when it
-    /// throws, the package is deleted and nothing is installed, as an update does whose app changed
-    /// on the handheld while it was uploading.
-    public func install(_ package: URL, uploads: String, origin: HandheldOrigin? = nil, check: (@Sendable () async throws -> Void)? = nil,
+    /// `check` runs once the package and all companion assets are on the handheld, right before it
+    /// is installed: when it throws, the folder is deleted and nothing is installed, as an update
+    /// does whose app changed on the handheld while it was uploading.
+    public func install(_ package: URL, uploads: String, origin: HandheldOrigin? = nil, assets: [HandheldAssetUpload] = [],
+                        check: (@Sendable () async throws -> Void)? = nil,
                         progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> HandheldInstalled {
         let name = package.pathExtension.lowercased() == "gzl" ? package.lastPathComponent : package.deletingPathExtension().lastPathComponent + ".gzl"
         let folder = HandheldPath.join(uploads, Self.randomName())
-        let path = try await upload(package, to: HandheldPath.join(folder, name), progress: progress)
+        let packageSize = (try? FileManager.default.attributesOfItem(atPath: package.path)[.size] as? UInt64) ?? 0
+        let assetSizes = assets.map { (try? FileManager.default.attributesOfItem(atPath: $0.url.path)[.size] as? UInt64) ?? 0 }
+        let combinedTotal = packageSize + assetSizes.reduce(UInt64(0), +)
+        var uploadedBase: UInt64 = 0
+        let path: String
+        do {
+            if assets.isEmpty {
+                path = try await upload(package, to: HandheldPath.join(folder, name), progress: progress)
+            } else {
+                let codeBase = uploadedBase
+                path = try await upload(package, to: HandheldPath.join(folder, name)) { done, _ in
+                    progress(codeBase + done, combinedTotal)
+                }
+                uploadedBase += packageSize
+                for (asset, assetSize) in zip(assets, assetSizes) {
+                    let assetBase = uploadedBase
+                    _ = try await upload(asset.url, to: HandheldPath.join(folder, asset.fileName)) { done, _ in
+                        progress(assetBase + done, combinedTotal)
+                    }
+                    uploadedBase += assetSize
+                }
+            }
+        } catch {
+            try? await delete([folder])
+            throw error
+        }
         if let check {
             do {
                 try await check()
@@ -954,7 +997,13 @@ public actor HandheldLink {
                 throw error
             }
         }
-        return try await json("POST", "/api/install", body: InstallRequest(path: path, origin: origin), timeout: 300)
+        do {
+            return try await json("POST", "/api/install", body: InstallRequest(path: path, origin: origin), timeout: 300)
+        } catch {
+            // Best-effort cleanup in case an older handheld OS did not remove companion `.gzla` files on error.
+            if !assets.isEmpty { try? await delete([folder]) }
+            throw error
+        }
     }
 
     private struct InstallRequest: Encodable {

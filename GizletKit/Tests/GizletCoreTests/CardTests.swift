@@ -1582,5 +1582,31 @@ final class Seen: @unchecked Sendable {
         #expect(skipped.version == "1.1.0")
         #expect(StubProtocol.requests.filter { $0.url?.absoluteString == assetRemote }.count == beforeAsset + 1)
         #expect(!FileManager.default.fileExists(atPath: cachedAssetPath.path))
+
+        // Regression: a corrupt same-size cached `.gzla` must NOT block a code update when `skipAssetSHAs`
+        // skips that asset for on-card reuse; a subsequent non-skipped update repairs it cleanly.
+        try FileManager.default.createDirectory(at: cache.assetsDirectory, withIntermediateDirectories: true)
+        var corruptAsset = assetBytes
+        corruptAsset[corruptAsset.count / 2] ^= 0xFF
+        try corruptAsset.write(to: cachedAssetPath)
+        let codeBytesV3 = makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.sky", name: "Sky", version: "1.2.0", target: gnu,
+                                        entry: "assets/main.lua", assets: [assetMeta],
+                                        extra: #", "runner": "github.com/gizlet/love2d""#),
+            files: [ZipFile(name: "readme.txt", data: Data("v3".utf8))]
+        )
+        let v3Remote = "https://dl.test/sky-1.2.0.gzl"
+        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=1": splitOffer(version: "1.2.0", code: codeBytesV3, codeRemote: v3Remote)])
+        let reusedDespiteCorruptCache = try await cache.update(repo: "gizlet.io/alice/sky", channel: .stable, site: site, session: session,
+                                                               skipAssetSHAs: [assetMeta.sha256])
+        #expect(reusedDespiteCorruptCache.version == "1.2.0")
+        #expect(FileManager.default.fileExists(atPath: try #require(reusedDespiteCorruptCache.url).path))
+        #expect(StubProtocol.requests.filter { $0.url?.absoluteString == assetRemote }.count == beforeAsset + 1)
+
+        // Without `skipAssetSHAs`, the same-size corrupt cached `.gzla` is detected and re-downloaded cleanly.
+        let repaired = try await cache.update(repo: "gizlet.io/alice/sky", channel: .stable, site: site, session: session)
+        #expect(repaired.version == "1.2.0")
+        #expect(StubProtocol.requests.filter { $0.url?.absoluteString == assetRemote }.count == beforeAsset + 2)
+        #expect(try Data(contentsOf: cachedAssetPath) == assetBytes)
     }
 }

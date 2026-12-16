@@ -488,8 +488,8 @@ public struct HandheldCache: Sendable {
             if !cachedAssets.isEmpty {
                 var inspectedAssets: [String: HandheldAssetPack] = [:]
                 for asset in cachedAssets {
+                    if skipAssetSHAs.contains(asset.sha256) { continue }
                     guard let local = cachedAssetURL(for: asset) else {
-                        if skipAssetSHAs.contains(asset.sha256) { continue }
                         throw StoreInstallError.badPackage
                     }
                     inspectedAssets[asset.name] = try HandheldAssetPack.inspect(local, expected: asset.manifestAsset, appID: id)

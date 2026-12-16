@@ -184,7 +184,7 @@ public final class HandheldModel {
                 cache.removeOlderVersions(of: id, keeping: package, protecting: protectedFiles)
                 packages[id] = package
                 unavailable.remove(id)
-                let checked = await inspectNow(package, allowMissingAssets: !skipAssetSHAs.isEmpty)
+                let checked = await inspectNow(package, skipAssetSHAs: skipAssetSHAs)
                 prefetchRuntimes(for: package, manifest: checked?.manifest)
                 app.cardModel?.packageArrived(id)
             } catch HandheldCacheError.noHandheldPackage {
@@ -412,19 +412,22 @@ public final class HandheldModel {
     /// Ensures a `.gzla` asset pack is on this Mac and hash-verified, downloading it from its Store URL
     /// on demand if missing (for example, when on-card reuse verification fails with `reuse_invalid`).
     func ensureAsset(_ asset: StagedAsset, appID: String) async throws -> URL {
-        if let local = asset.source,
-           let attrs = try? FileManager.default.attributesOfItem(atPath: local.path),
-           attrs[.type] as? FileAttributeType == .typeRegular,
-           attrs[.size] as? UInt64 == asset.size,
-           (try? GizletCore.sha256(of: local)) == asset.sha256 {
-            return local
-        }
-        let cached = cache.assetURL(sha256: asset.sha256)
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: cached.path),
-           attrs[.type] as? FileAttributeType == .typeRegular,
-           attrs[.size] as? UInt64 == asset.size,
-           (try? GizletCore.sha256(of: cached)) == asset.sha256 {
-            return cached
+        let localSource = asset.source
+        let cachedURL = cache.assetURL(sha256: asset.sha256)
+        let expectedSize = asset.size
+        let expectedSHA = asset.sha256
+        if let verified = await Task.detached(priority: .userInitiated, operation: { () -> URL? in
+            for candidate in [localSource, cachedURL].compactMap({ $0 }) {
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
+                   attrs[.type] as? FileAttributeType == .typeRegular,
+                   attrs[.size] as? UInt64 == expectedSize,
+                   (try? GizletCore.sha256(of: candidate)) == expectedSHA {
+                    return candidate
+                }
+            }
+            return nil
+        }).value {
+            return verified
         }
         guard let remoteURL = asset.downloadURL else {
             throw CardToolError(code: "reuse_invalid", message: "asset \(asset.name) is not cached locally and has no download URL")
@@ -435,9 +438,9 @@ public final class HandheldModel {
     }
 
     @discardableResult
-    private func inspectNow(_ package: CachedHandheldPackage, allowMissingAssets: Bool = false) async -> HandheldPackage? {
+    private func inspectNow(_ package: CachedHandheldPackage, skipAssetSHAs: Set<String> = []) async -> HandheldPackage? {
         if let existing = inspected[package.sha256],
-           allowMissingAssets || package.splitAssets.allSatisfy({ inspectedAssets[$0.sha256] != nil }) {
+           package.splitAssets.allSatisfy({ skipAssetSHAs.contains($0.sha256) || inspectedAssets[$0.sha256] != nil }) {
             return existing
         }
         guard let url = package.url else { return nil }
@@ -449,11 +452,9 @@ public final class HandheldModel {
             var checkedAssets: [String: HandheldAssetPack] = [:]
             if !assets.isEmpty {
                 for asset in assets {
-                    guard let assetURL = cache.cachedAssetURL(for: asset) else {
-                        if allowMissingAssets { continue }
-                        return nil
-                    }
-                    guard let pack = try? HandheldAssetPack.inspect(assetURL, expected: asset.manifestAsset, appID: id) else { return nil }
+                    if skipAssetSHAs.contains(asset.sha256) { continue }
+                    guard let assetURL = cache.cachedAssetURL(for: asset),
+                          let pack = try? HandheldAssetPack.inspect(assetURL, expected: asset.manifestAsset, appID: id) else { return nil }
                     checkedAssets[asset.name] = pack
                 }
                 guard (try? HandheldAssetPack.validateSplitBundle(code: checked, assets: checkedAssets)) != nil else { return nil }
