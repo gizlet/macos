@@ -53,7 +53,12 @@ public struct OSImageCache: Sendable {
 
     public func discard(_ board: OSBoard, ifMatching image: PreparedImage) throws {
         let folder = root.appendingPathComponent(board.id, isDirectory: true)
-        guard receipt(in: folder)?.image(in: folder) == image else { return }
+        // Compare stable image identity rather than `isGizletR36S`, which `installed()` may heal in memory for legacy receipts.
+        guard let current = receipt(in: folder)?.image(in: folder),
+              current.url == image.url,
+              current.size == image.size,
+              current.sha256 == image.sha256,
+              current.releaseTag == image.releaseTag else { return }
         try FileManager.default.removeItem(at: folder.appendingPathComponent("current.json"))
         try? FileManager.default.removeItem(at: image.url)
     }

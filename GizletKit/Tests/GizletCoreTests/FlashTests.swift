@@ -149,10 +149,18 @@ import Testing
             let legacyReceipt = #"{"file":"\#(id.uuidString)","tag":"v0.17.1","size":\#(raw.count),"sha256":"\#(sha256(of: raw))","isGizletR36S":false}"#
             try Data(legacyReceipt.utf8).write(to: boardFolder.appendingPathComponent("current.json"))
         }
-        let installed = OSImageCache(root: directory.appendingPathComponent("os-images")).installed()
+        let cache = OSImageCache(root: directory.appendingPathComponent("os-images"))
+        let installed = cache.installed()
         #expect(installed[.rk3326]?.isGizletR36S == true)
         #expect(installed[.h700]?.isGizletR36S == true)
         #expect(installed[.a133]?.isGizletR36S == true)
+
+        // Discarding a healed legacy image must remove both the receipt and image file.
+        let healedA133 = try #require(installed[.a133])
+        try cache.discard(.a133, ifMatching: healedA133)
+        #expect(!FileManager.default.fileExists(atPath: healedA133.url.path))
+        #expect(cache.installed()[.a133] == nil)
+        #expect(cache.installed()[.h700] != nil)
     }
 }
 
