@@ -17,7 +17,7 @@ extension Localizer {
         }
     }
 
-    /// Localized name of a Games platform (`native`, `portmaster`, `nes`, `snes`, `gb`, `gba`, `pce`, `wswan`, `psp`).
+    /// Localized name of a Games platform (`native`, `portmaster`, `nes`, `snes`, `gb`, `gba`, `pce`, `wswan`, `psp`, `dc`, `naomi`, `atomiswave`).
     func gamePlatform(_ key: String) -> String {
         switch key.lowercased() {
         case "native": self("Native", "原生", "ネイティブ", "原生")
@@ -29,6 +29,9 @@ extension Localizer {
         case "pce": "PCE"
         case "wswan": "WSwan"
         case "psp": "PSP"
+        case "dc": "DC"
+        case "naomi": "NAOMI"
+        case "atomiswave": "Atomiswave"
         default: key
         }
     }
