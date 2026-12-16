@@ -50,8 +50,9 @@ public struct CardLayout: Equatable, Sendable {
             throw FlashError.disk("This card is not laid out as a Gizlet OS card")
         }
         let signature = mbr.u32(440)
-        guard mbr.u16(510) == 0xAA55, isKnownDiskSignature(signature),
-              mbr[mbr.startIndex + 450] == 0x0E, mbr[mbr.startIndex + 466] == 0x83, mbr[mbr.startIndex + 482] == 0x83 else {
+        guard mbr.u16(510) == 0xAA55, signature != 0,
+              mbr[mbr.startIndex + 450] == 0x0E, mbr[mbr.startIndex + 466] == 0x83, mbr[mbr.startIndex + 482] == 0x83,
+              mbr[(mbr.startIndex + 494)..<(mbr.startIndex + 510)].allSatisfy({ $0 == 0 }) else {
             throw FlashError.disk("This card is not laid out as a Gizlet OS card")
         }
         func start(_ entry: Int) -> UInt64 { UInt64(mbr.u32(entry + 8)) * sectorSize }
@@ -95,19 +96,40 @@ public struct BoardOption: Equatable, Hashable, Sendable, Codable, Identifiable 
 /// Board catalog parsed from `GIZLETBOOT/dtbs/boards.json`.
 public struct BoardCatalog: Equatable, Sendable, Codable {
     public var schemaVersion: Int
+    /// Whether this SoC's U-Boot supports hardware auto-detection (`auto` in `dtbs/selection.txt`).
+    /// Older RK3326 catalogs that omit `supports_auto` default to `true`.
+    public var supportsAuto: Bool
     public var defaultDTB: String
     public var boards: [BoardOption]
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
+        case supportsAuto = "supports_auto"
         case defaultDTB = "default_dtb"
         case boards
     }
 
-    public init(schemaVersion: Int = 1, defaultDTB: String, boards: [BoardOption]) {
+    public init(schemaVersion: Int = 1, supportsAuto: Bool = true, defaultDTB: String, boards: [BoardOption]) {
         self.schemaVersion = schemaVersion
+        self.supportsAuto = supportsAuto
         self.defaultDTB = defaultDTB
         self.boards = boards
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        supportsAuto = try container.decodeIfPresent(Bool.self, forKey: .supportsAuto) ?? true
+        defaultDTB = try container.decode(String.self, forKey: .defaultDTB)
+        boards = try container.decode([BoardOption].self, forKey: .boards)
+    }
+
+    /// The default selection for this image: `.auto` when supported, else `defaultDTB` (or the first board).
+    public var defaultSelection: BoardSelection {
+        if supportsAuto { return .auto }
+        if !defaultDTB.isEmpty { return .dtb(defaultDTB.lowercased()) }
+        if let first = boards.first { return .dtb(first.dtb.lowercased()) }
+        return .auto
     }
 }
 
@@ -514,16 +536,13 @@ public struct BootInfo: Equatable, Sendable {
     public var machineModel: String?
     public var lastBoot: Date?
     public var features: Set<String>
-    /// The canonical SoC board detected from the card's MBR or `GIZLETBOOT` partition.
-    public var board: OSBoard?
 
     public init(model: String? = nil, machineModel: String? = nil, lastBoot: Date? = nil,
-                features: Set<String> = [], board: OSBoard? = nil) {
+                features: Set<String> = []) {
         self.model = model
         self.machineModel = machineModel
         self.lastBoot = lastBoot
         self.features = features
-        self.board = board
     }
 
     /// Whether the system applies changes left in `device/inbox/` (Gizlet OS 0.5.0 and later).
@@ -535,8 +554,7 @@ public struct BootInfo: Equatable, Sendable {
         let date = (try? FileManager.default.attributesOfItem(atPath: log.path)[.modificationDate]) as? Date
         let text = readHead(log, limit: 1 << 20)
         return BootInfo(model: model(fromLog: text), machineModel: machineModel(fromLog: text), lastBoot: date,
-                        features: features(readHead(volume.appendingPathComponent("features"), limit: 64 << 10)),
-                        board: detectBoard(volume: volume))
+                        features: features(readHead(volume.appendingPathComponent("features"), limit: 64 << 10)))
     }
 
     /// Reads the boot partition of a card or image through `read(offset, count)`.
@@ -544,68 +562,7 @@ public struct BootInfo: Equatable, Sendable {
         let log = try FATRootReader.file("gizlet.log", partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, limit: 1 << 20, read: read)
         let features = try FATRootReader.file("features", partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, limit: 64 << 10, read: read)
         return BootInfo(model: model(fromLog: log), machineModel: machineModel(fromLog: log),
-                        features: self.features(features), board: layout.board)
-    }
-
-    /// Detects the card's canonical SoC board from a mounted `GIZLETBOOT` partition without admin access:
-    /// first from `PARTUUID=<disk_signature>-02` inside `boot.scr`, falling back to root DTB filenames.
-    public static func detectBoard(volume: URL) -> OSBoard? {
-        if let script = readHead(volume.appendingPathComponent("boot.scr"), limit: 64 << 10),
-           let board = board(fromBootScript: script) {
-            return board
-        }
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: volume.path)) ?? []
-        return board(fromBootFileNames: files)
-    }
-
-    /// Parses `PARTUUID=<8-hex>-02` from a U-Boot `boot.scr` image and maps it to a known `OSBoard`.
-    public static func board(fromBootScript data: Data) -> OSBoard? {
-        let needle = Array("PARTUUID=".utf8)
-        let bytes = Array(data)
-        guard bytes.count >= needle.count + 11 else { return nil }
-        var matched: OSBoard?
-        var i = 0
-        while i <= bytes.count - needle.count - 11 {
-            var match = true
-            for j in 0..<needle.count {
-                let c = bytes[i + j]
-                let upper = (c >= 97 && c <= 122) ? (c - 32) : c
-                if upper != needle[j] { match = false; break }
-            }
-            if match {
-                let hexStart = i + needle.count
-                let hexEnd = hexStart + 8
-                if bytes[hexEnd] == UInt8(ascii: "-"),
-                   let hex = String(bytes: bytes[hexStart..<hexEnd], encoding: .ascii),
-                   hex.allSatisfy(\.isHexDigit),
-                   let sig = UInt32(hex, radix: 16),
-                   let board = CardLayout.board(forDiskSignature: sig) {
-                    if let existing = matched, existing != board { return nil }
-                    matched = board
-                }
-                i = hexEnd
-            } else {
-                i += 1
-            }
-        }
-        return matched
-    }
-
-    /// Detects a card's SoC from the filenames present in the root of `GIZLETBOOT`.
-    public static func board(fromBootFileNames names: [String]) -> OSBoard? {
-        var matched: Set<OSBoard> = []
-        for raw in names {
-            let name = raw.lowercased()
-            guard name.hasSuffix(".dtb") else { continue }
-            if name.hasPrefix("sun50i-a133-") {
-                matched.insert(.a133)
-            } else if name.hasPrefix("sun50i-h700-") {
-                matched.insert(.h700)
-            } else if name.hasPrefix("rk3326-") {
-                matched.insert(.rk3326)
-            }
-        }
-        return matched.count == 1 ? matched.first : nil
+                        features: self.features(features))
     }
 
     /// The device tree's model, from the kernel's `Machine model:` line, without a

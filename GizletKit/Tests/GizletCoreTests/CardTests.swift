@@ -1045,8 +1045,11 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
 
     @Test func refusesOtherCards() {
         var disk = Self.card()
-        disk[440] = 0
+        disk.replaceSubrange(440..<444, with: [0, 0, 0, 0])
         #expect(throws: FlashError.self) { try CardLayout.parse(mbr: disk.prefix(512)) }
+        var badType = Self.card()
+        badType[450] = 0x0b
+        #expect(throws: FlashError.self) { try CardLayout.parse(mbr: badType.prefix(512)) }
         #expect(throws: FlashError.self) { try CardLayout.parse(mbr: Data(count: 512)) }
     }
 
@@ -1068,52 +1071,27 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(BootInfo.features(Data("card-inbox\r\n# comment\n\n  x  \n".utf8)) == ["card-inbox", "x"])
     }
 
-    @Test func parsesMultiSoCCardLayouts() throws {
-        for (signature, expected) in [
-            (CardLayout.diskSignature, OSBoard.rk3326),
-            (CardLayout.h700DiskSignature, OSBoard.h700),
-            (CardLayout.a133DiskSignature, OSBoard.a133),
-        ] {
+    @Test func parsesMultiSoCAndFutureCardLayouts() throws {
+        for signature in [CardLayout.diskSignature, CardLayout.h700DiskSignature, CardLayout.a133DiskSignature, 0x5256_3634] {
             var disk = Self.card()
             for i in 0..<4 {
                 disk[440 + i] = UInt8((signature >> (8 * UInt32(i))) & 0xFF)
             }
             let layout = try CardLayout.parse(mbr: disk.prefix(512))
             #expect(layout.diskSignature == signature)
-            #expect(layout.board == expected)
-            let read: (UInt64, Int) throws -> Data = { offset, count in disk.subdata(in: Int(offset)..<min(disk.count, Int(offset) + count)) }
-            let boot = try BootInfo.read(layout: layout, read)
-            #expect(boot.board == expected)
         }
     }
 
-    @Test func detectsBoardFromMountedBootVolume() throws {
-        // 1. From boot.scr PARTUUID
-        for (partuuid, expected) in [
-            ("PARTUUID=36335030-02", OSBoard.rk3326),
-            ("PARTUUID=48373030-02", OSBoard.h700),
-            ("PARTUUID=41313333-02", OSBoard.a133),
-        ] {
-            let vol = try temporaryDirectory()
-            try Data("setenv gizlet_root \(partuuid)\n".utf8).write(to: vol.appendingPathComponent("boot.scr"))
-            #expect(BootInfo.read(volume: vol).board == expected)
-        }
+    @Test func decodesBoardCatalogSupportsAutoFlag() throws {
+        let legacyJSON = #"{"schema_version":1,"default_dtb":"r36s-v30.dtb","boards":[{"id":"r36s-v30","dtb":"r36s-v30.dtb","name":"R36S V30","hint":{},"root":"PARTUUID=36335030-02"}]}"#
+        let legacy = try JSONDecoder().decode(BoardCatalog.self, from: Data(legacyJSON.utf8))
+        #expect(legacy.supportsAuto == true)
+        #expect(legacy.defaultSelection == .auto)
 
-        // 2. Fallback to root DTB filenames when boot.scr is absent
-        for (dtb, expected) in [
-            ("rk3326-odroidgo2-linux.dtb", OSBoard.rk3326),
-            ("sun50i-h700-anbernic-rg35xx-plus.dtb", OSBoard.h700),
-            ("sun50i-a133-trimui-brick-pro.dtb", OSBoard.a133),
-        ] {
-            let vol = try temporaryDirectory()
-            try Data([0]).write(to: vol.appendingPathComponent(dtb))
-            #expect(BootInfo.read(volume: vol).board == expected)
-        }
-
-        // 3. Unknown or conflicting markers yield nil
-        #expect(BootInfo.board(fromBootScript: Data("setenv gizlet_root PARTUUID=deadbeef-02\n".utf8)) == nil)
-        #expect(BootInfo.board(fromBootScript: Data("PARTUUID=36335030-02 PARTUUID=41313333-02".utf8)) == nil)
-        #expect(BootInfo.board(fromBootFileNames: ["rk3326-a.dtb", "sun50i-a133-b.dtb"]) == nil)
+        let manualJSON = #"{"schema_version":1,"supports_auto":false,"default_dtb":"sun50i-h700-anbernic-rg35xx-plus.dtb","boards":[{"id":"rg35xx-plus","dtb":"sun50i-h700-anbernic-rg35xx-plus.dtb","name":"Anbernic RG35XX Plus","hint":{},"root":"PARTUUID=48373030-02"}]}"#
+        let manual = try JSONDecoder().decode(BoardCatalog.self, from: Data(manualJSON.utf8))
+        #expect(manual.supportsAuto == false)
+        #expect(manual.defaultSelection == .dtb("sun50i-h700-anbernic-rg35xx-plus.dtb"))
     }
 }
 

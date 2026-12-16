@@ -339,20 +339,24 @@ public final class FlashModel {
     /// The release check the card page reuses: selecting card after card asks the site once a minute at most.
     static let releaseFreshness: TimeInterval = 60
 
-    /// The board whose image the TF Card page shows and refreshes:
-    /// - For a detected Gizlet OS card (selected in the card list or opened), that card's SoC.
-    /// - Otherwise (Erase and Write, blank card, or undetected card), the chosen cached board
-    ///   when the newest release has it, else the preferred board of the newest release, else
-    ///   the preferred image already on this Mac.
+    /// The board whose image the TF Card page shows and refreshes: the user's chosen
+    /// cached board (resolved across RK3326 aliases when present in the latest release
+    /// or cache), else the preferred board of the newest release, else the preferred
+    /// image already on this Mac.
     public var cardBoard: OSBoard? {
-        if let detected = app.cardModel?.activeCardBoard {
-            return resolveBoard(for: detected)
+        if case .cached(let chosen) = source {
+            let resolved = resolveBoard(for: chosen)
+            if releases[resolved] != nil || installedImage(for: resolved) != nil {
+                return resolved
+            }
         }
-        let chosen: OSBoard? = if case .cached(let board) = source { board } else { nil }
-        if let chosen, releases[chosen] != nil { return chosen }
         if let newest = OSBoard.sort(releases.keys).first { return newest }
-        if let chosen, installed[chosen] != nil { return chosen }
         return OSBoard.sort(installed.keys).first
+    }
+
+    /// Task identity for automatic image refresh on the Pick / Manage views.
+    public var pickRefreshTaskKey: String {
+        cardBoard?.id ?? "none"
     }
 
     /// Task identity for Erase and Write's automatic image refresh: includes the source kind

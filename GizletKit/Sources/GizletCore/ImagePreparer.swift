@@ -124,9 +124,14 @@ public struct ImagePreparer: Sendable {
         return CardLayout.isKnownDiskSignature(signature) ? signature : nil
     }
 
-    /// Whether `url` has a valid MBR boot record and a known Gizlet OS disk signature.
+    /// Whether `url` has a valid Gizlet OS MBR (a known SoC disk signature or the standard 3-partition layout).
     public static func looksLikeGizletOS(_ url: URL) -> Bool {
-        diskSignature(url) != nil
+        guard let handle = try? FileHandle(forReadingFrom: url),
+              let mbr = try? handle.read(upToCount: 512), mbr.count == 512 else { return false }
+        try? handle.close()
+        guard mbr[510] == 0x55 && mbr[511] == 0xAA else { return false }
+        if CardLayout.isKnownDiskSignature(mbr.u32(440)) { return true }
+        return (try? CardLayout.parse(mbr: mbr)) != nil
     }
 
     /// Recognizes any supported Gizlet OS card image (RK3326, H700, A133).

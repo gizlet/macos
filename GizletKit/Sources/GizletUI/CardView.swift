@@ -88,8 +88,12 @@ struct CardConfirmationAlert: View {
         case .updateSystem:
             let tag = card.systemSource(for: disk)?.tag ?? ""
             let board = card.systemBoard(for: disk)?.displayName
-            let osLabel = board.map { l("Gizlet OS (\($0)) \(tag)", "质子 OS（\($0)）\(tag)", "Gizlet OS (\($0)) \(tag)", "質子 OS（\($0)）\(tag)") }
+            let startBoard = card.selectedBoardDisplayName(l)
+            var osLabel = board.map { l("Gizlet OS (\($0)) \(tag)", "质子 OS（\($0)）\(tag)", "Gizlet OS (\($0)) \(tag)", "質子 OS（\($0)）\(tag)") }
                 ?? l("Gizlet OS \(tag)", "质子 OS \(tag)", "Gizlet OS \(tag)", "質子 OS \(tag)")
+            if let startBoard {
+                osLabel += " · \(startBoard)"
+            }
             text = l("Writes \(osLabel) to \(disk.bsdName), \(l.bytes(disk.size))\(volumes). Installed apps, profiles, saves, Wi-Fi networks and settings are kept. macOS asks for an administrator password to open it.",
                      "把\(osLabel)写入 \(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)，保留已安装的应用、用户、存档、Wi-Fi 网络和设置。打开卡时 macOS 会要求输入管理员密码。",
                      "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)に \(osLabel) を書き込みます。インストール済みのアプリ、プロフィール、セーブデータ、Wi-Fiネットワーク、設定は保持されます。カードを開くときに macOS が管理者パスワードを求めます。",
@@ -398,27 +402,35 @@ struct CardPickView: View {
             if let disk, card.isGizletCard(disk) {
                 SwiftUI.Section(l("This Card", "这张卡", "このカード", "這張卡")) {
                     let preview = card.preview(disk)
-                    LabeledContent(l("Handheld", "型号", "機種", "型號"), value: preview?.model ?? preview?.board?.displayName ?? "—")
+                    LabeledContent(l("Handheld", "型号", "機種", "型號"), value: preview?.model ?? "—")
                     LabeledContent(l("Last started", "上次开机", "前回の起動", "上次開機"),
                                    value: preview?.lastBoot.map { $0.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(l.locale)) } ?? "—")
                     if let config = card.boardConfig(disk), config.supportsSelection {
+                        let showAuto = (config.catalog?.supportsAuto ?? true) || config.selection == .auto
                         Picker(l("Start board", "启动主板", "起動ボード", "啟動主機板"), selection: Binding<BoardSelection>(
                             get: { config.selection },
                             set: { selection in Task { await card.setBoardSelection(selection, on: disk) } }
                         )) {
-                            Text(l("Auto-detect (recommended)", "自动识别（推荐）", "自動判定（推奨）", "自動偵測（推薦）"))
-                                .tag(BoardSelection.auto)
+                            if showAuto {
+                                Text(l("Auto-detect (recommended)", "自动识别（推荐）", "自動判定（推奨）", "自動偵測（推薦）"))
+                                    .tag(BoardSelection.auto)
+                            }
                             ForEach(card.boardChoices(for: config)) { choice in
                                 Text(choice.label(l)).tag(choice.selection)
                             }
                         }
                         .disabled(card.isBusy || card.boardSelectionSaving || !disk.isWritable)
                         if let invalid = config.invalidToken {
-                            Label(l("dtbs/selection.txt had an unrecognized value (“\(invalid)”); U-Boot falls back to auto-detect. Pick an option to repair it.",
+                            let fallbackNote = (config.catalog?.supportsAuto ?? true)
+                                ? l("dtbs/selection.txt had an unrecognized value (“\(invalid)”); U-Boot falls back to auto-detect. Pick an option to repair it.",
                                     "dtbs/selection.txt 中的内容无法识别（“\(invalid)”），开机时会回退到自动识别。重新选择即可修复。",
                                     "dtbs/selection.txt の内容（“\(invalid)”）が認識できないため自動判定にフォールバックします。選び直すと修復されます。",
-                                    "dtbs/selection.txt 中的內容無法辨識（「\(invalid)」），開機時會回退到自動偵測。重新選擇即可修復。"),
-                                  systemImage: "exclamationmark.triangle")
+                                    "dtbs/selection.txt 中的內容無法辨識（「\(invalid)」），開機時會回退到自動偵測。重新選擇即可修復。")
+                                : l("dtbs/selection.txt had an unrecognized value (“\(invalid)”); U-Boot falls back to the default board. Pick an option to repair it.",
+                                    "dtbs/selection.txt 中的内容无法识别（“\(invalid)”），开机时会回退到默认主板。重新选择即可修复。",
+                                    "dtbs/selection.txt の内容（“\(invalid)”）が認識できないため既定のボードにフォールバックします。選び直すと修復されます。",
+                                    "dtbs/selection.txt 中的內容無法辨識（「\(invalid)」），開機時會回退到預設主機板。重新選擇即可修復。")
+                            Label(fallbackNote, systemImage: "exclamationmark.triangle")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         } else {
@@ -444,7 +456,13 @@ struct CardPickView: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
-            if disk != nil, flash.cardImageStatus != nil {
+            if let disk, card.isGizletCard(disk), (!flash.eraseBoards.isEmpty || flash.cardImageStatus != nil || card.eraseBoardCatalog != nil) {
+                SwiftUI.Section(l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")) {
+                    CardCachedBoardPicker()
+                    CardImageStatusView()
+                    CardBoardSelectionPicker()
+                }
+            } else if disk != nil, flash.cardImageStatus != nil {
                 SwiftUI.Section(l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")) { CardImageStatusView() }
             }
             SwiftUI.Section {
@@ -468,11 +486,6 @@ struct CardPickView: View {
                                   ?? l("No Gizlet OS image is on this Mac yet; this page downloads the newest one while this Mac is online.", "这台 Mac 上还没有质子 OS 镜像；联网时这个页面会下载最新的镜像。", "この Mac にはまだ Gizlet OS イメージがありません。オンラインのとき、このページが最新のイメージをダウンロードします。", "這台 Mac 上還沒有質子 OS 映像檔；連網時這個頁面會下載最新的映像檔。"))
                     }
                     Button(l("Erase and Write…", "清空并写入…", "消去して書き込む…", "清空並寫入…")) {
-                        if let disk, let board = card.systemBoard(for: disk),
-                           flash.releases[board] != nil || flash.installedImage(for: board) != nil,
-                           case .cached = flash.source {
-                            flash.source = .cached(board)
-                        }
                         card.mode = .erase
                     }
                         .disabled(card.isBusy || disk == nil)
@@ -491,13 +504,20 @@ struct CardPickView: View {
                 .environment(model)
                 .environment(\.l, l)
         }
-        // Detect the selected Gizlet OS card's SoC from GIZLETBOOT first, then fetch the matching image.
         .task(id: cardTaskKey) {
             guard let disk else { return }
             if card.isGizletCard(disk) {
                 await card.loadPreview(disk)
             }
             await flash.refreshCardImage(reason: "\(disk.bsdName) selected")
+        }
+        .task(id: flash.pickRefreshTaskKey) {
+            guard disk != nil else { return }
+            await flash.refreshCardImage(reason: "\(flash.pickRefreshTaskKey) selected")
+        }
+        .task(id: card.eraseImageTaskKey) {
+            guard let disk, card.isGizletCard(disk) else { return }
+            await card.loadEraseImageFeatures()
         }
     }
 }
@@ -571,18 +591,9 @@ struct CardImageSection: View {
             .pickerStyle(.radioGroup)
             .disabled(flash.isBusy)
             switch flash.source {
-            case .cached(let board):
-                let selected = boards.contains(board) ? board : (flash.cardBoard.flatMap { boards.contains($0) ? $0 : nil } ?? boards.first ?? board)
-                if boards.count == 1, let only = boards.first, let tag = flash.installed[only]?.releaseTag ?? flash.releases[only]?.tag ?? flash.installedImage(for: only)?.releaseTag {
-                    LabeledContent(l("Image", "镜像", "イメージ", "映像檔"), value: "\(only.displayName) · \(tag)")
-                } else if !boards.isEmpty {
-                    Picker(l("Image", "镜像", "イメージ", "映像檔"), selection: Binding(get: { selected }, set: { flash.source = .cached($0) })) {
-                        ForEach(boards, id: \.self) { option in
-                            let tag = flash.installed[option]?.releaseTag ?? flash.releases[option]?.tag ?? flash.installedImage(for: option)?.releaseTag ?? ""
-                            Text(tag.isEmpty ? option.displayName : "\(option.displayName) · \(tag)").tag(option)
-                        }
-                    }.disabled(flash.isBusy)
-                } else if flash.cardImageStatus == nil {
+            case .cached:
+                CardCachedBoardPicker()
+                if boards.isEmpty && flash.cardImageStatus == nil {
                     Text(l("No Gizlet OS image is on this Mac yet.", "这台 Mac 上还没有质子 OS 镜像。", "この Mac にはまだ Gizlet OS イメージがありません。", "這台 Mac 上還沒有質子 OS 映像檔。")).foregroundStyle(.secondary)
                 }
                 CardImageStatusView()
@@ -593,30 +604,76 @@ struct CardImageSection: View {
                         .foregroundStyle(.orange)
                 }
             }
-            if let catalog = model.cardModel.eraseBoardCatalog, !catalog.boards.isEmpty {
-                @Bindable var card = model.cardModel!
-                Picker(l("Start board", "启动主板", "起動ボード", "啟動主機板"), selection: $card.eraseBoardSelection) {
+            CardBoardSelectionPicker()
+        }
+    }
+}
+
+/// Lets the user choose which downloaded/release Gizlet OS image (SoC) to use.
+struct CardCachedBoardPicker: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    var disabled: Bool = false
+
+    var body: some View {
+        let flash = model.flashModel!
+        let boards = flash.eraseBoards
+        let current = flash.cardBoard
+        let selected = current.flatMap { boards.contains($0) ? $0 : nil } ?? boards.first
+        if boards.count == 1, let only = boards.first {
+            let tag = flash.installed[only]?.releaseTag ?? flash.releases[only]?.tag ?? flash.installedImage(for: only)?.releaseTag ?? ""
+            LabeledContent(l("Image", "镜像", "イメージ", "映像檔"), value: tag.isEmpty ? only.displayName : "\(only.displayName) · \(tag)")
+        } else if let selected, !boards.isEmpty {
+            Picker(l("Image", "镜像", "イメージ", "映像檔"), selection: Binding(get: { selected }, set: { flash.source = .cached($0) })) {
+                ForEach(boards, id: \.self) { option in
+                    let tag = flash.installed[option]?.releaseTag ?? flash.releases[option]?.tag ?? flash.installedImage(for: option)?.releaseTag ?? ""
+                    Text(tag.isEmpty ? option.displayName : "\(option.displayName) · \(tag)").tag(option)
+                }
+            }
+            .disabled(disabled || flash.isBusy)
+        }
+    }
+}
+
+/// Start board (DTB) picker driven by the selected image's `dtbs/boards.json`.
+/// Shows "Auto-detect" only when `catalog.supportsAuto` is `true` (RK3326);
+/// hides it on SoCs like H700 and A133 where the user picks their board explicitly.
+struct CardBoardSelectionPicker: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    var disabled: Bool = false
+
+    var body: some View {
+        if let catalog = model.cardModel.eraseBoardCatalog, !catalog.boards.isEmpty {
+            let card = model.cardModel!
+            let flash = model.flashModel!
+            let current = card.resolvedBoardSelection(for: catalog) ?? catalog.defaultSelection
+            Picker(l("Start board", "启动主板", "起動ボード", "啟動主機板"), selection: Binding<BoardSelection>(
+                get: { current },
+                set: { card.eraseBoardSelection = $0 }
+            )) {
+                if catalog.supportsAuto {
                     Text(l("Auto-detect (recommended)", "自动识别（推荐）", "自動判定（推奨）", "自動偵測（推薦）"))
                         .tag(BoardSelection.auto)
-                    ForEach(catalog.boards) { board in
-                        let hint = board.localizedHint(for: l.tag)
-                        Text(hint.isEmpty ? board.name : "\(board.name) — \(hint)")
-                            .tag(BoardSelection.dtb(board.dtb.lowercased()))
-                    }
                 }
-                .disabled(flash.isBusy)
-                Text(card.eraseBoardSelection == .auto
-                     ? l("U-Boot detects the board automatically at startup. You can change this anytime without re-flashing.",
-                         "开机时由 U-Boot 自动探测主板型号。刷完后也可在插卡界面随时切换，无需重刷。",
-                         "起動時に U-Boot がボードを自動判定します。書き込み後も再書き込みなしで変更できます。",
-                         "開機時由 U-Boot 自動偵測主機板型號。刷完後也可在插卡介面隨時切換，無需重刷。")
-                     : l("Writes “\(card.eraseBoardSelection.rawValue)” to GIZLETBOOT/dtbs/selection.txt during flashing.",
-                         "写入镜像时会把 “\(card.eraseBoardSelection.rawValue)” 写入 GIZLETBOOT/dtbs/selection.txt。",
-                         "書き込み時に GIZLETBOOT/dtbs/selection.txt へ「\(card.eraseBoardSelection.rawValue)」を設定します。",
-                         "寫入映像檔時會把「\(card.eraseBoardSelection.rawValue)」寫入 GIZLETBOOT/dtbs/selection.txt。"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                ForEach(catalog.boards) { board in
+                    let hint = board.localizedHint(for: l.tag)
+                    Text(hint.isEmpty ? board.name : "\(board.name) — \(hint)")
+                        .tag(BoardSelection.dtb(board.dtb.lowercased()))
+                }
             }
+            .disabled(disabled || flash.isBusy)
+            Text(current == .auto
+                 ? l("U-Boot detects the board automatically at startup. You can change this anytime without re-flashing.",
+                     "开机时由 U-Boot 自动探测主板型号。刷完后也可在插卡界面随时切换，无需重刷。",
+                     "起動時に U-Boot がボードを自動判定します。書き込み後も再書き込みなしで変更できます。",
+                     "開機時由 U-Boot 自動偵測主機板型號。刷完後也可在插卡介面隨時切換，無需重刷。")
+                 : l("Writes “\(current.rawValue)” to GIZLETBOOT/dtbs/selection.txt when writing the image.",
+                     "写入镜像时会把 “\(current.rawValue)” 写入 GIZLETBOOT/dtbs/selection.txt。",
+                     "書き込み時に GIZLETBOOT/dtbs/selection.txt へ「\(current.rawValue)」を設定します。",
+                     "寫入映像檔時會把「\(current.rawValue)」寫入 GIZLETBOOT/dtbs/selection.txt。"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 }
@@ -880,6 +937,12 @@ struct CardAppsView: View {
         .fileImporter(isPresented: $choosingPackage, allowedContentTypes: [.gizletPackage, .zip], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first { Task { await card.addPackage(url) } }
         }
+        .task(id: model.flashModel.pickRefreshTaskKey) {
+            await model.flashModel.refreshCardImage(reason: "\(model.flashModel.pickRefreshTaskKey) selected")
+        }
+        .task(id: card.eraseImageTaskKey) {
+            await card.loadEraseImageFeatures()
+        }
     }
 
     // MARK: Summary
@@ -941,6 +1004,10 @@ struct CardAppsView: View {
                             "このカードのシステムは、まだコンピュータからのアプリ変更に対応していません。先にシステムを更新してください（アプリ、セーブデータ、設定は保持されます）。その後ここで変更できます。",
                             "這張卡的系統還不支援從電腦修改應用。先更新系統（應用、存檔和設定都會保留），之後在這裡就能修改。"), systemImage: "info.circle")
                         .foregroundStyle(.secondary)
+                }
+                if pending == nil {
+                    CardCachedBoardPicker(disabled: card.isBusy)
+                    CardBoardSelectionPicker(disabled: card.isBusy)
                 }
                 if let to = pendingTag(pending) ?? card.offeredSystem, pending != nil || card.offersSystemUpdate {
                     HStack(spacing: 10) {
