@@ -726,8 +726,8 @@ private struct MultiSoCFakeRelease {
         #expect(card.resolvedUpdateBoardSelection(for: h700Catalog) == nil)
 
         // Switching selected card resets any explicit updateBoardSelection override.
-        let diskA = makeCard("disk12")
-        let diskB = makeCard("disk13")
+        let diskA = makeCard("disk12", bootVolume: root)
+        let diskB = makeCard("disk13", bootVolume: root)
         card.updateBoardSelection = .dtb("g80c.dtb")
         card.resetUpdateBoardIfDiskChanged(diskA)
         #expect(card.updateBoardSelection == nil)
