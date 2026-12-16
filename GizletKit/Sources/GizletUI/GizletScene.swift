@@ -13,12 +13,7 @@ public final class GizletAppDelegate: NSObject, NSApplicationDelegate {
             // Whatever is left stops anyway once the app exits and its daemon connection closes.
             guard let lan = AppModel.shared.lanModel, lan.isHostingAny else { return .terminateNow }
             Task { @MainActor in
-                await withTaskGroup(of: Void.self) { group in
-                    group.addTask { await lan.stopAllHosting(waitingUpTo: 3) }
-                    group.addTask { try? await Task.sleep(nanoseconds: 4_000_000_000) }
-                    await group.next()
-                    group.cancelAll()
-                }
+                await lan.stopAllHosting(waitingUpTo: 3)
                 sender.reply(toApplicationShouldTerminate: true)
             }
             return .terminateLater

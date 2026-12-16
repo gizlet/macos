@@ -18,6 +18,7 @@ final class FakeLanDaemon: @unchecked Sendable {
     private var _version = "0.2.0"
     private var _holdStarts: DispatchSemaphore?
     private var _holdHosts: DispatchSemaphore?
+    private var _holdStops: DispatchSemaphore?
     /// Signalled once a held `host_start` has arrived.
     let startArrived = DispatchSemaphore(value: 0)
 
@@ -31,6 +32,12 @@ final class FakeLanDaemon: @unchecked Sendable {
     var holdHosts: DispatchSemaphore? {
         get { lock.withLock { _holdHosts } }
         set { lock.withLock { _holdHosts = newValue } }
+    }
+
+    /// While set, each `host_stop` waits for a signal on it before it is answered.
+    var holdStops: DispatchSemaphore? {
+        get { lock.withLock { _holdStops } }
+        set { lock.withLock { _holdStops = newValue } }
     }
 
     init() throws {
@@ -85,6 +92,9 @@ final class FakeLanDaemon: @unchecked Sendable {
                     _ = gate.wait(timeout: .now() + 10)
                 }
                 if request["op"] as? String == "hosts", let gate = holdHosts {
+                    _ = gate.wait(timeout: .now() + 10)
+                }
+                if request["op"] as? String == "host_stop", let gate = holdStops {
                     _ = gate.wait(timeout: .now() + 10)
                 }
                 var reply = answer(request, connection: id)
@@ -428,6 +438,39 @@ struct LanModelTests {
         let stops = daemon.requests("host_stop").map { $0["gateway_id"] as? String }
         #expect(!stops.isEmpty && stops.allSatisfy { $0 == "gw_a" })
         #expect(lan.hosts["gw_a"] == nil)
+    }
+
+    @MainActor
+    @Test("quitting waits for hosted LANs no longer than its deadline, whatever the daemon does")
+    func quittingKeepsItsDeadline() async throws {
+        let dir = try tempDir("quit")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let daemon = try FakeLanDaemon()
+        defer { daemon.stop() }
+        let (app, _) = makeApp(dir, daemon: daemon)
+        let lan = app.lanModel!
+        await lan.reloadList()
+        await lan.refreshDaemon()
+        lan.setHosting(try #require(lan.gateway("gw_a")), on: true)
+        try await waitUntil { lan.switching.isEmpty }
+        lan.setHosting(try #require(lan.gateway("gw_b")), on: true)
+        #expect(lan.takeover?.id == "gw_b")
+        lan.confirmTakeover()
+        try await waitUntil { lan.switching.isEmpty }
+        #expect(lan.isHostingAny)
+
+        // The daemon takes the stops and never answers them.
+        let gate = DispatchSemaphore(value: 0)
+        daemon.holdStops = gate
+        let started = Date()
+        await lan.stopAllHosting(waitingUpTo: 1)
+        #expect(Date().timeIntervalSince(started) < 2.5)
+        daemon.holdStops = nil
+        gate.signal()
+        gate.signal()
+
+        // Answered, the stops go through.
+        try await waitUntil(10) { daemon.live.isEmpty }
     }
 
     @MainActor

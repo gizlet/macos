@@ -535,15 +535,48 @@ public final class LanModel {
         await refreshDaemon()
     }
 
-    /// Stops every LAN this computer hosts and waits up to `seconds` for them to leave gizlet.io (quitting).
+    /// Stops every LAN this computer hosts and waits for them to leave gizlet.io, for at most
+    /// `seconds` in all (quitting). What is left when time is up stops once the app exits and
+    /// its connection closes.
     public func stopAllHosting(waitingUpTo seconds: Double) async {
-        for id in hosts.values.filter(\.isLive).map(\.gatewayID) {
-            _ = try? await control.hostStop(gatewayID: id)
+        let control = control
+        let ids = hosts.values.filter(\.isLive).map(\.gatewayID)
+        let work = Task.detached {
+            for id in ids {
+                _ = try? await control.hostStop(gatewayID: id)
+            }
+            while !Task.isCancelled {
+                guard let (list, _) = try? await control.hosts(), list.contains(where: \.isLive) else { return }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
         }
-        let deadline = Date().addingTimeInterval(seconds)
-        while Date() < deadline {
-            guard let (list, _) = try? await control.hosts(), list.contains(where: \.isLive) else { return }
-            try? await Task.sleep(nanoseconds: 200_000_000)
+        await Self.wait(for: work, upTo: seconds)
+        work.cancel()
+    }
+
+    /// Returns once `work` has ended or `seconds` have passed, whichever is first.
+    private static func wait(for work: Task<Void, Never>, upTo seconds: Double) async {
+        final class Once: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+
+            func claim() -> Bool {
+                lock.withLock {
+                    defer { done = true }
+                    return !done
+                }
+            }
+        }
+        let once = Once()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            Task.detached {
+                await work.value
+                if once.claim() { continuation.resume() }
+            }
+            Task.detached {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+                if once.claim() { continuation.resume() }
+            }
         }
     }
 
