@@ -462,12 +462,15 @@ public final class LanModel {
                 let hostname = await Task.detached { name() }.value
                 var net = try await allocateNet(for: id)
                 var request = LanHostStart(gatewayID: id, net: net, token: token, apiBase: apiBase, hostname: hostname, takeover: takeover)
+                // Signed out (or into another account) meanwhile: this start was the earlier account's.
+                guard publish?.sessionToken == token else { return }
                 let host: LanHost
                 do {
                     host = try await control.hostStart(request)
                 } catch LanClientError.refused(let code, _) where code == "net_in_use" {
                     net = try await allocateNet(for: id, avoiding: [net])
                     request.net = net
+                    guard publish?.sessionToken == token else { return }
                     host = try await control.hostStart(request)
                 }
                 hostChanges += 1
@@ -574,23 +577,36 @@ public final class LanModel {
 
     // MARK: Managing LANs (gizlet.io)
 
-    /// Runs one gizlet.io call; the error text, or nil once it worked and the list was read again.
+    /// What one gizlet.io call came to.
+    enum Outcome: Equatable {
+        case done
+        case failed(String)
+        /// The account changed while it was on the way: its answer belongs to no one here.
+        case stale
+
+        var problem: String? { if case .failed(let text) = self { text } else { nil } }
+    }
+
+    /// Runs one gizlet.io call with the account's token, then reads the list again.
     private func manage(reloadMembers: Bool = false, errorText: ((Error) -> String?)? = nil,
-                        _ action: (PublishClient) async throws -> Void) async -> String? {
-        guard isSignedIn, let client = publish?.client else { return l.lanSignedOut }
+                        _ action: (PublishClient) async throws -> Void) async -> Outcome {
+        guard isSignedIn, let client = publish?.client, let token = publish?.sessionToken else { return .failed(l.lanSignedOut) }
         working = true
         defer { working = false }
         do {
             try await action(client)
         } catch let error as PublishAPIError where error.status == 401 {
+            guard token == publish?.sessionToken else { return .stale }
             publish?.refusedByServer()
-            return l.lanFailAuth
+            return .failed(l.lanFailAuth)
         } catch {
-            return errorText?(error) ?? lanError(error)
+            guard token == publish?.sessionToken else { return .stale }
+            return .failed(errorText?(error) ?? lanError(error))
         }
+        guard token == publish?.sessionToken else { return .stale }
         await reloadList()
         if reloadMembers { await loadMembers() }
-        return nil
+        return .done
     }
 
     func lanError(_ error: Error) -> String {
@@ -612,11 +628,11 @@ public final class LanModel {
         }
     }
 
-    private func report(_ problem: String?, success: String? = nil) {
-        if let problem {
-            note = Note(kind: .failure, text: problem)
-        } else if let success {
-            note = Note(kind: .success, text: success)
+    private func report(_ outcome: Outcome, success: String? = nil) {
+        switch outcome {
+        case .failed(let text): note = Note(kind: .failure, text: text)
+        case .done: if let success { note = Note(kind: .success, text: success) }
+        case .stale: break
         }
     }
 
@@ -624,7 +640,7 @@ public final class LanModel {
     public func createLAN(named name: String) async -> String? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...48).contains(trimmed.count) else { return l.lanBadName }
-        return await manage { _ = try await $0.createLanGateway(name: trimmed) }
+        return await manage { _ = try await $0.createLanGateway(name: trimmed) }.problem
     }
 
     /// Saves a LAN's name and how many devices may be online at once; the error text for the sheet, or nil.
@@ -634,7 +650,7 @@ public final class LanModel {
         guard (2...253).contains(maxDevices) else { return l.lanBadMaxDevices }
         let change = LanGatewayChange(name: trimmed == gateway.name ? nil : trimmed, maxDevices: maxDevices == gateway.maxDevices ? nil : maxDevices)
         guard change != LanGatewayChange() else { return nil }
-        return await manage { _ = try await $0.updateLanGateway(gateway.id, change) }
+        return await manage { _ = try await $0.updateLanGateway(gateway.id, change) }.problem
     }
 
     public func deleteLAN(_ gateway: LanGateway) async {
@@ -642,12 +658,12 @@ public final class LanModel {
             _ = try? await control.hostStop(gatewayID: gateway.id)
             hostChanges += 1
         }
-        let problem = await manage { try await $0.deleteLanGateway(gateway.id) }
-        if problem == nil {
+        let outcome = await manage { try await $0.deleteLanGateway(gateway.id) }
+        if outcome == .done {
             forgetNet(gateway.id)
             if membersOf == gateway.id { membersOf = nil }
         }
-        report(problem)
+        report(outcome)
         wake()
     }
 
@@ -657,37 +673,37 @@ public final class LanModel {
         guard !trimmed.isEmpty else { return false }
         var result: LanApplyResult?
         let notFound = l.lanErrJoinNotFound
-        let problem = await manage(errorText: { ($0 as? PublishAPIError)?.code == "not_found" ? notFound : nil }) {
+        let outcome = await manage(errorText: { ($0 as? PublishAPIError)?.code == "not_found" ? notFound : nil }) {
             result = try await $0.applyToLanGateway(joinCode: trimmed)
         }
-        if let result {
-            report(nil, success: result.status == "active" ? l.lanJoined(result.gatewayName) : l.lanApplied(result.gatewayName))
+        if outcome == .done, let result {
+            report(.done, success: result.status == "active" ? l.lanJoined(result.gatewayName) : l.lanApplied(result.gatewayName))
         } else {
-            report(problem)
+            report(outcome)
         }
-        return problem == nil
+        return outcome == .done
     }
 
     private var myUserID: String? { publish?.accountInfo?.id }
 
     public func acceptInvite(_ invite: LanInvite) async {
-        guard let me = myUserID else { return report(l.lanFailAuth) }
-        let problem = await manage { try await $0.approveLanMember(invite.gatewayID, userID: me) }
-        report(problem, success: l.lanJoined(invite.gatewayName))
+        guard let me = myUserID else { return report(.failed(l.lanFailAuth)) }
+        let outcome = await manage { try await $0.approveLanMember(invite.gatewayID, userID: me) }
+        report(outcome, success: l.lanJoined(invite.gatewayName))
     }
 
     public func declineInvite(_ invite: LanInvite) async {
-        guard let me = myUserID else { return report(l.lanFailAuth) }
+        guard let me = myUserID else { return report(.failed(l.lanFailAuth)) }
         report(await manage { try await $0.removeLanMember(invite.gatewayID, userID: me) })
     }
 
     public func leave(_ gateway: LanGateway) async {
-        guard let me = myUserID else { return report(l.lanFailAuth) }
+        guard let me = myUserID else { return report(.failed(l.lanFailAuth)) }
         report(await manage { try await $0.removeLanMember(gateway.id, userID: me) })
     }
 
     public func withdraw(_ application: LanApplication) async {
-        guard let me = myUserID else { return report(l.lanFailAuth) }
+        guard let me = myUserID else { return report(.failed(l.lanFailAuth)) }
         report(await manage { try await $0.removeLanMember(application.gatewayID, userID: me) })
     }
 
@@ -741,7 +757,7 @@ public final class LanModel {
     public func invite(handle: String, to gatewayID: String) async -> String? {
         let bare = handle.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "@"))
         guard !bare.isEmpty else { return l.lanErrBadHandle }
-        return await manage(reloadMembers: true) { try await $0.inviteToLanGateway(gatewayID, handle: bare) }
+        return await manage(reloadMembers: true) { try await $0.inviteToLanGateway(gatewayID, handle: bare) }.problem
     }
 
     public func resetJoinCode(_ gatewayID: String) async {

@@ -16,6 +16,15 @@ final class FakeLanDaemon: @unchecked Sendable {
     private var seen: [[String: Any]] = []
     private var accepted = 0
     private var _version = "0.2.0"
+    private var _holdStarts: DispatchSemaphore?
+    /// Signalled once a held `host_start` has arrived.
+    let startArrived = DispatchSemaphore(value: 0)
+
+    /// While set, each `host_start` waits for a signal on it before it is answered.
+    var holdStarts: DispatchSemaphore? {
+        get { lock.withLock { _holdStarts } }
+        set { lock.withLock { _holdStarts = newValue } }
+    }
 
     init() throws {
         dir = URL(fileURLWithPath: "/tmp", isDirectory: true).appendingPathComponent("gm-\(UUID().uuidString.prefix(8))", isDirectory: true)
@@ -64,6 +73,10 @@ final class FakeLanDaemon: @unchecked Sendable {
                 let line = pending.subdata(in: pending.startIndex..<newline)
                 pending.removeSubrange(pending.startIndex...newline)
                 let request = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] ?? [:]
+                if request["op"] as? String == "host_start", let gate = holdStarts {
+                    startArrived.signal()
+                    _ = gate.wait(timeout: .now() + 10)
+                }
                 var reply = answer(request, connection: id)
                 reply.append(0x0A)
                 _ = reply.withUnsafeBytes { Darwin.write(conn, $0.baseAddress, $0.count) }
@@ -351,6 +364,96 @@ struct LanModelTests {
         #expect(lan.takeover == nil)
         #expect(lan.problem("gw_a")?.text == app.l.lanEndedTakenOver)
         #expect(lan.problem("gw_a")?.ended == true)
+    }
+
+    @MainActor
+    @Test("a start still on its way when signing out never reaches the daemon")
+    func signingOutDropsAStartOnItsWay() async throws {
+        let dir = try tempDir("pending")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let daemon = try FakeLanDaemon()
+        defer { daemon.stop() }
+        let (app, _) = makeApp(dir, daemon: daemon)
+        let lan = app.lanModel!
+        await lan.reloadList()
+        await lan.refreshDaemon()
+        let naming = DispatchSemaphore(value: 0)
+        lan.computerName = {
+            _ = naming.wait(timeout: .now() + 10)
+            return "Test Mac"
+        }
+
+        lan.setHosting(try #require(lan.gateway("gw_a")), on: true)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        app.publishModel.signOut()
+        naming.signal()
+        try await waitUntil { lan.switching.isEmpty }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(daemon.requests("host_start").isEmpty)
+        #expect(daemon.live.isEmpty)
+        #expect(lan.hosts.isEmpty)
+    }
+
+    @MainActor
+    @Test("a start the daemon answers after signing out is stopped at once")
+    func signingOutStopsAStartAnsweredLate() async throws {
+        let dir = try tempDir("late")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let daemon = try FakeLanDaemon()
+        defer { daemon.stop() }
+        let (app, _) = makeApp(dir, daemon: daemon)
+        let lan = app.lanModel!
+        await lan.reloadList()
+        await lan.refreshDaemon()
+        let gate = DispatchSemaphore(value: 0)
+        daemon.holdStarts = gate
+
+        lan.setHosting(try #require(lan.gateway("gw_a")), on: true)
+        let arrived = await Task.detached { daemon.startArrived.wait(timeout: .now() + 5) == .success }.value
+        #expect(arrived)
+        app.publishModel.signOut()
+        daemon.holdStarts = nil
+        gate.signal()
+        try await waitUntil { lan.switching.isEmpty && daemon.live.isEmpty }
+        #expect(daemon.requests("host_stop").map { $0["gateway_id"] as? String } == ["gw_a"])
+        #expect(lan.hosts["gw_a"] == nil)
+    }
+
+    @MainActor
+    @Test("a refusal meant for an earlier account does not sign out the next one")
+    func staleRefusalKeepsTheNextAccount() async throws {
+        let dir = try tempDir("stale")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let daemon = try FakeLanDaemon()
+        defer { daemon.stop() }
+        let creating = DispatchSemaphore(value: 0)
+        let (app, _) = makeApp(dir, daemon: daemon) { request in
+            switch (request.method, request.path) {
+            case ("POST", "/api/v1/gateways"):
+                _ = creating.wait(timeout: .now() + 10)
+                return (401, #"{"error":{"code":"unauthorized","message":"sign in first"}}"#)
+            case ("POST", "/api/v1/auth/device/code"):
+                return (200, #"{"device_code": "dc", "user_code": "WDJB-MJHT", "verification_uri": "https://gizlet.io/device", "verification_uri_complete": "https://gizlet.io/device?user_code=WDJB-MJHT", "expires_in": 600, "interval": 1}"#)
+            case ("POST", "/api/v1/auth/device/token"):
+                return (200, #"{"access_token": "tok-2", "token_type": "Bearer"}"#)
+            default:
+                return (404, #"{"error":{"code":"not_found","message":"no"}}"#)
+            }
+        }
+        let publish = app.publishModel!
+        publish.openInBrowser = { _ in }
+        let lan = app.lanModel!
+
+        let created = Task { await lan.createLAN(named: "Club") }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        publish.signOut()
+        publish.signIn()
+        try await waitUntil(10) { publish.sessionToken == "tok-2" && publish.isSignedIn }
+        creating.signal()
+        #expect(await created.value == nil)
+        #expect(publish.sessionToken == "tok-2")
+        #expect(publish.isSignedIn)
+        #expect(lan.note == nil)
     }
 
     @MainActor
