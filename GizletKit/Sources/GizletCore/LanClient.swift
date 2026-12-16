@@ -236,6 +236,8 @@ public enum LanClientError: Error, Equatable, Sendable, LocalizedError {
     case unavailable(String)
     /// The daemon (or a status page) answered something this version can't read.
     case protocolError(String)
+    /// The daemon did not answer in time. The connection, and the hosts it owns, stay.
+    case timedOut
     /// The daemon refused the request, with its `code` (`net_in_use`, `already_hosting`, `busy`, `bad_request`, `spawn_failed`).
     case refused(code: String, message: String)
 
@@ -243,6 +245,7 @@ public enum LanClientError: Error, Equatable, Sendable, LocalizedError {
         switch self {
         case .unavailable(let text), .protocolError(let text): text
         case .refused(_, let message): message
+        case .timedOut: "the background service did not answer in time"
         }
     }
 }
@@ -273,6 +276,20 @@ public struct LanHostStart: Equatable, Sendable {
 public final class LanControl: @unchecked Sendable {
     public static let defaultSocketPath = "/var/run/gizlet-lan/lan.sock"
     public let socketPath: String
+
+    /// How long each request waits for its answer, in seconds.
+    public struct Timeouts: Sendable {
+        public var status = 5
+        public var hosts = 5
+        /// The daemon waits up to 8 s for an earlier host of the LAN to let go of its subnet.
+        public var start = 20
+        public var stop = 10
+
+        public init() {}
+    }
+
+    /// Set before the first request.
+    public var timeouts = Timeouts()
 
     private let queue = DispatchQueue(label: "io.gizlet.lan.control")
     // Touched only on `queue`.
@@ -311,7 +328,7 @@ public final class LanControl: @unchecked Sendable {
     /// The daemon's version, from its `status`.
     public func version() async throws -> String? {
         struct Answer: Decodable { var version: String? }
-        let (answer, _): (Answer, Int) = try await request(["op": "status"], timeout: 5)
+        let (answer, _): (Answer, Int) = try await request(["op": "status"], timeout: timeouts.status)
         return answer.version
     }
 
@@ -319,7 +336,7 @@ public final class LanControl: @unchecked Sendable {
     /// changes, the earlier one dropped and the daemon stopped what it hosted.
     public func hosts() async throws -> (hosts: [LanHost], connection: Int) {
         struct Answer: Decodable { var hosts: [LanHost] }
-        let (answer, connection): (Answer, Int) = try await request(["op": "hosts"], timeout: 5)
+        let (answer, connection): (Answer, Int) = try await request(["op": "hosts"], timeout: timeouts.hosts)
         return (answer.hosts, connection)
     }
 
@@ -335,8 +352,7 @@ public final class LanControl: @unchecked Sendable {
             "takeover": start.takeover,
         ]
         if let hostname = start.hostname, !hostname.isEmpty { payload["hostname"] = hostname }
-        // The daemon waits up to 8 s for an earlier host of this LAN to let go of its subnet.
-        let (answer, _): (Answer, Int) = try await request(payload, timeout: 20)
+        let (answer, _): (Answer, Int) = try await request(payload, timeout: timeouts.start)
         return answer.host
     }
 
@@ -344,13 +360,19 @@ public final class LanControl: @unchecked Sendable {
     @discardableResult
     public func hostStop(gatewayID: String) async throws -> Bool {
         struct Answer: Decodable { var stopped: Bool? }
-        let (answer, _): (Answer, Int) = try await request(["op": "host_stop", "gateway_id": gatewayID], timeout: 10)
+        let (answer, _): (Answer, Int) = try await request(["op": "host_stop", "gateway_id": gatewayID], timeout: timeouts.stop)
         return answer.stopped ?? false
     }
 
-    /// Closes the connection; the daemon stops every host started over it.
-    public func disconnect() {
-        queue.sync { closeSocket() }
+    /// Closes the connection once the requests before it are answered; the daemon stops every
+    /// host this connection owns. The next request connects again.
+    public func disconnect() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                self.closeSocket()
+                continuation.resume()
+            }
+        }
     }
 
     private struct Envelope: Decodable {
@@ -403,7 +425,7 @@ public final class LanControl: @unchecked Sendable {
                 staleReplies -= 1
             }
         } catch ReadProblem.timedOut {
-            throw LanClientError.unavailable("the background service is not answering")
+            throw LanClientError.timedOut
         }
         try writeAll(line)
         do {
@@ -411,7 +433,7 @@ public final class LanControl: @unchecked Sendable {
         } catch ReadProblem.timedOut {
             // Keep the connection, and the hosts it owns; its late answer is dropped next time.
             staleReplies += 1
-            throw LanClientError.unavailable("the background service did not answer in time")
+            throw LanClientError.timedOut
         }
     }
 

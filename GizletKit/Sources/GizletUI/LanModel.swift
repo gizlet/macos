@@ -269,6 +269,9 @@ public final class LanModel {
             // A switch answered meanwhile: this reading is older than what it set.
             guard changes == hostChanges else { return }
             await apply(list)
+        } catch LanClientError.timedOut {
+            // Busy, not gone: the connection and the hosts it owns are still there.
+            daemonReachable = true
         } catch LanClientError.refused {
             // Only a daemon from before 0.2.0 does not know `hosts`.
             let version = try? await control.version()
@@ -395,7 +398,7 @@ public final class LanModel {
         let unregister = unregisterService, register = registerService, readReg = readRegistration
         let control = control
         Task {
-            control.disconnect()
+            await control.disconnect()
             do {
                 try? await Task.detached(priority: .userInitiated) { try unregister() }.value
                 try await Task.sleep(nanoseconds: 1_000_000_000)
@@ -515,13 +518,20 @@ public final class LanModel {
         }
     }
 
-    /// Stops every LAN this computer hosts (signing out).
+    /// Stops every LAN this computer hosts (signing out): the ones known here and the ones the
+    /// daemon lists, then closes the connection, which stops anything else it owns.
     func stopAllHosting() async {
         askOnConflict.removeAll()
         takeover = nil
-        for id in hosts.values.filter(\.isLive).map(\.gatewayID) {
+        var ids = Set(hosts.values.filter(\.isLive).map(\.gatewayID))
+        if let (list, _) = try? await control.hosts() {
+            ids.formUnion(list.filter(\.isLive).map(\.gatewayID))
+        }
+        for id in ids.sorted() {
             _ = try? await control.hostStop(gatewayID: id)
         }
+        hostChanges += 1
+        await control.disconnect()
         await refreshDaemon()
     }
 

@@ -17,6 +17,7 @@ final class FakeLanDaemon: @unchecked Sendable {
     private var accepted = 0
     private var _version = "0.2.0"
     private var _holdStarts: DispatchSemaphore?
+    private var _holdHosts: DispatchSemaphore?
     /// Signalled once a held `host_start` has arrived.
     let startArrived = DispatchSemaphore(value: 0)
 
@@ -24,6 +25,12 @@ final class FakeLanDaemon: @unchecked Sendable {
     var holdStarts: DispatchSemaphore? {
         get { lock.withLock { _holdStarts } }
         set { lock.withLock { _holdStarts = newValue } }
+    }
+
+    /// While set, each `hosts` waits for a signal on it before it is answered.
+    var holdHosts: DispatchSemaphore? {
+        get { lock.withLock { _holdHosts } }
+        set { lock.withLock { _holdHosts = newValue } }
     }
 
     init() throws {
@@ -75,6 +82,9 @@ final class FakeLanDaemon: @unchecked Sendable {
                 let request = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] ?? [:]
                 if request["op"] as? String == "host_start", let gate = holdStarts {
                     startArrived.signal()
+                    _ = gate.wait(timeout: .now() + 10)
+                }
+                if request["op"] as? String == "hosts", let gate = holdHosts {
                     _ = gate.wait(timeout: .now() + 10)
                 }
                 var reply = answer(request, connection: id)
@@ -323,11 +333,11 @@ struct LanModelTests {
         try await waitUntil { lan.switching.isEmpty }
         #expect(daemon.requests("host_start").last?["net"] as? Int == 2)
 
-        // Signing out stops everything this computer hosts; one connection carried it all.
+        // One connection carried it all; signing out stops everything this computer hosts.
+        #expect(daemon.connections == 1)
         app.publishModel.signOut()
         try await waitUntil { daemon.live.isEmpty }
         #expect(Set(daemon.requests("host_stop").compactMap { $0["gateway_id"] as? String }) == ["gw_a", "gw_b"])
-        #expect(daemon.connections == 1)
         #expect(lan.gateways.isEmpty)
     }
 
@@ -415,8 +425,42 @@ struct LanModelTests {
         daemon.holdStarts = nil
         gate.signal()
         try await waitUntil { lan.switching.isEmpty && daemon.live.isEmpty }
-        #expect(daemon.requests("host_stop").map { $0["gateway_id"] as? String } == ["gw_a"])
+        let stops = daemon.requests("host_stop").map { $0["gateway_id"] as? String }
+        #expect(!stops.isEmpty && stops.allSatisfy { $0 == "gw_a" })
         #expect(lan.hosts["gw_a"] == nil)
+    }
+
+    @MainActor
+    @Test("a daemon too busy to answer keeps the LANs hosted here, and signing out still stops them")
+    func signingOutAfterAPollTimedOut() async throws {
+        let dir = try tempDir("timeout")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let daemon = try FakeLanDaemon()
+        defer { daemon.stop() }
+        let (app, _) = makeApp(dir, daemon: daemon)
+        let lan = app.lanModel!
+        lan.control.timeouts.hosts = 1
+        lan.control.timeouts.stop = 1
+        await lan.reloadList()
+        await lan.refreshDaemon()
+        lan.setHosting(try #require(lan.gateway("gw_a")), on: true)
+        try await waitUntil { lan.switching.isEmpty }
+        daemon.set("gw_a", state: "running")
+        await lan.refreshDaemon()
+        #expect(lan.isOn("gw_a"))
+
+        let gate = DispatchSemaphore(value: 0)
+        daemon.holdHosts = gate
+        await lan.refreshDaemon()
+        #expect(lan.daemonReachable)
+        #expect(lan.isOn("gw_a"))
+        #expect(lan.hosts["gw_a"]?.isRunning == true)
+
+        app.publishModel.signOut()
+        daemon.holdHosts = nil
+        gate.signal()
+        try await waitUntil(10) { daemon.live.isEmpty }
+        #expect(daemon.live.isEmpty)
     }
 
     @MainActor
