@@ -108,6 +108,18 @@ struct SettingsView: View {
 
             SwiftUI.Section(l("Store", "商店", "ストア", "商店")) { StoreSettings() }
 
+            SwiftUI.Section {
+                LocalAssetsSettingsSection()
+            } header: {
+                Text(l("Storage & Local Assets", "存储与本地资源", "ストレージとローカルアセット", "儲存與本地資源"))
+            } footer: {
+                Text(l("Gizlet never scans your disk automatically in the background. Click the button above whenever you install new Steam games, insert a ROM TF card reader, or add custom folders.",
+                       "Gizlet 绝不会在后台自动扫描你的磁盘。只有在你手动点击按钮时，才会扫描 Steam 库、已插入的读卡器卷和自定义目录。",
+                       "Gizlet はバックグラウンドでディスクを自動スキャンしません。Steam ゲームの追加後や TF カード挿入後に手動でボタンを押したときだけ実行されます。",
+                       "Gizlet 絕不會在背景自動掃描你的磁碟。只有在你手動點擊按鈕時，才會掃描 Steam 庫、已插入的讀卡機卷和自訂目錄。"))
+                    .foregroundStyle(.secondary)
+            }
+
             SwiftUI.Section(l("About", "关于", "情報", "關於")) {
                 LabeledContent(l("Version", "版本", "バージョン", "版本"), value: model.updateModel.currentVersion)
                 LabeledContent(l("This Mac runs", "这台 Mac 支持", "このMacの対応環境", "這台 Mac 支持"), value: model.platform.targets.joined(separator: ", "))

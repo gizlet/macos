@@ -1,0 +1,263 @@
+import Darwin
+import Foundation
+import Testing
+@testable import GizletCore
+
+@Suite struct LocalAssetsTests {
+    private func makeLocalSlotManifest(id: String = "io.gizlet.demo", version: String = "1.0.0",
+                                       assets: [ManifestAsset], extra: String = "") -> Manifest {
+        let json = splitManifestJSON(id: id, name: "Demo", version: version, entry: "bin/hello", assets: assets, extra: extra)
+        return try! Manifest.parse(Data(json.utf8))
+    }
+
+    @Test func manualOnlyZeroAutoScanAndPreservesManualAndUnpackedBindings() throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let library = AppLibrary(root: root)
+        let store = LocalAssetStore(root: root)
+
+        let scanRoot = dir.appendingPathComponent("MyGames", isDirectory: true)
+        let gameDir = scanRoot.appendingPathComponent("GameData", isDirectory: true)
+        let manualDir = dir.appendingPathComponent("CustomManualData", isDirectory: true)
+        try FileManager.default.createDirectory(at: gameDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: manualDir, withIntermediateDirectories: true)
+        try Data("auto-file".utf8).write(to: gameDir.appendingPathComponent("anchor_unique.dat"))
+        try Data("manual-file".utf8).write(to: manualDir.appendingPathComponent("anchor_unique.dat"))
+
+        let slot = ManifestAsset(
+            name: "gamedata", mount: "data", kind: .dir, download: false, required: true,
+            title: "Game Data",
+            detect: [DetectRule(dirs: ["GameData"], files: ["anchor_unique.dat"])]
+        )
+        let pkgBytes = makePackage(manifest: splitManifestJSON(id: "io.gizlet.local", version: "1.0.0", assets: [slot]))
+        let pkgURL = try write(pkgBytes, to: dir, name: "local.gzl")
+        let installed = try library.install(pkgURL, isRunning: { _ in false })
+
+        // 1. STRICT INVARIANT: autoBindFromCache does ZERO disk traversal!
+        let beforeScan = try store.autoBindFromCache(for: installed.manifest)
+        #expect(beforeScan.isEmpty)
+        #expect(store.manualScanCount == 0)
+        #expect(store.status(for: installed.id, slot: slot, installedHostedAssets: []) == .missing)
+
+        // 2. Manual scan populates asset-index.json (keyed by volume UUID or path) and auto-binds!
+        let entries = store.rulesCache.mergedRuleEntries(installedApps: [installed])
+        let report = try store.scanManually(roots: [scanRoot], entries: entries, installedApps: [installed], homeDirectory: "/nonexistent-home")
+        #expect(store.manualScanCount == 1)
+        #expect(report.matchedSlots == 1)
+        let index = store.loadIndex()
+        #expect(index.volumes.count == 1)
+        if let volKey = index.volumes.keys.first {
+            #expect(volKey.hasPrefix("uuid:") || volKey.hasPrefix("path:"))
+        }
+        if case .auto(let autoBinding) = store.status(for: installed.id, slot: slot, installedHostedAssets: []) {
+            #expect(autoBinding.path == gameDir.standardizedFileURL.path)
+        } else {
+            Issue.record("expected .auto status after manual scan")
+        }
+
+        // 3. Explicit manual binding overrides auto and is NEVER overwritten by a later manual rebuild!
+        _ = try store.setManualBinding(appID: installed.id, slot: slot, url: manualDir, homeDirectory: "/nonexistent-home")
+        _ = try store.scanManually(roots: [scanRoot], entries: entries, installedApps: [installed], homeDirectory: "/nonexistent-home")
+        #expect(store.manualScanCount == 2)
+        if case .manual(let binding) = store.status(for: installed.id, slot: slot, installedHostedAssets: []) {
+            #expect(binding.path == manualDir.standardizedFileURL.path)
+        } else {
+            Issue.record("manual binding must NOT be overwritten by scan rebuild")
+        }
+
+        // 4. Imported archive (`mode = .unpacked`) is ALSO never overwritten by a later manual rebuild!
+        let archiveZip = makeZip([ZipFile(name: "anchor_unique.dat", data: Data("imported".utf8))])
+        let archiveURL = try write(archiveZip, to: dir, name: "import.zip")
+        let unpackedBinding = try store.importArchive(appID: installed.id, slot: slot, archiveURL: archiveURL)
+        #expect(unpackedBinding.mode == .unpacked)
+        _ = try store.scanManually(roots: [scanRoot], entries: entries, installedApps: [installed], homeDirectory: "/nonexistent-home")
+        if case .unpacked(let binding) = store.status(for: installed.id, slot: slot, installedHostedAssets: []) {
+            #expect(binding.path == root.userAssetDirectory(for: installed.id, slot: slot.name).path)
+        } else {
+            Issue.record("unpacked binding must NOT be overwritten by scan rebuild")
+        }
+
+        // Unbinding an unpacked slot cleans up device/user-assets/<id>/<slot> but NEVER touches the original archive!
+        try store.unbind(appID: installed.id, slot: slot.name, packageDir: installed.directory)
+        #expect(!FileManager.default.fileExists(atPath: root.userAssetDirectory(for: installed.id, slot: slot.name).path))
+        #expect(FileManager.default.fileExists(atPath: archiveURL.path))
+    }
+
+    @Test func apfsClonefileIsolatesWritesAndSymlinkUnbindNeverTouchesSource() throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let library = AppLibrary(root: root)
+        let store = LocalAssetStore(root: root)
+
+        let sourceDir = dir.appendingPathComponent("OriginalGameData", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        let origFile = sourceDir.appendingPathComponent("level1.dat")
+        try Data("pristine-original".utf8).write(to: origFile)
+
+        let dirSlot = ManifestAsset(
+            name: "gamedata", mount: "assets", kind: .dir, download: false, required: true, title: "Game Data"
+        )
+        let pkgBytes = makePackage(manifest: splitManifestJSON(id: "io.gizlet.cow", version: "1.0.0", assets: [dirSlot]))
+        let pkgURL = try write(pkgBytes, to: dir, name: "cow.gzl")
+        let app = try library.install(pkgURL, isRunning: { _ in false })
+
+        _ = try store.setManualBinding(appID: app.id, slot: dirSlot, url: sourceDir, homeDirectory: "/nonexistent-home")
+
+        // 1. Same-APFS mount uses clonefile(2) CoW so writes inside `<pkg_dir>/assets` NEVER alter original source!
+        let plan = try AssetMounter.prepareLaunch(app: app, store: store, installedHostedAssets: [], language: "en")
+        let mountedDir = app.directory.appendingPathComponent("assets")
+        #expect(plan.environment["GIZLET_ASSET_GAMEDATA_PATH"] == mountedDir.path)
+        #expect(plan.environment["GIZLET_ASSETS_JSON"]?.contains("\"gamedata\"") == true)
+        #expect(try Data(contentsOf: mountedDir.appendingPathComponent("level1.dat")) == Data("pristine-original".utf8))
+
+        let onAPFS = AssetMounter.isSameAPFSVolume(sourceDir, app.directory)
+        if onAPFS {
+            #expect(AssetMounter.activeMount(slotName: "gamedata", in: app.directory)?.strategy == .clonefile)
+            // Mutate file inside mounted CoW clone & add a new runtime temp file: original must remain untouched!
+            try Data("mutated-by-game".utf8).write(to: mountedDir.appendingPathComponent("level1.dat"))
+            try Data("temp".utf8).write(to: mountedDir.appendingPathComponent("runtime.tmp"))
+            #expect(try Data(contentsOf: origFile) == Data("pristine-original".utf8))
+            #expect(!FileManager.default.fileExists(atPath: sourceDir.appendingPathComponent("runtime.tmp").path))
+        }
+
+        // Unbind removes clone inside `<pkg_dir>`, original source remains completely untouched!
+        try store.unbind(appID: app.id, slot: dirSlot.name, packageDir: app.directory)
+        #expect(!FileManager.default.fileExists(atPath: mountedDir.path))
+        #expect(try Data(contentsOf: origFile) == Data("pristine-original".utf8))
+
+        // 2. Cross-volume / forced symlink strategy creates a symlink and unbind ONLY unlinks it!
+        _ = try store.setManualBinding(appID: app.id, slot: dirSlot, url: sourceDir, homeDirectory: "/nonexistent-home")
+        let symPlan = try AssetMounter.prepareLaunch(app: app, store: store, installedHostedAssets: [],
+                                                     language: "en", forceSymlinkForTesting: true)
+        #expect(symPlan.environment["GIZLET_ASSET_GAMEDATA_PATH"] == mountedDir.path)
+        #expect(AssetMounter.activeMount(slotName: "gamedata", in: app.directory)?.strategy == .symlink)
+        var st = stat()
+        #expect(lstat(mountedDir.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK)
+
+        try store.unbind(appID: app.id, slot: dirSlot.name, packageDir: app.directory)
+        #expect(lstat(mountedDir.path, &st) != 0)
+        #expect(try Data(contentsOf: origFile) == Data("pristine-original".utf8))
+    }
+
+    @Test func zipRomCacheExtractsSingleEntryKeepsLatestOneAndHandlesOfflineRecovery() throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let library = AppLibrary(root: root)
+        let store = LocalAssetStore(root: root)
+
+        let roms = dir.appendingPathComponent("ROMs", isDirectory: true)
+        try FileManager.default.createDirectory(at: roms, withIntermediateDirectories: true)
+
+        var romBytesV1 = Data(repeating: 0, count: 512)
+        romBytesV1.replaceSubrange(0xA0..<(0xA0 + 12), with: Data("CASTLEVANIA2".utf8))
+        let zipV1 = makeZip([ZipFile(name: "Aria.gba", data: romBytesV1)])
+        let zipURL = roms.appendingPathComponent("Aria.zip")
+        try zipV1.write(to: zipURL)
+
+        let romSlot = ManifestAsset(
+            name: "rom-file", mount: "rom/game.gba", kind: .file, download: false, required: true,
+            title: "GBA ROM",
+            detect: [DetectRule(extensions: [".gba"], checks: [DetectCheck(offset: 0xA0, equals: .single("CASTLEVANIA2"))])]
+        )
+        let pkgBytes = makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.aria", version: "1.0.0", entry: "bin/hello", assets: [romSlot]),
+            files: [ZipFile(name: "bin/hello", data: helloScript, mode: 0o100755)]
+        )
+        let pkgURL = try write(pkgBytes, to: dir, name: "aria.gzl")
+        let app = try library.install(pkgURL, isRunning: { _ in false })
+
+        // Missing required slot refuses launch cleanly
+        #expect(throws: LocalAssetError.missingRequired(appID: app.id, slot: "rom-file", title: "GBA ROM")) {
+            _ = try AssetMounter.prepareLaunch(app: app, store: store, installedHostedAssets: [], language: "en")
+        }
+
+        // Bind `.zip` ROM manually -> extracts to rom-cache and symlinks `<pkg_dir>/rom/game.gba`
+        let binding = try store.setManualBinding(appID: app.id, slot: romSlot, url: zipURL, homeDirectory: "/nonexistent-home")
+        #expect(binding.zipEntry == "Aria.gba")
+
+        let plan1 = try AssetMounter.prepareLaunch(app: app, store: store, installedHostedAssets: [], language: "en")
+        let mountedRom = app.directory.appendingPathComponent("rom/game.gba")
+        #expect(plan1.environment["GIZLET_ASSET_ROM_FILE_PATH"] == mountedRom.path)
+        #expect(try Data(contentsOf: mountedRom) == romBytesV1)
+
+        let slotCacheDir = root.romCacheDirectory(for: app.id).appendingPathComponent("rom-file", isDirectory: true)
+        let cachedFiles1 = try FileManager.default.contentsOfDirectory(atPath: slotCacheDir.path)
+        #expect(cachedFiles1.count == 1)
+        #expect(cachedFiles1[0].hasSuffix(".gba"))
+
+        // Update source `.zip` (different content/size) -> rom-cache extracts new entry and evicts old one (keeps latest 1!)
+        var romBytesV2 = Data(repeating: 1, count: 768)
+        romBytesV2.replaceSubrange(0xA0..<(0xA0 + 12), with: Data("CASTLEVANIA2".utf8))
+        try makeZip([ZipFile(name: "Aria.gba", data: romBytesV2)]).write(to: zipURL)
+        _ = try AssetMounter.prepareLaunch(app: app, store: store, installedHostedAssets: [], language: "en")
+        let cachedFiles2 = try FileManager.default.contentsOfDirectory(atPath: slotCacheDir.path)
+        #expect(cachedFiles2.count == 1)
+        #expect(cachedFiles2[0] != cachedFiles1[0])
+        #expect(try Data(contentsOf: mountedRom) == romBytesV2)
+
+        // Disconnect / remove source `.zip` -> status becomes `.offline`, launch throws `.offlineRequired`
+        let parked = dir.appendingPathComponent("Aria.zip.parked")
+        try FileManager.default.moveItem(at: zipURL, to: parked)
+        if case .offline = store.status(for: app.id, slot: romSlot, installedHostedAssets: []) {
+            // expected
+        } else {
+            Issue.record("expected .offline when bound file disappears")
+        }
+        do {
+            _ = try AssetMounter.prepareLaunch(app: app, store: store, installedHostedAssets: [], language: "en")
+            Issue.record("expected LocalAssetError.offlineRequired")
+        } catch let error as LocalAssetError {
+            if case .offlineRequired(let appID, let slot, _, _) = error {
+                #expect(appID == app.id && slot == "rom-file")
+            } else {
+                Issue.record("unexpected LocalAssetError: \(error)")
+            }
+        }
+
+        // Reconnect source `.zip` -> recovers automatically without re-scanning!
+        try FileManager.default.moveItem(at: parked, to: zipURL)
+        if case .manual = store.status(for: app.id, slot: romSlot, installedHostedAssets: []) {
+            // expected
+        } else {
+            Issue.record("expected .manual recovery when file returns")
+        }
+    }
+
+    @Test func assetRulesCacheRefreshesWithETag304AndFallsBackOffline() async throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let cache = AssetRulesCache(root: root)
+
+        // Offline before any network fetch -> returns bundled fallback rules!
+        let fallback = cache.loadCached()
+        #expect(fallback.schema == 1)
+        #expect(!fallback.entries.isEmpty)
+
+        let site = GizletSite(origin: URL(string: "https://rules.test")!, isOverride: true, mirrors: .empty, preferences: SitePreferences(), location: nil)
+        let rulesURL = "https://rules.test/api/v1/asset-rules.json"
+        let body = Data("""
+            {"schema":1,"generated_at":"2026-12-17T00:00:00Z","entries":[
+              {"repo":"gizlet.io/a/b","id":"io.gizlet.b","name":"B","asset":"rom","kind":"file","mount":"rom/b.gba","required":true,"download":false,
+               "detect":[{"extensions":[".gba"],"checks":[{"offset":160,"equals":"TESTROM"}]}]}
+            ]}
+            """.utf8)
+        let session = StubProtocol.session([
+            rulesURL: .init(status: 200, body: body, headers: ["ETag": "\"v1-etag\""]),
+        ])
+        let client = StoreClient(site: site, platform: Platform(targets: [hostTarget]), session: session)
+
+        // 1. Initial fetch caches rules + ETag
+        let fetched = try await cache.refresh(using: client)
+        #expect(fetched.entries.count == 1)
+        #expect(fetched.entries[0].id == "io.gizlet.b")
+        #expect(cache.cachedETag() == "\"v1-etag\"")
+
+        // 2. Conditional refresh sends `If-None-Match` and handles `304 Not Modified`
+        StubProtocol.responses[rulesURL] = .init(status: 304, body: Data(), headers: ["ETag": "\"v1-etag\""])
+        let cachedAfter304 = try await cache.refresh(using: client)
+        #expect(cachedAfter304.entries.count == 1)
+        #expect(cachedAfter304.entries[0].id == "io.gizlet.b")
+        let lastReq = try #require(StubProtocol.requests.last { $0.url?.absoluteString == rulesURL })
+        #expect(lastReq.value(forHTTPHeaderField: "If-None-Match") == "\"v1-etag\"")
+    }
+}

@@ -1000,7 +1000,7 @@ func handheldGZL(id: String, name: String, version: String, kind: String? = nil,
         let fake = FakeCard()
         fake.packages["io.gizlet.sky"] = .init(
             version: "1.0.0", name: "Sky",
-            assets: [["name": "common", "mount": "assets", "size": assetMeta.size, "sha256": assetMeta.sha256]]
+            assets: [["name": "common", "mount": "assets", "size": assetMeta.size!, "sha256": assetMeta.sha256!]]
         )
         fake.failReuseOnce.insert("io.gizlet.sky")
         let model = try await open(fake, root: root)
@@ -1085,6 +1085,70 @@ func handheldGZL(id: String, name: String, version: String, kind: String? = nil,
         })
         #expect(upgradeTexts.count == 4)
     }
+
+    @Test("Schema 5 UI invariants: AppModel never auto-scans, CardModel gates Inbox v3 and skips local/optional slots, and all new errors localize cleanly in 4 locales")
+    func schemaFiveAppModelZeroAutoScanCardModelInboxV3AndFourLocaleErrors() async throws {
+        let root = try scratchRoot()
+        let dir = root.url.appendingPathComponent("s5-card", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let baseURL = try handheldAssetPack(id: "io.gizlet.s5ui", name: "base", mount: "assets/base", in: dir)
+        let baseData = try Data(contentsOf: baseURL)
+        let baseMeta = ManifestAsset(name: "base", mount: "assets/base", kind: .dir, download: true, required: true,
+                                     size: UInt64(baseData.count), sha256: GizletCore.sha256(of: baseData))
+        let voiceURL = try handheldAssetPack(id: "io.gizlet.s5ui", name: "voice", mount: "assets/voice", in: dir)
+        let voiceData = try Data(contentsOf: voiceURL)
+        try FileManager.default.removeItem(at: voiceURL)
+        let voiceMeta = ManifestAsset(name: "voice", mount: "assets/voice", kind: .dir, download: true, required: false,
+                                      title: "Voice", size: UInt64(voiceData.count), sha256: GizletCore.sha256(of: voiceData))
+        let localMeta = ManifestAsset(name: "rom", mount: "roms/game.gba", kind: .file, download: false, required: false,
+                                      title: "ROM")
+        let codeURL = try handheldSplitGZL(id: "io.gizlet.s5ui", name: "S5 UI", version: "1.0.0",
+                                           assets: [baseMeta, voiceMeta, localMeta], in: dir)
+
+        let fake = FakeCard()
+        fake.deviceInfo["inbox"] = 2
+        let model = try await open(fake, root: root)
+        let card = model.cardModel!
+
+        // Zero automatic disk scanning invariant on AppModel initialization & card open.
+        #expect(model.assetsModel.store.manualScanCount == 0)
+
+        // Inbox v3 gating check.
+        #expect(card.supportsInboxV2)
+        #expect(!card.supportsInboxV3)
+
+        // Adding a Schema 5 package stages ONLY the required hosted slot (`base`), skipping `download: false` and optional `voice`.
+        await card.addPackage(codeURL)
+        #expect(card.notice == nil)
+        #expect(card.changes.count == 1)
+        if case .install(let pkg) = card.changes[0] {
+            #expect(pkg.assets.map(\.name) == ["base"])
+        } else {
+            Issue.record("expected staged Schema 5 install")
+        }
+
+        // All new Schema 5 / Local Assets / Card v0.6.0 errors have non-empty, distinct 4-locale descriptions.
+        let newErrors: [Error] = [
+            PackageError.assetRequired("base"),
+            StoreInstallError.updateBaseGameForDLC(appName: "Sky", slotName: "voice"),
+            LocalAssetError.forbiddenPath("/System"),
+            LocalAssetError.symlinkRejected("/tmp/link"),
+            LocalAssetError.wrongKind(expected: .dir, path: "/tmp/file"),
+            LocalAssetError.invalidArchive("bad zip"),
+            LocalAssetError.missingRequired(appID: "io.gizlet.sky", slot: "rom", title: "ROM"),
+            LocalAssetError.offlineRequired(appID: "io.gizlet.sky", slot: "rom", title: "ROM", path: "/Volumes/SD/game.gba"),
+            LocalAssetError.mountFailed("clonefile failed"),
+            CardToolError(code: "asset_required", message: "required"),
+            CardToolError(code: "card_tool_upgrade_required", message: "upgrade"),
+            CardPageError.inboxUpgradeRequiredV3,
+        ]
+        for error in newErrors {
+            let localized = ProfileSettings.Language.allCases.map { Localizer(language: $0).describe(error) }
+            #expect(localized.allSatisfy { !$0.isEmpty }, "empty localization for \(error)")
+            #expect(Set(localized).count == 4, "expected 4 distinct locale strings for \(error): \(localized)")
+        }
+    }
 }
 
 private func handheldAssetPack(id: String, name: String, mount: String, in directory: URL) throws -> URL {
@@ -1102,10 +1166,9 @@ private func handheldAssetPack(id: String, name: String, mount: String, in direc
 
 private func handheldSplitGZL(id: String, name: String, version: String, kind: String = "app",
                               assets: [ManifestAsset], in directory: URL) throws -> URL {
-    let assetsJSON = assets.map {
-        #"{"name": "\#($0.name)", "mount": "\#($0.mount)", "size": \#($0.size), "sha256": "\#($0.sha256)"}"#
-    }.joined(separator: ", ")
-    let manifest = #"{"schema": 4, "kind": "\#(kind)", "id": "\#(id)", "name": "\#(name)", "version": "\#(version)", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/app", "assets": [\#(assetsJSON)]}"#
+    let schema = assets.contains(where: \.usesSchema5) ? 5 : 4
+    let assetsJSON = String(decoding: try JSONEncoder().encode(assets), as: UTF8.self)
+    let manifest = #"{"schema": \#(schema), "kind": "\#(kind)", "id": "\#(id)", "name": "\#(name)", "version": "\#(version)", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/app", "assets": \#(assetsJSON)}"#
     let content: [(String, Data, UInt32)] = [
         ("manifest.json", Data(manifest.utf8), 0o100644),
         ("bin/app", Data(repeating: 7, count: 5000), 0o100755),

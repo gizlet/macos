@@ -47,6 +47,9 @@ public enum StoreInstallError: Error, LocalizedError, Equatable {
     case changedWhileWaiting(String)
     case notReady
     case badPackage
+    /// The installed app is on an older version whose DLC pack was reclaimed by single-version R2 GC;
+    /// prompt the user to update the base game first.
+    case updateBaseGameForDLC(appName: String, slotName: String)
 
     public var errorDescription: String? {
         switch self {
@@ -54,6 +57,8 @@ public enum StoreInstallError: Error, LocalizedError, Equatable {
         case .changedWhileWaiting(let id): "\(id) changed while waiting to update; check for updates again"
         case .notReady: "The package is still being checked; try again in a minute"
         case .badPackage: "The Gizlet Store sent an invalid package"
+        case .updateBaseGameForDLC(let appName, let slotName):
+            "The expansion pack \(slotName) for this version of \(appName) is no longer available on the Store. Update \(appName) first, then download it again."
         }
     }
 }
@@ -120,19 +125,25 @@ public final class StoreInstaller: @unchecked Sendable {
 
     /// Installs the app a repository offers for this Mac on `channel`, and records that channel.
     @discardableResult
-    public func install(repo: String, channel: StoreChannel = .stable, isRunning: @escaping (String) -> Bool,
+    public func install(repo: String, channel: StoreChannel = .stable, selectedOptionalAssets: Set<String> = [],
+                        localAssetStore: LocalAssetStore? = nil,
+                        isRunning: @escaping (String) -> Bool,
                         beginInstall: @Sendable () async throws -> Void = {},
                         progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> InstalledApp {
         let offer = try await client.offer(repo, channel: channel)
         return try await install(repo: offer.repo, repositoryID: offer.repositoryID, id: offer.appID, kind: offer.kind,
                                  version: offer.version, tag: offer.tag, package: offer.package, channel: channel, replaces: nil,
+                                 selectedOptionalAssets: selectedOptionalAssets, localAssetStore: localAssetStore,
                                  isRunning: isRunning, beginInstall: beginInstall, progress: progress)
     }
 
     /// Installs an update `/v1/updates` offered, which may be older than what is
-    /// installed (`downgrade`) after switching back to `stable`. The app keeps its channel.
+    /// installed (`downgrade`) after switching back to `stable`. The app keeps its channel
+    /// and preserves any optional hosted DLCs already installed without auto-downloading unchecked ones.
     @discardableResult
-    public func upgrade(_ update: StoreUpdateStatus, isRunning: @escaping (String) -> Bool,
+    public func upgrade(_ update: StoreUpdateStatus, selectedOptionalAssets: Set<String> = [],
+                        localAssetStore: LocalAssetStore? = nil,
+                        isRunning: @escaping (String) -> Bool,
                         beginInstall: @Sendable () async throws -> Void = {},
                         progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> InstalledApp {
         guard let package = update.package, let version = update.version, let tag = update.tag else { throw StoreInstallError.badPackage }
@@ -143,7 +154,84 @@ public final class StoreInstaller: @unchecked Sendable {
         if let current, current.channel != channel { throw StoreInstallError.changedWhileWaiting(update.appID) }
         return try await install(repo: update.repo, repositoryID: repositoryID, id: update.appID, kind: update.kind ?? "app",
                                  version: version, tag: tag, package: package, channel: channel, replaces: update.installed,
+                                 selectedOptionalAssets: selectedOptionalAssets, localAssetStore: localAssetStore,
                                  isRunning: isRunning, beginInstall: beginInstall, progress: progress)
+    }
+
+    /// Downloads and installs a single hosted (`download = true`) DLC slot for an already-installed Store app.
+    /// If the Store no longer serves the `.gzla` matching the installed app's manifest SHA-256 (e.g. reclaimed by
+    /// single-version R2 GC after a newer release landed), throws `StoreInstallError.updateBaseGameForDLC`.
+    public func installDLC(
+        appID: String,
+        slotName: String,
+        isRunning: @escaping (String) -> Bool,
+        progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }
+    ) async throws {
+        guard let app = library.app(appID) else { throw PackageError.notInstalled(appID) }
+        guard let slot = app.manifest.splitAssets.first(where: { $0.name == slotName }) else {
+            throw PackageError.invalid("unknown asset \(slotName)")
+        }
+        guard slot.download, let expectedSize = slot.size, let expectedSHA = slot.sha256 else {
+            throw PackageError.invalid("asset \(slotName) is not downloadable from the Store")
+        }
+        guard let origin = origin(for: app) else {
+            throw StoreInstallError.notFromStore(id: appID)
+        }
+
+        // Resolve the Store asset URL from the installed tag first, falling back to the channel's current offer.
+        let matchedAsset: StoreAsset? = try await {
+            if let release = try? await client.release(origin.repo, tag: origin.tag) {
+                if let pkg = release.packages.first(where: { $0.target == app.manifest.target && $0.tier == app.manifest.tier })
+                    ?? release.packages.first(where: { $0.target == app.manifest.target }),
+                   let found = pkg.splitAssets.first(where: { $0.name == slotName && $0.download }) {
+                    return found
+                }
+            }
+            do {
+                let offer = try await client.offer(origin.repo, channel: origin.channel)
+                return offer.package.splitAssets.first(where: { $0.name == slotName && $0.download })
+            } catch let error as StoreAPIError where error.status == 404 || error.status == 410 {
+                return nil
+            }
+        }()
+
+        guard let matchedAsset,
+              let rawURL = matchedAsset.url,
+              let remoteSHA = matchedAsset.sha256,
+              let remoteSize = matchedAsset.size,
+              remoteSHA == expectedSHA,
+              remoteSize == expectedSize else {
+            throw StoreInstallError.updateBaseGameForDLC(appName: app.manifest.name, slotName: slotName)
+        }
+
+        let url = client.site.assetURL(for: rawURL)
+        guard client.site.allows(url) else { throw StoreInstallError.badPackage }
+
+        let tempFile = downloads.appendingPathComponent("dlc-\(expectedSHA)-\(UUID().uuidString).gzla")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+        do {
+            try await downloader.download(url, to: tempFile, size: expectedSize, sha256: expectedSHA,
+                                          limit: Manifest.maxAssetPackBytes, progress: progress)
+        } catch DownloadError.http(let status) where status == 404 || status == 410 {
+            throw StoreInstallError.updateBaseGameForDLC(appName: app.manifest.name, slotName: slotName)
+        } catch {
+            if Task.isCancelled || error is CancellationError {
+                try? FileManager.default.removeItem(at: tempFile.appendingPathExtension("part"))
+                throw CancellationError()
+            }
+            throw error
+        }
+
+        try commitLock.withLock {
+            try library.installAsset(tempFile, name: slotName, for: appID, isRunning: isRunning)
+        }
+    }
+
+    /// Removes an optional hosted DLC from an already-installed app using its archived `.CHECKSUMS`.
+    public func removeDLC(appID: String, slotName: String, isRunning: (String) -> Bool) throws {
+        try commitLock.withLock {
+            try library.removeAsset(named: slotName, from: appID, isRunning: isRunning)
+        }
     }
 
     /// Sets the channel an installed Store app is updated from, keeping the rest of
@@ -161,7 +249,9 @@ public final class StoreInstaller: @unchecked Sendable {
     }
 
     private func install(repo: String, repositoryID: UInt64?, id: String, kind: String, version: String, tag: String,
-                         package: StorePackage, channel: StoreChannel, replaces: String?, isRunning: @escaping (String) -> Bool,
+                         package: StorePackage, channel: StoreChannel, replaces: String?,
+                         selectedOptionalAssets: Set<String> = [], localAssetStore: LocalAssetStore? = nil,
+                         isRunning: @escaping (String) -> Bool,
                          beginInstall: @Sendable () async throws -> Void,
                          progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> InstalledApp {
         guard isValidAppID(id) else { throw StoreInstallError.badPackage }
@@ -179,27 +269,66 @@ public final class StoreInstaller: @unchecked Sendable {
             throw StoreInstallError.badPackage
         }
 
+        // Determine which optional hosted DLCs were already installed so hot updates preserve them
+        // without ever auto-downloading unchecked optional DLCs.
+        let existingHosted = Set(library.installedHostedAssets(of: id))
+        let existingBindings = localAssetStore?.loadBindings().apps[id] ?? [:]
+
         struct ResolvedStoreAsset {
             var manifest: ManifestAsset
+            var size: UInt64
+            var sha256: String
             var url: URL
         }
         var resolvedAssets: [ResolvedStoreAsset] = []
+        var locallyBoundSlots = Set<String>()
         if !package.splitAssets.isEmpty {
             guard package.splitAssets.count <= Manifest.maxAssets else { throw StoreInstallError.badPackage }
             var seenNames = Set<String>()
             for asset in package.splitAssets {
+                guard isValidAssetName(asset.name), seenNames.insert(asset.name).inserted,
+                      isValidAssetMount(asset.mount) else {
+                    throw StoreInstallError.badPackage
+                }
+                guard asset.download else {
+                    // Never download download=false slots.
+                    continue
+                }
+                // Check if this slot already has an active local binding or cache hit (0 disk traversal!).
+                let hasLocalBinding: Bool = {
+                    if let binding = existingBindings[asset.name], LocalAssetStore.isBindingOnline(binding) {
+                        return true
+                    }
+                    if !existingHosted.contains(asset.name),
+                       localAssetStore?.cachedMatch(for: id, slot: asset.name, kind: asset.kind) != nil {
+                        return true
+                    }
+                    return false
+                }()
+                if hasLocalBinding && !existingHosted.contains(asset.name) {
+                    locallyBoundSlots.insert(asset.name)
+                    continue
+                }
+                // Skip optional DLCs unless explicitly selected or already installed before hot update.
+                if !asset.required && !selectedOptionalAssets.contains(asset.name) && !existingHosted.contains(asset.name) {
+                    continue
+                }
                 guard let assetRawURL = asset.url, let assetSHA = asset.sha256, let assetSize = asset.size else {
                     throw StoreInstallError.notReady
                 }
                 let assetURL = client.site.assetURL(for: assetRawURL)
-                guard isValidAssetName(asset.name), seenNames.insert(asset.name).inserted,
-                      isValidAssetMount(asset.mount),
-                      isSHA256Hex(assetSHA), assetSize > 0, assetSize <= Manifest.maxAssetPackBytes,
+                guard isSHA256Hex(assetSHA), assetSize > 0, assetSize <= Manifest.maxAssetPackBytes,
                       client.site.allows(assetURL) else {
                     throw StoreInstallError.badPackage
                 }
+                let manifestAsset = ManifestAsset(name: asset.name, mount: asset.mount, kind: asset.kind,
+                                                  download: true, required: asset.required, title: asset.title,
+                                                  titles: asset.titles, detect: asset.detect,
+                                                  size: assetSize, sha256: assetSHA)
                 resolvedAssets.append(ResolvedStoreAsset(
-                    manifest: ManifestAsset(name: asset.name, mount: asset.mount, size: assetSize, sha256: assetSHA),
+                    manifest: manifestAsset,
+                    size: assetSize,
+                    sha256: assetSHA,
                     url: assetURL
                 ))
             }
@@ -221,7 +350,7 @@ public final class StoreInstaller: @unchecked Sendable {
             for temp in tempFiles { try? FileManager.default.removeItem(at: temp) }
         }
 
-        let totalBytes = size + assetsToDownload.reduce(UInt64(0)) { $0 + $1.manifest.size }
+        let totalBytes = size + assetsToDownload.reduce(UInt64(0)) { $0 + $1.size }
         var completedBytes: UInt64 = 0
 
         func downloadVerified(_ remoteURL: URL, to localFile: URL, expectedSize: UInt64, expectedSHA: String,
@@ -245,17 +374,17 @@ public final class StoreInstaller: @unchecked Sendable {
         completedBytes += size
 
         for asset in assetsToDownload {
-            let assetFile = downloads.appendingPathComponent("\(asset.manifest.sha256).gzla")
+            let assetFile = downloads.appendingPathComponent("\(asset.sha256).gzla")
             if !tempFiles.contains(assetFile) { tempFiles.append(assetFile) }
-            try await downloadVerified(asset.url, to: assetFile, expectedSize: asset.manifest.size,
-                                       expectedSHA: asset.manifest.sha256, base: completedBytes, total: totalBytes)
-            completedBytes += asset.manifest.size
+            try await downloadVerified(asset.url, to: assetFile, expectedSize: asset.size,
+                                       expectedSHA: asset.sha256, base: completedBytes, total: totalBytes)
+            completedBytes += asset.size
             assetSources[asset.manifest.name] = .archive(assetFile)
         }
 
         try await beginInstall()
         try Task.checkCancellation()
-        let originAssets = resolvedAssets.isEmpty ? nil : resolvedAssets.map(\.manifest)
+        let originAssets = resolvedAssets.isEmpty ? nil : resolvedAssets.compactMap(\.manifest.hostedOriginRecord)
         let origin = StoreOrigin(repo: repo, repositoryID: repositoryID, version: version, tag: tag,
                                  sha256: sha256, channel: channel, assets: originAssets)
 
@@ -265,8 +394,11 @@ public final class StoreInstaller: @unchecked Sendable {
         var remainingRetries = resolvedAssets.count
         while true {
             do {
-                return try commit(file, assets: assetSources, origin: origin,
-                                  id: id, replaces: replaces, isRunning: isRunning)
+                let installed = try commit(file, assets: assetSources, locallyBoundSlots: locallyBoundSlots,
+                                           origin: origin, id: id, replaces: replaces, isRunning: isRunning)
+                // Consult existing asset-index.json cache ONLY (zero disk traversal!).
+                _ = try? localAssetStore?.autoBindFromCache(for: installed.manifest)
+                return installed
             } catch PackageError.assetReuseInvalid(let failedName, _) where remainingRetries > 0 {
                 remainingRetries -= 1
                 guard let asset = resolvedAssets.first(where: { $0.manifest.name == failedName }),
@@ -274,18 +406,19 @@ public final class StoreInstaller: @unchecked Sendable {
                     throw StoreInstallError.badPackage
                 }
                 try Task.checkCancellation()
-                let assetFile = downloads.appendingPathComponent("\(asset.manifest.sha256).gzla")
+                let assetFile = downloads.appendingPathComponent("\(asset.sha256).gzla")
                 if !tempFiles.contains(assetFile) { tempFiles.append(assetFile) }
-                let fallbackTotal = completedBytes + asset.manifest.size
-                try await downloadVerified(asset.url, to: assetFile, expectedSize: asset.manifest.size,
-                                           expectedSHA: asset.manifest.sha256, base: completedBytes, total: fallbackTotal)
+                let fallbackTotal = completedBytes + asset.size
+                try await downloadVerified(asset.url, to: assetFile, expectedSize: asset.size,
+                                           expectedSHA: asset.sha256, base: completedBytes, total: fallbackTotal)
                 completedBytes = fallbackTotal
                 assetSources[failedName] = .archive(assetFile)
             }
         }
     }
 
-    private func commit(_ file: URL, assets: [String: AssetPackSource]?, origin: StoreOrigin, id: String, replaces: String?,
+    private func commit(_ file: URL, assets: [String: AssetPackSource]?, locallyBoundSlots: Set<String> = [],
+                        origin: StoreOrigin, id: String, replaces: String?,
                         isRunning: (String) -> Bool) throws -> InstalledApp {
         commitLock.lock()
         defer { commitLock.unlock() }
@@ -297,7 +430,8 @@ public final class StoreInstaller: @unchecked Sendable {
         // Replacing the same gizlet keeps the fields of its record this version does not know; a copy
         // from elsewhere is replaced with its record.
         let kept = current.flatMap { app in sameRepository(self.origin(for: app)?.repo, origin.repo) ? originFields(for: app) : nil }
-        return try library.install(file, assets: assets, expectedID: id, origin: origin, keeping: kept, isRunning: isRunning)
+        return try library.install(file, assets: assets, locallyBoundSlots: locallyBoundSlots,
+                                   expectedID: id, origin: origin, keeping: kept, isRunning: isRunning)
     }
 
     /// Fails when an update no longer fits what is installed. An install replaces

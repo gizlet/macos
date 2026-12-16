@@ -142,8 +142,10 @@ public final class HandheldModel {
     /// Downloads `id`'s newest handheld package in the background, unless it is
     /// cached already. With `repo`, for an update of a card's app that may not be
     /// starred: kept until the Launcher quits. `skipAssetSHAs` skips downloading
-    /// `.gzla` packs already present on the card (0 B transfer).
-    func start(_ id: String, repo: String? = nil, channel: StoreChannel? = nil, skipAssetSHAs: Set<String> = []) {
+    /// `.gzla` packs already present on the card (0 B transfer). `includeOptionalAssets`
+    /// downloads specified optional hosted DLCs alongside required assets.
+    func start(_ id: String, repo: String? = nil, channel: StoreChannel? = nil,
+               skipAssetSHAs: Set<String> = [], includeOptionalAssets: Set<String> = []) {
         if repo != nil { keptForCards.insert(id) }
         let known = repo.map { (repo: $0, channel: channel ?? .stable) }
         guard tasks[id] == nil, let source = known ?? source(of: id) else { return }
@@ -166,7 +168,8 @@ public final class HandheldModel {
             do {
                 await app.ensureSiteReady()
                 let package = try await cache.update(repo: source.repo, channel: source.channel, site: app.site,
-                                                     skipAssetSHAs: skipAssetSHAs) { done, total in
+                                                     skipAssetSHAs: skipAssetSHAs,
+                                                     includeOptionalAssets: includeOptionalAssets) { done, total in
                     guard let total, total > 0 else { return }
                     let fraction = min(1, Double(done) / Double(total))
                     Task { @MainActor [weak self] in
@@ -437,25 +440,46 @@ public final class HandheldModel {
                                              sha256: asset.sha256, rawURL: remoteURL, expectedID: appID, site: app.site)
     }
 
+    /// Ensures an optional hosted `.gzla` asset pack is cached and inspected on this Mac.
+    func ensureOptionalAsset(_ asset: CachedHandheldAsset, appID: String) async throws -> URL {
+        let staged = StagedAsset(name: asset.name, mount: asset.mount, file: asset.file, size: asset.size,
+                                 sha256: asset.sha256, unpackedBytes: roundUpToBlock(asset.size),
+                                 unpackedKnown: false, source: cache.cachedAssetURL(for: asset),
+                                 reuse: false, downloadURL: asset.url)
+        let url = try await ensureAsset(staged, appID: appID)
+        if inspectedAssets[asset.sha256] == nil {
+            let expected = asset.manifestAsset
+            let pack = try await Task.detached(priority: .userInitiated) {
+                try HandheldAssetPack.inspect(url, expected: expected, appID: appID)
+            }.value
+            inspectedAssets[pack.sha256] = pack
+            app.cardModel?.unpackedSizeKnown(sha256: pack.sha256, bytes: pack.unpackedBytes)
+        }
+        return url
+    }
+
     @discardableResult
     private func inspectNow(_ package: CachedHandheldPackage, skipAssetSHAs: Set<String> = []) async -> HandheldPackage? {
         if let existing = inspected[package.sha256],
-           package.splitAssets.allSatisfy({ skipAssetSHAs.contains($0.sha256) || inspectedAssets[$0.sha256] != nil }) {
+           package.requiredHostedAssets.allSatisfy({ skipAssetSHAs.contains($0.sha256) || inspectedAssets[$0.sha256] != nil }) {
             return existing
         }
         guard let url = package.url else { return nil }
         let id = package.id
         let cache = cache
-        let assets = package.splitAssets
+        let assets = package.hostedAssets
         let result = await Task.detached(priority: .userInitiated) { () -> (HandheldPackage, [String: HandheldAssetPack])? in
             guard let checked = try? HandheldPackage.inspect(url, for: .r36, expectedID: id) else { return nil }
             var checkedAssets: [String: HandheldAssetPack] = [:]
             if !assets.isEmpty {
                 for asset in assets {
                     if skipAssetSHAs.contains(asset.sha256) { continue }
-                    guard let assetURL = cache.cachedAssetURL(for: asset),
-                          let pack = try? HandheldAssetPack.inspect(assetURL, expected: asset.manifestAsset, appID: id) else { return nil }
-                    checkedAssets[asset.name] = pack
+                    if let assetURL = cache.cachedAssetURL(for: asset) {
+                        guard let pack = try? HandheldAssetPack.inspect(assetURL, expected: asset.manifestAsset, appID: id) else { return nil }
+                        checkedAssets[asset.name] = pack
+                    } else if asset.required {
+                        return nil
+                    }
                 }
                 guard (try? HandheldAssetPack.validateSplitBundle(code: checked, assets: checkedAssets)) != nil else { return nil }
             }
@@ -481,20 +505,23 @@ public final class HandheldModel {
     /// only weakly meanwhile: a model that went is never touched.
     private func inspect(_ package: CachedHandheldPackage) {
         let sha256 = package.sha256
-        let allInspected = inspected[sha256] != nil && package.splitAssets.allSatisfy { inspectedAssets[$0.sha256] != nil }
+        let allInspected = inspected[sha256] != nil && package.requiredHostedAssets.allSatisfy { inspectedAssets[$0.sha256] != nil }
         guard !allInspected, !checking.contains(sha256), let url = package.url else { return }
         checking.insert(sha256)
         let id = package.id
         let cache = cache
-        let assets = package.splitAssets
+        let assets = package.hostedAssets
         let hashing = Task.detached(priority: .utility) { () -> (HandheldPackage, [String: HandheldAssetPack])? in
             guard let checked = try? HandheldPackage.inspect(url, for: .r36, expectedID: id) else { return nil }
             var checkedAssets: [String: HandheldAssetPack] = [:]
             if !assets.isEmpty {
                 for asset in assets {
-                    guard let assetURL = cache.cachedAssetURL(for: asset),
-                          let pack = try? HandheldAssetPack.inspect(assetURL, expected: asset.manifestAsset, appID: id) else { return nil }
-                    checkedAssets[asset.name] = pack
+                    if let assetURL = cache.cachedAssetURL(for: asset) {
+                        guard let pack = try? HandheldAssetPack.inspect(assetURL, expected: asset.manifestAsset, appID: id) else { return nil }
+                        checkedAssets[asset.name] = pack
+                    } else if asset.required {
+                        return nil
+                    }
                 }
                 guard (try? HandheldAssetPack.validateSplitBundle(code: checked, assets: checkedAssets)) != nil else { return nil }
             }

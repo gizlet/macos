@@ -280,6 +280,101 @@ public struct CardInstallResult: Decodable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey { case id, version, files, bytes, replaced, starred }
 }
 
+/// `asset_add`: installs or replaces a single hosted `.gzla` asset pack on an installed card app (gizlet-card 0.6.0+).
+public struct CardAssetAddRequest: Equatable, Sendable {
+    public var app: String
+    public var name: String
+    public var mount: String
+    public var size: UInt64
+    public var sha256: String
+    public var source: CardInstallAsset.Source
+
+    public init(app: String, name: String, mount: String = "", size: UInt64, sha256: String, source: CardInstallAsset.Source) {
+        self.app = app
+        self.name = name
+        self.mount = mount
+        self.size = size
+        self.sha256 = sha256
+        self.source = source
+    }
+
+    var arguments: [String: Any] {
+        var assetObj: [String: Any] = [
+            "name": name,
+            "mount": mount,
+            "size": size,
+            "sha256": sha256,
+        ]
+        switch source {
+        case .host(let url): assetObj["src"] = url.path
+        case .inbox(let file): assetObj["inbox"] = file
+        }
+        return [
+            CardInstallRequest.appKey: app,
+            "asset": assetObj,
+        ]
+    }
+}
+
+/// `asset_add` result from gizlet-card 0.6.0+.
+public struct CardAssetAddResult: Decodable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var mount: String
+    public var files: Int
+    public var bytes: UInt64
+    public var replaced: Bool
+
+    public init(id: String, name: String, mount: String = "", files: Int, bytes: UInt64, replaced: Bool) {
+        self.id = id
+        self.name = name
+        self.mount = mount
+        self.files = files
+        self.bytes = bytes
+        self.replaced = replaced
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, mount, files, bytes, replaced }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        mount = try c.decodeIfPresent(String.self, forKey: .mount) ?? ""
+        files = try c.decodeIfPresent(Int.self, forKey: .files) ?? 0
+        bytes = try c.decodeIfPresent(UInt64.self, forKey: .bytes) ?? 0
+        replaced = try c.decodeIfPresent(Bool.self, forKey: .replaced) ?? false
+    }
+}
+
+/// `asset_remove` result from gizlet-card 0.6.0+.
+public struct CardAssetRemoveResult: Decodable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var removed: Bool
+    public var files: Int
+    public var bytes: UInt64
+
+    public init(id: String, name: String, removed: Bool, files: Int = 0, bytes: UInt64 = 0) {
+        self.id = id
+        self.name = name
+        self.removed = removed
+        self.files = files
+        self.bytes = bytes
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, removed, files, bytes }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        removed = try c.decodeIfPresent(Bool.self, forKey: .removed) ?? false
+        files = try c.decodeIfPresent(Int.self, forKey: .files) ?? 0
+        bytes = try c.decodeIfPresent(UInt64.self, forKey: .bytes) ?? 0
+    }
+}
+
 /// `uninstall`: whether the app was there to remove.
 public struct CardUninstallResult: Decodable, Equatable, Sendable {
     public var removed: Bool
@@ -374,6 +469,34 @@ public final class CardToolClient: @unchecked Sendable {
         var args: [String: Any] = [CardInstallRequest.appKey: id]
         if let kind { args["kind"] = kind.rawValue }
         return try await call("uninstall", args, as: CardUninstallResult.self)
+    }
+
+    /// Installs or replaces a single hosted `.gzla` DLC pack on an installed app (gizlet-card 0.6.0+).
+    /// Translates `unsupported`/`invalid` unknown-op responses from older gizlet-card binaries (e.g. v0.5.0) into `card_tool_upgrade_required`.
+    public func assetAdd(_ request: CardAssetAddRequest, progress: (@Sendable (CardProgress) -> Void)? = nil) async throws -> CardAssetAddResult {
+        do {
+            return try await call("asset_add", request.arguments, as: CardAssetAddResult.self, progress: progress)
+        } catch let error as CardToolError where Self.isUnknownOperation(error) {
+            throw CardToolError(code: "card_tool_upgrade_required",
+                                message: "Managing individual DLC packs on a card requires gizlet-card 0.6.0 or later")
+        }
+    }
+
+    /// Removes an optional hosted DLC pack from an installed app on the card (gizlet-card 0.6.0+).
+    /// Translates `unsupported`/`invalid` unknown-op responses from older gizlet-card binaries (e.g. v0.5.0) into `card_tool_upgrade_required`.
+    public func assetRemove(app id: String, name: String) async throws -> CardAssetRemoveResult {
+        do {
+            return try await call("asset_remove", [CardInstallRequest.appKey: id, "name": name], as: CardAssetRemoveResult.self)
+        } catch let error as CardToolError where Self.isUnknownOperation(error) {
+            throw CardToolError(code: "card_tool_upgrade_required",
+                                message: "Removing individual DLC packs from a card requires gizlet-card 0.6.0 or later")
+        }
+    }
+
+    private static func isUnknownOperation(_ error: CardToolError) -> Bool {
+        guard error.code == "unsupported" || error.code == "invalid" else { return false }
+        let msg = error.message.lowercased()
+        return msg.contains("unknown operation") || msg.contains("unknown op")
     }
 
     public func list(_ path: String) async throws -> [CardFileEntry] {

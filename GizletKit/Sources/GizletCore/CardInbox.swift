@@ -49,15 +49,18 @@ public struct CardPackage: Decodable, Equatable, Sendable, Identifiable {
     public var origin: CardOrigin?
     /// App IDs that depend on this runtime, returned by gizlet-card 0.4.0+.
     public var dependents: [String]?
+    /// Sorted names of hosted `.gzla` asset slots installed on disk, returned by gizlet-card 0.6.0+.
+    public var installedAssets: [String]?
 
     public init(kind: PackageKind, id: String, manifest: CardManifest?, bytes: UInt64? = nil,
-                origin: CardOrigin? = nil, dependents: [String]? = nil) {
+                origin: CardOrigin? = nil, dependents: [String]? = nil, installedAssets: [String]? = nil) {
         self.kind = kind
         self.id = id
         self.manifest = manifest
         self.bytes = bytes
         self.origin = origin
         self.dependents = dependents
+        self.installedAssets = installedAssets
     }
 
     public init(from decoder: Decoder) throws {
@@ -68,9 +71,13 @@ public struct CardPackage: Decodable, Equatable, Sendable, Identifiable {
         bytes = try? container.decodeIfPresent(UInt64.self, forKey: .bytes)
         origin = try? container.decodeIfPresent(CardOrigin.self, forKey: .origin)
         dependents = try? container.decodeIfPresent([String].self, forKey: .dependents)
+        installedAssets = try? container.decodeIfPresent([String].self, forKey: .installedAssets)
     }
 
-    enum CodingKeys: String, CodingKey { case kind, id, manifest, bytes, origin, dependents }
+    enum CodingKeys: String, CodingKey {
+        case kind, id, manifest, bytes, origin, dependents
+        case installedAssets = "installed_assets"
+    }
 
     public var version: String { manifest?.version ?? "" }
     public func name(for language: String) -> String { manifest?.name(for: language) ?? id }
@@ -325,11 +332,13 @@ private struct LossyMap<Value: Decodable>: Decodable {
 // MARK: plan.json
 
 /// `device/inbox/plan.json`: the changes the handheld makes at its next boot.
-/// Uses `schema: 1` when no change carries split assets and `schema: 2` when any change does.
+/// Uses `schema: 1` for plain installs, `schema: 2` when any `install` carries split assets,
+/// and `schema: 3` when any change uses `asset_add` or `asset_remove`.
 public struct InboxPlan: Codable, Equatable, Sendable {
     public static let schema = 1
     public static let splitSchema = 2
-    public static let supportedSchemas: Set<Int> = [1, 2]
+    public static let assetSlotsSchema = 3
+    public static let supportedSchemas: Set<Int> = [1, 2, 3]
 
     public var schema: Int
     public var id: String
@@ -338,7 +347,13 @@ public struct InboxPlan: Codable, Equatable, Sendable {
     public var changes: [PlanChange]
 
     public init(id: String, from: String, created: String, changes: [PlanChange]) {
-        schema = changes.contains { !($0.assets?.isEmpty ?? true) } ? Self.splitSchema : Self.schema
+        if changes.contains(where: { $0.op == "asset_add" || $0.op == "asset_remove" }) {
+            schema = Self.assetSlotsSchema
+        } else if changes.contains(where: { !($0.assets?.isEmpty ?? true) }) {
+            schema = Self.splitSchema
+        } else {
+            schema = Self.schema
+        }
         self.id = id
         self.from = from
         self.created = created
@@ -399,7 +414,7 @@ public struct PlanAsset: Codable, Equatable, Hashable, Sendable {
     }
 }
 
-/// One change of a plan: `uninstall`, `install` (a new install or an update) or `system`.
+/// One change of a plan: `uninstall`, `install`, `asset_add`, `asset_remove`, or `system`.
 public struct PlanChange: Codable, Equatable, Sendable {
     public var op: String
     public var id: String?
@@ -415,14 +430,26 @@ public struct PlanChange: Codable, Equatable, Sendable {
     public var tag: String?
     public var dir: String?
     public var assets: [PlanAsset]?
+    /// Asset slot name for `asset_add` and `asset_remove` (Inbox schema 3).
+    public var name: String?
+    /// Asset mount path for `asset_add` (Inbox schema 3).
+    public var mount: String?
 
     enum CodingKeys: String, CodingKey {
-        case op, id, kind, file, version, size, sha256, repo, channel, favorite, tag, dir, assets
+        case op, id, kind, file, version, size, sha256, repo, channel, favorite, tag, dir, assets, name, mount
         case repositoryID = "repository_id"
     }
 
     public static func uninstall(_ id: String, kind: PackageKind) -> PlanChange {
         PlanChange(op: "uninstall", id: id, kind: kind.rawValue)
+    }
+
+    public static func assetAdd(id: String, name: String, mount: String = "", size: UInt64, sha256: String, file: String) -> PlanChange {
+        PlanChange(op: "asset_add", id: id, file: file, size: size, sha256: sha256, name: name, mount: mount)
+    }
+
+    public static func assetRemove(id: String, name: String) -> PlanChange {
+        PlanChange(op: "asset_remove", id: id, name: name)
     }
 
     public static func system(tag: String) -> PlanChange {
@@ -627,18 +654,26 @@ public struct SystemStage: Equatable, Sendable {
 public enum CardChange: Equatable, Sendable {
     case uninstall(id: String, kind: PackageKind)
     case install(StagedPackage)
+    case assetAdd(appID: String, asset: StagedAsset)
+    case assetRemove(appID: String, name: String)
     case system(SystemStage)
 
-    /// What the change is keyed by: the package ID, or `system`.
+    /// What the change is keyed by: the package ID, per-asset key, or `system`.
     public var key: String {
         switch self {
         case .uninstall(let id, _): id
         case .install(let package): package.id
+        case .assetAdd(let appID, let asset): Self.assetKey(appID: appID, name: asset.name)
+        case .assetRemove(let appID, let name): Self.assetKey(appID: appID, name: name)
         case .system: Self.systemKey
         }
     }
 
     public static let systemKey = "\u{0}system"
+
+    public static func assetKey(appID: String, name: String) -> String {
+        "\(appID)\u{0}asset:\(name)"
+    }
 
     /// What a plan says of it. Two changes saying the same are the same change,
     /// whether it is copied from this Mac or already in the inbox.
@@ -646,6 +681,10 @@ public enum CardChange: Equatable, Sendable {
         switch self {
         case .uninstall(let id, let kind): .uninstall(id, kind: kind)
         case .install(let package): package.change
+        case .assetAdd(let appID, let asset):
+            .assetAdd(id: appID, name: asset.name, mount: asset.mount, size: asset.size, sha256: asset.sha256, file: asset.file)
+        case .assetRemove(let appID, let name):
+            .assetRemove(id: appID, name: name)
         case .system(let system): .system(tag: system.tag)
         }
     }
@@ -655,7 +694,7 @@ public enum CardChange: Equatable, Sendable {
         switch self {
         case .uninstall(_, let kind): kind == .app
         case .install(let package): package.kind == .app
-        case .system: false
+        case .assetAdd, .assetRemove, .system: false
         }
     }
 
@@ -664,20 +703,18 @@ public enum CardChange: Equatable, Sendable {
         switch self {
         case .uninstall(_, let kind): kind == .runtime
         case .install(let package): package.kind == .runtime
-        case .system: false
+        case .assetAdd, .assetRemove, .system: false
         }
     }
 
-    /// Whether this Mac carries it out itself, as it writes the card: an app or
-    /// runtime change, on a card whose packages it installs (`CardWrite.appsDirect`).
-    /// Services and the system go through the inbox, for the handheld (they
-    /// need systemd, the service confirmation and the system update's trial
-    /// and rollback), and so do apps and runtimes on any other card.
+    /// Whether this Mac carries it out itself, as it writes the card: an app,
+    /// runtime, or asset DLC change, on a card whose packages it installs (`CardWrite.appsDirect`).
     public func isDirect(appsDirect: Bool) -> Bool {
         guard appsDirect else { return false }
         switch self {
         case .uninstall(_, let kind): return kind != .service
         case .install(let package): return package.kind != .service
+        case .assetAdd, .assetRemove: return true
         case .system: return false
         }
     }
@@ -720,7 +757,8 @@ public enum CardPlan {
             throw change.key == CardChange.systemKey ? CardPlanError.twoSystemUpdates : CardPlanError.duplicate(change.key)
         }
         var uninstalls: [PlanChange] = [], runtimeUninstalls: [PlanChange] = []
-        var runtimeInstalls: [PlanChange] = [], otherInstalls: [PlanChange] = [], systems: [PlanChange] = []
+        var runtimeInstalls: [PlanChange] = [], otherInstalls: [PlanChange] = []
+        var assetChanges: [PlanChange] = [], systems: [PlanChange] = []
         var files: [CardStageFile] = [], dirs: [CardStageDirectory] = []
         var seenFiles = Set<String>()
         for change in changes {
@@ -748,13 +786,21 @@ public enum CardPlan {
                         files.append(CardStageFile(name: assetFile, src: asset.source?.path, size: asset.size, sha256: asset.sha256))
                     }
                 }
+            case .assetAdd(_, let asset):
+                guard isInboxName(asset.file) else { throw CardPlanError.badName(asset.file) }
+                assetChanges.append(change.planChange)
+                if seenFiles.insert(asset.file).inserted {
+                    files.append(CardStageFile(name: asset.file, src: asset.source?.path, size: asset.size, sha256: asset.sha256))
+                }
+            case .assetRemove:
+                assetChanges.append(change.planChange)
             case .system(let system):
                 guard isInboxName(system.directory) else { throw CardPlanError.badName(system.directory) }
                 systems.append(change.planChange)
                 dirs.append(CardStageDirectory(name: system.directory, src: system.source?.path))
             }
         }
-        let ordered = uninstalls + runtimeUninstalls + runtimeInstalls + otherInstalls + systems
+        let ordered = uninstalls + runtimeUninstalls + runtimeInstalls + otherInstalls + assetChanges + systems
         let plan = ordered.isEmpty ? nil : InboxPlan(id: id, from: from, created: InboxPlan.timestamp(created), changes: ordered)
         return StagePlan(plan: plan, files: files, dirs: dirs)
     }
@@ -779,12 +825,17 @@ public enum CardPlan {
                     guard attributes?[.type] as? FileAttributeType == .typeRegular, attributes?[.size] as? UInt64 == asset.size,
                           (try? sha256(of: source)) == asset.sha256 else { throw CardPlanError.sourceChanged(asset.file) }
                 }
+            case .assetAdd(_, let asset):
+                guard let source = asset.source else { continue }
+                let attributes = try? fm.attributesOfItem(atPath: source.path)
+                guard attributes?[.type] as? FileAttributeType == .typeRegular, attributes?[.size] as? UInt64 == asset.size,
+                      (try? sha256(of: source)) == asset.sha256 else { throw CardPlanError.sourceChanged(asset.file) }
             case .system(let system):
                 guard let source = system.source else { continue }
                 var isDirectory: ObjCBool = false
                 guard fm.fileExists(atPath: source.path, isDirectory: &isDirectory), isDirectory.boolValue,
                       fm.fileExists(atPath: source.appendingPathComponent("manifest.json").path) else { throw CardPlanError.sourceChanged(system.directory) }
-            case .uninstall:
+            case .uninstall, .assetRemove:
                 continue
             }
         }
@@ -800,9 +851,11 @@ public enum CardPlan {
                 for asset in package.assets {
                     if let source = asset.source { result.insert(source.standardizedFileURL) }
                 }
+            case .assetAdd(_, let asset):
+                if let source = asset.source { result.insert(source.standardizedFileURL) }
             case .system(let system):
                 if let source = system.source { result.insert(source.standardizedFileURL) }
-            case .uninstall:
+            case .uninstall, .assetRemove:
                 break
             }
         }
@@ -880,6 +933,18 @@ public enum CardPlan {
                                               size: size, sha256: sha256,
                                               unpackedBytes: totalUnpacked, source: nil,
                                               store: store, favorite: change.favorite ?? false, assets: stagedAssets))
+            case "asset_add":
+                guard let id = change.id, let name = change.name, let file = change.file,
+                      let size = change.size, let sha256 = change.sha256, present[file] == size else { return nil }
+                let known = unpackedSizes[sha256] != nil || entries[file]?.unpackedEstimate != nil
+                let unpacked = unpackedSizes[sha256] ?? entries[file]?.unpackedEstimate ?? roundUpToBlock(size)
+                return .assetAdd(appID: id, asset: StagedAsset(
+                    name: name, mount: change.mount ?? "", file: file, size: size, sha256: sha256,
+                    unpackedBytes: unpacked, unpackedKnown: known, source: nil, reuse: false
+                ))
+            case "asset_remove":
+                guard let id = change.id, let name = change.name else { return nil }
+                return .assetRemove(appID: id, name: name)
             case "system":
                 guard let tag = change.tag, let bytes = present[SystemStage.directoryName(tag)] else { return nil }
                 return .system(SystemStage(tag: tag, source: nil, bytes: bytes))
@@ -915,11 +980,25 @@ public struct CardWrite: Equatable, Sendable {
     /// The packages to install or update, in order: shared runtimes first,
     /// then apps, from this Mac or from the inbox (`source` nil).
     public var installs: [StagedPackage]
+    /// Individual optional DLC packs to add directly on the card (`gizlet-card 0.6.0+`).
+    public var assetAdds: [(appID: String, asset: StagedAsset)]
+    /// Individual optional DLC packs to remove directly from the card (`gizlet-card 0.6.0+`).
+    public var assetRemoves: [(appID: String, name: String)]
     /// The changes the card's plan holds now.
     public var cardPlan: [PlanChange]?
     /// The changes the plan may name, `inbox` and `carried`, in the page's order:
     /// a plan left as it was is written as it was.
     public var planned: [CardChange]
+
+    public static func == (lhs: CardWrite, rhs: CardWrite) -> Bool {
+        lhs.inbox == rhs.inbox && lhs.carried == rhs.carried && lhs.uninstalls == rhs.uninstalls
+            && lhs.installs == rhs.installs
+            && lhs.assetAdds.count == rhs.assetAdds.count
+            && zip(lhs.assetAdds, rhs.assetAdds).allSatisfy { $0.appID == $1.appID && $0.asset == $1.asset }
+            && lhs.assetRemoves.count == rhs.assetRemoves.count
+            && zip(lhs.assetRemoves, rhs.assetRemoves).allSatisfy { $0.appID == $1.appID && $0.name == $1.name }
+            && lhs.cardPlan == rhs.cardPlan && lhs.planned == rhs.planned
+    }
 
     /// Whether this Mac installs a card's apps itself (contract §6 and its
     /// amendment): when the card has a valid profile (`boot_profile`), or its
@@ -938,12 +1017,18 @@ public struct CardWrite: Equatable, Sendable {
         let carried = direct.filter { onCard.contains($0) }
         var nonRuntimeUninstalls: [String] = [], runtimeUninstalls: [String] = []
         var runtimeInstalls: [StagedPackage] = [], otherInstalls: [StagedPackage] = []
+        var assetAdds: [(appID: String, asset: StagedAsset)] = []
+        var assetRemoves: [(appID: String, name: String)] = []
         for change in direct {
             switch change {
             case .uninstall(let id, let kind):
                 if kind == .runtime { runtimeUninstalls.append(id) } else { nonRuntimeUninstalls.append(id) }
             case .install(let package):
                 if package.kind == .runtime { runtimeInstalls.append(package) } else { otherInstalls.append(package) }
+            case .assetAdd(let appID, let asset):
+                assetAdds.append((appID, asset))
+            case .assetRemove(let appID, let name):
+                assetRemoves.append((appID, name))
             case .system:
                 break
             }
@@ -952,6 +1037,8 @@ public struct CardWrite: Equatable, Sendable {
                          carried: carried,
                          uninstalls: nonRuntimeUninstalls + runtimeUninstalls,
                          installs: runtimeInstalls + otherInstalls,
+                         assetAdds: assetAdds,
+                         assetRemoves: assetRemoves,
                          cardPlan: cardPlan?.changes,
                          planned: changes.filter { !$0.isDirect(appsDirect: appsDirect) || carried.contains($0) })
     }
@@ -1043,6 +1130,10 @@ public struct CardSpace: Equatable, Sendable {
                         stage += roundUpToBlock(asset.size)
                     }
                 }
+            case .assetAdd(_, let asset):
+                if asset.source != nil && present[asset.file] != asset.size && stagedNames.insert(asset.file).inserted {
+                    stage += roundUpToBlock(asset.size)
+                }
             case .system(let system) where system.source != nil && present[system.directory] == nil:
                 stage += system.bytes
             default:
@@ -1051,10 +1142,14 @@ public struct CardSpace: Equatable, Sendable {
         }
         // The margin covers what writing adds besides the files; nothing from this Mac, none is needed.
         let copiesApps = changes.contains {
-            if case .install(let package) = $0 {
+            switch $0 {
+            case .install(let package):
                 return package.kind != .service && (package.source != nil || package.assets.contains { !$0.reuse && $0.source != nil })
+            case .assetAdd(_, let asset):
+                return asset.source != nil
+            default:
+                return false
             }
-            return false
         }
         let margin = stage > 0 || copiesApps ? reserve : 0
         var shortfall = Int64(stage + (stage > 0 ? reserve : 0)) - Int64(free)
@@ -1073,6 +1168,10 @@ public struct CardSpace: Equatable, Sendable {
             shortfall = max(shortfall, Int64(neededUnpacked + margin) - available)
             available += Int64(freedOld) - Int64(neededUnpacked)
         }
+        for case .assetAdd(_, let asset) in direct {
+            shortfall = max(shortfall, Int64(asset.unpackedBytes + margin) - available)
+            available -= Int64(asset.unpackedBytes)
+        }
         // The stage after the apps deletes the packages of those installed from the inbox.
         for case .install(let package) in direct {
             if package.source == nil {
@@ -1082,7 +1181,10 @@ public struct CardSpace: Equatable, Sendable {
                 available += Int64(present[asset.file].map { roundUpToBlock($0) } ?? 0)
             }
         }
-        // The handheld, at its next start: uninstalls, then installs, then the system.
+        for case .assetAdd(_, let asset) in direct where asset.source == nil {
+            available += Int64(present[asset.file].map { roundUpToBlock($0) } ?? 0)
+        }
+        // The handheld, at its next start: uninstalls, then installs, then asset adds, then the system.
         for case .uninstall(let id, _) in handheld { available += Int64(installed[id] ?? 0) }
         for change in handheld {
             switch change {
@@ -1096,6 +1198,9 @@ public struct CardSpace: Equatable, Sendable {
                     + package.assets.filter { !$0.reuse }.reduce(UInt64(0)) { $0 + roundUpToBlock($1.size) }
                 shortfall = max(shortfall, Int64(neededUnpacked + margin) - available)
                 available += Int64(stagedArchiveBytes) + Int64(freedOld) - Int64(neededUnpacked)
+            case .assetAdd(_, let asset):
+                shortfall = max(shortfall, Int64(asset.unpackedBytes + margin) - available)
+                available += Int64(roundUpToBlock(asset.size)) - Int64(asset.unpackedBytes)
             case .system(let system):
                 shortfall = max(shortfall, Int64(system.bytes + margin) - available)
             default:

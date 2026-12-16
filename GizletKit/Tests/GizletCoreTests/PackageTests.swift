@@ -423,4 +423,83 @@ import Testing
                                                 into: dir.appendingPathComponent("unpack-runner", isDirectory: true))
         #expect(unpackedRunner.runner == "github.com/gizlet/love2d")
     }
+
+    @Test("Schema 5 manifest validation, runner entry in local slot, and optional DLC install/remove lifecycle")
+    func schemaFiveManifestValidationAndOptionalDLCLifecycle() throws {
+        let dir = try temporaryDirectory()
+        let library = AppLibrary(root: DataRoot(url: dir.appendingPathComponent("root", isDirectory: true)))
+
+        // 1. MAX_ASSETS = 8 accepted in Schema 5; 9 slots rejected.
+        let eightSlots = (1...8).map { idx in
+            ManifestAsset(name: "slot\(idx)", mount: "slots/s\(idx)", kind: .dir, download: false, required: false)
+        }
+        let eightManifest = try Manifest.parse(Data(splitManifestJSON(id: "dev.example.s5max", assets: eightSlots).utf8))
+        #expect(eightManifest.schema == 5 && eightManifest.splitAssets.count == 8)
+
+        let nineSlots = eightSlots + [ManifestAsset(name: "slot9", mount: "slots/s9", kind: .dir, download: false, required: false)]
+        #expect(throws: PackageError.self) {
+            _ = try Manifest.parse(Data(splitManifestJSON(id: "dev.example.s5nine", assets: nineSlots).utf8))
+        }
+
+        // 2. Schema 4 rejects Schema 5-only fields (download: false, required: false, kind: file).
+        let s4BadJSON = #"{"schema": 4, "id": "dev.example.s4bad", "name": "Bad", "version": "1.0.0", "target": "\#(hostTarget)", "tier": "lite", "entry": "bin/hello", "assets": [{"name": "rom", "mount": "rom.gba", "kind": "file", "download": false, "required": false}]}"#
+        #expect(throws: PackageError.self) {
+            _ = try Manifest.parse(Data(s4BadJSON.utf8))
+        }
+
+        // 3. Runner + entry pointing into a download=false slot without payload unpacks cleanly.
+        let romSlot = ManifestAsset(name: "rom", mount: "roms/game.gba", kind: .file, download: false, required: true,
+                                    title: "Game ROM", titles: ["zh-CN": "游戏 ROM"])
+        let runnerLocalManifest = splitManifestJSON(
+            id: "dev.example.gba", name: "GBA Runner", version: "1.0.0",
+            entry: "roms/game.gba", assets: [romSlot],
+            extra: #", "runner": "github.com/gizlet/mgba""#
+        )
+        let runnerLocalPkg = try write(makePackage(manifest: runnerLocalManifest, files: []), to: dir, name: "gba.gzl")
+        let unpacked = try library.unpack(runnerLocalPkg, assets: [:], into: dir.appendingPathComponent("unpack-gba", isDirectory: true))
+        #expect(unpacked.schema == 5 && unpacked.runner == "github.com/gizlet/mgba")
+        #expect(romSlot.displayTitle(for: "zh-CN") == "游戏 ROM")
+        #expect(romSlot.displayTitle(for: "en") == "Game ROM")
+
+        // 4. Optional hosted DLC lifecycle: install base without optional DLC -> installAsset -> removeAsset.
+        let basePack = makeAssetPack(id: "dev.example.dlc", name: "base", mount: "assets/base",
+                                     files: [ZipFile(name: "tiles.bin", data: Data("tiles".utf8))])
+        let voicePack = makeAssetPack(id: "dev.example.dlc", name: "voice", mount: "assets/voice",
+                                      files: [ZipFile(name: "jp.ogg", data: Data("ogg-bytes".utf8))])
+        let baseURL = try write(basePack, to: dir, name: "dev.example.dlc-assets-base.gzla")
+        let voiceURL = try write(voicePack, to: dir, name: "dev.example.dlc-assets-voice.gzla")
+        let baseSlot = ManifestAsset(name: "base", mount: "assets/base", kind: .dir, download: true, required: true,
+                                     size: UInt64(basePack.count), sha256: sha256(of: basePack))
+        let voiceSlot = ManifestAsset(name: "voice", mount: "assets/voice", kind: .dir, download: true, required: false,
+                                      title: "Voice Pack", size: UInt64(voicePack.count), sha256: sha256(of: voicePack))
+        let localSlot = ManifestAsset(name: "custom", mount: "assets/custom", kind: .dir, download: false, required: false)
+        let codeBytes = makePackage(
+            manifest: splitManifestJSON(id: "dev.example.dlc", name: "DLC App", version: "1.0.0",
+                                        assets: [baseSlot, voiceSlot, localSlot]),
+            files: [ZipFile(name: "bin/hello", data: helloScript, mode: 0o100755)]
+        )
+        let codeURL = try write(codeBytes, to: dir, name: "dlc.gzl")
+
+        let installed = try library.install(codeURL, assets: ["base": .archive(baseURL)])
+        #expect(library.installedHostedAssets(of: installed.id) == ["base"])
+        #expect(FileManager.default.fileExists(atPath: installed.directory.appendingPathComponent("assets/base/tiles.bin").path))
+        #expect(!FileManager.default.fileExists(atPath: installed.directory.appendingPathComponent("assets/voice/jp.ogg").path))
+
+        // Install optional DLC after base install.
+        try library.installAsset(voiceURL, name: "voice", for: installed.id)
+        #expect(library.installedHostedAssets(of: installed.id) == ["base", "voice"])
+        #expect(FileManager.default.fileExists(atPath: installed.directory.appendingPathComponent("assets/voice/jp.ogg").path))
+
+        // Refuses to remove required slot.
+        #expect(throws: PackageError.assetRequired("base")) {
+            try library.removeAsset(named: "base", from: installed.id)
+        }
+
+        // Removing optional DLC deletes its files & archived CHECKSUMS while keeping base intact.
+        try library.removeAsset(named: "voice", from: installed.id)
+        #expect(library.installedHostedAssets(of: installed.id) == ["base"])
+        #expect(!FileManager.default.fileExists(atPath: installed.directory.appendingPathComponent("assets/voice/jp.ogg").path))
+        #expect(!FileManager.default.fileExists(atPath: installed.directory.appendingPathComponent(".gizlet/assets/voice.CHECKSUMS").path))
+        #expect(FileManager.default.fileExists(atPath: installed.directory.appendingPathComponent("assets/base/tiles.bin").path))
+    }
 }

@@ -218,6 +218,10 @@ func cardChangeText(_ tag: CardChangeTag, _ l: Localizer) -> String {
         return l("On the card · updates to \(version) at next start", "已写入卡 · 下次开机更新到 \(version)", "カードに書き込み済み · 次回起動時に \(version) に更新", "已寫入卡 · 下次開機更新到 \(version)")
     case (.onCard, .uninstall):
         return l("On the card · uninstalls at next start", "已写入卡 · 下次开机卸载", "カードに書き込み済み · 次回起動時にアンインストール", "已寫入卡 · 下次開機解除安裝")
+    case (.onCard, .assetAdd(let slot)):
+        return l("On the card · adds \(slot) at next start", "已写入卡 · 下次开机添加 \(slot)", "カードに書き込み済み · 次回起動時に \(slot) を追加", "已寫入卡 · 下次開機新增 \(slot)")
+    case (.onCard, .assetRemove(let slot)):
+        return l("On the card · removes \(slot) at next start", "已写入卡 · 下次开机移除 \(slot)", "カードに書き込み済み · 次回起動時に \(slot) を削除", "已寫入卡 · 下次開機移除 \(slot)")
     case (.onCard, .system):
         return l("On the card · updates the system at next start", "已写入卡 · 下次开机更新系统", "カードに書き込み済み · 次回起動時にシステムを更新", "已寫入卡 · 下次開機更新系統")
     case (.inInbox, .install):
@@ -226,9 +230,15 @@ func cardChangeText(_ tag: CardChangeTag, _ l: Localizer) -> String {
         return l("Not updated to \(version) yet · waiting on the card", "尚未更新到 \(version) · 在卡上等待", "\(version) への更新はまだ · カードで待機中", "尚未更新到 \(version) · 在卡上等待")
     case (.inInbox, .uninstall):
         return l("Not uninstalled yet · waiting on the card", "尚未卸载 · 在卡上等待", "未アンインストール · カードで待機中", "尚未解除安裝 · 在卡上等待")
+    case (.inInbox, .assetAdd(let slot)):
+        return l("\(slot) not added yet · waiting on the card", "\(slot) 尚未添加 · 在卡上等待", "\(slot) 未追加 · カードで待機中", "\(slot) 尚未新增 · 在卡上等待")
+    case (.inInbox, .assetRemove(let slot)):
+        return l("\(slot) not removed yet · waiting on the card", "\(slot) 尚未移除 · 在卡上等待", "\(slot) 未削除 · カードで待機中", "\(slot) 尚未移除 · 在卡上等待")
     case (_, .install): return l("Will install", "将安装", "インストール予定", "將安裝")
     case (_, .update(let version)): return l("Will update to \(version)", "将更新到 \(version)", "\(version) に更新予定", "將更新到 \(version)")
     case (_, .uninstall): return l("Will uninstall", "将卸载", "アンインストール予定", "將解除安裝")
+    case (_, .assetAdd): return l("Will add DLC", "将添加扩展包", "DLC を追加予定", "將新增擴充包")
+    case (_, .assetRemove): return l("Will remove DLC", "将移除扩展包", "DLC を削除予定", "將移除擴充包")
     case (_, .system): return l("Will update the system", "将更新系统", "システムを更新予定", "將更新系統")
     }
 }
@@ -237,9 +247,9 @@ func cardChangeColor(_ tag: CardChangeTag) -> Color {
     switch (tag.state, tag.action) {
     case (.onCard, _): .blue
     case (.inInbox, _): .purple
-    case (.edit, .install): .green
+    case (.edit, .install), (.edit, .assetAdd): .green
     case (.edit, .update), (.edit, .system): .orange
-    case (.edit, .uninstall): .red
+    case (.edit, .uninstall), (.edit, .assetRemove): .red
     }
 }
 
@@ -690,25 +700,44 @@ struct CardFavoritesForErase: View {
         let cached = handheld.packages[id]
         let problem = cached.flatMap(card.fits) ?? (handheld.records[id]?.needsFullTier == true && cached == nil ? l("Needs a full-tier device", "需要 full 档的设备", "full ティアの機器が必要です", "需要 full 檔的裝置") : nil)
         let ready = cached != nil && problem == nil && cached.map { handheld.inspected[$0.sha256] != nil } == true
-        HStack(spacing: 10) {
-            Toggle(name, isOn: Binding(get: { card.isChosenForErase(id) }, set: { card.setChosenForErase(id, $0) }))
-                .toggleStyle(.checkbox)
-                .labelsHidden()
-                .disabled(!ready || !card.includeFavorites || !card.eraseCanIncludeApps)
-            GizletIcon(id: id, name: name)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(name)
-                Text(subtitle(id, cached: cached, problem: problem)).font(.caption).foregroundStyle(.secondary)
+        let optionalAssets = cached?.optionalHostedAssets ?? []
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                Toggle(name, isOn: Binding(get: { card.isChosenForErase(id) }, set: { card.setChosenForErase(id, $0) }))
+                    .toggleStyle(.checkbox)
+                    .labelsHidden()
+                    .disabled(!ready || !card.includeFavorites || !card.eraseCanIncludeApps)
+                GizletIcon(id: id, name: name)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(name)
+                    Text(subtitle(id, cached: cached, problem: problem)).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if problem != nil {
+                    CardTag(text: l("This handheld cannot run it", "这台掌机装不了", "この携帯機では動きません", "這台掌機裝不了"))
+                } else if cached != nil {
+                    CardTag(text: l("Downloaded", "已下载", "ダウンロード済み", "已下載"), color: .green)
+                } else if handheld.downloading[id] != nil {
+                    CardTag(text: l("Downloading", "正在下载", "ダウンロード中", "正在下載"), color: .blue)
+                } else {
+                    CardTag(text: l("Downloads when online", "联网后下载", "オンライン時にダウンロード", "連網後下載"))
+                }
             }
-            Spacer()
-            if problem != nil {
-                CardTag(text: l("This handheld cannot run it", "这台掌机装不了", "この携帯機では動きません", "這台掌機裝不了"))
-            } else if cached != nil {
-                CardTag(text: l("Downloaded", "已下载", "ダウンロード済み", "已下載"), color: .green)
-            } else if handheld.downloading[id] != nil {
-                CardTag(text: l("Downloading", "正在下载", "ダウンロード中", "正在下載"), color: .blue)
-            } else {
-                CardTag(text: l("Downloads when online", "联网后下载", "オンライン時にダウンロード", "連網後下載"))
+            if !optionalAssets.isEmpty, ready, card.isChosenForErase(id) {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(optionalAssets, id: \.name) { asset in
+                        Toggle(isOn: Binding(
+                            get: { card.isOptionalAssetSelected(asset.name, for: id) },
+                            set: { card.setOptionalAssetSelected(asset.name, for: id, $0) }
+                        )) {
+                            Text("\(asset.displayTitle(for: l.tag)) (\(l.bytes(asset.size)))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .toggleStyle(.checkbox)
+                    }
+                }
+                .padding(.leading, 32)
             }
         }
         .accessibilityElement(children: .combine)
@@ -1145,29 +1174,72 @@ struct CardPackageRow: View {
         let pending = card.change(for: package.id)
         let update = card.update(for: package)
         let name = package.name(for: l.tag)
-        HStack(spacing: 10) {
-            GizletIcon(id: package.id, name: name)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    Text(name)
-                    if origin?.channel == .dev { DevBadge(compact: true) }
-                }
-                Text(subtitle(origin: origin, update: update)).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            switch pending {
-            case let change?:
-                CardChangeControls(change: change, disabled: !card.appsEditable)
-            default:
-                if card.supportsInbox {
-                    if card.isDownloadingUpdate(package.id) {
-                        ProgressView().controlSize(.small)
-                    } else if update != nil {
-                        Button(l("Update", "更新", "アップデート", "更新")) { card.update(package) }.disabled(!card.appsEditable || card.isBusy)
+        let optionalAssets = card.cardOptionalAssets(for: package)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                GizletIcon(id: package.id, name: name)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(name)
+                        if origin?.channel == .dev { DevBadge(compact: true) }
                     }
-                    Button(l("Uninstall", "卸载", "アンインストール", "解除安裝")) { card.uninstall(package) }
-                        .disabled(!card.appsEditable || card.isBusy || (package.kind == .runtime && package.dependents?.isEmpty == false))
+                    Text(subtitle(origin: origin, update: update)).font(.caption).foregroundStyle(.secondary)
                 }
+                Spacer()
+                switch pending {
+                case let change?:
+                    CardChangeControls(change: change, disabled: !card.appsEditable)
+                default:
+                    if card.supportsInbox {
+                        if card.isDownloadingUpdate(package.id) {
+                            ProgressView().controlSize(.small)
+                        } else if update != nil {
+                            Button(l("Update", "更新", "アップデート", "更新")) { card.update(package) }.disabled(!card.appsEditable || card.isBusy)
+                        }
+                        Button(l("Uninstall", "卸载", "アンインストール", "解除安裝")) { card.uninstall(package) }
+                            .disabled(!card.appsEditable || card.isBusy || (package.kind == .runtime && package.dependents?.isEmpty == false))
+                    }
+                }
+            }
+            if !optionalAssets.isEmpty, pending == nil, card.supportsInbox {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(optionalAssets, id: \.name) { slot in
+                        let key = CardChange.assetKey(appID: package.id, name: slot.name)
+                        let slotPending = card.change(for: key)
+                        let installed = card.isCardAssetInstalled(slot.name, on: package)
+                        HStack(spacing: 8) {
+                            Image(systemName: installed ? "puzzlepiece.extension.fill" : "puzzlepiece.extension")
+                                .font(.caption)
+                                .foregroundStyle(installed ? Color.accentColor : .secondary)
+                            Text(slot.displayTitle(for: l.tag))
+                                .font(.caption)
+                            if let size = slot.size {
+                                Text(l.bytes(size))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if let slotPending {
+                                CardChangeControls(change: slotPending, disabled: !card.appsEditable)
+                            } else if card.awaitingCardAssets.contains(key) {
+                                ProgressView().controlSize(.mini)
+                            } else if installed {
+                                Button(l("Remove", "移除", "削除", "移除")) {
+                                    card.removeCardAsset(slot.name, from: package)
+                                }
+                                .controlSize(.small)
+                                .disabled(!card.appsEditable || card.isBusy)
+                            } else {
+                                Button(l("Add DLC", "添加扩展包", "DLC を追加", "新增擴充包")) {
+                                    card.addCardAsset(slot, to: package)
+                                }
+                                .controlSize(.small)
+                                .disabled(!card.appsEditable || card.isBusy)
+                            }
+                        }
+                    }
+                }
+                .padding(.leading, 40)
             }
         }
     }
@@ -1242,24 +1314,47 @@ struct CardFavoriteRow: View {
         let cached = handheld.packages[id]
         let problem = cached.flatMap(card.fits) ?? (cached == nil && handheld.records[id]?.needsFullTier == true ? l("Needs a full-tier device", "需要 full 档的设备", "full ティアの機器が必要です", "需要 full 檔的裝置") : nil)
         let pending = card.change(for: id)
-        HStack(spacing: 10) {
-            GizletIcon(id: id, name: name)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(name)
-                Text(subtitle(cached: cached, problem: problem)).font(.caption).foregroundStyle(.secondary)
+        let optionalAssets = cached?.optionalHostedAssets ?? []
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                GizletIcon(id: id, name: name)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(name)
+                    Text(subtitle(cached: cached, problem: problem)).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let pending {
+                    CardChangeControls(change: pending, disabled: !card.appsEditable)
+                } else if problem != nil {
+                    CardTag(text: l("This handheld cannot run it", "这台掌机装不了", "この携帯機では動きません", "這台掌機裝不了"))
+                } else if handheld.downloading[id] != nil || card.awaitingDependencies.contains(id) {
+                    ProgressView().controlSize(.small)
+                } else if cached == nil {
+                    CardTag(text: l("Downloads when online", "联网后下载", "オンライン時にダウンロード", "連網後下載"))
+                } else {
+                    Button(l("Install", "安装", "インストール", "安裝")) { card.install(favorite: id) }
+                        .disabled(!card.appsEditable || card.isBusy || cached.map { handheld.inspected[$0.sha256] == nil } ?? true)
+                }
             }
-            Spacer()
-            if let pending {
-                CardChangeControls(change: pending, disabled: !card.appsEditable)
-            } else if problem != nil {
-                CardTag(text: l("This handheld cannot run it", "这台掌机装不了", "この携帯機では動きません", "這台掌機裝不了"))
-            } else if handheld.downloading[id] != nil || card.awaitingDependencies.contains(id) {
-                ProgressView().controlSize(.small)
-            } else if cached == nil {
-                CardTag(text: l("Downloads when online", "联网后下载", "オンライン時にダウンロード", "連網後下載"))
-            } else {
-                Button(l("Install", "安装", "インストール", "安裝")) { card.install(favorite: id) }
-                    .disabled(!card.appsEditable || card.isBusy || cached.map { handheld.inspected[$0.sha256] == nil } ?? true)
+            if !optionalAssets.isEmpty, pending == nil, problem == nil, cached != nil {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(optionalAssets, id: \.name) { asset in
+                        Toggle(isOn: Binding(
+                            get: { card.isOptionalAssetSelected(asset.name, for: id) },
+                            set: { card.setOptionalAssetSelected(asset.name, for: id, $0) }
+                        )) {
+                            Text(l("Include \(asset.displayTitle(for: l.tag)) (\(l.bytes(asset.size)))",
+                                   "包含 \(asset.displayTitle(for: l.tag))（\(l.bytes(asset.size))）",
+                                   "\(asset.displayTitle(for: l.tag)) を含める（\(l.bytes(asset.size))）",
+                                   "包含 \(asset.displayTitle(for: l.tag))（\(l.bytes(asset.size))）"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .toggleStyle(.checkbox)
+                        .disabled(!card.appsEditable || card.isBusy)
+                    }
+                }
+                .padding(.leading, 40)
             }
         }
         .opacity(problem != nil || (cached == nil && pending == nil) ? 0.6 : 1)
@@ -1597,6 +1692,10 @@ struct CardAppResultRow: View {
                     ?? l("Updated to \(version)", "已更新到 \(version)", "\(version) に更新", "已更新到 \(version)")
             case .uninstall:
                 text = l("Uninstalled; saves are kept", "已卸载，存档都保留", "アンインストール（セーブデータは保持）", "已解除安裝，存檔都保留")
+            case .assetAdd(let slot):
+                text = l("Added expansion pack \(slot)", "已添加扩展包 \(slot)", "拡張パック \(slot) を追加", "已新增擴充包 \(slot)")
+            case .assetRemove(let slot):
+                text = l("Removed expansion pack \(slot)", "已移除扩展包 \(slot)", "拡張パック \(slot) を削除", "已移除擴充包 \(slot)")
             }
             if result.starred { text += l(" · ★ on Home", " · 已在首页标 ★", " · ホームに ★", " · 已在首頁標 ★") }
             return text

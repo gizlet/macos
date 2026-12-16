@@ -284,6 +284,7 @@ public struct ProjectScan: Equatable, Sendable {
     }
     public var buildAssets: [BuildAsset] {
         inspect.assets.compactMap { wanted in
+            guard wanted.download else { return nil }
             if reusedAssets.contains(where: { $0.name == wanted.name }) {
                 return BuildAsset.reuse(name: wanted.name)
             }
@@ -302,13 +303,14 @@ public struct ProjectScan: Equatable, Sendable {
             + reusedFiles.map { "reuse \($0)" }.sorted()
             + assets.map { "asset \($0.name) \($0.mount) \($0.sha256)" }.sorted()
             + reusedAssets.map { "reuse-asset \($0.name) \($0.mount) \($0.sha256)" }.sorted()
+            + inspect.assets.filter { !$0.download }.map { "local-asset \($0.name) \($0.kind.rawValue) \($0.mount) \($0.required)" }.sorted()
             + packages.map { "package \($0.target) \($0.tier) \($0.sha256)" }.sorted()
         return sha256(of: Data(lines.joined(separator: "\n").utf8))
     }
 
     /// Toggles whether asset `name` reuses the previous release (`0 B`) or uploads the local `.gzla`.
     public mutating func setAssetReuse(_ name: String, reuse: Bool) {
-        guard let wanted = inspect.assets.first(where: { $0.name == name }) else { return }
+        guard let wanted = inspect.assets.first(where: { $0.name == name }), wanted.download else { return }
         if reuse, let prev = reusableAssetOptions[name] {
             assets.removeAll { $0.name == name }
             missingAssets.removeAll { $0.name == name }
@@ -453,13 +455,15 @@ public final class ProjectScanner: @unchecked Sendable {
                                            assetNames: wanted.assets ?? []))
         }
 
-        let foundAssets = inspect.assets.isEmpty ? [] : Self.newestAssets(in: packageFolder)
+        let hostedWanted = inspect.assets.filter(\.download)
+        let foundAssets = hostedWanted.isEmpty ? [] : Self.newestAssets(in: packageFolder)
         var assets: [ProjectAsset] = []
         var reusedAssets: [HostedState.ReusableAsset] = []
         var discoveredAssets: [String: ProjectAsset] = [:]
         var reusableAssetOptions: [String: HostedState.ReusableAsset] = [:]
         var missingAssets: [HostedInspect.Asset] = []
         for wanted in inspect.assets {
+            guard wanted.download else { continue }
             let prev = reusableAssets.first { $0.name == wanted.name && $0.mount == wanted.mount }
             if let prev { reusableAssetOptions[wanted.name] = prev }
             if let local = foundAssets.first(where: { $0.id == inspect.appID && $0.name == wanted.name && $0.mount == wanted.mount }) {

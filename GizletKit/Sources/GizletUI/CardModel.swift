@@ -62,6 +62,8 @@ public final class CardModel {
             /// An update; `from` is the version it replaces, when known.
             case update(from: String?)
             case uninstall
+            case assetAdd(String)
+            case assetRemove(String)
         }
 
         public enum Status: Equatable {
@@ -243,6 +245,10 @@ public final class CardModel {
     private var awaitingUpdate: Set<String> = []
     /// Starred favorites downloading missing `.gzla` asset packs before staging.
     private var awaitingFavorite: Set<String> = []
+    /// Optional hosted DLC slots currently downloading before staging onto the card.
+    public private(set) var awaitingCardAssets: Set<String> = []
+    /// Optional hosted DLC slot names chosen per favorite app ID (for card install & erase-and-write).
+    public var selectedOptionalAssets: [String: Set<String>] = [:]
     /// Apps or favorites whose runtime dependencies are downloading before staging.
     public private(set) var awaitingDependencies: Set<String> = []
     private var dependencyTasks: [String: Task<Void, Never>] = [:]
@@ -547,6 +553,7 @@ public final class CardModel {
         cardUpdates = [:]
         awaitingUpdate = []
         awaitingFavorite = []
+        awaitingCardAssets = []
         awaitingDependencies = []
         for task in dependencyTasks.values { task.cancel() }
         dependencyTasks = [:]
@@ -691,6 +698,9 @@ public final class CardModel {
     /// Whether this card's Gizlet OS supports Inbox schema 2 (split-asset packages in `plan.json`).
     public var supportsInboxV2: Bool { (session?.contents.info?.inbox ?? 1) >= 2 }
 
+    /// Whether this card's Gizlet OS supports Inbox schema 3 (`asset_add` / `asset_remove` in `plan.json`).
+    public var supportsInboxV3: Bool { (session?.contents.info?.inbox ?? 1) >= 3 }
+
     /// Whether apps can be changed: a writable data partition, a system that
     /// applies the inbox, and no waiting plan from a newer desktop version.
     public var appsEditable: Bool {
@@ -741,24 +751,32 @@ public final class CardModel {
     func unpackedSizeKnown(sha256: String, bytes: UInt64) {
         func sized(_ list: [CardChange]) -> [CardChange] {
             list.map { change in
-                guard case .install(var package) = change else { return change }
-                var changed = false
-                if package.sha256 == sha256 {
-                    let assetsUnpacked = package.assets.reduce(UInt64(0)) { $0 + $1.unpackedBytes }
-                    let target = bytes + assetsUnpacked
-                    if package.unpackedBytes != target {
-                        package.unpackedBytes = target
+                switch change {
+                case .install(var package):
+                    var changed = false
+                    if package.sha256 == sha256 {
+                        let assetsUnpacked = package.assets.reduce(UInt64(0)) { $0 + $1.unpackedBytes }
+                        let target = bytes + assetsUnpacked
+                        if package.unpackedBytes != target {
+                            package.unpackedBytes = target
+                            changed = true
+                        }
+                    }
+                    for index in package.assets.indices where package.assets[index].sha256 == sha256 && (package.assets[index].unpackedBytes != bytes || !package.assets[index].unpackedKnown) {
+                        let oldAssetBytes = package.assets[index].unpackedBytes
+                        package.assets[index].unpackedBytes = bytes
+                        package.assets[index].unpackedKnown = true
+                        package.unpackedBytes = (package.unpackedBytes >= oldAssetBytes ? package.unpackedBytes - oldAssetBytes : 0) + bytes
                         changed = true
                     }
+                    return changed ? .install(package) : change
+                case .assetAdd(let appID, var asset) where asset.sha256 == sha256 && (asset.unpackedBytes != bytes || !asset.unpackedKnown):
+                    asset.unpackedBytes = bytes
+                    asset.unpackedKnown = true
+                    return .assetAdd(appID: appID, asset: asset)
+                default:
+                    return change
                 }
-                for index in package.assets.indices where package.assets[index].sha256 == sha256 && (package.assets[index].unpackedBytes != bytes || !package.assets[index].unpackedKnown) {
-                    let oldAssetBytes = package.assets[index].unpackedBytes
-                    package.assets[index].unpackedBytes = bytes
-                    package.assets[index].unpackedKnown = true
-                    package.unpackedBytes = (package.unpackedBytes >= oldAssetBytes ? package.unpackedBytes - oldAssetBytes : 0) + bytes
-                    changed = true
-                }
-                return changed ? .install(package) : change
             }
         }
         onCard = sized(onCard)
@@ -863,10 +881,12 @@ public final class CardModel {
             switch change {
             case .uninstall(_, let kind): return kind == .runtime ? 1 : 0
             case .install(let pkg): return pkg.kind == .runtime ? 2 : 3
-            case .system: return 4
+            case .assetRemove: return 4
+            case .assetAdd: return 5
+            case .system: return 6
             }
         }
-        return (0...4).flatMap { b in list.filter { bucket($0) == b } }
+        return (0...6).flatMap { b in list.filter { bucket($0) == b } }
     }
 
     public func uninstall(_ package: CardPackage) {
@@ -916,8 +936,133 @@ public final class CardModel {
             return
         }
         awaitingUpdate.insert(package.id)
-        let cardAssets = Set((package.manifest?.assets ?? origin.assets ?? []).map(\.sha256))
-        handheld.start(package.id, repo: origin.repo, channel: origin.channel, skipAssetSHAs: cardAssets)
+        let cardAssets = Set((package.manifest?.assets ?? origin.assets ?? []).compactMap(\.sha256))
+        let keepOptional = Set(package.installedAssets ?? [])
+        handheld.start(package.id, repo: origin.repo, channel: origin.channel,
+                       skipAssetSHAs: cardAssets, includeOptionalAssets: keepOptional)
+    }
+
+    /// Optional hosted DLC slots declared by an installed card package's manifest.
+    public func cardOptionalAssets(for package: CardPackage) -> [ManifestAsset] {
+        (package.manifest?.assets ?? []).filter { $0.download && !$0.required }
+    }
+
+    /// Whether an optional hosted DLC slot is currently installed on `package` on the card.
+    public func isCardAssetInstalled(_ slotName: String, on package: CardPackage) -> Bool {
+        if let installed = package.installedAssets {
+            return installed.contains(slotName)
+        }
+        return session?.contents.origin(for: package.id)?.assets?.contains(where: { $0.name == slotName }) == true
+    }
+
+    /// Optional hosted DLC slots offered by a cached favorite package.
+    public func optionalAssets(forFavorite id: String) -> [CachedHandheldAsset] {
+        handheld.packages[id]?.optionalHostedAssets ?? []
+    }
+
+    public func isOptionalAssetSelected(_ name: String, for id: String) -> Bool {
+        selectedOptionalAssets[id]?.contains(name) == true
+    }
+
+    public func setOptionalAssetSelected(_ name: String, for id: String, _ selected: Bool) {
+        var set = selectedOptionalAssets[id] ?? []
+        if selected {
+            set.insert(name)
+            if let cached = handheld.packages[id],
+               let asset = cached.optionalHostedAssets.first(where: { $0.name == name }),
+               handheld.cache.cachedAssetURL(for: asset) == nil {
+                Task { _ = try? await handheld.ensureOptionalAsset(asset, appID: id) }
+            }
+        } else {
+            set.remove(name)
+        }
+        selectedOptionalAssets[id] = set.isEmpty ? nil : set
+    }
+
+    /// Stages removing an optional hosted DLC slot from an installed card app.
+    public func removeCardAsset(_ slotName: String, from package: CardPackage) {
+        guard appsEditable else { return }
+        let change = CardChange.assetRemove(appID: package.id, name: slotName)
+        if !change.isDirect(appsDirect: appsDirect) && !supportsInboxV3 {
+            notice = Notice(
+                title: l("Update Gizlet OS first", "请先更新质子 OS", "先に Gizlet OS を更新してください", "請先更新質子 OS"),
+                message: app.l.describe(CardPageError.inboxUpgradeRequiredV3)
+            )
+            return
+        }
+        set(change)
+    }
+
+    /// Downloads (if needed) and stages adding an optional hosted DLC slot onto an installed card app.
+    public func addCardAsset(_ asset: ManifestAsset, to package: CardPackage) {
+        guard appsEditable, asset.download, let size = asset.size, let sha256 = asset.sha256, let session else { return }
+        let key = CardChange.assetKey(appID: package.id, name: asset.name)
+        let dummy = CardChange.assetAdd(appID: package.id, asset: StagedAsset(
+            name: asset.name, mount: asset.mount, file: assetPackFileName(id: package.id, name: asset.name),
+            size: size, sha256: sha256, unpackedBytes: roundUpToBlock(size), unpackedKnown: false, source: nil
+        ))
+        if !dummy.isDirect(appsDirect: appsDirect) && !supportsInboxV3 {
+            notice = Notice(
+                title: l("Update Gizlet OS first", "请先更新质子 OS", "先に Gizlet OS を更新してください", "請先更新質子 OS"),
+                message: app.l.describe(CardPageError.inboxUpgradeRequiredV3)
+            )
+            return
+        }
+        guard !awaitingCardAssets.contains(key) else { return }
+        awaitingCardAssets.insert(key)
+        let generation = sessionGeneration
+        let target = session.target
+        let origin = session.contents.origin(for: package.id)
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.awaitingCardAssets.remove(key) }
+            do {
+                let fileName = assetPackFileName(id: package.id, name: asset.name)
+                let cachedCandidate = self.handheld.cache.assetURL(sha256: sha256)
+                let localURL: URL
+                let downloadURL: URL?
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: cachedCandidate.path),
+                   attrs[.type] as? FileAttributeType == .typeRegular,
+                   attrs[.size] as? UInt64 == size,
+                   (try? GizletCore.sha256(of: cachedCandidate)) == sha256 {
+                    localURL = cachedCandidate
+                    downloadURL = nil
+                } else if let favAsset = self.handheld.packages[package.id]?.hostedAssets.first(where: { $0.name == asset.name && $0.sha256 == sha256 }) {
+                    localURL = try await self.handheld.ensureOptionalAsset(favAsset, appID: package.id)
+                    downloadURL = favAsset.url
+                } else if let origin {
+                    await self.app.ensureSiteReady()
+                    let client = StoreClient(site: self.app.site, platform: target.platform)
+                    let offer = try await client.offer(origin.repo, channel: origin.channel)
+                    guard let offered = offer.package.hostedAssets.first(where: { $0.name == asset.name }),
+                          offered.sha256 == sha256, let rawURL = offered.url else {
+                        throw StoreInstallError.updateBaseGameForDLC(appName: package.name(for: self.l.tag), slotName: asset.displayTitle(for: self.l.tag))
+                    }
+                    localURL = try await self.handheld.cache.downloadAsset(
+                        name: asset.name, mount: asset.mount, size: size, sha256: sha256,
+                        rawURL: rawURL, expectedID: package.id, site: self.app.site
+                    )
+                    downloadURL = self.app.site.assetURL(for: rawURL)
+                } else {
+                    throw StoreInstallError.updateBaseGameForDLC(appName: package.name(for: self.l.tag), slotName: asset.displayTitle(for: self.l.tag))
+                }
+                let pack = try await Task.detached(priority: .userInitiated) {
+                    try HandheldAssetPack.inspect(localURL, expected: asset, appID: package.id)
+                }.value
+                guard self.sessionGeneration == generation, self.appsEditable else { return }
+                let staged = StagedAsset(name: asset.name, mount: asset.mount, file: fileName, size: size,
+                                         sha256: sha256, unpackedBytes: pack.unpackedBytes, unpackedKnown: true,
+                                         source: localURL, reuse: false, downloadURL: downloadURL)
+                self.set(.assetAdd(appID: package.id, asset: staged))
+            } catch {
+                guard self.sessionGeneration == generation else { return }
+                self.notice = Notice(
+                    title: self.l("Cannot add \(asset.displayTitle(for: self.l.tag))", "无法添加 \(asset.displayTitle(for: self.l.tag))",
+                                  "\(asset.displayTitle(for: self.l.tag)) を追加できません", "無法新增 \(asset.displayTitle(for: self.l.tag))"),
+                    message: self.app.l.describe(error)
+                )
+            }
+        }
     }
 
     public func isDownloadingUpdate(_ id: String) -> Bool {
@@ -951,24 +1096,47 @@ public final class CardModel {
         return nil
     }
 
-    /// Whether the card already holds a matching asset pack for `appID` so we can ask `gizlet-card` / inbox to reuse it (0 B).
+    /// Whether the card already holds a matching hosted asset pack for `appID` so we can ask `gizlet-card` / inbox to reuse it (0 B).
     nonisolated static func canReuseAssetOnCard(appID: String, asset: ManifestAsset, in contents: CardContents?) -> Bool {
-        guard let contents else { return false }
-        if let manifestAssets = contents.package(appID)?.manifest?.assets {
-            return manifestAssets.contains(asset)
+        guard let contents, asset.download else { return false }
+        if let pkg = contents.package(appID) {
+            if let installed = pkg.installedAssets, !installed.contains(asset.name) {
+                return false
+            }
+            if let manifestAssets = pkg.manifest?.assets {
+                return manifestAssets.contains(where: { $0.matchesHostedPack(asset) })
+            }
         }
         if let originAssets = contents.origin(for: appID)?.assets {
-            return originAssets.contains(asset)
+            return originAssets.contains(where: { $0.matchesHostedPack(asset) })
         }
         return false
     }
 
-    func staged(_ cached: CachedHandheldPackage, favorite: Bool, onCard contents: CardContents? = nil) -> StagedPackage? {
+    func staged(_ cached: CachedHandheldPackage, favorite: Bool,
+                selectedOptional: Set<String>? = nil,
+                onCard contents: CardContents? = nil) -> StagedPackage? {
         guard let url = cached.url, let checked = handheld.inspected[cached.sha256] else { return nil }
         let cardContents = contents ?? session?.contents
+        let chosenOptional: Set<String>
+        if let selectedOptional {
+            chosenOptional = selectedOptional
+        } else if favorite {
+            chosenOptional = selectedOptionalAssets[cached.id] ?? []
+        } else if let existingPkg = cardContents?.package(cached.id) {
+            if let installed = existingPkg.installedAssets {
+                chosenOptional = Set(installed)
+            } else if let originAssets = cardContents?.origin(for: cached.id)?.assets {
+                chosenOptional = Set(originAssets.map(\.name))
+            } else {
+                chosenOptional = []
+            }
+        } else {
+            chosenOptional = []
+        }
         var stagedAssets: [StagedAsset] = []
         var totalUnpacked = checked.unpackedBytes
-        for asset in cached.splitAssets {
+        for asset in cached.hostedAssets where asset.required || chosenOptional.contains(asset.name) {
             let assetURL = handheld.cache.cachedAssetURL(for: asset)
             let reusable = Self.canReuseAssetOnCard(appID: cached.id, asset: asset.manifestAsset, in: cardContents)
             if assetURL == nil && !reusable { return nil }
@@ -1012,14 +1180,15 @@ public final class CardModel {
     }
 
     /// Installs a favorite from its downloaded package; a service is confirmed first.
-    /// If a split favorite had its `.gzla` skipped during an earlier card update, downloads the missing packs first.
+    /// If a split favorite had a required or selected optional `.gzla` not yet cached, downloads the missing packs first.
     public func install(favorite id: String) {
         guard appsEditable, let cached = handheld.packages[id], fits(cached) == nil else { return }
-        if let staged = staged(cached, favorite: true) {
+        let chosenOptional = selectedOptionalAssets[id] ?? []
+        if let staged = staged(cached, favorite: true, selectedOptional: chosenOptional) {
             stageWithDependencies(staged, name: handheld.name(of: id), extraOffers: cached.runtimes ?? [])
-        } else if cached.splitAssets.contains(where: { handheld.cache.cachedAssetURL(for: $0) == nil }) {
+        } else if cached.hostedAssets.contains(where: { ($0.required || chosenOptional.contains($0.name)) && handheld.cache.cachedAssetURL(for: $0) == nil }) {
             awaitingFavorite.insert(id)
-            handheld.start(id, repo: cached.repo, channel: cached.channel)
+            handheld.start(id, repo: cached.repo, channel: cached.channel, includeOptionalAssets: chosenOptional)
         }
     }
 
@@ -1190,7 +1359,8 @@ public final class CardModel {
                 if manifest.isSplit {
                     let folder = url.deletingLastPathComponent()
                     let fm = FileManager.default
-                    for declared in manifest.splitAssets {
+                    for declared in manifest.hostedAssets {
+                        guard let declaredSize = declared.size, let declaredSHA = declared.sha256 else { continue }
                         let fileName = assetPackFileName(id: manifest.id, name: declared.name)
                         guard CardPlan.isInboxName(fileName) else {
                             throw HandheldPackageProblem.invalid("asset file name \(fileName) is not a safe inbox name")
@@ -1202,15 +1372,15 @@ public final class CardModel {
                             inspectedAssets[declared.name] = pack
                             totalUnpacked += pack.unpackedBytes
                             stagedAssets.append(StagedAsset(name: declared.name, mount: declared.mount, file: fileName,
-                                                            size: declared.size, sha256: declared.sha256,
+                                                            size: declaredSize, sha256: declaredSHA,
                                                             unpackedBytes: pack.unpackedBytes, source: sibling, reuse: reusable))
                         } else if reusable {
-                            let estimate = roundUpToBlock(declared.size)
+                            let estimate = roundUpToBlock(declaredSize)
                             totalUnpacked += estimate
                             stagedAssets.append(StagedAsset(name: declared.name, mount: declared.mount, file: fileName,
-                                                            size: declared.size, sha256: declared.sha256,
+                                                            size: declaredSize, sha256: declaredSHA,
                                                             unpackedBytes: estimate, unpackedKnown: false, source: nil, reuse: true))
-                        } else {
+                        } else if declared.required {
                             throw HandheldPackageProblem.invalid("missing asset pack \(fileName)")
                         }
                     }
@@ -1353,10 +1523,13 @@ public final class CardModel {
                 unknownRuntimeCount += 1
             }
         }
-        let reusableAssetBytes = cached.splitAssets.filter {
+        let chosenOptional = selectedOptionalAssets[id] ?? []
+        let activeAssets = cached.hostedAssets.filter { $0.required || chosenOptional.contains($0.name) }
+        let reusableAssetBytes = activeAssets.filter {
             Self.canReuseAssetOnCard(appID: cached.id, asset: $0.manifestAsset, in: contents)
         }.reduce(UInt64(0)) { $0 + $1.size }
-        let appBytes = cached.totalSize > reusableAssetBytes ? cached.totalSize - reusableAssetBytes : cached.size
+        let selectedTotal = cached.totalSize(includingOptional: chosenOptional)
+        let appBytes = selectedTotal > reusableAssetBytes ? selectedTotal - reusableAssetBytes : cached.size
         return WriteSizeBreakdown(appBytes: appBytes, runtimeBytes: runtimeBytes,
                                   runtimeCount: runtimeCount, unknownRuntimeCount: unknownRuntimeCount)
     }
@@ -1366,12 +1539,19 @@ public final class CardModel {
         var appBytes: UInt64 = 0
         var runtimeBytes: UInt64 = 0
         var runtimeCount = 0
-        for case .install(let pkg) in changes {
-            if pkg.kind == .runtime {
-                runtimeBytes += pkg.size
-                runtimeCount += 1
-            } else {
-                appBytes += pkg.totalTransferSize
+        for change in changes {
+            switch change {
+            case .install(let pkg):
+                if pkg.kind == .runtime {
+                    runtimeBytes += pkg.size
+                    runtimeCount += 1
+                } else {
+                    appBytes += pkg.totalTransferSize
+                }
+            case .assetAdd(_, let asset):
+                appBytes += asset.size
+            default:
+                break
             }
         }
         return WriteSizeBreakdown(appBytes: appBytes, runtimeBytes: runtimeBytes, runtimeCount: runtimeCount)
@@ -1387,7 +1567,7 @@ public final class CardModel {
         var unknownRuntimeCount = 0
         for id in chosen {
             guard let cached = handheld.packages[id] else { continue }
-            appBytes += cached.totalSize
+            appBytes += cached.totalSize(includingOptional: selectedOptionalAssets[id] ?? [])
             let specs = handheld.inspected[cached.sha256]?.manifest.runtimeDependencies ?? []
             let plan = planRuntimeDependencies(for: specs, extraOffers: cached.runtimes ?? [],
                                                target: .r36, contents: nil)
@@ -1431,7 +1611,7 @@ public final class CardModel {
     }
 
     struct Counts {
-        var uninstall = 0, install = 0, update = 0, system = false
+        var uninstall = 0, install = 0, update = 0, assetAdd = 0, assetRemove = 0, system = false
         var packages: Int { install + update }
     }
 
@@ -1442,6 +1622,8 @@ public final class CardModel {
             case .uninstall: counts.uninstall += 1
             case .install(let package):
                 if session?.contents.package(package.id) != nil { counts.update += 1 } else { counts.install += 1 }
+            case .assetAdd: counts.assetAdd += 1
+            case .assetRemove: counts.assetRemove += 1
             case .system: counts.system = true
             }
         }
@@ -1456,6 +1638,8 @@ public final class CardModel {
         if counts.uninstall > 0 { parts.append(l("uninstall \(counts.uninstall)", "卸载 \(counts.uninstall)", "アンインストール \(counts.uninstall)", "解除安裝 \(counts.uninstall)")) }
         if counts.install > 0 { parts.append(l("install \(counts.install)", "安装 \(counts.install)", "インストール \(counts.install)", "安裝 \(counts.install)")) }
         if counts.update > 0 { parts.append(l("update \(counts.update)", "更新 \(counts.update)", "アップデート \(counts.update)", "更新 \(counts.update)")) }
+        if counts.assetAdd > 0 { parts.append(l("add \(counts.assetAdd) DLC", "添加 \(counts.assetAdd) 个扩展包", "DLC \(counts.assetAdd) 件を追加", "新增 \(counts.assetAdd) 個擴充包")) }
+        if counts.assetRemove > 0 { parts.append(l("remove \(counts.assetRemove) DLC", "移除 \(counts.assetRemove) 个扩展包", "DLC \(counts.assetRemove) 件を削除", "移除 \(counts.assetRemove) 個擴充包")) }
         if counts.system { parts.append(l("update system", "更新系统", "システムを更新", "更新系統")) }
         return l("Changes: ", "更改：", "変更：", "更改：") + parts.joined(separator: " · ")
     }
@@ -1494,6 +1678,18 @@ public final class CardModel {
         }
         let installStep = steps.count
         steps += write.installs.map(installTitle)
+        let assetRemoveStep = steps.count
+        if !write.assetRemoves.isEmpty {
+            let count = write.assetRemoves.count
+            steps.append(l(count == 1 ? "Remove 1 expansion pack" : "Remove \(count) expansion packs",
+                           "移除 \(count) 个扩展包", "拡張パック \(count) 件を削除", "移除 \(count) 個擴充包"))
+        }
+        let assetAddStep = steps.count
+        steps += write.assetAdds.map { item in
+            let appName = session.contents.package(item.appID)?.name(for: l.tag) ?? handheld.name(of: item.appID)
+            return l("Add \(item.asset.name) to \(appName)", "为\(appName)添加扩展包 \(item.asset.name)",
+                     "\(appName) に \(item.asset.name) を追加", "為\(appName)新增擴充包 \(item.asset.name)")
+        }
         let checkAgainStep = steps.count
         steps.append(l("Check again", "再检查一遍", "もう一度確認", "再檢查一遍"))
         if !stayOpen { steps.append(l("Eject", "推出", "取り出す", "推出")) }
@@ -1538,6 +1734,9 @@ public final class CardModel {
             advance(to: checkStep)
             try await requireCheck()
             if let stage = try firstStage.get() {
+                if stage.plan?.schema == InboxPlan.assetSlotsSchema && !supportsInboxV3 {
+                    throw CardPageError.inboxUpgradeRequiredV3
+                }
                 if stage.plan?.schema == InboxPlan.splitSchema && !supportsInboxV2 {
                     throw CardPageError.inboxUpgradeRequired
                 }
@@ -1598,6 +1797,43 @@ public final class CardModel {
                 } catch {
                     apps[index].status = .failed(app.l.describe(error))
                     app.log.record("Card: installing \(package.id) \(package.version) failed", error: error)
+                    throw error
+                }
+            }
+            if !write.assetRemoves.isEmpty { advance(to: assetRemoveStep) }
+            for (offset, item) in write.assetRemoves.enumerated() {
+                let index = write.uninstalls.count + write.installs.count + offset
+                try stop.checkpoint()
+                appsStarted = true
+                do {
+                    let result = try await client.assetRemove(app: item.appID, name: item.name)
+                    apps[index].status = .done
+                    made.insert(CardChange.assetKey(appID: item.appID, name: item.name))
+                    app.log.record("Card: removed asset \(item.name) from \(item.appID) (removed: \(result.removed), \(result.files) files, \(result.bytes) bytes).")
+                } catch {
+                    apps[index].status = .failed(app.l.describe(error))
+                    app.log.record("Card: removing asset \(item.name) from \(item.appID) failed", error: error)
+                    throw error
+                }
+            }
+            for (offset, item) in write.assetAdds.enumerated() {
+                let index = write.uninstalls.count + write.installs.count + write.assetRemoves.count + offset
+                advance(to: assetAddStep + offset)
+                try stop.checkpoint()
+                appsStarted = true
+                let source: CardInstallAsset.Source = item.asset.source.map { .host($0) } ?? .inbox(item.asset.file)
+                let req = CardAssetAddRequest(app: item.appID, name: item.asset.name, mount: item.asset.mount,
+                                              size: item.asset.size, sha256: item.asset.sha256, source: source)
+                do {
+                    let result = try await client.assetAdd(req) { progress in
+                        Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
+                    }
+                    apps[index].status = .done
+                    made.insert(CardChange.assetKey(appID: item.appID, name: item.asset.name))
+                    app.log.record("Card: added asset \(result.name) to \(result.id): \(result.files) files, \(result.bytes) bytes.")
+                } catch {
+                    apps[index].status = .failed(app.l.describe(error))
+                    app.log.record("Card: adding asset \(item.asset.name) to \(item.appID) failed", error: error)
                     throw error
                 }
             }
@@ -1680,7 +1916,7 @@ public final class CardModel {
         }
     }
 
-    /// The apps a write changes, none done yet: uninstalls, then installs, as `write` lists them.
+    /// The apps a write changes, none done yet: uninstalls, installs, asset removes, asset adds, as `write` lists them.
     private func appResults(_ write: CardWrite) -> [AppResult] {
         let contents = session?.contents
         let uninstalls = write.uninstalls.map { id in
@@ -1692,7 +1928,17 @@ public final class CardModel {
             return AppResult(id: package.id, name: appName(package), action: old.map { .update(from: $0.version) } ?? .install,
                              version: package.version, status: .notDone)
         }
-        return uninstalls + installs
+        let assetRemoves = write.assetRemoves.map { item in
+            let appName = contents?.package(item.appID)?.name(for: l.tag) ?? handheld.name(of: item.appID)
+            return AppResult(id: CardChange.assetKey(appID: item.appID, name: item.name),
+                             name: "\(appName) · \(item.name)", action: .assetRemove(item.name), status: .notDone)
+        }
+        let assetAdds = write.assetAdds.map { item in
+            let appName = contents?.package(item.appID)?.name(for: l.tag) ?? handheld.name(of: item.appID)
+            return AppResult(id: CardChange.assetKey(appID: item.appID, name: item.asset.name),
+                             name: "\(appName) · \(item.asset.name)", action: .assetAdd(item.asset.name), status: .notDone)
+        }
+        return uninstalls + installs + assetRemoves + assetAdds
     }
 
     private func appName(_ package: StagedPackage) -> String {
@@ -1760,6 +2006,8 @@ public final class CardModel {
                 case .install(let package) where (package.source == nil && present[package.file] != package.size)
                     || package.assets.contains(where: { !$0.reuse && $0.source == nil && present[$0.file] != $0.size }):
                     gone.append(change)
+                case .assetAdd(_, let asset) where asset.source == nil && present[asset.file] != asset.size:
+                    gone.append(change)
                 case .system(let system) where system.source == nil && present[system.directory] == nil:
                     gone.append(change)
                 default:
@@ -1782,11 +2030,12 @@ public final class CardModel {
     /// With apps among them, on a card whose apps go through the inbox, the
     /// counts name no kind: "it uninstalls 1, then installs and updates 2".
     private func doneDetail(_ inbox: [CardChange]) -> String {
-        var uninstalls = 0, installs = 0, system = false
+        var uninstalls = 0, installs = 0, assetChanges = 0, system = false
         for change in inbox {
             switch change {
             case .uninstall: uninstalls += 1
             case .install: installs += 1
+            case .assetAdd, .assetRemove: assetChanges += 1
             case .system: system = true
             }
         }
@@ -1806,6 +2055,10 @@ public final class CardModel {
                 bits.append(bits.isEmpty ? l("installs and updates \(installs)", "安装和更新 \(installs) 个", "\(installs) 個をインストール・更新し", "安裝和更新 \(installs) 個")
                                          : l("then installs and updates \(installs)", "再安装和更新 \(installs) 个", "次に \(installs) 個をインストール・更新し", "再安裝和更新 \(installs) 個"))
             }
+        }
+        if assetChanges > 0 {
+            bits.append(l("updates \(assetChanges) expansion pack\(assetChanges == 1 ? "" : "s")",
+                          "更新 \(assetChanges) 个扩展包", "拡張パック \(assetChanges) 件を更新し", "更新 \(assetChanges) 個擴充包"))
         }
         if system {
             bits.append(bits.isEmpty ? l("updates the system", "更新系统", "システムを更新します", "更新系統")
@@ -1920,6 +2173,10 @@ public final class CardModel {
                 message = l("\(failed.name) could not be updated: \(reason)", "没能更新\(failed.name)：\(reason)", "\(failed.name) を更新できませんでした：\(reason)", "沒能更新\(failed.name)：\(reason)")
             case .uninstall:
                 message = l("\(failed.name) could not be uninstalled: \(reason)", "没能卸载\(failed.name)：\(reason)", "\(failed.name) をアンインストールできませんでした：\(reason)", "沒能解除安裝\(failed.name)：\(reason)")
+            case .assetAdd(let slot):
+                message = l("Expansion pack \(slot) could not be added: \(reason)", "没能添加扩展包 \(slot)：\(reason)", "拡張パック \(slot) を追加できませんでした：\(reason)", "沒能新增擴充包 \(slot)：\(reason)")
+            case .assetRemove(let slot):
+                message = l("Expansion pack \(slot) could not be removed: \(reason)", "没能移除扩展包 \(slot)：\(reason)", "拡張パック \(slot) を削除できませんでした：\(reason)", "沒能移除擴充包 \(slot)：\(reason)")
             }
         } else if stopFlag.isStopped {
             message = l("Stopped. The handheld does not carry out changes that were not completely written.", "已停止。没写完的更改，掌机不会执行。", "停止しました。書き込みが終わっていない変更は、携帯機で実行されません。", "已停止。沒寫完的更改，掌機不會執行。")
@@ -2122,8 +2379,10 @@ public final class CardModel {
     /// Whether a favorite goes on the new card: downloaded, an R36 runs it, ticked, and a service confirmed.
     public func isChosenForErase(_ id: String) -> Bool {
         guard includeFavorites, let cached = handheld.packages[id], cached.packageKind != .runtime,
-              handheld.inspected[cached.sha256] != nil, fits(cached) == nil,
-              cached.splitAssets.allSatisfy({ handheld.cache.cachedAssetURL(for: $0) != nil }) else { return false }
+              handheld.inspected[cached.sha256] != nil, fits(cached) == nil else { return false }
+        let chosenOptional = selectedOptionalAssets[id] ?? []
+        guard cached.hostedAssets.filter({ $0.required || chosenOptional.contains($0.name) })
+            .allSatisfy({ handheld.cache.cachedAssetURL(for: $0) != nil }) else { return false }
         if cached.packageKind == .service { return checkedServices.contains(id) }
         return !uncheckedFavorites.contains(id)
     }
@@ -2841,6 +3100,8 @@ public enum CardPageError: Error, Equatable, LocalizedError {
     case imageWithoutInbox
     /// Staging a split-asset package into the inbox requires Gizlet OS with inbox schema 2.
     case inboxUpgradeRequired
+    /// Staging individual DLC `asset_add`/`asset_remove` operations into the inbox requires Gizlet OS with inbox schema 3.
+    case inboxUpgradeRequiredV3
     /// The apps chosen for a new card do not fit on it by this many bytes; nothing was written.
     case notEnoughSpace(UInt64)
 
@@ -2850,6 +3111,7 @@ public enum CardPageError: Error, Equatable, LocalizedError {
         case .checkFailed(let problems): "The data partition check failed: \(problems.joined(separator: "; "))"
         case .imageWithoutInbox: "This image's system does not take apps from a computer; Gizlet OS 0.5.0 or later does"
         case .inboxUpgradeRequired: "This card's Gizlet OS does not support split-asset packages in the inbox yet; update Gizlet OS first"
+        case .inboxUpgradeRequiredV3: "This card's Gizlet OS does not support individual expansion pack changes in the inbox yet; update Gizlet OS first"
         case .notEnoughSpace(let missing): "The chosen apps do not fit on this card: \(missing) bytes short"
         }
     }

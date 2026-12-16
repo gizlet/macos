@@ -15,6 +15,8 @@ extension Localizer {
             case .notInstalled(let id): return self("\(id) is not installed", "\(id) 没有安装", "\(id)はインストールされていません", "\(id) 沒有安裝")
             case .assetReuseInvalid(let name, let reason):
                 return self("Installed asset pack \(name) could not be reused: \(reason)", "已安装的资源包 \(name) 无法复用：\(reason)", "インストール済みのアセットパック \(name) を再利用できません：\(reason)", "已安裝的資源包 \(name) 無法重複使用：\(reason)")
+            case .assetRequired(let name):
+                return self("Asset \(name) is required and cannot be removed", "资源 \(name) 为必需项，无法移除", "アセット \(name) は必須のため削除できません", "資源 \(name) 為必需項目，無法移除")
             case .io(let detail): return self(detail, "文件操作失败：\(detail)", "ファイル操作に失敗しました：\(detail)", "檔案操作失敗：\(detail)")
             }
         case let error as RunningApps.Refusal:
@@ -30,6 +32,11 @@ extension Localizer {
                 return self("\(id) changed while waiting to update; check for updates again", "\(id) 在等待更新时发生了变化，请重新检查更新", "更新待ちの間に\(id)が変更されました。もう一度更新を確認してください", "\(id) 在等待更新時發生了變化，請重新檢查更新")
             case .notReady: return self("The package is still being checked; try again in a minute", "软件包仍在检查中，请稍后再试", "パッケージを確認中です。しばらくしてからお試しください", "軟體套件仍在檢查中，請稍後再試")
             case .badPackage: return self("The Gizlet Store sent an invalid package", "Gizlet 商店返回了无效的软件包", "Gizletストアから無効なパッケージを受け取りました", "Gizlet 商店返回了無效的軟體套件")
+            case .updateBaseGameForDLC(let appName, let slotName):
+                return self("The expansion pack \(slotName) for this version of \(appName) is no longer on the Store. Update \(appName) first, then download it again.",
+                            "\(appName) 当前版本对应的扩展包「\(slotName)」已下线。请先更新游戏本体，再重新下载扩展包。",
+                            "\(appName) のこのバージョン向け拡張パック「\(slotName)」はストアにありません。先に本体を更新してから再ダウンロードしてください。",
+                            "\(appName) 目前版本對應的擴充包「\(slotName)」已下架。請先更新遊戲本體，再重新下載擴充包。")
             }
         case let error as StoreAPIError:
             if error == .offline { return self("The Gizlet Store cannot be reached; check the connection", "无法连接 Gizlet 商店，请检查网络", "Gizletストアに接続できません。ネットワーク接続を確認してください", "無法連接 Gizlet 商店，請檢查網路") }
@@ -153,6 +160,16 @@ extension Localizer {
                             "卡上已安装的资源包未能通过复用校验，请重新下载后重试。（\(error.message)）",
                             "カード上のインストール済みアセットパックを再利用できませんでした。再ダウンロードしてお試しください。（\(error.message)）",
                             "卡上已安裝的資源包未能通過重複使用驗證，請重新下載後重試。（\(error.message)）")
+            case "asset_required":
+                return self("This asset pack is required by the app and cannot be removed.",
+                            "这个资源包是应用运行所必需的，不能移除。",
+                            "このアセットパックはアプリに必須のため削除できません。",
+                            "這個資源包是應用運行所必需的，不能移除。")
+            case "card_tool_upgrade_required":
+                return self("This operation requires gizlet-card 0.6.0 or later. Update Gizlet and try again.",
+                            "这项操作需要 gizlet-card 0.6.0 或更高版本，请先更新 Gizlet 后重试。",
+                            "この操作には gizlet-card 0.6.0 以降が必要です。Gizlet を更新してからお試しください。",
+                            "這項操作需要 gizlet-card 0.6.0 或更高版本，請先更新 Gizlet 後重試。")
             case "missing":
                 return self("This build has no gizlet-card, so it cannot open cards.", "这个版本没有带 gizlet-card，不能打开卡。", "このビルドには gizlet-card がないため、カードを開けません。", "這個版本沒有帶 gizlet-card，不能打開卡。")
             case "exited":
@@ -196,6 +213,42 @@ extension Localizer {
                             "这张卡上的质子 OS 还不支持通过收件箱安装资源分离软件包。请先更新质子 OS，再重试。",
                             "このカードの Gizlet OS は受信箱からの分割アセットパッケージにまだ対応していません。先に Gizlet OS を更新してからお試しください。",
                             "這張卡上的質子 OS 還不支援透過收件匣安裝資源分離軟體套件。請先更新質子 OS，再重試。")
+            case .inboxUpgradeRequiredV3:
+                return self("This card's Gizlet OS does not support individual expansion pack changes in the inbox yet. Update Gizlet OS first, then try again.",
+                            "这张卡上的质子 OS 还不支持通过收件箱单独增删扩展包。请先更新质子 OS，再重试。",
+                            "このカードの Gizlet OS は受信箱からの個別 DLC 追加・削除にまだ対応していません。先に Gizlet OS を更新してからお試しください。",
+                            "這張卡上的質子 OS 還不支援透過收件匣單獨增刪擴充包。請先更新質子 OS，再重試。")
+            }
+        case let error as LocalAssetError:
+            switch error {
+            case .forbiddenPath(let detail):
+                return self("This folder cannot be scanned or bound: \(detail)",
+                            "不能扫描或绑定该目录：\(detail)",
+                            "このフォルダはスキャンまたは指定できません：\(detail)",
+                            "不能掃描或綁定該目錄：\(detail)")
+            case .symlinkRejected(let path):
+                return self("Symbolic links cannot be bound directly: \(path)",
+                            "不能直接绑定符号链接：\(path)",
+                            "シンボリックリンクは直接指定できません：\(path)",
+                            "不能直接綁定符號連結：\(path)")
+            case .wrongKind(let expected, let path):
+                return expected == .dir
+                    ? self("\(path) is not a folder", "\(path) 不是文件夹", "\(path) はフォルダではありません", "\(path) 不是資料夾")
+                    : self("\(path) is not a regular file", "\(path) 不是普通文件", "\(path) は通常ファイルではありません", "\(path) 不是一般檔案")
+            case .invalidArchive(let detail):
+                return self("Cannot import archive: \(detail)", "无法导入压缩包：\(detail)", "アーカイブをインポートできません：\(detail)", "無法匯入壓縮包：\(detail)")
+            case .missingRequired(_, _, let title):
+                return self("Missing required local asset “\(title)”. Open Assets & Expansions to pick its folder/file or scan your disk.",
+                            "缺少必需的本地资源「\(title)」。请打开「资源与扩展包」手动指定目录/文件，或先在设置里扫描磁盘。",
+                            "必須のローカルアセット「\(title)」が見つかりません。「アセットと拡張パック」で指定するか、設定でディスクをスキャンしてください。",
+                            "缺少必需的本地資源「\(title)」。請打開「資源與擴充包」手動指定目錄/檔案，或先在設定裡掃描磁碟。")
+            case .offlineRequired(_, _, let title, let path):
+                return self("Required local asset “\(title)” is offline (\(path)). Connect the drive or TF card reader and try again.",
+                            "必需的本地资源「\(title)」当前离线（\(path)）。请接入对应的硬盘或读卡器后重试。",
+                            "必須のローカルアセット「\(title)」がオフラインです（\(path)）。ドライブや TF カードリーダーを接続してからお試しください。",
+                            "必需的本地資源「\(title)」目前離線（\(path)）。請接入對應的硬碟或讀卡機後重試。")
+            case .mountFailed(let detail):
+                return self("Cannot mount local asset: \(detail)", "挂载本地资源失败：\(detail)", "ローカルアセットをマウントできません：\(detail)", "掛載本地資源失敗：\(detail)")
             }
         case CardPlanError.sourceChanged(let name):
             return self("\(name) is no longer on this Mac as it was checked, so nothing was written. Undo the change and add it again.",

@@ -7,22 +7,49 @@ import Foundation
 public struct HostedInspect: Decodable, Equatable, Sendable {
     public struct Asset: Decodable, Equatable, Hashable, Sendable {
         public var name: String
+        public var kind: AssetKind
         public var mount: String
+        public var download: Bool
+        public var required: Bool
+        public var title: String?
+        public var titles: [String: String]?
+        public var detect: [DetectRule]?
         public var file: String
 
-        public init(name: String, mount: String = "", file: String) {
+        public init(name: String, kind: AssetKind = .dir, mount: String = "",
+                    download: Bool = true, required: Bool = true,
+                    title: String? = nil, titles: [String: String]? = nil,
+                    detect: [DetectRule]? = nil, file: String = "") {
             self.name = name
+            self.kind = kind
             self.mount = mount
+            self.download = download
+            self.required = required
+            self.title = title
+            self.titles = titles
+            self.detect = detect
             self.file = file
         }
 
-        enum CodingKeys: String, CodingKey { case name, mount, file }
+        enum CodingKeys: String, CodingKey {
+            case name, kind, mount, download, required, title, titles, detect, file
+        }
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             name = try container.decode(String.self, forKey: .name)
+            kind = try container.decodeIfPresent(AssetKind.self, forKey: .kind) ?? .dir
             mount = try container.decodeIfPresent(String.self, forKey: .mount) ?? ""
-            file = try container.decode(String.self, forKey: .file)
+            download = try container.decodeIfPresent(Bool.self, forKey: .download) ?? true
+            required = try container.decodeIfPresent(Bool.self, forKey: .required) ?? true
+            title = try container.decodeIfPresent(String.self, forKey: .title)
+            titles = try container.decodeIfPresent([String: String].self, forKey: .titles)
+            detect = try container.decodeIfPresent([DetectRule].self, forKey: .detect)
+            file = try container.decodeIfPresent(String.self, forKey: .file) ?? ""
+        }
+
+        public func displayTitle(for language: String) -> String {
+            localized(titles ?? [:], language) ?? title ?? name
         }
     }
 
@@ -40,16 +67,18 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
         public var mountNames: [String]?
         /// Subset of `[[assets]]` names mounted by this package; nil or empty for non-split packages.
         public var assets: [String]?
+        /// Schema version derived by `gizlet.toml` inspection (`4` or `5` when split).
+        public var schema: Int?
 
         enum CodingKeys: String, CodingKey {
-            case target, tier, entry, platform, rootfs, runner, runtimes, args, payload, assets
+            case target, tier, entry, platform, rootfs, runner, runtimes, args, payload, assets, schema
             case mountNames = "mount_names"
         }
 
         public init(target: String, tier: String, entry: String? = nil, platform: String,
                     rootfs: String? = nil, runner: String? = nil, runtimes: [String]? = nil,
                     args: [String]? = nil, payload: String? = nil, mountNames: [String]? = nil,
-                    assets: [String]? = nil) {
+                    assets: [String]? = nil, schema: Int? = nil) {
             self.target = target
             self.tier = tier
             self.entry = entry
@@ -61,6 +90,7 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
             self.payload = payload
             self.mountNames = mountNames
             self.assets = assets
+            self.schema = schema
         }
     }
 
@@ -634,38 +664,64 @@ public enum BuildAsset: Encodable, Equatable, Sendable {
     }
 }
 
-/// One resolved `.gzla` asset returned by Step 1 (`POST H/builds`) in `resolved_assets`.
+/// One resolved asset slot returned by Step 1 (`POST H/builds`) in `resolved_assets` (Schema 4 & 5).
 public struct ResolvedBuildAsset: Codable, Equatable, Hashable, Sendable {
     public var name: String
+    public var kind: AssetKind
     public var mount: String
+    public var download: Bool
+    public var required: Bool
+    public var title: String?
+    public var titles: [String: String]?
+    public var detect: [DetectRule]?
     public var file: String
-    public var size: UInt64
-    public var sha256: String
+    public var size: UInt64?
+    public var sha256: String?
     public var reused: Bool
 
-    public init(name: String, mount: String = "", file: String, size: UInt64, sha256: String, reused: Bool = false) {
+    public init(name: String, kind: AssetKind = .dir, mount: String = "",
+                download: Bool = true, required: Bool = true,
+                title: String? = nil, titles: [String: String]? = nil,
+                detect: [DetectRule]? = nil, file: String = "",
+                size: UInt64? = nil, sha256: String? = nil, reused: Bool = false) {
         self.name = name
+        self.kind = kind
         self.mount = mount
+        self.download = download
+        self.required = required
+        self.title = title
+        self.titles = titles
+        self.detect = detect
         self.file = file
         self.size = size
         self.sha256 = sha256
         self.reused = reused
     }
 
-    enum CodingKeys: String, CodingKey { case name, mount, file, size, sha256, reused }
+    enum CodingKeys: String, CodingKey {
+        case name, kind, mount, download, required, title, titles, detect, file, size, sha256, reused
+    }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         name = try container.decode(String.self, forKey: .name)
+        kind = try container.decodeIfPresent(AssetKind.self, forKey: .kind) ?? .dir
         mount = try container.decodeIfPresent(String.self, forKey: .mount) ?? ""
+        download = try container.decodeIfPresent(Bool.self, forKey: .download) ?? true
+        required = try container.decodeIfPresent(Bool.self, forKey: .required) ?? true
+        title = try container.decodeIfPresent(String.self, forKey: .title)
+        titles = try container.decodeIfPresent([String: String].self, forKey: .titles)
+        detect = try container.decodeIfPresent([DetectRule].self, forKey: .detect)
         file = try container.decodeIfPresent(String.self, forKey: .file) ?? ""
-        size = try container.decode(UInt64.self, forKey: .size)
-        sha256 = try container.decode(String.self, forKey: .sha256)
+        size = try container.decodeIfPresent(UInt64.self, forKey: .size)
+        sha256 = try container.decodeIfPresent(String.self, forKey: .sha256)
         reused = try container.decodeIfPresent(Bool.self, forKey: .reused) ?? false
     }
 
     public var manifestAsset: ManifestAsset {
-        ManifestAsset(name: name, mount: mount, size: size, sha256: sha256)
+        ManifestAsset(name: name, mount: mount, kind: kind, download: download, required: required,
+                      title: title, titles: titles, detect: detect,
+                      size: download ? size : nil, sha256: download ? sha256 : nil)
     }
 }
 

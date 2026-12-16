@@ -701,12 +701,13 @@ public final class RemoteModel {
         if let list { self.show(list, on: id) }
     }
 
-    /// Discovers regular sibling `<id>-assets-<name>.gzla` files next to a local Schema 4 `.gzl`.
+    /// Discovers regular sibling `<id>-assets-<name>.gzla` files next to a local Schema 4/5 `.gzl`
+    /// for hosted (`download == true`) asset slots only. Never copies local disk directories (`download == false`).
     private static func siblingAssets(for package: URL) -> [HandheldAssetUpload] {
         guard let manifest = try? AppLibrary.readManifest(of: package), manifest.isSplit else { return [] }
         let folder = package.deletingLastPathComponent()
         let fm = FileManager.default
-        return manifest.splitAssets.compactMap { asset in
+        return manifest.hostedAssets.compactMap { asset in
             let fileName = assetPackFileName(id: manifest.id, name: asset.name)
             let url = folder.appendingPathComponent(fileName)
             var st = stat()
@@ -792,13 +793,13 @@ public final class RemoteModel {
         }
     }
 
-    /// Installs a starred gizlet's handheld package kept on this Mac (along with any companion `.gzla`
-    /// asset packs, fetching missing or damaged ones on demand), as the Store release it is.
-    public func installFavorite(_ gizlet: String, on id: String) async {
+    /// Installs a starred gizlet's handheld package kept on this Mac (along with required hosted `.gzla`
+    /// packs and any explicitly selected optional hosted DLCs; never copying local disk directories).
+    public func installFavorite(_ gizlet: String, selectedOptionalAssets: Set<String> = [], on id: String) async {
         guard let package = app.handheldModel.packages[gizlet], let url = package.url else { return }
         await run(id, "install") { link, turn in
             var companionAssets: [HandheldAssetUpload] = []
-            for asset in package.splitAssets {
+            for asset in package.hostedAssets where asset.required || selectedOptionalAssets.contains(asset.name) {
                 let staged = StagedAsset(name: asset.name, mount: asset.mount, file: asset.file, size: asset.size,
                                          sha256: asset.sha256, unpackedBytes: 0, source: nil, reuse: false, downloadURL: asset.url)
                 let assetURL = try await self.app.handheldModel.ensureAsset(staged, appID: package.id)
@@ -1008,7 +1009,7 @@ public final class RemoteModel {
     /// handheld, from the same repository and on that channel: an update never brings back an app
     /// uninstalled meanwhile, nor replaces one installed since.
     public func installStore(_ repo: String, channel: StoreChannel, tag: String? = nil, replacing expected: HandheldUpdate? = nil,
-                             on id: String) async -> Bool {
+                             includeOptionalAssets: Set<String> = [], on id: String) async -> Bool {
         notes[id] = nil
         if connections[id] != .connected {
             connect(id)
@@ -1026,13 +1027,15 @@ public final class RemoteModel {
             let cache = HandheldCache(directory: temp)
             let progress: @Sendable (UInt64, UInt64?) -> Void = { done, total in report(done, total ?? 0) }
             let package = if let tag {
-                try await cache.download(repo: repo, tag: tag, channel: channel, site: self.app.site, session: self.storeSession, progress: progress)
+                try await cache.download(repo: repo, tag: tag, channel: channel, site: self.app.site, session: self.storeSession,
+                                         includeOptionalAssets: includeOptionalAssets, progress: progress)
             } else {
-                try await cache.update(repo: repo, channel: channel, site: self.app.site, session: self.storeSession, progress: progress)
+                try await cache.update(repo: repo, channel: channel, site: self.app.site, session: self.storeSession,
+                                       includeOptionalAssets: includeOptionalAssets, progress: progress)
             }
             guard let file = package.url else { throw HandheldCacheError.noHandheldPackage }
             var companionAssets: [HandheldAssetUpload] = []
-            for asset in package.splitAssets {
+            for asset in package.hostedAssets where asset.required || includeOptionalAssets.contains(asset.name) {
                 guard let assetURL = cache.cachedAssetURL(for: asset) else {
                     throw StoreInstallError.badPackage
                 }
