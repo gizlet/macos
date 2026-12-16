@@ -281,8 +281,9 @@ public final class AppLibrary: @unchecked Sendable {
             throw PackageError.invalid("asset \(name) is not a downloadable asset pack")
         }
 
-        // Unmount any local mount for this slot first so hosted installation replaces cleanly.
-        try AssetMounter.unmountSlot(slotName: name, in: app.directory)
+        // Unmount all managed local symlinks/clones (including empty-mount or ancestor local mounts)
+        // and restore any stashed hosted slots before mutating files in `app.directory`.
+        AssetMounter.unmountAll(in: app.directory)
 
         // Build existing path claims from code CHECKSUMS, other installed hosted assets, and download=false mounts.
         var claims = PackagePathClaims()
@@ -332,29 +333,57 @@ public final class AppLibrary: @unchecked Sendable {
         try unpackAssetArchive(gzlaURL, declared: declared, appID: id, into: staging,
                                claims: &claims, totalEntries: &totalEntries, totalUnpacked: &totalUnpacked)
 
-        // Remove any previously installed files of this same slot before placing new ones.
-        try removeAssetFilesLocked(declared: declared, in: app.directory, codeAndOtherPaths: [])
-
         // Move staged asset files into `app.directory` (zero-copy same-volume rename).
         let stagedSumsURL = staging.appendingPathComponent(".gizlet/assets/\(name).CHECKSUMS")
         let stagedDirsURL = staging.appendingPathComponent(".gizlet/assets/\(name).DIRS")
         let stagedSumsBytes = try Data(contentsOf: stagedSumsURL)
         let stagedDirsBytes = (try? Data(contentsOf: stagedDirsURL)) ?? Data()
         let newHashes = try parseStrictAssetChecksums(String(decoding: stagedSumsBytes, as: UTF8.self), context: "\(name).CHECKSUMS")
+        let newDirList = String(decoding: stagedDirsBytes, as: UTF8.self).split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
 
-        for rawLine in String(decoding: stagedDirsBytes, as: UTF8.self).split(whereSeparator: \.isNewline) {
-            let rel = String(rawLine)
-            guard !rel.isEmpty else { continue }
+        // Pre-validate every ancestor and destination component without following symlinks BEFORE deleting previous files.
+        if !declared.mount.isEmpty {
+            try verifyNoSymlinkChain(relativePath: declared.mount, in: app.directory, leafMustBeDirectory: true)
+        }
+        for rel in newDirList {
             let mounted = joinAssetMount(declared.mount, rel)
-            try fm.createDirectory(at: app.directory.appendingPathComponent(mounted, isDirectory: true), withIntermediateDirectories: true)
+            try verifyNoSymlinkChain(relativePath: mounted, in: app.directory, leafMustBeDirectory: true)
+        }
+        for rel in newHashes.keys.sorted() where rel != "asset.json" {
+            let mounted = joinAssetMount(declared.mount, rel)
+            try verifyNoSymlinkChain(relativePath: mounted, in: app.directory, leafMustBeDirectory: false)
+        }
+
+        // Remove any previously installed files of this same slot before placing new ones.
+        try removeAssetFilesLocked(declared: declared, in: app.directory, codeAndOtherPaths: [])
+
+        if !declared.mount.isEmpty {
+            _ = try ensureRealDirectoryChain(relativePath: declared.mount, in: app.directory)
+        }
+        for rel in newDirList {
+            let mounted = joinAssetMount(declared.mount, rel)
+            _ = try ensureRealDirectoryChain(relativePath: mounted, in: app.directory)
         }
         for rel in newHashes.keys.sorted() where rel != "asset.json" {
             let mounted = joinAssetMount(declared.mount, rel)
             let src = staging.appendingPathComponent(mounted)
+            let parentRel = (mounted as NSString).deletingLastPathComponent
+            if !parentRel.isEmpty && parentRel != "." {
+                _ = try ensureRealDirectoryChain(relativePath: parentRel, in: app.directory)
+            }
             let dst = app.directory.appendingPathComponent(mounted)
-            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
-            try fm.moveItem(at: src, to: dst)
+            var dstStat = stat()
+            if lstat(dst.path, &dstStat) == 0 {
+                guard (dstStat.st_mode & S_IFMT) == S_IFREG else {
+                    throw PackageError.invalid("refusing to overwrite non-regular file or symlink at \(mounted)")
+                }
+                guard unlink(dst.path) == 0 else {
+                    throw PackageError.io("cannot replace \(mounted): \(String(cString: strerror(errno)))")
+                }
+            }
+            guard rename(src.path, dst.path) == 0 else {
+                throw PackageError.io("cannot move \(mounted): \(String(cString: strerror(errno)))")
+            }
         }
         try writeArchivedAssetChecksums(stagedSumsBytes, dirs: stagedDirsBytes, name: name, into: app.directory)
 
@@ -389,6 +418,9 @@ public final class AppLibrary: @unchecked Sendable {
             throw PackageError.assetRequired(name)
         }
 
+        // Unmount all managed local symlinks/clones and restore any stashed hosted files before removing files.
+        AssetMounter.unmountAll(in: app.directory)
+
         // Collect protected paths from code CHECKSUMS and other installed hosted assets so we never delete them.
         var protectedPaths = Set<String>()
         if let codeSumsData = try? readRegularFileNoFollow(app.directory.appendingPathComponent("CHECKSUMS"), limit: Self.maxChecksumsBytes),
@@ -410,7 +442,9 @@ public final class AppLibrary: @unchecked Sendable {
             }
         }
 
-        // Update StoreOrigin.assets first.
+        try removeAssetFilesLocked(declared: declared, in: app.directory, codeAndOtherPaths: protectedPaths)
+
+        // Update StoreOrigin.assets once removal succeeded cleanly.
         if case .recorded(var origin?) = AppOriginRecord.read(from: app.directory) {
             let previousFields = AppOriginRecord.fields(from: app.directory)
             if var originAssets = origin.assets {
@@ -419,8 +453,6 @@ public final class AppLibrary: @unchecked Sendable {
                 try AppOriginRecord.write(origin, to: app.directory, keeping: previousFields)
             }
         }
-
-        try removeAssetFilesLocked(declared: declared, in: app.directory, codeAndOtherPaths: protectedPaths)
     }
 
     private func removeAssetFilesLocked(declared: ManifestAsset, in appDir: URL, codeAndOtherPaths: Set<String>) throws {
@@ -433,7 +465,8 @@ public final class AppLibrary: @unchecked Sendable {
            let sumsText = String(data: sumsData, encoding: .utf8) {
             let parsed = try parseStrictAssetChecksums(sumsText, context: "\(declared.name).CHECKSUMS")
             let appRoot = appDir.standardizedFileURL.path + "/"
-            for rel in parsed.keys where rel != "asset.json" {
+            var verifiedTargets: [URL] = []
+            for rel in parsed.keys.sorted() where rel != "asset.json" {
                 let mounted = joinAssetMount(declared.mount, rel)
                 guard !isGizletReservedPath(mounted), !hasManifestBasename(mounted) else {
                     throw PackageError.invalid("forbidden path \(mounted) in \(declared.name).CHECKSUMS")
@@ -441,10 +474,14 @@ public final class AppLibrary: @unchecked Sendable {
                 guard !codeAndOtherPaths.contains(foldPackagePath(mounted)) else {
                     throw PackageError.invalid("\(mounted) is owned by another package")
                 }
+                guard try verifyNoSymlinkAncestors(relativePath: mounted, in: appDir) else { continue }
                 let target = appDir.appendingPathComponent(mounted)
                 guard target.standardizedFileURL.path.hasPrefix(appRoot) else {
                     throw PackageError.invalid("\(mounted) escapes package directory")
                 }
+                verifiedTargets.append(target)
+            }
+            for target in verifiedTargets {
                 var st = stat()
                 if lstat(target.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
                     unlink(target.path)
@@ -460,10 +497,10 @@ public final class AppLibrary: @unchecked Sendable {
                 .sorted { $0.count > $1.count } // deepest first
             for rel in dirs where relativePathProblem(rel) == nil {
                 let mounted = joinAssetMount(declared.mount, rel)
+                guard try verifyNoSymlinkAncestors(relativePath: mounted, in: appDir) else { continue }
                 let target = appDir.appendingPathComponent(mounted)
                 guard target.standardizedFileURL.path.hasPrefix(appRoot), isRealDirectory(target) else { continue }
-                if ((try? fm.contentsOfDirectory(atPath: target.path)) ?? []).isEmpty {
-                    try? fm.removeItem(at: target)
+                if rmdir(target.path) == 0 {
                     pruneEmptyAssetParents(of: target, stoppingAt: appDir)
                 }
             }
@@ -474,16 +511,7 @@ public final class AppLibrary: @unchecked Sendable {
     }
 
     private func pruneEmptyAssetParents(of item: URL, stoppingAt appDir: URL) {
-        let fm = FileManager.default
-        let stopPath = appDir.standardizedFileURL.path
-        var parent = item.deletingLastPathComponent().standardizedFileURL
-        while parent.path.hasPrefix(stopPath + "/") {
-            if parent.lastPathComponent == ".gizlet" { break }
-            let contents = (try? fm.contentsOfDirectory(atPath: parent.path)) ?? []
-            guard contents.isEmpty else { break }
-            try? fm.removeItem(at: parent)
-            parent = parent.deletingLastPathComponent().standardizedFileURL
-        }
+        pruneEmptyRealParents(of: item, stoppingAt: appDir)
     }
 
     /// Removes staging folders a crash left behind.
@@ -836,6 +864,9 @@ public final class AppLibrary: @unchecked Sendable {
         guard isRealDirectory(gizletDir), isRealDirectory(assetsDir) else {
             throw fail("missing .gizlet/assets directory")
         }
+        guard !AssetMounter.hasStash(slotName: declared.name, in: oldDir) else {
+            throw fail("asset \(declared.name) is currently overridden by a local mount")
+        }
         let sumsURL = assetsDir.appendingPathComponent("\(declared.name).CHECKSUMS")
         let checksumsBytes: Data
         do {
@@ -1156,12 +1187,115 @@ private struct RegularFileDigest {
     var isExecutable: Bool
 }
 
-private func isRealDirectory(_ url: URL) -> Bool {
+func isRealDirectory(_ url: URL) -> Bool {
     var st = stat()
     return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
 }
 
-private func readRegularFileNoFollow(_ url: URL, limit: UInt64) throws -> Data {
+/// Validates every strict ancestor directory of `relativePath` under `rootDir` via `lstat`,
+/// throwing if any existing ancestor is a symlink or non-directory. Returns `false` if an ancestor does not exist.
+func verifyNoSymlinkAncestors(relativePath: String, in rootDir: URL) throws -> Bool {
+    guard relativePathProblem(relativePath) == nil else {
+        throw PackageError.invalid("invalid relative path \(relativePath)")
+    }
+    let components = relativePath.split(separator: "/").map(String.init)
+    guard components.count > 1 else { return true }
+    var current = rootDir
+    var seen: [String] = []
+    for part in components.dropLast() {
+        seen.append(part)
+        current = current.appendingPathComponent(part, isDirectory: true)
+        var st = stat()
+        if lstat(current.path, &st) == 0 {
+            guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                throw PackageError.invalid("refusing to traverse symlink or non-directory \(seen.joined(separator: "/"))")
+            }
+        } else if errno == ENOENT {
+            return false
+        } else {
+            throw PackageError.io("cannot inspect \(seen.joined(separator: "/")): \(String(cString: strerror(errno)))")
+        }
+    }
+    return true
+}
+
+/// Validates every existing component along `relativePath` under `rootDir` via `lstat`, refusing symlinks at
+/// any ancestor or leaf (and refusing non-directories for ancestors, or for the leaf when `leafMustBeDirectory` is true).
+func verifyNoSymlinkChain(relativePath: String, in rootDir: URL, leafMustBeDirectory: Bool) throws {
+    guard relativePathProblem(relativePath) == nil else {
+        throw PackageError.invalid("invalid relative path \(relativePath)")
+    }
+    let components = relativePath.split(separator: "/").map(String.init)
+    var current = rootDir
+    var seen: [String] = []
+    for (idx, part) in components.enumerated() {
+        seen.append(part)
+        let isLeaf = idx == components.count - 1
+        current = current.appendingPathComponent(part, isDirectory: !isLeaf || leafMustBeDirectory)
+        var st = stat()
+        if lstat(current.path, &st) == 0 {
+            let mode = st.st_mode & S_IFMT
+            if !isLeaf || leafMustBeDirectory {
+                guard mode == S_IFDIR else {
+                    throw PackageError.invalid("refusing to traverse symlink or non-directory \(seen.joined(separator: "/"))")
+                }
+            } else {
+                guard mode == S_IFREG else {
+                    throw PackageError.invalid("refusing to overwrite symlink or non-regular file \(seen.joined(separator: "/"))")
+                }
+            }
+        } else if errno == ENOENT {
+            return
+        } else {
+            throw PackageError.io("cannot inspect \(seen.joined(separator: "/")): \(String(cString: strerror(errno)))")
+        }
+    }
+}
+
+/// Ensures every component of `relativePath` under `rootDir` exists as a real (non-symlink) directory.
+func ensureRealDirectoryChain(relativePath: String, in rootDir: URL) throws -> URL {
+    guard !relativePath.isEmpty else { return rootDir }
+    guard relativePathProblem(relativePath) == nil else {
+        throw PackageError.invalid("invalid directory path \(relativePath)")
+    }
+    var current = rootDir
+    var seen: [String] = []
+    for part in relativePath.split(separator: "/").map(String.init) {
+        seen.append(part)
+        current = current.appendingPathComponent(part, isDirectory: true)
+        var st = stat()
+        if lstat(current.path, &st) == 0 {
+            guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                throw PackageError.invalid("refusing to traverse symlink or non-directory \(seen.joined(separator: "/"))")
+            }
+        } else if errno == ENOENT {
+            if mkdir(current.path, 0o755) != 0 && errno != EEXIST {
+                throw PackageError.io("cannot create directory \(seen.joined(separator: "/")): \(String(cString: strerror(errno)))")
+            }
+            guard isRealDirectory(current) else {
+                throw PackageError.invalid("refusing to traverse symlink or non-directory \(seen.joined(separator: "/"))")
+            }
+        } else {
+            throw PackageError.io("cannot inspect \(seen.joined(separator: "/")): \(String(cString: strerror(errno)))")
+        }
+    }
+    return current
+}
+
+/// Prunes empty real directories upward from `item`'s parent, stopping before `stopDir` or `.gizlet`,
+/// using `lstat` + `rmdir(2)` so symlinks and non-empty directories are never touched.
+func pruneEmptyRealParents(of item: URL, stoppingAt stopDir: URL) {
+    let stopPath = stopDir.standardizedFileURL.path
+    var parent = item.deletingLastPathComponent().standardizedFileURL
+    while parent.path.hasPrefix(stopPath + "/") {
+        if parent.lastPathComponent == ".gizlet" { break }
+        guard isRealDirectory(parent) else { break }
+        guard rmdir(parent.path) == 0 else { break }
+        parent = parent.deletingLastPathComponent().standardizedFileURL
+    }
+}
+
+func readRegularFileNoFollow(_ url: URL, limit: UInt64) throws -> Data {
     let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
     guard fd >= 0 else {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)

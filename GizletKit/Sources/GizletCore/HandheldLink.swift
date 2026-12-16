@@ -411,9 +411,11 @@ public struct HandheldProgram: Decodable, Equatable, Identifiable, Sendable {
     /// The Store repository it came from.
     public var source: String?
     public var running: Bool?
+    /// Installed hosted asset slot names when reported by the handheld (`installed_assets`).
+    public var installedAssets: [String]?
 
     public init(id: String, name: String, version: String, kind: String = "app", color: String? = nil, size: UInt64? = nil, source: String? = nil,
-                running: Bool? = nil) {
+                running: Bool? = nil, installedAssets: [String]? = nil) {
         self.id = id
         self.name = name
         self.version = version
@@ -422,9 +424,13 @@ public struct HandheldProgram: Decodable, Equatable, Identifiable, Sendable {
         self.size = size
         self.source = source
         self.running = running
+        self.installedAssets = installedAssets
     }
 
-    enum CodingKeys: String, CodingKey { case id, name, version, kind, color, size, source, running }
+    enum CodingKeys: String, CodingKey {
+        case id, name, version, kind, color, size, source, running
+        case installedAssets = "installed_assets"
+    }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -436,6 +442,7 @@ public struct HandheldProgram: Decodable, Equatable, Identifiable, Sendable {
         size = try container.decodeIfPresent(UInt64.self, forKey: .size)
         source = try container.decodeIfPresent(String.self, forKey: .source)
         running = try container.decodeIfPresent(Bool.self, forKey: .running)
+        installedAssets = try? container.decodeIfPresent([String].self, forKey: .installedAssets)
     }
 
     public var isService: Bool { kind == "service" }
@@ -543,9 +550,11 @@ public struct HandheldOrigin: Encodable, Equatable, Sendable {
         self.assets = assets?.isEmpty == true ? nil : assets
     }
 
-    /// The release a cached handheld package was downloaded as.
-    public init(_ package: CachedHandheldPackage) {
-        let split = package.splitAssets.map(\.manifestAsset)
+    /// The release a cached handheld package was downloaded as, recording only hosted assets actually installed.
+    public init(_ package: CachedHandheldPackage, includedOptionalAssets: Set<String> = []) {
+        let split = package.hostedAssets
+            .filter { $0.required || includedOptionalAssets.contains($0.name) }
+            .map(\.manifestAsset)
         self.init(repo: package.repo, repositoryID: package.repositoryID, version: package.version,
                   sha256: package.sha256, channel: package.channel, assets: split.isEmpty ? nil : split)
     }
@@ -576,11 +585,15 @@ public enum HandheldOrigins {
         public var repositoryID: UInt64?
         /// `dev` when the record says so; anything else, or none, is stable.
         public var channel: StoreChannel
+        /// Hosted `.gzla` asset packs recorded as installed in `origins.json`, if present.
+        public var assets: [ManifestAsset]?
 
-        public init(repo: String? = nil, repositoryID: UInt64? = nil, channel: StoreChannel = .stable) {
+        public init(repo: String? = nil, repositoryID: UInt64? = nil, channel: StoreChannel = .stable,
+                    assets: [ManifestAsset]? = nil) {
             self.repo = repo
             self.repositoryID = repositoryID
             self.channel = channel
+            self.assets = assets?.isEmpty == true ? nil : assets
         }
     }
 
@@ -611,8 +624,15 @@ public enum HandheldOrigins {
         for (id, value) in root {
             guard let record = value as? [String: Any] else { continue }
             let repositoryID = (record["repository_id"] as? NSNumber).flatMap { $0.int64Value > 0 ? UInt64($0.int64Value) : nil }
+            let assets: [ManifestAsset]? = (record["assets"] as? [Any]).flatMap { raw in
+                guard let bytes = try? JSONSerialization.data(withJSONObject: raw),
+                      let decoded = try? JSONDecoder().decode([ManifestAsset].self, from: bytes),
+                      !decoded.isEmpty else { return nil }
+                return decoded
+            }
             records[id] = Record(repo: record["repo"] as? String, repositoryID: repositoryID,
-                                 channel: record["channel"] as? String == "dev" ? .dev : .stable)
+                                 channel: record["channel"] as? String == "dev" ? .dev : .stable,
+                                 assets: assets)
         }
         return records
     }

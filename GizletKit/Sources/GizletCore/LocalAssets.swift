@@ -995,6 +995,15 @@ public struct LaunchAssetPlan: Equatable, Sendable {
 /// single-entry `.zip` ROM cache extraction) and builds `GIZLET_ASSETS_JSON` + `GIZLET_ASSET_<NAME>_PATH`.
 public enum AssetMounter {
     private static let mountsSubdir = ".gizlet/mounts"
+    private static let stashedSubdir = ".gizlet/stashed"
+    private static let maxChecksumsBytes: UInt64 = 4 << 20
+
+    private struct StashedHostedAsset: Codable, Equatable, Sendable {
+        var slot: String
+        var mount: String
+        var files: [String]
+        var dirs: [String]
+    }
 
     /// Checks whether `source` and `destinationParent` reside on the same APFS volume.
     public static func isSameAPFSVolume(_ source: URL, _ destinationParent: URL) -> Bool {
@@ -1195,32 +1204,20 @@ public enum AssetMounter {
         // Clean any previous managed mount for this slot first (NEVER touching source files).
         try unmountSlot(slotName: slot.name, in: packageDir)
 
+        // If this slot currently has hosted `.gzla` files installed at `slot.mount`, stash them cleanly
+        // into `<packageDir>/.gizlet/stashed/<slot.name>/` (same-volume zero-copy rename) so the local
+        // override takes effect and unbinding can restore the hosted files intact.
+        try stashHostedSlotIfPresent(slot: slot, in: packageDir)
+
         if slot.mount.isEmpty {
-            // Empty mount ("") for a dir slot: mount non-colliding top-level entries from `sourceURL` into `packageDir`.
+            // Empty mount ("") for a dir slot: mount non-colliding entries from `sourceURL` into `packageDir`.
             guard slot.kind == .dir, AssetPathPolicy.isDirectoryNoFollow(sourceURL) else {
                 throw LocalAssetError.mountFailed("empty mount requires a directory source")
             }
             let useClone = !forceSymlink && isSameAPFSVolume(sourceURL, packageDir)
-            let items = try fm.contentsOfDirectory(atPath: sourceURL.path)
             var mountedRel: [String] = []
-            for name in items {
-                if name == ".gizlet" || name == "manifest.json" || name == "CHECKSUMS" { continue }
-                let srcChild = sourceURL.appendingPathComponent(name)
-                let dstChild = packageDir.appendingPathComponent(name)
-                var existingStat = stat()
-                if lstat(dstChild.path, &existingStat) == 0 {
-                    // Never overwrite code package files.
-                    continue
-                }
-                if useClone {
-                    if clonefile(srcChild.path, dstChild.path, UInt32(CLONE_NOFOLLOW)) == 0 {
-                        mountedRel.append(name)
-                        continue
-                    }
-                }
-                try fm.createSymbolicLink(atPath: dstChild.path, withDestinationPath: srcChild.path)
-                mountedRel.append(name)
-            }
+            try mountDirectoryOverlay(sourceDir: sourceURL, targetDir: packageDir, relativePrefix: "",
+                                      skipRootReserved: true, useClone: useClone, depth: 0, mounted: &mountedRel)
             let record = ManagedAssetMount(
                 slot: slot.name,
                 strategy: useClone ? .clonefile : .symlink,
@@ -1232,14 +1229,32 @@ public enum AssetMounter {
         }
 
         let targetURL = packageDir.appendingPathComponent(slot.mount, isDirectory: slot.kind == .dir)
-        let targetParent = targetURL.deletingLastPathComponent()
-        try fm.ensureDirectory(targetParent)
+        let parentRel = (slot.mount as NSString).deletingLastPathComponent
+        let targetParent = (!parentRel.isEmpty && parentRel != ".")
+            ? try ensureRealDirectoryChain(relativePath: parentRel, in: packageDir)
+            : packageDir
 
         // If a stale symlink exists at targetURL (e.g. left from a crash), unlink it safely.
         var existingStat = stat()
         if lstat(targetURL.path, &existingStat) == 0 {
-            if (existingStat.st_mode & S_IFMT) == S_IFLNK {
+            let mode = existingStat.st_mode & S_IFMT
+            if mode == S_IFLNK {
                 unlink(targetURL.path)
+            } else if mode == S_IFDIR && slot.kind == .dir {
+                // Target directory still exists (e.g. shared with code files or a child slot mount):
+                // mount non-colliding entries of `sourceURL` inside `targetURL`.
+                let useClone = !forceSymlink && isSameAPFSVolume(sourceURL, targetURL)
+                var mountedRel: [String] = []
+                try mountDirectoryOverlay(sourceDir: sourceURL, targetDir: targetURL, relativePrefix: slot.mount,
+                                          skipRootReserved: false, useClone: useClone, depth: 0, mounted: &mountedRel)
+                let record = ManagedAssetMount(
+                    slot: slot.name,
+                    strategy: useClone ? .clonefile : .symlink,
+                    sourcePath: sourceURL.path,
+                    mountedRelativePaths: mountedRel.sorted()
+                )
+                try writeMountRecord(record, to: mountRecordURL)
+                return targetURL
             } else {
                 throw LocalAssetError.mountFailed("\(slot.mount) already exists inside package directory")
             }
@@ -1268,46 +1283,277 @@ public enum AssetMounter {
         return targetURL
     }
 
-    /// Safely removes ONLY the managed symlink (`unlink`) or CoW clone created for `slotName` inside `packageDir`.
+    /// Recursively overlays non-colliding entries from `sourceDir` into `targetDir` without following symlinks
+    /// or overwriting existing code/other-slot files.
+    private static func mountDirectoryOverlay(
+        sourceDir: URL,
+        targetDir: URL,
+        relativePrefix: String,
+        skipRootReserved: Bool,
+        useClone: Bool,
+        depth: Int,
+        mounted: inout [String]
+    ) throws {
+        guard depth <= 16 else { return }
+        let fm = FileManager.default
+        let items = try fm.contentsOfDirectory(atPath: sourceDir.path)
+        for name in items {
+            if skipRootReserved && depth == 0 && (name == ".gizlet" || name == "manifest.json" || name == "CHECKSUMS") {
+                continue
+            }
+            let rel = relativePrefix.isEmpty ? name : "\(relativePrefix)/\(name)"
+            let srcChild = sourceDir.appendingPathComponent(name)
+            let dstChild = targetDir.appendingPathComponent(name)
+            var srcStat = stat()
+            guard lstat(srcChild.path, &srcStat) == 0 else { continue }
+            let srcType = srcStat.st_mode & S_IFMT
+            if srcType == S_IFLNK { continue } // Never follow or re-expose symlinks inside user folders.
+
+            var dstStat = stat()
+            if lstat(dstChild.path, &dstStat) == 0 {
+                if (dstStat.st_mode & S_IFMT) == S_IFDIR && srcType == S_IFDIR {
+                    try mountDirectoryOverlay(sourceDir: srcChild, targetDir: dstChild, relativePrefix: rel,
+                                              skipRootReserved: false, useClone: useClone, depth: depth + 1, mounted: &mounted)
+                }
+                continue
+            }
+            if useClone && clonefile(srcChild.path, dstChild.path, UInt32(CLONE_NOFOLLOW)) == 0 {
+                mounted.append(rel)
+                continue
+            }
+            try fm.createSymbolicLink(atPath: dstChild.path, withDestinationPath: srcChild.path)
+            mounted.append(rel)
+        }
+    }
+
+    /// Safely removes ONLY the managed symlink (`unlink`) or CoW clone created for `slotName` inside `packageDir`,
+    /// and restores any stashed hosted files for `slotName` back into `packageDir`.
     /// NEVER follows symlinks and NEVER deletes original source files on disk!
     public static func unmountSlot(slotName: String, in packageDir: URL) throws {
         let recordURL = mountRecordFile(slotName: slotName, in: packageDir)
-        guard let record = readMountRecord(at: recordURL) else { return }
         let pkgRoot = packageDir.standardizedFileURL.path + "/"
         let fm = FileManager.default
 
-        for rel in record.mountedRelativePaths {
-            guard relativePathProblem(rel) == nil, !isGizletReservedPath(rel) else { continue }
-            let target = packageDir.appendingPathComponent(rel)
-            guard target.standardizedFileURL.path.hasPrefix(pkgRoot) else { continue }
-            var st = stat()
-            guard lstat(target.path, &st) == 0 else { continue }
-            let type = st.st_mode & S_IFMT
-            if type == S_IFLNK {
-                // Unlink symlink only — NEVER touch target.
-                unlink(target.path)
-            } else if record.strategy == .clonefile && (type == S_IFDIR || type == S_IFREG) {
-                // Managed CoW clone inside `<pkg_dir>` — independent copy, safe to remove.
-                try? fm.removeItem(at: target)
+        if let record = readMountRecord(at: recordURL) {
+            for rel in record.mountedRelativePaths {
+                guard relativePathProblem(rel) == nil, !isGizletReservedPath(rel) else { continue }
+                guard (try? verifyNoSymlinkAncestors(relativePath: rel, in: packageDir)) == true else { continue }
+                let target = packageDir.appendingPathComponent(rel)
+                guard target.standardizedFileURL.path.hasPrefix(pkgRoot) else { continue }
+                var st = stat()
+                guard lstat(target.path, &st) == 0 else { continue }
+                let type = st.st_mode & S_IFMT
+                if type == S_IFLNK {
+                    // Unlink symlink only — NEVER touch target.
+                    unlink(target.path)
+                } else if record.strategy == .clonefile && (type == S_IFDIR || type == S_IFREG) {
+                    // Managed CoW clone inside `<pkg_dir>` — independent copy, safe to remove.
+                    try? fm.removeItem(at: target)
+                }
+                pruneEmptyParents(of: target, stoppingAt: packageDir)
             }
-            pruneEmptyParents(of: target, stoppingAt: packageDir)
+            try? fm.removeItem(at: recordURL)
         }
-        try? fm.removeItem(at: recordURL)
+
+        try restoreStashedHostedSlot(slotName: slotName, in: packageDir)
     }
 
-    /// Safely unmounts all managed asset slots inside `packageDir` (called before uninstall / hot update).
+    /// Safely unmounts all managed asset slots inside `packageDir` and restores any stashed hosted files
+    /// (called before uninstall, hot update, or hosted DLC install/remove).
     public static func unmountAll(in packageDir: URL) {
         let dir = packageDir.appendingPathComponent(mountsSubdir, isDirectory: true)
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
-        for name in names where name.hasSuffix(".json") {
-            let slot = String(name.dropLast(".json".count))
-            try? unmountSlot(slotName: slot, in: packageDir)
+        if let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+            for name in names where name.hasSuffix(".json") {
+                let slot = String(name.dropLast(".json".count))
+                try? unmountSlot(slotName: slot, in: packageDir)
+            }
         }
+        let stashRoot = packageDir.appendingPathComponent(stashedSubdir, isDirectory: true)
+        if let stashedNames = try? FileManager.default.contentsOfDirectory(atPath: stashRoot.path) {
+            for slot in stashedNames where isValidAssetName(slot) {
+                try? restoreStashedHostedSlot(slotName: slot, in: packageDir)
+            }
+        }
+    }
+
+    /// Whether hosted files for `slotName` are currently stashed while a local override is active.
+    public static func hasStash(slotName: String, in packageDir: URL) -> Bool {
+        AssetPathPolicy.isRegularFileNoFollow(stashMetadataFile(slotName: slotName, in: packageDir))
     }
 
     /// Reads the currently active managed mount record for `slotName` in `packageDir` (for inspection/tests).
     public static func activeMount(slotName: String, in packageDir: URL) -> ManagedAssetMount? {
         readMountRecord(at: mountRecordFile(slotName: slotName, in: packageDir))
+    }
+
+    private static func stashDirectory(slotName: String, in packageDir: URL) -> URL {
+        packageDir.appendingPathComponent(stashedSubdir, isDirectory: true).appendingPathComponent(slotName, isDirectory: true)
+    }
+
+    private static func stashMetadataFile(slotName: String, in packageDir: URL) -> URL {
+        stashDirectory(slotName: slotName, in: packageDir).appendingPathComponent("stash.json")
+    }
+
+    private static func stashHostedSlotIfPresent(slot: ManifestAsset, in packageDir: URL) throws {
+        guard isValidAssetName(slot.name) else { return }
+        if hasStash(slotName: slot.name, in: packageDir) { return }
+
+        let assetsDir = packageDir.appendingPathComponent(".gizlet/assets", isDirectory: true)
+        let sumsURL = assetsDir.appendingPathComponent("\(slot.name).CHECKSUMS")
+        guard let sumsData = try? readRegularFileNoFollow(sumsURL, limit: maxChecksumsBytes),
+              let sumsText = String(data: sumsData, encoding: .utf8),
+              let parsed = try? parseStrictAssetChecksums(sumsText, context: "\(slot.name).CHECKSUMS") else {
+            return
+        }
+
+        // Collect files owned by code CHECKSUMS and other hosted slots so we never stash them.
+        var protected = Set<String>()
+        if let codeData = try? readRegularFileNoFollow(packageDir.appendingPathComponent("CHECKSUMS"), limit: maxChecksumsBytes),
+           let codeText = String(data: codeData, encoding: .utf8) {
+            for line in codeText.split(whereSeparator: \.isNewline) where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                if let sep = line.range(of: "  ") {
+                    protected.insert(String(line[sep.upperBound...]).lowercased())
+                }
+            }
+        }
+        if let manifestData = try? readRegularFileNoFollow(packageDir.appendingPathComponent("manifest.json"), limit: 64 << 10),
+           let manifest = try? Manifest.parse(manifestData) {
+            for other in manifest.splitAssets where other.name != slot.name && other.download {
+                let otherSumsURL = assetsDir.appendingPathComponent("\(other.name).CHECKSUMS")
+                if let data = try? readRegularFileNoFollow(otherSumsURL, limit: maxChecksumsBytes),
+                   let text = String(data: data, encoding: .utf8),
+                   let otherParsed = try? parseStrictAssetChecksums(text, context: "\(other.name).CHECKSUMS") {
+                    for rel in otherParsed.keys where rel != "asset.json" {
+                        protected.insert(joinAssetMount(other.mount, rel).lowercased())
+                    }
+                }
+            }
+        }
+
+        let stashDir = stashDirectory(slotName: slot.name, in: packageDir)
+        let filesRoot = stashDir.appendingPathComponent("files", isDirectory: true)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: stashDir.path) {
+            try? fm.removeItem(at: stashDir)
+        }
+        try fm.createDirectory(at: filesRoot, withIntermediateDirectories: true)
+
+        var movedFiles: [String] = []
+        var removedDirs: [String] = []
+        let pkgRoot = packageDir.standardizedFileURL.path + "/"
+
+        do {
+            for rel in parsed.keys.sorted() where rel != "asset.json" {
+                let mounted = joinAssetMount(slot.mount, rel)
+                guard relativePathProblem(mounted) == nil, !isGizletReservedPath(mounted),
+                      !protected.contains(mounted.lowercased()) else { continue }
+                guard try verifyNoSymlinkAncestors(relativePath: mounted, in: packageDir) else { continue }
+                let src = packageDir.appendingPathComponent(mounted)
+                guard src.standardizedFileURL.path.hasPrefix(pkgRoot) else { continue }
+                var st = stat()
+                guard lstat(src.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+
+                let parentRel = (mounted as NSString).deletingLastPathComponent
+                if !parentRel.isEmpty && parentRel != "." {
+                    _ = try ensureRealDirectoryChain(relativePath: parentRel, in: filesRoot)
+                }
+                let dst = filesRoot.appendingPathComponent(mounted)
+                guard rename(src.path, dst.path) == 0 else {
+                    throw LocalAssetError.mountFailed("cannot stash hosted file \(mounted): \(String(cString: strerror(errno)))")
+                }
+                movedFiles.append(mounted)
+                pruneEmptyParents(of: src, stoppingAt: packageDir)
+            }
+
+            let dirsURL = assetsDir.appendingPathComponent("\(slot.name).DIRS")
+            if let dirsData = try? readRegularFileNoFollow(dirsURL, limit: maxChecksumsBytes),
+               let dirsText = String(data: dirsData, encoding: .utf8) {
+                let dirs = dirsText.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
+                    .sorted { $0.count > $1.count }
+                for rel in dirs where relativePathProblem(rel) == nil {
+                    let mounted = joinAssetMount(slot.mount, rel)
+                    guard !isGizletReservedPath(mounted),
+                          (try? verifyNoSymlinkAncestors(relativePath: mounted, in: packageDir)) == true else { continue }
+                    let target = packageDir.appendingPathComponent(mounted)
+                    guard target.standardizedFileURL.path.hasPrefix(pkgRoot), isRealDirectory(target) else { continue }
+                    if rmdir(target.path) == 0 {
+                        removedDirs.append(mounted)
+                        pruneEmptyParents(of: target, stoppingAt: packageDir)
+                    }
+                }
+            }
+
+            if !slot.mount.isEmpty {
+                let mountURL = packageDir.appendingPathComponent(slot.mount, isDirectory: true)
+                if isRealDirectory(mountURL), rmdir(mountURL.path) == 0 {
+                    if !removedDirs.contains(slot.mount) { removedDirs.append(slot.mount) }
+                    pruneEmptyParents(of: mountURL, stoppingAt: packageDir)
+                }
+            }
+
+            let record = StashedHostedAsset(slot: slot.name, mount: slot.mount, files: movedFiles, dirs: removedDirs)
+            try writeAtomically(JSONEncoder.sorted.encode(record), to: stashMetadataFile(slotName: slot.name, in: packageDir))
+        } catch {
+            // Rollback partially stashed files so hosted state stays intact on error.
+            for mounted in movedFiles {
+                let stashedSrc = filesRoot.appendingPathComponent(mounted)
+                let parentRel = (mounted as NSString).deletingLastPathComponent
+                if !parentRel.isEmpty && parentRel != "." {
+                    _ = try? ensureRealDirectoryChain(relativePath: parentRel, in: packageDir)
+                }
+                let origDst = packageDir.appendingPathComponent(mounted)
+                _ = rename(stashedSrc.path, origDst.path)
+            }
+            try? fm.removeItem(at: stashDir)
+            throw error
+        }
+    }
+
+    private static func restoreStashedHostedSlot(slotName: String, in packageDir: URL) throws {
+        guard isValidAssetName(slotName) else { return }
+        let metaURL = stashMetadataFile(slotName: slotName, in: packageDir)
+        guard let data = try? readRegularFileNoFollow(metaURL, limit: maxChecksumsBytes),
+              let stash = try? JSONDecoder().decode(StashedHostedAsset.self, from: data) else {
+            return
+        }
+        let stashDir = stashDirectory(slotName: slotName, in: packageDir)
+        let filesRoot = stashDir.appendingPathComponent("files", isDirectory: true)
+        let pkgRoot = packageDir.standardizedFileURL.path + "/"
+
+        for dirRel in stash.dirs.sorted(by: { $0.count < $1.count }) where relativePathProblem(dirRel) == nil && !isGizletReservedPath(dirRel) {
+            _ = try ensureRealDirectoryChain(relativePath: dirRel, in: packageDir)
+        }
+
+        for mounted in stash.files {
+            guard relativePathProblem(mounted) == nil, !isGizletReservedPath(mounted) else { continue }
+            let src = filesRoot.appendingPathComponent(mounted)
+            var srcStat = stat()
+            guard lstat(src.path, &srcStat) == 0, (srcStat.st_mode & S_IFMT) == S_IFREG else { continue }
+            let parentRel = (mounted as NSString).deletingLastPathComponent
+            if !parentRel.isEmpty && parentRel != "." {
+                _ = try ensureRealDirectoryChain(relativePath: parentRel, in: packageDir)
+            }
+            let dst = packageDir.appendingPathComponent(mounted)
+            guard dst.standardizedFileURL.path.hasPrefix(pkgRoot) else { continue }
+            var dstStat = stat()
+            if lstat(dst.path, &dstStat) == 0 {
+                let mode = dstStat.st_mode & S_IFMT
+                if mode == S_IFLNK || mode == S_IFREG {
+                    unlink(dst.path)
+                } else {
+                    throw LocalAssetError.mountFailed("cannot restore hosted file \(mounted): destination is not a file")
+                }
+            }
+            guard rename(src.path, dst.path) == 0 else {
+                throw LocalAssetError.mountFailed("cannot restore hosted file \(mounted): \(String(cString: strerror(errno)))")
+            }
+        }
+
+        try? FileManager.default.removeItem(at: stashDir)
+        let stashRoot = packageDir.appendingPathComponent(stashedSubdir, isDirectory: true)
+        if isRealDirectory(stashRoot) {
+            _ = rmdir(stashRoot.path)
+        }
     }
 
     private static func mountRecordFile(slotName: String, in packageDir: URL) -> URL {
@@ -1324,14 +1570,6 @@ public enum AssetMounter {
     }
 
     private static func pruneEmptyParents(of item: URL, stoppingAt packageDir: URL) {
-        let fm = FileManager.default
-        let stopPath = packageDir.standardizedFileURL.path
-        var parent = item.deletingLastPathComponent().standardizedFileURL
-        while parent.path.hasPrefix(stopPath + "/") {
-            let contents = (try? fm.contentsOfDirectory(atPath: parent.path)) ?? []
-            guard contents.isEmpty else { break }
-            try? fm.removeItem(at: parent)
-            parent = parent.deletingLastPathComponent().standardizedFileURL
-        }
+        pruneEmptyRealParents(of: item, stoppingAt: packageDir)
     }
 }

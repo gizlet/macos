@@ -500,6 +500,7 @@ final class FakeLAN: @unchecked Sendable {
         }
 
         let remote = model.remoteModel!
+        defer { model.publishModel.signOut() }
         remote.storeSession = binarySession
         try await eventually(10, "the list") { remote.loaded && remote.found["sa"] != nil }
         remote.open("sa")
@@ -664,6 +665,132 @@ final class FakeLAN: @unchecked Sendable {
         #expect(secondUploaded.contains { $0.hasSuffix("io.gizlet.s5lan-assets-base.gzla") })
         #expect(secondUploaded.contains { $0.hasSuffix("io.gizlet.s5lan-assets-voice.gzla") })
         #expect(!secondUploaded.contains { $0.contains("localrom") })
+    }
+
+    @Test("Regression P1 #3: Wi-Fi update preserves installed optional DLC without downloading unchecked optional DLC or local slots")
+    func wifiUpdatePreservesInstalledOptionalDLCWithoutDownloadingUncheckedDLC() async throws {
+        func makePack(name: String, mount: String, payload: String) -> (Data, String) {
+            let meta = #"{"schema": 1, "id": "io.gizlet.s5upd", "name": "\#(name)", "mount": "\#(mount)"}"#
+            let content: [(String, Data)] = [("asset.json", Data(meta.utf8)), ("data.bin", Data(payload.utf8))]
+            let sums = content.map { "\(GizletCore.sha256(of: $0.1))  \($0.0)\n" }.joined()
+            let zip = buildStoredTestZip(content + [("CHECKSUMS", Data(sums.utf8))])
+            return (zip, GizletCore.sha256(of: zip))
+        }
+        let (baseZip, baseSHA) = makePack(name: "base", mount: "assets/base", payload: "base-v2")
+        let (voiceZip, voiceSHA) = makePack(name: "voice", mount: "assets/voice", payload: "voice-v2")
+        let (musicZip, musicSHA) = makePack(name: "music", mount: "assets/music", payload: "music-v2")
+
+        let manifestV2 = #"{"schema": 5, "kind": "app", "id": "io.gizlet.s5upd", "name": "S5 Update", "version": "1.1.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/app", "assets": [{"name": "base", "mount": "assets/base", "kind": "dir", "download": true, "required": true, "size": \#(baseZip.count), "sha256": "\#(baseSHA)"}, {"name": "voice", "mount": "assets/voice", "kind": "dir", "download": true, "required": false, "size": \#(voiceZip.count), "sha256": "\#(voiceSHA)"}, {"name": "music", "mount": "assets/music", "kind": "dir", "download": true, "required": false, "size": \#(musicZip.count), "sha256": "\#(musicSHA)"}, {"name": "localrom", "mount": "roms/game.gba", "kind": "file", "download": false, "required": false}]}"#
+        let codeContent: [(String, Data)] = [("manifest.json", Data(manifestV2.utf8)), ("bin/app", Data("#!/bin/sh\necho v2\n".utf8))]
+        let codeSums = codeContent.map { "\(GizletCore.sha256(of: $0.1))  \($0.0)\n" }.joined()
+        let codeZip = buildStoredTestZip(codeContent + [("CHECKSUMS", Data(codeSums.utf8))])
+        let codeSHA = GizletCore.sha256(of: codeZip)
+
+        final class Recorder: @unchecked Sendable {
+            let lock = NSLock()
+            var nextUpload = 0
+            var uploadPaths: [String: String] = [:]
+            var uploaded: [String: Data] = [:]
+            var installs: [[String: Any]] = []
+            var fetchedStorePaths: [String] = []
+        }
+        let rec = Recorder()
+        let network = FakeLAN()
+        network["10.0.8.23"] = keyA
+
+        let updatesJSON = #"{"gizlets": [{"repo": "gizlet.io/alice/s5upd", "id": "io.gizlet.s5upd", "installed": "1.0.0", "status": "update", "version": "1.1.0", "tag": "v1.1.0", "channel": "stable", "package": {"file": "s5upd.gzl", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": \#(codeZip.count), "sha256": "\#(codeSHA)"}}]}"#
+        let (model, _) = try model(network, updates: updatesJSON) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/lan/v1/challenge"): return (200, #"{"nonce": "nonce-abcdefghijklmnop"}"#)
+            case ("POST", "/lan/v1/session"): return (200, #"{"token": "lan-token", "expires_in": 43200}"#)
+            case ("GET", "/api/info"):
+                return (200, #"{"device": "gizlet-s5", "places": [{"id": "device", "path": "/data/device"}], "uploads": "/data/device/remote-uploads", "system": {"gizlet_os": true, "storage": []}}"#)
+            case ("GET", "/api/apps"):
+                return (200, #"{"programs": [{"id": "io.gizlet.s5upd", "name": "S5 Update", "version": "1.0.0", "kind": "app", "source": "gizlet.io/alice/s5upd"}]}"#)
+            case ("GET", "/api/file"):
+                return (200, #"{"io.gizlet.s5upd": {"repo": "gizlet.io/alice/s5upd", "channel": "stable"}}"#)
+            case ("GET", "/api/list"):
+                // Handheld has required `base` and optional `voice` installed (and NOT `music`).
+                return (200, #"{"path": "/data/device/packages/apps/io.gizlet.s5upd/.gizlet/assets", "entries": [{"name": "base.CHECKSUMS", "dir": false, "size": 120}, {"name": "voice.CHECKSUMS", "dir": false, "size": 95}], "readonly": false}"#)
+            case ("POST", "/api/uploads"):
+                let json = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any]) ?? [:]
+                let path = json["path"] as? String ?? ""
+                let uid = rec.lock.withLock {
+                    rec.nextUpload += 1
+                    let id = "u\(rec.nextUpload)"
+                    rec.uploadPaths[id] = path
+                    rec.uploaded[path] = Data()
+                    return id
+                }
+                return (201, #"{"id": "\#(uid)", "path": "\#(path)", "offset": 0}"#)
+            case ("PUT", let p) where p.hasPrefix("/api/uploads/"):
+                let uid = String(p.dropFirst("/api/uploads/".count))
+                let offset = rec.lock.withLock { () -> Int in
+                    if let path = rec.uploadPaths[uid] {
+                        rec.uploaded[path, default: Data()].append(request.body)
+                        return rec.uploaded[path]!.count
+                    }
+                    return request.body.count
+                }
+                return (200, #"{"offset": \#(offset), "done": true}"#)
+            case ("POST", "/api/install"):
+                if let json = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                    rec.lock.withLock { rec.installs.append(json) }
+                }
+                return (200, #"{"id": "io.gizlet.s5upd", "name": "S5 Update", "version": "1.1.0", "kind": "app", "updated": true, "origin_recorded": true}"#)
+            default:
+                return (404, #"{"code": "not_found", "message": "no"}"#)
+            }
+        }
+
+        let storeHost = model.site.origin.host!
+        let offerJSON = Data("""
+            {"repo": "gizlet.io/alice/s5upd", "repository_id": null, "id": "io.gizlet.s5upd", "name": "S5 Update", "kind": "app",
+             "version": "1.1.0", "tag": "v1.1.0",
+             "package": {"file": "s5upd.gzl", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": \(codeZip.count), "sha256": "\(codeSHA)", "url": "https://\(storeHost)/assets/s5upd.gzl",
+                         "assets": [
+                           {"name": "base", "mount": "assets/base", "kind": "dir", "download": true, "required": true, "file": "io.gizlet.s5upd-assets-base.gzla", "size": \(baseZip.count), "sha256": "\(baseSHA)", "url": "https://\(storeHost)/assets/base.gzla"},
+                           {"name": "voice", "mount": "assets/voice", "kind": "dir", "download": true, "required": false, "file": "io.gizlet.s5upd-assets-voice.gzla", "size": \(voiceZip.count), "sha256": "\(voiceSHA)", "url": "https://\(storeHost)/assets/voice.gzla"},
+                           {"name": "music", "mount": "assets/music", "kind": "dir", "download": true, "required": false, "file": "io.gizlet.s5upd-assets-music.gzla", "size": \(musicZip.count), "sha256": "\(musicSHA)", "url": "https://\(storeHost)/assets/music.gzla"},
+                           {"name": "localrom", "mount": "roms/game.gba", "kind": "file", "download": false, "required": false}
+                         ]}}
+            """.utf8)
+        let binarySession = BinaryStoreProtocol.serve(storeHost) { request in
+            rec.lock.withLock { rec.fetchedStorePaths.append(request.path) }
+            switch request.path {
+            case "/api/v1/updates": return (200, Data(updatesJSON.utf8))
+            case "/api/v1/gizlets/gizlet.io/alice/s5upd/install": return (200, offerJSON)
+            case "/assets/s5upd.gzl": return (200, codeZip)
+            case "/assets/base.gzla": return (200, baseZip)
+            case "/assets/voice.gzla": return (200, voiceZip)
+            case "/assets/music.gzla": return (200, musicZip)
+            default: return (404, Data(#"{"error": {"code": "not_found", "message": "no"}}"#.utf8))
+            }
+        }
+
+        let remote = model.remoteModel!
+        defer { model.publishModel.signOut() }
+        remote.storeSession = binarySession
+        try await eventually(10, "the list") { remote.loaded && remote.found["sa"] != nil }
+        remote.open("sa")
+        try await eventually(10, "connected") { remote.connections["sa"] == .connected }
+        try await eventually(10, "updates") { remote.updates["sa"]?["io.gizlet.s5upd"] != nil }
+
+        let program = try #require(remote.programs["sa"]?.first(where: { $0.id == "io.gizlet.s5upd" }))
+        await remote.update(program, on: "sa")
+
+        let uploadedPaths = rec.lock.withLock { Array(rec.uploaded.keys) }
+        #expect(uploadedPaths.contains { $0.hasSuffix("io.gizlet.s5upd-assets-base.gzla") })
+        #expect(uploadedPaths.contains { $0.hasSuffix("io.gizlet.s5upd-assets-voice.gzla") })
+        #expect(!uploadedPaths.contains { $0.hasSuffix("io.gizlet.s5upd-assets-music.gzla") })
+        #expect(!uploadedPaths.contains { $0.contains("localrom") })
+        #expect(!rec.lock.withLock { rec.fetchedStorePaths }.contains("/assets/music.gzla"))
+
+        // Verify POST /api/install `origin.assets` records ONLY installed hosted packs (`base`, `voice`).
+        let installReq = try #require(rec.lock.withLock { rec.installs.last })
+        let origin = try #require(installReq["origin"] as? [String: Any])
+        let originAssets = try #require(origin["assets"] as? [[String: Any]])
+        #expect(originAssets.compactMap { $0["name"] as? String } == ["base", "voice"])
     }
 }
 

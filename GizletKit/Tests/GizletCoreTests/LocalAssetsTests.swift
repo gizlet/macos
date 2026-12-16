@@ -260,4 +260,176 @@ import Testing
         let lastReq = try #require(StubProtocol.requests.last { $0.url?.absoluteString == rulesURL })
         #expect(lastReq.value(forHTTPHeaderField: "If-None-Match") == "\"v1-etag\"")
     }
+
+    @Test("Regression P1 #1: DLC install and removal never follow local asset symlinks or unmanaged ancestor symlinks")
+    func dlcInstallAndRemoveNeverFollowLocalAssetSymlinks() throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let library = AppLibrary(root: root)
+        let store = LocalAssetStore(root: root)
+
+        // User's external local folder has `data/orig.pak` and `data/dlc/user_file.txt`.
+        let userLocalDir = dir.appendingPathComponent("ExternalGame", isDirectory: true)
+        try FileManager.default.createDirectory(at: userLocalDir.appendingPathComponent("data/dlc", isDirectory: true), withIntermediateDirectories: true)
+        let userOrigPak = userLocalDir.appendingPathComponent("data/orig.pak")
+        let userDlcFile = userLocalDir.appendingPathComponent("data/dlc/user_file.txt")
+        try Data("user-orig-pak".utf8).write(to: userOrigPak)
+        try Data("user-untouched".utf8).write(to: userDlcFile)
+
+        // Optional hosted DLC mounted at `data/dlc` containing `voice.ogg` and `user_file.txt` (same relative name!).
+        let dlcPack = makeAssetPack(id: "io.gizlet.symlinkguard", name: "dlc", mount: "data/dlc", files: [
+            ZipFile(name: "voice.ogg", data: Data("dlc-voice".utf8)),
+            ZipFile(name: "user_file.txt", data: Data("dlc-version".utf8)),
+        ])
+        let dlcURL = try write(dlcPack, to: dir, name: "io.gizlet.symlinkguard-assets-dlc.gzla")
+
+        let localSlot = ManifestAsset(name: "base_local", mount: "", kind: .dir, download: false, required: false, title: "Base Local")
+        let dlcSlot = ManifestAsset(name: "dlc", mount: "data/dlc", kind: .dir, download: true, required: false,
+                                    title: "DLC", size: UInt64(dlcPack.count), sha256: sha256(of: dlcPack))
+        let pkgBytes = makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.symlinkguard", version: "1.0.0", entry: "bin/hello",
+                                        assets: [localSlot, dlcSlot]),
+            files: [ZipFile(name: "bin/hello", data: helloScript, mode: 0o100755)]
+        )
+        let pkgURL = try write(pkgBytes, to: dir, name: "symlinkguard.gzl")
+        let app = try library.install(pkgURL, assets: [:], isRunning: { _ in false })
+
+        // Bind local dir at mount "" and mount via forced symlink -> `<pkg_dir>/data` becomes symlink to user's `data/`.
+        _ = try store.setManualBinding(appID: app.id, slot: localSlot, url: userLocalDir, homeDirectory: "/nonexistent-home")
+        _ = try AssetMounter.prepareLaunch(app: app, store: store, installedHostedAssets: [], language: "en", forceSymlinkForTesting: true)
+        let pkgDataDir = app.directory.appendingPathComponent("data")
+        var st = stat()
+        #expect(lstat(pkgDataDir.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK)
+
+        // 1. Installing hosted DLC unmounts managed local symlinks first and writes strictly inside real `<pkg_dir>/data/dlc`.
+        try library.installAsset(dlcURL, name: "dlc", for: app.id)
+        #expect(lstat(pkgDataDir.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR)
+        #expect(try Data(contentsOf: app.directory.appendingPathComponent("data/dlc/voice.ogg")) == Data("dlc-voice".utf8))
+        // User's original directory MUST be completely untouched!
+        #expect(!FileManager.default.fileExists(atPath: userLocalDir.appendingPathComponent("data/dlc/voice.ogg").path))
+        #expect(try Data(contentsOf: userOrigPak) == Data("user-orig-pak".utf8))
+        #expect(try Data(contentsOf: userDlcFile) == Data("user-untouched".utf8))
+
+        // 2. Re-launching overlays local `data/orig.pak` alongside hosted `data/dlc/voice.ogg` without symlink-replacing `data`.
+        _ = try AssetMounter.prepareLaunch(app: app, store: store, installedHostedAssets: ["dlc"], language: "en", forceSymlinkForTesting: true)
+        #expect(lstat(pkgDataDir.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR)
+        #expect(FileManager.default.fileExists(atPath: app.directory.appendingPathComponent("data/orig.pak").path))
+        #expect(try Data(contentsOf: app.directory.appendingPathComponent("data/dlc/voice.ogg")) == Data("dlc-voice".utf8))
+
+        // 3. Removing hosted DLC cleanly removes only hosted files and NEVER touches user's original directory!
+        try library.removeAsset(named: "dlc", from: app.id)
+        #expect(!FileManager.default.fileExists(atPath: app.directory.appendingPathComponent("data/dlc/voice.ogg").path))
+        #expect(try Data(contentsOf: userOrigPak) == Data("user-orig-pak".utf8))
+        #expect(try Data(contentsOf: userDlcFile) == Data("user-untouched".utf8))
+
+        // 4. Unmanaged symlink at `<pkg_dir>/data` is refused by BOTH installAsset and removeAsset without following it!
+        try FileManager.default.createSymbolicLink(atPath: pkgDataDir.path, withDestinationPath: userLocalDir.appendingPathComponent("data").path)
+        #expect(throws: PackageError.self) {
+            try library.installAsset(dlcURL, name: "dlc", for: app.id)
+        }
+        #expect(!FileManager.default.fileExists(atPath: userLocalDir.appendingPathComponent("data/dlc/voice.ogg").path))
+        #expect(try Data(contentsOf: userDlcFile) == Data("user-untouched".utf8))
+
+        // Plant fake CHECKSUMS referencing `user_file.txt` under unmanaged symlink `data` -> removeAsset MUST throw and NOT delete user's file!
+        let fakeSums = "\(sha256(of: Data("{}".utf8)))  asset.json\n\(sha256(of: Data("user-untouched".utf8)))  user_file.txt\n"
+        try FileManager.default.createDirectory(at: app.directory.appendingPathComponent(".gizlet/assets", isDirectory: true), withIntermediateDirectories: true)
+        try Data(fakeSums.utf8).write(to: app.directory.appendingPathComponent(".gizlet/assets/dlc.CHECKSUMS"))
+        #expect(throws: PackageError.self) {
+            try library.removeAsset(named: "dlc", from: app.id)
+        }
+        #expect(try Data(contentsOf: userDlcFile) == Data("user-untouched".utf8))
+    }
+
+    @Test("Regression P1 #2: local override of an installed hosted slot stashes hosted files cleanly (non-empty and empty mount) and unbind restores them")
+    func hostedToLocalOverrideStashesHostedFilesAndUnbindRestoresThem() throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let library = AppLibrary(root: root)
+        let store = LocalAssetStore(root: root)
+
+        // --- Case A: Non-empty mount (`assets/data`) ---
+        let hostedPackA = makeAssetPack(id: "io.gizlet.override.a", name: "gamedata", mount: "assets/data", files: [
+            ZipFile(name: "world.pak", data: Data("HOSTED-WORLD-A".utf8)),
+            ZipFile(name: "sub/extra.bin", data: Data("HOSTED-SUB-A".utf8)),
+        ])
+        let hostedURLA = try write(hostedPackA, to: dir, name: "override-a.gzla")
+        let slotA = ManifestAsset(
+            name: "gamedata", mount: "assets/data", kind: .dir, download: true, required: true,
+            title: "Game Data",
+            detect: [DetectRule(files: ["world.pak"])],
+            size: UInt64(hostedPackA.count), sha256: sha256(of: hostedPackA)
+        )
+        let pkgA = try write(makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.override.a", version: "1.0.0", entry: "bin/hello", assets: [slotA]),
+            files: [ZipFile(name: "bin/hello", data: helloScript, mode: 0o100755)]
+        ), to: dir, name: "override-a.gzl")
+        let appA = try library.install(pkgA, assets: ["gamedata": .archive(hostedURLA)])
+        #expect(try Data(contentsOf: appA.directory.appendingPathComponent("assets/data/world.pak")) == Data("HOSTED-WORLD-A".utf8))
+        #expect(library.canReuseAsset(id: appA.id, asset: slotA))
+
+        let localDirA = dir.appendingPathComponent("LocalOverrideA", isDirectory: true)
+        try FileManager.default.createDirectory(at: localDirA, withIntermediateDirectories: true)
+        try Data("LOCAL-WORLD-A".utf8).write(to: localDirA.appendingPathComponent("world.pak"))
+
+        _ = try store.setManualBinding(appID: appA.id, slot: slotA, url: localDirA, homeDirectory: "/nonexistent-home")
+        if case .manual = store.status(for: appA.id, slot: slotA, installedHostedAssets: ["gamedata"]) {} else {
+            Issue.record("expected .manual status to take priority over hosted")
+        }
+
+        // Launch 1 & Launch 2 both succeed and serve LOCAL files while hosted files are stashed.
+        let planA1 = try AssetMounter.prepareLaunch(app: appA, store: store, installedHostedAssets: ["gamedata"], language: "en")
+        #expect(planA1.slots.first?.mode == "manual")
+        #expect(AssetMounter.hasStash(slotName: "gamedata", in: appA.directory))
+        #expect(!library.canReuseAsset(id: appA.id, asset: slotA))
+        #expect(try Data(contentsOf: appA.directory.appendingPathComponent("assets/data/world.pak")) == Data("LOCAL-WORLD-A".utf8))
+        #expect(!FileManager.default.fileExists(atPath: appA.directory.appendingPathComponent("assets/data/sub/extra.bin").path))
+
+        let planA2 = try AssetMounter.prepareLaunch(app: appA, store: store, installedHostedAssets: ["gamedata"], language: "en")
+        #expect(planA2.slots.first?.mode == "manual")
+        #expect(try Data(contentsOf: appA.directory.appendingPathComponent("assets/data/world.pak")) == Data("LOCAL-WORLD-A".utf8))
+
+        // Unbind removes local override and restores hosted files 100% intact (and never touches user's localDirA)!
+        try store.unbind(appID: appA.id, slot: "gamedata", packageDir: appA.directory)
+        #expect(!AssetMounter.hasStash(slotName: "gamedata", in: appA.directory))
+        #expect(store.status(for: appA.id, slot: slotA, installedHostedAssets: ["gamedata"]) == .hosted)
+        #expect(try Data(contentsOf: appA.directory.appendingPathComponent("assets/data/world.pak")) == Data("HOSTED-WORLD-A".utf8))
+        #expect(try Data(contentsOf: appA.directory.appendingPathComponent("assets/data/sub/extra.bin")) == Data("HOSTED-SUB-A".utf8))
+        #expect(library.canReuseAsset(id: appA.id, asset: slotA))
+        #expect(try Data(contentsOf: localDirA.appendingPathComponent("world.pak")) == Data("LOCAL-WORLD-A".utf8))
+
+        // --- Case B: Empty mount (`""`) ---
+        let hostedPackB = makeAssetPack(id: "io.gizlet.override.b", name: "rootdata", mount: "", files: [
+            ZipFile(name: "content/level.dat", data: Data("HOSTED-LEVEL-B".utf8)),
+        ])
+        let hostedURLB = try write(hostedPackB, to: dir, name: "override-b.gzla")
+        let slotB = ManifestAsset(
+            name: "rootdata", mount: "", kind: .dir, download: true, required: true,
+            title: "Root Data",
+            detect: [DetectRule(files: ["content/level.dat"])],
+            size: UInt64(hostedPackB.count), sha256: sha256(of: hostedPackB)
+        )
+        let pkgB = try write(makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.override.b", version: "1.0.0", entry: "bin/hello", assets: [slotB]),
+            files: [ZipFile(name: "bin/hello", data: helloScript, mode: 0o100755)]
+        ), to: dir, name: "override-b.gzl")
+        let appB = try library.install(pkgB, assets: ["rootdata": .archive(hostedURLB)])
+        #expect(try Data(contentsOf: appB.directory.appendingPathComponent("content/level.dat")) == Data("HOSTED-LEVEL-B".utf8))
+
+        let localDirB = dir.appendingPathComponent("LocalOverrideB", isDirectory: true)
+        try FileManager.default.createDirectory(at: localDirB.appendingPathComponent("content", isDirectory: true), withIntermediateDirectories: true)
+        try Data("LOCAL-LEVEL-B".utf8).write(to: localDirB.appendingPathComponent("content/level.dat"))
+
+        _ = try store.setManualBinding(appID: appB.id, slot: slotB, url: localDirB, homeDirectory: "/nonexistent-home")
+        _ = try AssetMounter.prepareLaunch(app: appB, store: store, installedHostedAssets: ["rootdata"], language: "en")
+        #expect(AssetMounter.hasStash(slotName: "rootdata", in: appB.directory))
+        // Empty-mount override serves LOCAL `content/level.dat` while keeping code `bin/hello` intact!
+        #expect(try Data(contentsOf: appB.directory.appendingPathComponent("content/level.dat")) == Data("LOCAL-LEVEL-B".utf8))
+        #expect(FileManager.default.fileExists(atPath: appB.directory.appendingPathComponent("bin/hello").path))
+
+        // Unbind restores hosted `content/level.dat` cleanly!
+        try store.unbind(appID: appB.id, slot: "rootdata", packageDir: appB.directory)
+        #expect(!AssetMounter.hasStash(slotName: "rootdata", in: appB.directory))
+        #expect(try Data(contentsOf: appB.directory.appendingPathComponent("content/level.dat")) == Data("HOSTED-LEVEL-B".utf8))
+        #expect(try Data(contentsOf: localDirB.appendingPathComponent("content/level.dat")) == Data("LOCAL-LEVEL-B".utf8))
+    }
 }
