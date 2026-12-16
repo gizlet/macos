@@ -604,4 +604,65 @@ private struct MultiSoCFakeRelease {
         #expect(flash.eraseRefreshTaskKey == "cached:rockchip/rk3326")
         #expect(flash.eraseRefreshTaskKey != fileKey)
     }
+
+    /// Regression test: if RK3326 is actively downloading and the user switches to an A133
+    /// card with an older cached image, the queued A133 refresh must keep `cardImageStatus`
+    /// and `cardImageWork` in `.checking` so Update System cannot confirm or write the older
+    /// A133 image before its own refresh runs.
+    @Test func queuedSoCRefreshBlocksOutdatedUpdateWhileAnotherSoCDownloads() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .a133, signature: CardLayout.a133DiskSignature, tag: "v0.16.0")
+        try cacheBundle(in: root, tag: "v0.16.0")
+        let (model, release) = try multiSoCModel(root, release: "v0.17.1")
+        let origin = try #require(release).origin
+        let rkImageURL = "\(origin)/assets/releases/v0.17.1/soc/rockchip/rk3326/gizlet-os-rk3326.img.gz"
+        FakeSiteProtocol.hold(rkImageURL)
+        defer { FakeSiteProtocol.release(rkImageURL) }
+
+        let flash = model.flashModel!
+        let rkBoot = root.url.appendingPathComponent("boot-rk3326", isDirectory: true)
+        let a133Boot = root.url.appendingPathComponent("boot-a133", isDirectory: true)
+        try FileManager.default.createDirectory(at: rkBoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: a133Boot, withIntermediateDirectories: true)
+        try Data("setenv gizlet_root PARTUUID=36335030-02\n".utf8).write(to: rkBoot.appendingPathComponent("boot.scr"))
+        try Data("setenv gizlet_root PARTUUID=41313333-02\n".utf8).write(to: a133Boot.appendingPathComponent("boot.scr"))
+        let rkDisk = makeCard("disk10", bootVolume: rkBoot)
+        let a133Disk = makeCard("disk11", bootVolume: a133Boot)
+        flash.disksChanged([rkDisk, a133Disk])
+        flash.selection = rkDisk.bsdName
+        await model.cardModel.loadPreview(rkDisk)
+
+        let rkRefresh = Task { await flash.refreshCardImage(reason: "disk10 selected") }
+        for _ in 0..<400 {
+            if case .downloading("v0.17.1", false, _) = flash.cardImageStatus(for: .rk3326) { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        guard case .downloading("v0.17.1", false, _) = flash.cardImageStatus(for: .rk3326) else {
+            Issue.record("expected RK3326 downloading, got \(String(describing: flash.cardImageStatus(for: .rk3326)))")
+            return
+        }
+
+        // Switch to the A133 card while RK3326 is still downloading.
+        flash.selection = a133Disk.bsdName
+        await model.cardModel.loadPreview(a133Disk)
+        let a133Refresh = Task { await flash.refreshCardImage(reason: "disk11 selected") }
+        for _ in 0..<400 where flash.cardImageStatus(for: .a133) != .checking {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(flash.cardImageStatus(for: .a133) == .checking)
+        #expect(flash.cardImageWork(for: .a133) == .checking)
+
+        // Update System must stay blocked rather than confirming the stale v0.16.0 A133 image.
+        model.cardModel.requestSystemUpdate(a133Disk)
+        #expect(model.cardModel.confirming == nil)
+        #expect(model.cardModel.notice != nil)
+
+        // Once RK3326 finishes, the queued A133 refresh downloads v0.17.1 and unblocks cleanly.
+        FakeSiteProtocol.release(rkImageURL)
+        await rkRefresh.value
+        await a133Refresh.value
+        #expect(flash.installed[.rk3326]?.releaseTag == "v0.17.1")
+        #expect(flash.installed[.a133]?.releaseTag == "v0.17.1")
+        #expect(flash.cardImageWork(for: .a133) == nil)
+    }
 }

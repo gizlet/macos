@@ -66,6 +66,8 @@ public final class FlashModel {
     private var cardImageRefresh: Task<Void, Never>?
     /// The board `cardImageRefresh` is currently checking/downloading (`nil` while resolving the feed).
     private var cardImageRefreshBoard: OSBoard?
+    /// Boards with a queued `refreshCardImage` waiting behind an active refresh (`nil` when no board was resolved yet).
+    private var queuedRefreshBoards: [OSBoard?: Int] = [:]
     /// The board the last `runCardImageRefresh` checked/downloaded.
     private var lastRefreshedBoard: OSBoard?
     /// The page's last check found the site unreachable: the next release
@@ -367,8 +369,10 @@ public final class FlashModel {
         if let board, let transfer = transfers[board] {
             return .downloading(tag: transfer.tag ?? "", system: transfer.system, fraction: transfer.fraction)
         }
+        let boardQueued = (queuedRefreshBoards[nil] ?? 0) > 0
+            || (board?.compatibleBoards.contains { (queuedRefreshBoards[$0] ?? 0) > 0 } == true)
         // The background release check every two minutes is not shown: only the page's own.
-        if cardImageRefresh != nil, cardImageRefreshBoard == nil || cardImageRefreshBoard == board {
+        if (cardImageRefresh != nil && (cardImageRefreshBoard == nil || cardImageRefreshBoard == board)) || boardQueued {
             return .checking
         }
         let cached = board.flatMap { installedImage(for: $0)?.releaseTag }
@@ -407,6 +411,12 @@ public final class FlashModel {
     /// `cardImageStatus` says so.
     public func refreshCardImage(reason: String) async {
         while let existing = cardImageRefresh {
+            let waitingBoard = cardBoard
+            queuedRefreshBoards[waitingBoard, default: 0] += 1
+            defer {
+                let remaining = (queuedRefreshBoards[waitingBoard] ?? 1) - 1
+                queuedRefreshBoards[waitingBoard] = remaining > 0 ? remaining : nil
+            }
             await existing.value
             guard let active = cardBoard, active != lastRefreshedBoard else { return }
         }
