@@ -336,31 +336,46 @@ import Testing
         try Data("dtb".utf8).write(to: dtbsDir.appendingPathComponent("g80c.dtb"))
         try Data("dtb".utf8).write(to: dtbsDir.appendingPathComponent("r36s-v20.dtb"))
 
-        // Toggle diag-safe
-        try CardBootLogs.setDiagSafe(true, on: vol)
-        #expect(CardBootLogs.readDiagnosticOptions(volume: vol).diagSafe)
-        #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
+        // Write freq.txt + legacy flag and inspect overrides
+        try Data("cpu_min=816\ncpu_max=1296\ngpu_min=200\ngpu_max=560\n".utf8).write(to: vol.mountPoint.appendingPathComponent("freq.txt"))
+        try Data().write(to: vol.mountPoint.appendingPathComponent("overclock-cpu"))
+        let opts = CardBootLogs.readDiagnosticOptions(volume: vol)
+        #expect(opts.hasCustomFreq)
+        #expect(opts.freqSummary == "cpu=816-1296, gpu=200-560")
+        #expect(opts.activeOverrides == ["freq.txt(cpu=816-1296,gpu=200-560)", "overclock-cpu"])
 
         // Set dtbs/selection.txt to g80c.dtb then replace with r36s-v20.dtb
         try CardBootLogs.setBoardSelection(.dtb("g80c.dtb"), on: vol)
         #expect(CardBootLogs.readDiagnosticOptions(volume: vol).boardSelection == "g80c.dtb")
         try CardBootLogs.setBoardSelection(.dtb("r36s-v20.dtb"), on: vol)
         #expect(CardBootLogs.readDiagnosticOptions(volume: vol).boardSelection == "r36s-v20.dtb")
-        let summary = CardBootLogs.inspect(volumes: [vol]).summary
-        #expect(summary.contains("overrides=diag-safe"))
+        let report = CardBootLogs.inspect(volumes: [vol])
+        #expect(!report.files.contains(where: { $0.displayName.caseInsensitiveCompare("freq.txt") == .orderedSame }))
+        let summary = report.summary
+        #expect(summary.contains("overrides=freq.txt(cpu=816-1296,gpu=200-560),overclock-cpu"))
         #expect(summary.contains("board_selection=r36s-v20.dtb"))
 
-        // Clear old logs: deletes only log/emmc dump files, keeps OS files, dtbs/, and active flags
+        // Clear old logs: deletes only log/emmc dump files, keeps OS files, dtbs/, and freq.txt
         let removed = try CardBootLogs.clearOldLogs(on: vol)
         #expect(Set(removed) == ["uboot.log", "gizlet.log", "gizlet-late.log", "emmc-0.dtb", "emmc-boot.txt"])
-        for keep in ["Image", "boot.scr", "features", "setup.ini", "diag-safe", "dtbs/selection.txt", "dtbs/g80c.dtb"] {
+        for keep in ["Image", "boot.scr", "features", "setup.ini", "freq.txt", "overclock-cpu", "dtbs/selection.txt", "dtbs/g80c.dtb"] {
             #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent(keep).path))
         }
 
-        // Turn off diag-safe & reset selection to auto
-        try CardBootLogs.setDiagSafe(false, on: vol)
+        // Restore default clocks removes freq.txt + legacy flags & reset selection to auto
+        let resetRemoved = try CardBootLogs.resetFreqConfig(on: vol)
+        #expect(Set(resetRemoved) == ["freq.txt", "overclock-cpu"])
+        #expect(try CardBootLogs.resetFreqConfig(on: vol).isEmpty)
         try CardBootLogs.setBoardSelection(.auto, on: vol)
-        #expect(CardBootLogs.readDiagnosticOptions(volume: vol) == DiagnosticOptions(diagSafe: false, boardSelection: "auto"))
+        #expect(CardBootLogs.readDiagnosticOptions(volume: vol) == DiagnosticOptions(activeOverrides: [], freqSummary: nil, boardSelection: "auto"))
+    }
+
+    @Test func parsesFreqTxtEdgeCases() {
+        #expect(CardBootLogs.parseFreqSummary("\u{feff}# comment\r\nCPU_MIN = 816\r\ncpu_max = 1296\r\n") == "cpu=816-1296")
+        #expect(CardBootLogs.parseFreqSummary("cpu_min=1008\ncpu_max=1008\ngpu_min=480\ngpu_max=480\n") == "cpu=1008-1008, gpu=480-480")
+        // Inverted range and invalidated duplicate key are ignored
+        #expect(CardBootLogs.parseFreqSummary("cpu_min=1296\ncpu_max=816\ngpu_min=200\ngpu_max=480\ngpu_max=bad\n") == nil)
+        #expect(CardBootLogs.parseFreqSummary("# empty\n") == nil)
     }
 
     @Test func refusesAnyWriteOrDeleteOnStockCardVolumes() throws {
@@ -369,7 +384,7 @@ import Testing
         try makeSampleG80CDTB().write(to: dtbPath)
 
         #expect(throws: BootLogsError.readOnlyVolume("BOOT")) {
-            try CardBootLogs.setDiagSafe(true, on: stockVol)
+            try CardBootLogs.resetFreqConfig(on: stockVol)
         }
         #expect(throws: BootLogsError.readOnlyVolume("BOOT")) {
             try CardBootLogs.setBoardSelection(.dtb("g80c.dtb"), on: stockVol)
@@ -392,22 +407,19 @@ import Testing
         let victimFile = outside.appendingPathComponent("victim.txt")
         try Data("DO_NOT_TOUCH".utf8).write(to: victimFile)
 
-        // Gizlet volume with symlinked uboot.log and symlinked diag-safe
+        // Gizlet volume with symlinked uboot.log and symlinked freq.txt
         let vol = try makeVolumeDir("GIZLETBOOT")
         let fm = FileManager.default
         try fm.createSymbolicLink(at: vol.mountPoint.appendingPathComponent("uboot.log"), withDestinationURL: secretFile)
-        try fm.createSymbolicLink(at: vol.mountPoint.appendingPathComponent("diag-safe"), withDestinationURL: victimFile)
+        try fm.createSymbolicLink(at: vol.mountPoint.appendingPathComponent("freq.txt"), withDestinationURL: victimFile)
 
         let report = CardBootLogs.inspect(volumes: [vol])
         #expect(report.files.isEmpty)
         #expect(!report.summary.contains("TOP_SECRET_OUTSIDE_DATA"))
 
-        // Refuses writing or deleting through symlinked diag-safe
-        #expect(throws: BootLogsError.unsafePath("diag-safe")) {
-            try CardBootLogs.setDiagSafe(true, on: vol)
-        }
-        #expect(throws: BootLogsError.unsafePath("diag-safe")) {
-            try CardBootLogs.setDiagSafe(false, on: vol)
+        // Refuses deleting through symlinked freq.txt
+        #expect(throws: BootLogsError.unsafePath("freq.txt")) {
+            try CardBootLogs.resetFreqConfig(on: vol)
         }
         #expect(try String(contentsOf: victimFile, encoding: .utf8) == "DO_NOT_TOUCH")
 
@@ -622,7 +634,7 @@ import Testing
         #expect(!primary.isWritable)
 
         #expect(throws: BootLogsError.readOnlyVolume("GIZLETBOOT")) {
-            try CardBootLogs.setDiagSafe(true, on: primary)
+            try CardBootLogs.resetFreqConfig(on: primary)
         }
         #expect(throws: BootLogsError.readOnlyVolume("GIZLETBOOT")) {
             try CardBootLogs.setBoardSelection(.dtb("g80c.dtb"), on: primary)
@@ -631,7 +643,6 @@ import Testing
             try CardBootLogs.clearOldLogs(on: primary)
         }
         #expect(FileManager.default.fileExists(atPath: vol.mountPoint.appendingPathComponent("uboot.log").path))
-        #expect(!FileManager.default.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
     }
 
     @Test func redactsMultiwordUnquotedCredentialsInProcessListingsAndLogs() throws {
@@ -686,6 +697,7 @@ import Testing
         let fm = FileManager.default
         try Data("u".utf8).write(to: vol.mountPoint.appendingPathComponent("uboot.log"))
         try Data("g".utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet.log"))
+        try Data("cpu_min=600\ncpu_max=1416\n".utf8).write(to: vol.mountPoint.appendingPathComponent("freq.txt"))
         let dtbsDir = vol.mountPoint.appendingPathComponent("dtbs", isDirectory: true)
         try fm.createDirectory(at: dtbsDir, withIntermediateDirectories: true)
         try Data("g80c.dtb\n".utf8).write(to: dtbsDir.appendingPathComponent("selection.txt"))
@@ -700,7 +712,7 @@ import Testing
             diskIdentity: nil
         )
         #expect(throws: BootLogsError.cardChanged("GIZLETBOOT")) {
-            try CardBootLogs.setDiagSafe(true, on: wrongDeviceVol)
+            try CardBootLogs.resetFreqConfig(on: wrongDeviceVol)
         }
         #expect(throws: BootLogsError.cardChanged("GIZLETBOOT")) {
             try CardBootLogs.setBoardSelection(.dtb("r36s-v20.dtb"), on: wrongDeviceVol)
@@ -708,7 +720,7 @@ import Testing
         #expect(throws: BootLogsError.cardChanged("GIZLETBOOT")) {
             try CardBootLogs.clearOldLogs(on: wrongDeviceVol)
         }
-        #expect(!fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
+        #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("freq.txt").path))
         #expect(try String(contentsOf: dtbsDir.appendingPathComponent("selection.txt"), encoding: .utf8) == "g80c.dtb\n")
         #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("uboot.log").path))
 
@@ -723,22 +735,23 @@ import Testing
             diskIdentity: fakeIdentity
         )
         #expect(throws: BootLogsError.cardChanged("GIZLETBOOT")) {
-            try CardBootLogs.setDiagSafe(true, on: swappedVol)
+            try CardBootLogs.resetFreqConfig(on: swappedVol)
         }
         #expect(throws: BootLogsError.cardChanged("GIZLETBOOT")) {
             try CardBootLogs.clearOldLogs(on: vol, verifyIdentity: { false })
         }
-        #expect(!fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
+        #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("freq.txt").path))
         #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("uboot.log").path))
 
         // Validated single-dirfd path succeeds when identity check passes (checking verifyIdentity invoked once per mutation).
         var checks = 0
-        try CardBootLogs.setDiagSafe(true, on: vol, verifyIdentity: { checks += 1; return true })
+        let freqRemoved = try CardBootLogs.resetFreqConfig(on: vol, verifyIdentity: { checks += 1; return true })
         try CardBootLogs.setBoardSelection(.dtb("r36s-v20.dtb"), on: vol, verifyIdentity: { checks += 1; return true })
         let removed = try CardBootLogs.clearOldLogs(on: vol, verifyIdentity: { checks += 1; return true })
         #expect(checks == 3)
+        #expect(freqRemoved == ["freq.txt"])
         #expect(Set(removed) == ["uboot.log", "gizlet.log"])
-        #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("diag-safe").path))
+        #expect(!fm.fileExists(atPath: vol.mountPoint.appendingPathComponent("freq.txt").path))
         #expect(try String(contentsOf: dtbsDir.appendingPathComponent("selection.txt"), encoding: .utf8) == "r36s-v20.dtb\n")
     }
 
@@ -1013,7 +1026,7 @@ import Testing
         try Data("{}".utf8).write(to: diagDir.appendingPathComponent("usb.json"))
 
         // Files that MUST be preserved
-        for keep in ["setup.ini", "authorized_keys", "secret.key", "features", "diag-safe", "force-r36s", "Image", "boot.scr", "r36s.dtb", "user-note.txt"] {
+        for keep in ["setup.ini", "authorized_keys", "secret.key", "features", "freq.txt", "diag-safe", "force-r36s", "Image", "boot.scr", "r36s.dtb", "user-note.txt"] {
             try Data("keep".utf8).write(to: vol.mountPoint.appendingPathComponent(keep))
         }
 
@@ -1029,7 +1042,7 @@ import Testing
             "diagnostics/wifi.log", "diagnostics/usb.json",
         ])
 
-        for keep in ["setup.ini", "authorized_keys", "secret.key", "features", "diag-safe", "force-r36s", "Image", "boot.scr", "r36s.dtb", "user-note.txt"] {
+        for keep in ["setup.ini", "authorized_keys", "secret.key", "features", "freq.txt", "diag-safe", "force-r36s", "Image", "boot.scr", "r36s.dtb", "user-note.txt"] {
             #expect(fm.fileExists(atPath: vol.mountPoint.appendingPathComponent(keep).path), "\(keep) should be preserved")
         }
         #expect(try String(contentsOf: victim, encoding: .utf8) == "DO_NOT_DELETE")

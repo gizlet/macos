@@ -284,29 +284,30 @@ struct BootLogsSheet: View {
                             .foregroundStyle(.secondary)
                     }
                     HStack(spacing: 10) {
-                        Toggle(isOn: Binding(
-                            get: { report.diagnosticOptions.diagSafe },
-                            set: { enabled in Task { await setDiagSafe(enabled) } }
-                        )) {
-                            Text(l("Enable safe diagnostic boot (diag-safe: disables cpufreq + locks TF1 to 3.3V)",
-                                   "启用安全诊断启动（diag-safe：禁调频 + 锁 TF1 3.3V）",
-                                   "セーフ診断起動を有効化（diag-safe：cpufreq 無効化 + TF1 を 3.3V 固定）",
-                                   "啟用安全診斷開機（diag-safe：停用調頻 + 鎖定 TF1 3.3V）"))
-                                .font(.callout)
-                        }
-                        .toggleStyle(.checkbox)
-                        .disabled(!writable)
+                        freqStatusText(report.diagnosticOptions)
+                            .font(.callout)
+                            .foregroundStyle(report.diagnosticOptions.hasCustomFreq ? .primary : .secondary)
 
                         Spacer()
+
+                        Button(l("Restore Default Clocks", "恢复默认频率", "デフォルト周波数に戻す", "恢復預設頻率")) {
+                            Task { await resetFreqConfig() }
+                        }
+                        .controlSize(.small)
+                        .help(l("Removes GIZLETBOOT/freq.txt and any legacy frequency or diag-safe flags so the handheld boots at default safest fixed clocks.",
+                                "删除 GIZLETBOOT/freq.txt 及旧版超频 / diag-safe 标记，让掌机开机恢复默认最稳固定频率。",
+                                "GIZLETBOOT/freq.txt と旧周波数/diag-safe フラグを削除し、デフォルトの最も安定した固定クロックへ戻します。",
+                                "刪除 GIZLETBOOT/freq.txt 及舊版超頻 / diag-safe 旗標，讓掌機開機恢復預設最穩固定頻率。"))
+                        .disabled(!writable || !report.diagnosticOptions.hasCustomFreq)
 
                         Button(l("Clear Old Logs", "清空旧日志", "古いログを消去", "清除舊日誌")) {
                             Task { await clearOldLogs() }
                         }
                         .controlSize(.small)
-                        .help(l("Removes old root logs, eMMC dumps, and files in diagnostics/ while keeping setup.ini, dtbs/, and boot flags.",
-                                "删除根目录旧日志、eMMC 提取文件与 diagnostics/ 中的诊断快照，保留 setup.ini、dtbs/ 与启动标志。",
-                                "ルート上の古いログ・eMMC ダンプ・diagnostics/ 内のスナップショットを消去します（setup.ini・dtbs/・起動フラグは保持）。",
-                                "刪除根目錄舊日誌、eMMC 擷取檔案與 diagnostics/ 中的診斷快照，保留 setup.ini、dtbs/ 與開機旗標。"))
+                        .help(l("Removes old root logs, eMMC dumps, and files in diagnostics/ while keeping setup.ini, dtbs/, and freq.txt.",
+                                "删除根目录旧日志、eMMC 提取文件与 diagnostics/ 中的诊断快照，保留 setup.ini、dtbs/ 与 freq.txt。",
+                                "ルート上の古いログ・eMMC ダンプ・diagnostics/ 内のスナップショットを消去します（setup.ini・dtbs/・freq.txt は保持）。",
+                                "刪除根目錄舊日誌、eMMC 擷取檔案與 diagnostics/ 中的診斷快照，保留 setup.ini、dtbs/ 與 freq.txt。"))
                         .disabled(!writable || report.files.isEmpty)
                     }
                 }
@@ -362,6 +363,9 @@ struct BootLogsSheet: View {
             CardBootLogs.inspect(disk: targetDisk, appVersion: version)
         }.value
         report = loaded
+        if loaded.diagnosticOptions.hasCustomFreq {
+            showDiagnostics = true
+        }
     }
 
     private func revealInFinder(_ report: BootLogReport) {
@@ -438,17 +442,47 @@ struct BootLogsSheet: View {
         }
     }
 
-    private func setDiagSafe(_ enabled: Bool) async {
-        guard !isWorking, enabled != report?.diagnosticOptions.diagSafe, let volume = writableGizletVolume else { return }
+    private func freqStatusText(_ options: DiagnosticOptions) -> Text {
+        if let summary = options.freqSummary {
+            return Text(l("Custom clocks active (freq.txt: \(summary)). Restore defaults if the handheld freezes or fails to boot.",
+                          "已启用自定义频率（freq.txt：\(summary)）。如掌机卡死或无法启动，可一键恢复默认最稳频率。",
+                          "カスタムクロックが有効です（freq.txt: \(summary)）。フリーズや起動不能時はデフォルトへ戻せます。",
+                          "已啟用自訂頻率（freq.txt：\(summary)）。如掌機當機或無法開機，可一鍵恢復預設最穩頻率。"))
+        }
+        if options.hasCustomFreq {
+            return Text(l("Custom frequency or legacy boot flags found on GIZLETBOOT. Restore defaults for the safest fixed clocks.",
+                          "检测到自定义频率或旧版启动标记。可一键清除并恢复默认最稳固定频率。",
+                          "カスタム周波数または旧起動フラグがあります。デフォルトの安定固定クロックへ戻せます。",
+                          "偵測到自訂頻率或舊版開機旗標。可一鍵清除並恢復預設最穩固定頻率。"))
+        }
+        return Text(l("Default safe clocks active (fixed CPU/GPU baseline; no freq.txt override).",
+                      "当前已是默认最稳固定频率（无自定义 freq.txt 覆盖）。",
+                      "デフォルトの安定固定クロック状態です（freq.txt の上書きなし）。",
+                      "目前已是預設最穩固定頻率（無自訂 freq.txt 覆寫）。"))
+    }
+
+    private func resetFreqConfig() async {
+        guard !isWorking, let volume = writableGizletVolume else { return }
         isWorking = true
         errorMessage = nil
         feedback = nil
         defer { isWorking = false }
         do {
-            try await Task.detached(priority: .userInitiated) {
-                try CardBootLogs.setDiagSafe(enabled, on: volume)
+            let removed = try await Task.detached(priority: .userInitiated) {
+                try CardBootLogs.resetFreqConfig(on: volume)
             }.value
             await reload()
+            if removed.isEmpty {
+                feedback = l("Clocks are already at default safe settings.",
+                             "当前已是默认最稳频率，无需重置。",
+                             "すでにデフォルトの安定設定です。",
+                             "目前已是預設最穩頻率，無需重設。")
+            } else {
+                feedback = l("Restored default safe clocks on GIZLETBOOT. Put the card back in the handheld and power it on.",
+                             "已清除自定义频率并恢复默认最稳状态。请将卡插回掌机重新开机。",
+                             "GIZLETBOOT の周波数設定をデフォルトへ戻しました。カードを携帯機に戻して起動してください。",
+                             "已清除自訂頻率並恢復預設最穩狀態。請將卡插回掌機重新開機。")
+            }
         } catch {
             errorMessage = l.describe(error)
         }
@@ -511,15 +545,15 @@ struct BootLogsSheet: View {
                      "U-Boot 在階段「\(st)」停機、未能進入 Linux，但已將硬體指紋寫入 uboot.log。")
         case .stage1UBootOnly:
             if !report.inspectedDTBs.isEmpty {
-                return l("Linux did not finish starting, but U-Boot recorded the full hardware fingerprint and extracted stock DTB(s) from onboard eMMC. Share the files or copy the summary below, or enable diag-safe to retry.",
-                         "单次开机虽未进入 Linux，但 U-Boot 已写入完整硬件指纹并自动从板载 eMMC 提取了原厂 DTB。可直接打开目录发文件、复制下方摘要，或开启 diag-safe 复测。",
-                         "Linux の起動は完了しませんでしたが、U-Boot がハードウェア情報と内蔵 eMMC の純正 DTB を記録しました。ファイルを共有するか下の要約をコピーしてください。diag-safe で再テストもできます。",
-                         "單次開機雖未進入 Linux，但 U-Boot 已寫入完整硬體指紋並自動從板載 eMMC 擷取了原廠 DTB。可直接開啟目錄傳送檔案、複製下方摘要，或啟用 diag-safe 複測。")
+                return l("Linux did not finish starting, but U-Boot recorded the full hardware fingerprint and extracted stock DTB(s) from onboard eMMC. Share the files or copy the summary below, or restore default clocks if customized.",
+                         "单次开机虽未进入 Linux，但 U-Boot 已写入完整硬件指纹并自动从板载 eMMC 提取了原厂 DTB。可直接打开目录发文件、复制下方摘要；如调过频率可一键恢复默认。",
+                         "Linux の起動は完了しませんでしたが、U-Boot がハードウェア情報と内蔵 eMMC の純正 DTB を記録しました。ファイルを共有するか下の要約をコピーしてください。周波数を変更した場合はデフォルトへ戻せます。",
+                         "單次開機雖未進入 Linux，但 U-Boot 已寫入完整硬體指紋並自動從板載 eMMC 擷取了原廠 DTB。可直接開啟目錄傳送檔案、複製下方摘要；如調整過頻率可一鍵恢復預設。")
             }
-            return l("U-Boot wrote uboot.log, but gizlet.log is missing (kernel stopped early). Copy the summary below, or enable diag-safe in Diagnostic Boot Options and boot once more.",
-                     "U-Boot 已写出 uboot.log，但缺少 gizlet.log（停在 Linux 早期）。可复制下方摘要，或在下方折叠区开启 diag-safe 后再开机复测一次。",
-                     "uboot.log は記録されていますが gizlet.log がありません（Linux 起動初期で停止）。下の要約をコピーするか、診断起動オプションで diag-safe を有効にして再起動してください。",
-                     "U-Boot 已寫出 uboot.log，但缺少 gizlet.log（停在 Linux 早期）。可複製下方摘要，或在下方摺疊區啟用 diag-safe 後再開機複測一次。")
+            return l("U-Boot wrote uboot.log, but gizlet.log is missing (kernel stopped early). Copy the summary below, or restore default clocks in Diagnostic Boot Options if customized.",
+                     "U-Boot 已写出 uboot.log，但缺少 gizlet.log（停在 Linux 早期）。可复制下方摘要，或如调整过频率可在下方折叠区一键恢复默认。",
+                     "uboot.log は記録されていますが gizlet.log がありません（Linux 起動初期で停止）。下の要約をコピーするか、周波数を変更した場合は診断起動オプションからデフォルトへ戻してください。",
+                     "U-Boot 已寫出 uboot.log，但缺少 gizlet.log（停在 Linux 早期）。可複製下方摘要，或如調整過頻率可在下方摺疊區一鍵恢復預設。")
         case .stage2LinuxBooted:
             return l("Boot and diagnostic logs were read from this card. Open files locally, copy the summary, or export a redacted .zip bundle to share.",
                      "已读到这张卡的启动与运行诊断日志。可本地打开查看、一键复制摘要，或导出自动脱敏的 .zip 日志包直接发送。",
