@@ -678,4 +678,112 @@ private struct MultiSoCFakeRelease {
         #expect(flash.installed[.a133]?.releaseTag == "v0.17.1")
         #expect(flash.cardImageWork(for: .a133) == nil)
     }
+
+    /// Regression test (Codex P1): Update System defaults `updateBoardSelection` to `nil` so
+    /// same-SoC updates preserve the card's existing `dtbs/selection.txt` (or migrate legacy
+    /// `force-*` flags) unless the user explicitly selects a Start board override.
+    @Test func updateBoardSelectionPreservesCardSettingUnlessExplicitlyOverridden() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .rk3326, signature: CardLayout.diskSignature, tag: "v0.17.1")
+        try cacheBundle(in: root, tag: "v0.17.1")
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        let card = model.cardModel!
+
+        let rkCatalog = BoardCatalog(
+            supportsAuto: true,
+            defaultDTB: "r36s-v30.dtb",
+            boards: [
+                BoardOption(id: "r36s-v30", dtb: "r36s-v30.dtb", name: "R36S V30"),
+                BoardOption(id: "r36s-v20", dtb: "r36s-v20.dtb", name: "R36S V20"),
+                BoardOption(id: "g80c", dtb: "g80c.dtb", name: "G80C"),
+            ]
+        )
+        let h700Catalog = BoardCatalog(
+            supportsAuto: false,
+            defaultDTB: "sun50i-h700-anbernic-rg35xx-plus.dtb",
+            boards: [
+                BoardOption(id: "rg35xx-plus", dtb: "sun50i-h700-anbernic-rg35xx-plus.dtb", name: "Anbernic RG35XX Plus"),
+                BoardOption(id: "rg40xx-h", dtb: "sun50i-h700-anbernic-rg40xx-h.dtb", name: "Anbernic RG40XX H"),
+            ]
+        )
+
+        // Default updateBoardSelection is nil regardless of eraseBoardSelection, so CardUpdate preserves existing card DTB.
+        card.eraseBoardSelection = .auto
+        #expect(card.updateBoardSelection == nil)
+        #expect(card.resolvedUpdateBoardSelection(for: rkCatalog) == nil)
+        #expect(card.resolvedUpdateBoardSelection(for: h700Catalog) == nil)
+        #expect(card.resolvedBoardSelection(for: rkCatalog) == .auto)
+        #expect(card.resolvedBoardSelection(for: h700Catalog) == .dtb("sun50i-h700-anbernic-rg35xx-plus.dtb"))
+
+        // Explicit override applies only when valid for the chosen image's catalog.
+        card.updateBoardSelection = .dtb("g80c.dtb")
+        #expect(card.resolvedUpdateBoardSelection(for: rkCatalog) == .dtb("g80c.dtb"))
+        #expect(card.resolvedUpdateBoardSelection(for: h700Catalog) == nil)
+
+        card.updateBoardSelection = .auto
+        #expect(card.resolvedUpdateBoardSelection(for: rkCatalog) == .auto)
+        #expect(card.resolvedUpdateBoardSelection(for: h700Catalog) == nil)
+
+        // Switching selected card resets any explicit updateBoardSelection override.
+        let diskA = makeCard("disk12")
+        let diskB = makeCard("disk13")
+        card.updateBoardSelection = .dtb("g80c.dtb")
+        card.resetUpdateBoardIfDiskChanged(diskA)
+        #expect(card.updateBoardSelection == nil)
+        card.updateBoardSelection = .dtb("r36s-v20.dtb")
+        card.resetUpdateBoardIfDiskChanged(diskA)
+        #expect(card.updateBoardSelection == .dtb("r36s-v20.dtb"))
+        card.resetUpdateBoardIfDiskChanged(diskB)
+        #expect(card.updateBoardSelection == nil)
+
+        // Staging a system update via toggleSystem() captures nil when not overridden.
+        flash.source = .cached(.rk3326)
+        let stagedDefault = await card.toggleSystem()
+        #expect(stagedDefault)
+        #expect(card.systemBoardSelection == nil)
+        _ = await card.toggleSystem() // undo
+        #expect(card.change(for: CardChange.systemKey) == nil)
+    }
+
+    /// Regression test (Codex P2): with an initially empty cache, starting the automatic
+    /// RK3326 download and switching the picker to A133 while it runs must NOT let RK3326's
+    /// completion overwrite `flash.source` back to RK3326; the queued refresh must download A133.
+    @Test func emptyCacheDownloadPreservesBoardSelectedWhileDownloading() async throws {
+        let root = try scratchRoot()
+        let (model, release) = try multiSoCModel(root, release: "v0.17.1")
+        let origin = try #require(release).origin
+        let rkImageURL = "\(origin)/assets/releases/v0.17.1/soc/rockchip/rk3326/gizlet-os-rk3326.img.gz"
+        FakeSiteProtocol.hold(rkImageURL)
+        defer { FakeSiteProtocol.release(rkImageURL) }
+
+        let flash = model.flashModel!
+        #expect(flash.installed.isEmpty)
+        flash.source = .cached(.rk3326)
+        let rkRefresh = Task { await flash.refreshCardImage(reason: "initial empty cache") }
+        for _ in 0..<400 {
+            if case .downloading("v0.17.1", false, _) = flash.cardImageStatus(for: .rk3326) { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        guard case .downloading("v0.17.1", false, _) = flash.cardImageStatus(for: .rk3326) else {
+            Issue.record("expected RK3326 downloading, got \(String(describing: flash.cardImageStatus(for: .rk3326)))")
+            return
+        }
+
+        // User selects A133 while RK3326 is still downloading.
+        flash.source = .cached(.a133)
+        let a133Refresh = Task { await flash.refreshCardImage(reason: "allwinner/a133 selected") }
+        for _ in 0..<400 where flash.cardImageStatus(for: .a133) != .checking {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        FakeSiteProtocol.release(rkImageURL)
+        await rkRefresh.value
+        await a133Refresh.value
+
+        #expect(flash.source == .cached(.a133))
+        #expect(flash.cardBoard == .a133)
+        #expect(flash.installed[.rk3326]?.releaseTag == "v0.17.1")
+        #expect(flash.installed[.a133]?.releaseTag == "v0.17.1")
+    }
 }

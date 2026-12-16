@@ -88,7 +88,7 @@ struct CardConfirmationAlert: View {
         case .updateSystem:
             let tag = card.systemSource(for: disk)?.tag ?? ""
             let board = card.systemBoard(for: disk)?.displayName
-            let startBoard = card.selectedBoardDisplayName(l)
+            let startBoard = card.selectedUpdateBoardDisplayName(l)
             var osLabel = board.map { l("Gizlet OS (\($0)) \(tag)", "质子 OS（\($0)）\(tag)", "Gizlet OS (\($0)) \(tag)", "質子 OS（\($0)）\(tag)") }
                 ?? l("Gizlet OS \(tag)", "质子 OS \(tag)", "Gizlet OS \(tag)", "質子 OS \(tag)")
             if let startBoard {
@@ -460,7 +460,7 @@ struct CardPickView: View {
                 SwiftUI.Section(l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")) {
                     CardCachedBoardPicker()
                     CardImageStatusView()
-                    CardBoardSelectionPicker()
+                    CardBoardSelectionPicker(forUpdate: true)
                 }
             } else if disk != nil, flash.cardImageStatus != nil {
                 SwiftUI.Section(l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")) { CardImageStatusView() }
@@ -506,6 +506,7 @@ struct CardPickView: View {
         }
         .task(id: cardTaskKey) {
             guard let disk else { return }
+            card.resetUpdateBoardIfDiskChanged(disk)
             if card.isGizletCard(disk) {
                 await card.loadPreview(disk)
             }
@@ -638,43 +639,93 @@ struct CardCachedBoardPicker: View {
 /// Start board (DTB) picker driven by the selected image's `dtbs/boards.json`.
 /// Shows "Auto-detect" only when `catalog.supportsAuto` is `true` (RK3326);
 /// hides it on SoCs like H700 and A133 where the user picks their board explicitly.
+/// In Update System mode (`forUpdate == true`), defaults to preserving the card's
+/// existing setting (or the target image's default when switching SoCs).
 struct CardBoardSelectionPicker: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
+    var forUpdate: Bool = false
     var disabled: Bool = false
 
     var body: some View {
         if let catalog = model.cardModel.eraseBoardCatalog, !catalog.boards.isEmpty {
             let card = model.cardModel!
             let flash = model.flashModel!
-            let current = card.resolvedBoardSelection(for: catalog) ?? catalog.defaultSelection
-            Picker(l("Start board", "启动主板", "起動ボード", "啟動主機板"), selection: Binding<BoardSelection>(
-                get: { current },
-                set: { card.eraseBoardSelection = $0 }
-            )) {
-                if catalog.supportsAuto {
-                    Text(l("Auto-detect (recommended)", "自动识别（推荐）", "自動判定（推奨）", "自動偵測（推薦）"))
-                        .tag(BoardSelection.auto)
+            if forUpdate {
+                let current = card.resolvedUpdateBoardSelection(for: catalog)
+                let defaultName = card.defaultBoardDisplayName(for: catalog, l)
+                Picker(l("Start board", "启动主板", "起動ボード", "啟動主機板"), selection: Binding<BoardSelection?>(
+                    get: { current },
+                    set: { card.updateBoardSelection = $0 }
+                )) {
+                    Text(l("Keep card setting (default: \(defaultName))",
+                           "保留卡片当前设置（默认：\(defaultName)）",
+                           "カードの現在の設定を保持（既定：\(defaultName)）",
+                           "保留卡片目前設定（預設：\(defaultName)）"))
+                        .tag(Optional<BoardSelection>.none)
+                    if catalog.supportsAuto {
+                        Text(l("Auto-detect (recommended)", "自动识别（推荐）", "自動判定（推奨）", "自動偵測（推薦）"))
+                            .tag(Optional<BoardSelection>.some(.auto))
+                    }
+                    ForEach(catalog.boards) { board in
+                        let hint = board.localizedHint(for: l.tag)
+                        Text(hint.isEmpty ? board.name : "\(board.name) — \(hint)")
+                            .tag(Optional<BoardSelection>.some(.dtb(board.dtb.lowercased())))
+                    }
                 }
-                ForEach(catalog.boards) { board in
-                    let hint = board.localizedHint(for: l.tag)
-                    Text(hint.isEmpty ? board.name : "\(board.name) — \(hint)")
-                        .tag(BoardSelection.dtb(board.dtb.lowercased()))
+                .disabled(disabled || flash.isBusy)
+                Text(updateCaption(current))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                let current = card.resolvedBoardSelection(for: catalog) ?? catalog.defaultSelection
+                Picker(l("Start board", "启动主板", "起動ボード", "啟動主機板"), selection: Binding<BoardSelection>(
+                    get: { current },
+                    set: { card.eraseBoardSelection = $0 }
+                )) {
+                    if catalog.supportsAuto {
+                        Text(l("Auto-detect (recommended)", "自动识别（推荐）", "自動判定（推奨）", "自動偵測（推薦）"))
+                            .tag(BoardSelection.auto)
+                    }
+                    ForEach(catalog.boards) { board in
+                        let hint = board.localizedHint(for: l.tag)
+                        Text(hint.isEmpty ? board.name : "\(board.name) — \(hint)")
+                            .tag(BoardSelection.dtb(board.dtb.lowercased()))
+                    }
                 }
+                .disabled(disabled || flash.isBusy)
+                Text(current == .auto
+                     ? l("U-Boot detects the board automatically at startup. You can change this anytime without re-flashing.",
+                         "开机时由 U-Boot 自动探测主板型号。刷完后也可在插卡界面随时切换，无需重刷。",
+                         "起動時に U-Boot がボードを自動判定します。書き込み後も再書き込みなしで変更できます。",
+                         "開機時由 U-Boot 自動偵測主機板型號。刷完後也可在插卡介面隨時切換，無需重刷。")
+                     : l("Writes “\(current.rawValue)” to GIZLETBOOT/dtbs/selection.txt when writing the image.",
+                         "写入镜像时会把 “\(current.rawValue)” 写入 GIZLETBOOT/dtbs/selection.txt。",
+                         "書き込み時に GIZLETBOOT/dtbs/selection.txt へ「\(current.rawValue)」を設定します。",
+                         "寫入映像檔時會把「\(current.rawValue)」寫入 GIZLETBOOT/dtbs/selection.txt。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            .disabled(disabled || flash.isBusy)
-            Text(current == .auto
-                 ? l("U-Boot detects the board automatically at startup. You can change this anytime without re-flashing.",
-                     "开机时由 U-Boot 自动探测主板型号。刷完后也可在插卡界面随时切换，无需重刷。",
-                     "起動時に U-Boot がボードを自動判定します。書き込み後も再書き込みなしで変更できます。",
-                     "開機時由 U-Boot 自動偵測主機板型號。刷完後也可在插卡介面隨時切換，無需重刷。")
-                 : l("Writes “\(current.rawValue)” to GIZLETBOOT/dtbs/selection.txt when writing the image.",
-                     "写入镜像时会把 “\(current.rawValue)” 写入 GIZLETBOOT/dtbs/selection.txt。",
-                     "書き込み時に GIZLETBOOT/dtbs/selection.txt へ「\(current.rawValue)」を設定します。",
-                     "寫入映像檔時會把「\(current.rawValue)」寫入 GIZLETBOOT/dtbs/selection.txt。"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
+    }
+
+    private func updateCaption(_ selection: BoardSelection?) -> String {
+        guard let selection else {
+            return l("Keeps this card's current Start board when updating the same SoC; uses the image's default when switching SoCs.",
+                     "同芯片更新时保留这张卡当前的启动主板设置；跨芯片更新时使用目标镜像默认设置。",
+                     "同じ SoC の更新ではカードの現在の起動ボード設定を保持し、異なる SoC への切り替え時はイメージの既定値を使います。",
+                     "同晶片更新時保留這張卡目前的啟動主機板設定；跨晶片更新時使用目標映像檔預設設定。")
+        }
+        if selection == .auto {
+            return l("Sets GIZLETBOOT/dtbs/selection.txt to auto-detect when writing.",
+                     "写入镜像时会把 GIZLETBOOT/dtbs/selection.txt 设为自动识别。",
+                     "書き込み時に GIZLETBOOT/dtbs/selection.txt を自動判定に設定します。",
+                     "寫入映像檔時會把 GIZLETBOOT/dtbs/selection.txt 設為自動偵測。")
+        }
+        return l("Writes “\(selection.rawValue)” to GIZLETBOOT/dtbs/selection.txt when writing the image.",
+                 "写入镜像时会把 “\(selection.rawValue)” 写入 GIZLETBOOT/dtbs/selection.txt。",
+                 "書き込み時に GIZLETBOOT/dtbs/selection.txt へ「\(selection.rawValue)」を設定します。",
+                 "寫入映像檔時會把「\(selection.rawValue)」寫入 GIZLETBOOT/dtbs/selection.txt。")
     }
 }
 
@@ -1007,14 +1058,20 @@ struct CardAppsView: View {
                 }
                 if pending == nil {
                     CardCachedBoardPicker(disabled: card.isBusy)
-                    CardBoardSelectionPicker(disabled: card.isBusy)
+                    CardBoardSelectionPicker(forUpdate: true, disabled: card.isBusy)
                 }
                 if let to = pendingTag(pending) ?? card.offeredSystem, pending != nil || card.offersSystemUpdate {
                     HStack(spacing: 10) {
                         Text("g_").font(.system(size: 13, weight: .heavy, design: .rounded)).foregroundStyle(.white)
                             .frame(width: 30, height: 30).background(.black, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(l("Gizlet OS \(card.cardSystem ?? "") → \(to)", "质子 OS \(card.cardSystem ?? "") → \(to)", "Gizlet OS \(card.cardSystem ?? "") → \(to)", "質子 OS \(card.cardSystem ?? "") → \(to)"))
+                            let boardName = card.systemBoard()?.displayName
+                            let baseName = boardName.map { l("Gizlet OS (\($0))", "质子 OS（\($0)）", "Gizlet OS (\($0))", "質子 OS（\($0)）") }
+                                ?? l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")
+                            let versionTitle = card.cardSystem == to || card.cardSystem == nil
+                                ? "\(baseName) \(to)"
+                                : "\(baseName) \(card.cardSystem ?? "") → \(to)"
+                            Text(versionTitle)
                             Text(systemCaption(pending: pending != nil, onCard: pending.map { card.tag(for: $0).state == .onCard } ?? false)).font(.caption).foregroundStyle(.secondary)
                             if pending == nil, case .downloading(_, _, let fraction) = model.flashModel.cardImageStatus {
                                 ProgressView(value: fraction).progressViewStyle(.linear).frame(maxWidth: 240)

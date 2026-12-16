@@ -238,8 +238,8 @@ public final class CardModel {
     public private(set) var onCard: [CardChange] = []
     /// The image written with a new system update.
     private var systemImage: PreparedImage?
-    /// The board selection captured when staging a system update.
-    private var systemBoardSelection: BoardSelection?
+    /// The board selection captured when staging a system update (`nil` preserves the card's setting).
+    private(set) var systemBoardSelection: BoardSelection?
     public private(set) var preparingSystem = false
     /// Store updates of the card's apps, asked for its target and each app's channel.
     public private(set) var cardUpdates: [String: StoreUpdateStatus] = [:]
@@ -265,6 +265,11 @@ public final class CardModel {
     public private(set) var eraseImageFeatures: Set<String>?
     public private(set) var eraseBoardCatalog: BoardCatalog?
     public var eraseBoardSelection: BoardSelection = .auto
+    /// Optional explicit Start board override for Update System (`nil` preserves the card's
+    /// existing `dtbs/selection.txt` / migrates legacy `force-*` on same-SoC updates, and keeps
+    /// the target image's default on cross-SoC updates).
+    public var updateBoardSelection: BoardSelection?
+    private var lastUpdateBoardDisk: DiskIdentity?
 
     // Files
     public private(set) var profileID: String?
@@ -363,6 +368,13 @@ public final class CardModel {
             choices.append(BoardChoice(selection: .dtb(selected.lowercased()), name: selected.lowercased(), hint: nil, isMissing: true))
         }
         return choices
+    }
+
+    func resetUpdateBoardIfDiskChanged(_ disk: DiskInfo) {
+        if lastUpdateBoardDisk != disk.identity {
+            lastUpdateBoardDisk = disk.identity
+            updateBoardSelection = nil
+        }
     }
 
     func loadPreview(_ disk: DiskInfo) async {
@@ -485,6 +497,7 @@ public final class CardModel {
     /// "Open This Card…": one administrator password, then the card's apps, system and files.
     public func open(_ disk: DiskInfo) async {
         guard session == nil, !isBusy, let tool else { return }
+        resetUpdateBoardIfDiskChanged(disk)
         phase = .opening
         defer { finishRun() }
         do {
@@ -1529,9 +1542,44 @@ public final class CardModel {
         }
     }
 
+    /// Resolves `updateBoardSelection` against `catalog`: `nil` preserves the card's existing
+    /// `dtbs/selection.txt` (or migrates legacy `force-*`) on same-SoC updates and uses the
+    /// target image's default on cross-SoC updates.
+    public func resolvedUpdateBoardSelection(for catalog: BoardCatalog?) -> BoardSelection? {
+        guard let catalog, let updateBoardSelection else { return nil }
+        switch updateBoardSelection {
+        case .auto:
+            return catalog.supportsAuto ? .auto : nil
+        case .dtb(let selected):
+            let valid = catalog.boards.contains { $0.dtb.caseInsensitiveCompare(selected) == .orderedSame }
+            return valid ? .dtb(selected.lowercased()) : nil
+        }
+    }
+
+    /// Display name for a catalog's default board selection (e.g. "Auto-detect" or "Anbernic RG35XX Plus").
+    public func defaultBoardDisplayName(for catalog: BoardCatalog, _ l: Localizer) -> String {
+        switch catalog.defaultSelection {
+        case .auto:
+            return l("Auto-detect", "自动识别", "自動判定", "自動偵測")
+        case .dtb(let dtb):
+            return catalog.boards.first(where: { $0.dtb.caseInsensitiveCompare(dtb) == .orderedSame })?.name ?? dtb
+        }
+    }
+
     /// Human-readable label for the selected Start board of the active image, or `nil` when the image has no catalog.
     public func selectedBoardDisplayName(_ l: Localizer) -> String? {
         guard let catalog = eraseBoardCatalog, let resolved = resolvedBoardSelection(for: catalog) else { return nil }
+        switch resolved {
+        case .auto:
+            return l("Auto-detect", "自动识别", "自動判定", "自動偵測")
+        case .dtb(let dtb):
+            return catalog.boards.first(where: { $0.dtb.caseInsensitiveCompare(dtb) == .orderedSame })?.name ?? dtb
+        }
+    }
+
+    /// Human-readable label for an explicit Update System Start board override, or `nil` when preserving the card's setting.
+    public func selectedUpdateBoardDisplayName(_ l: Localizer) -> String? {
+        guard let catalog = eraseBoardCatalog, let resolved = resolvedUpdateBoardSelection(for: catalog) else { return nil }
         switch resolved {
         case .auto:
             return l("Auto-detect", "自动识别", "自動判定", "自動偵測")
@@ -1552,17 +1600,16 @@ public final class CardModel {
         return systemSource?.tag
     }
 
-    /// Whether an opened card shows its System section: an older card always
-    /// does; another when a newer system is downloaded, downloading or a
-    /// change, or when the newest could not be downloaded, to try again.
+    /// Whether an opened card shows its System section: always shown when an image,
+    /// release board, download status, or pending system change exists.
     public var showsSystemRow: Bool {
         guard session != nil else { return false }
-        if case .failed = flash.cardImageStatus { return true }
         return !supportsInbox || change(for: CardChange.systemKey) != nil || offersSystemUpdate
+            || flash.cardImageStatus != nil || !flash.eraseBoards.isEmpty
     }
 
-    /// Whether the System row offers a system: one newer than the card's, or any for an older card.
-    public var offersSystemUpdate: Bool { isNewer(offeredSystem) }
+    /// Whether the System row offers a system update (including cross-SoC / same-version updates).
+    public var offersSystemUpdate: Bool { offeredSystem != nil }
 
     private func isNewer(_ tag: String?) -> Bool {
         guard let tag, let new = ReleaseVersion(tag) else { return false }
@@ -1598,9 +1645,9 @@ public final class CardModel {
             let bundle = try await flash.systemBundle(source.tag)
             let catalog = await flash.boardCatalog(of: source.image)
             systemImage = source.image
-            systemBoardSelection = resolvedBoardSelection(for: catalog)
+            systemBoardSelection = resolvedUpdateBoardSelection(for: catalog)
             set(.system(SystemStage(tag: source.tag, source: bundle.folder, bytes: bundle.bytes)))
-            app.log.record("Card: the Gizlet OS \(source.tag) system update is ready (\(bundle.bytes) bytes, board=\(systemBoardSelection?.rawValue ?? "default")).")
+            app.log.record("Card: the Gizlet OS \(source.tag) system update is ready (\(bundle.bytes) bytes, board=\(systemBoardSelection?.rawValue ?? "keep")).")
             return true
         } catch {
             app.log.record("Card: the Gizlet OS \(source.tag) system update could not be prepared", error: error)
@@ -2614,8 +2661,10 @@ public final class CardModel {
         }
         if let catalog = eraseBoardCatalog {
             eraseBoardSelection = resolvedBoardSelection(for: catalog) ?? catalog.defaultSelection
+            updateBoardSelection = resolvedUpdateBoardSelection(for: catalog)
         } else {
             eraseBoardSelection = .auto
+            updateBoardSelection = nil
         }
     }
 
@@ -2946,8 +2995,8 @@ public final class CardModel {
             return
         }
         let catalog = await flash.boardCatalog(of: source.image)
-        let selectedBoard = resolvedBoardSelection(for: catalog)
-        app.log.record("Card: updating only the boot and system areas of \(chosen.bsdName) (board=\(selectedBoard?.rawValue ?? "default"), \(tool == nil ? "no gizlet-card" : readOnly != nil ? "read-only data partition" : "a newer Launcher's plan is waiting")).")
+        let selectedBoard = resolvedUpdateBoardSelection(for: catalog)
+        app.log.record("Card: updating only the boot and system areas of \(chosen.bsdName) (board=\(selectedBoard?.rawValue ?? "keep"), \(tool == nil ? "no gizlet-card" : readOnly != nil ? "read-only data partition" : "a newer Launcher's plan is waiting")).")
         await updateImageOnly(chosen, image: source.image, boardSelection: selectedBoard)
     }
 

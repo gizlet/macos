@@ -38,7 +38,11 @@ struct CardUpdate {
             guard sameSoC else { return nil }
             if let existing = try? FATRootReader.file("dtbs/selection.txt", partitionStart: bootOffset,
                                                       partitionBytes: bootLength, limit: 4096, read: readCard) {
-                return BoardSelection.parseOrAuto(existing)
+                let text = String(decoding: existing.prefix(512), as: UTF8.self)
+                if let parsed = BoardSelection.parse(text), parsed != .auto {
+                    return parsed
+                }
+                return nil
             }
             let legacyFlags: [(String, String)] = [
                 ("force-r36s", "r36s-v30.dtb"),

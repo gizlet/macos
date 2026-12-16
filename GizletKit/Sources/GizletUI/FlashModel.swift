@@ -263,6 +263,7 @@ public final class FlashModel {
     /// Downloads the board's newest image and its release's offline system update.
     func download(_ board: OSBoard) async {
         guard canDownload(board), let release = availableImage(for: board) else { return }
+        let sourceAtStart = source
         transfers[board] = Transfer(tag: release.tag)
         downloadErrors[board] = nil
         defer { transfers[board] = nil }
@@ -277,8 +278,14 @@ public final class FlashModel {
             }
             let wasEmpty = installed.isEmpty
             installed[board] = image
-            // The new image is the one to write when there was none, or the chosen one's board left the release.
-            if case .cached(let chosen) = source, wasEmpty || (chosen != board && releases[chosen] == nil) { source = .cached(board) }
+            // Switch source to the newly downloaded board only if the user hasn't picked
+            // another board while downloading, or if their chosen board is absent from both
+            // the current release and local cache.
+            if case .cached(let chosen) = source,
+               chosen != board,
+               (wasEmpty && source == sourceAtStart) || (releases[chosen] == nil && installedImage(for: chosen) == nil) {
+                source = .cached(board)
+            }
             if source == .cached(board) { prepared = nil }
             if let system = latestSystem, system.tag == release.tag {
                 try await installSystem(system, for: board)
