@@ -209,8 +209,8 @@ import Testing
         #expect(report.summary.contains("DSI-1:connected(enabled)"))
         #expect(report.summary.contains("audio=card0:G80C"))
         #expect(report.summary.contains("usb=0bda:8179(Realtek 802.11n NIC)"))
-        // Secrets in dmesg must be redacted in summary
-        #expect(!report.summary.contains("192.168.1.42"))
+        // Secrets in dmesg must be redacted in summary while private LAN IPv4 is preserved
+        #expect(report.summary.contains("192.168.1.42"))
         #expect(!report.summary.contains("aa:bb:cc:dd:ee:ff"))
         #expect(!report.summary.contains("MyHomeNet"))
         #expect(!report.summary.contains("supersecret"))
@@ -252,18 +252,20 @@ import Testing
         os_version=Gizlet OS v0.5.12 kernel=7.1.2 cid=15:AJTD4R:07 usb=0bda:8179
         parts=p1:fat:128M,p2:ext4:3200M timing=640x480@30000k H:150,40,135 V:20,6,12
         foo::bar [    1.842] ff450000.dsi.0
-        inet 192.168.1.42/24 brd 10.0.0.255
+        inet 192.168.1.42/24 brd 10.0.0.255 gw 172.16.0.1 ll 169.254.1.2 dns 127.0.0.53 lan 100.64.0.1 bind 0.0.0.0:22
+        public 203.0.113.5/32 dns2 8.8.8.8 out 172.32.0.1 cgnat_out 100.128.0.1
         inet6 fe80::1a2b:3c4d:5e6f:7890%wlan0/64 and 2001:db8::1 and ::1
         link/ether aa:bb:cc:dd:ee:ff and 00-11-22-33-44-55
         iwctl --passphrase "Top Secret!" station wlan0 connect HomeWiFi5G
         --passphrase=OtherPass ssh-password MyRootPass psk=WifiKey99
         SSID: MyLivingRoom ssid="Guest Net" Connected network: OfficeCorp
+                    Connected network     My Home Mesh 5G
         path=/Users/alice/Downloads/image.img win=C:\\Users\\bob\\Desktop\\log.txt
         """
 
         let out = BootLogRedactor.redact(input)
 
-        // Preserved hardware / version signals
+        // Preserved hardware / version signals and private/local IPv4 ranges
         #expect(out.contains("v0.5.12"))
         #expect(out.contains("kernel=7.1.2"))
         #expect(out.contains("cid=15:AJTD4R:07"))
@@ -273,15 +275,22 @@ import Testing
         #expect(out.contains("foo::bar"))
         #expect(out.contains("[    1.842]"))
         #expect(out.contains("ff450000.dsi.0"))
+        #expect(out.contains("192.168.1.42/24"))
+        #expect(out.contains("10.0.0.255"))
+        #expect(out.contains("172.16.0.1"))
+        #expect(out.contains("169.254.1.2"))
+        #expect(out.contains("127.0.0.53"))
+        #expect(out.contains("100.64.0.1"))
+        #expect(out.contains("0.0.0.0:22"))
         #expect(out.contains(#"C:\Users\[REDACTED]\Desktop\log.txt"#))
 
-        // Redacted secrets
+        // Redacted secrets and public IPs
         for leaked in [
-            "192.168.1.42", "10.0.0.255",
+            "203.0.113.5", "8.8.8.8", "172.32.0.1", "100.128.0.1",
             "fe80::1a2b", "2001:db8::1", "::1",
             "aa:bb:cc:dd:ee:ff", "00-11-22-33-44-55",
             "Top Secret!", "OtherPass", "MyRootPass", "WifiKey99",
-            "HomeWiFi5G", "MyLivingRoom", "Guest Net", "OfficeCorp",
+            "HomeWiFi5G", "MyLivingRoom", "Guest Net", "OfficeCorp", "My Home Mesh 5G",
             "alice", "bob",
         ] {
             #expect(!out.contains(leaked), "leaked \(leaked) in:\n\(out)")
@@ -289,7 +298,9 @@ import Testing
         #expect(out.contains("[REDACTED_IP]"))
         #expect(out.contains("[REDACTED_IPV6]"))
         #expect(out.contains("[REDACTED_MAC]"))
+        #expect(out.contains("Connected network     [REDACTED]"))
         #expect(out.contains("/Users/[REDACTED]/Downloads/image.img"))
+        #expect(BootLogRedactor.redact(out) == out)
     }
 
     @Test func enforces4000CharacterSummaryLimit() throws {
@@ -442,10 +453,10 @@ import Testing
         let dtbEntry = try #require(archive.entry(named: "emmc-0.dtb"))
         #expect(try archive.read(dtbEntry, limit: 2 << 20) == dtbBytes)
 
-        // Exported Linux logs are redacted
+        // Exported Linux logs keep private LAN IPv4 while redacting MACs, IPv6, and secrets
         let lateEntry = try #require(archive.entry(named: "gizlet-late.log"))
         let lateText = String(decoding: try archive.read(lateEntry, limit: 2 << 20), as: UTF8.self)
-        #expect(!lateText.contains("192.168.1.42"))
+        #expect(lateText.contains("192.168.1.42/24"))
         #expect(!lateText.contains("aa:bb:cc:dd:ee:ff"))
         #expect(!lateText.contains("fe80::1a2b"))
         #expect(!lateText.contains("MyWifiPassword"))
@@ -531,7 +542,7 @@ import Testing
         dtb_name=rk3326-anbernic-rg351v.dtb
         ethaddr=aa:bb:cc:dd:ee:ff
         ipaddr=192.168.1.50
-        serverip=10.0.0.2
+        serverip=203.0.113.2
         boot_password=MyUBootSecret
         auth_token=tok_secret_999
         wifi_psk=SuperKey42
@@ -558,14 +569,15 @@ import Testing
         let ubootEntry = try #require(archive.entry(named: "uboot.log"))
         let exportedUBoot = String(decoding: try archive.read(ubootEntry, limit: 1 << 20), as: UTF8.self)
 
-        for leaked in ["aa:bb:cc:dd:ee:ff", "192.168.1.50", "10.0.0.2", "MyUBootSecret", "tok_secret_999", "SuperKey42", "HomeNet5G", "alice"] {
+        for leaked in ["aa:bb:cc:dd:ee:ff", "203.0.113.2", "MyUBootSecret", "tok_secret_999", "SuperKey42", "HomeNet5G", "alice"] {
             #expect(!exportedUBoot.contains(leaked), "leaked \(leaked) in exported uboot.log:\n\(exportedUBoot)")
             #expect(!report.summary.contains(leaked), "leaked \(leaked) in summary:\n\(report.summary)")
         }
         #expect(exportedUBoot.contains("hwrev=rg351v"))
         #expect(exportedUBoot.contains("gizlet_selection=g80c"))
         #expect(exportedUBoot.contains("ethaddr=[REDACTED_MAC]"))
-        #expect(exportedUBoot.contains("ipaddr=[REDACTED_IP]"))
+        #expect(exportedUBoot.contains("ipaddr=192.168.1.50"))
+        #expect(exportedUBoot.contains("serverip=[REDACTED_IP]"))
         #expect(exportedUBoot.contains("boot_password=[REDACTED]"))
         #expect(exportedUBoot.contains("auth_token=[REDACTED]"))
         #expect(exportedUBoot.contains("wifi_psk=[REDACTED]"))
@@ -746,7 +758,7 @@ import Testing
         try Data("setenv bootargs console=ttyS2\n".utf8).write(to: vol.mountPoint.appendingPathComponent("emmc-boot.txt"))
         try makeSampleG80CDTB().write(to: vol.mountPoint.appendingPathComponent("emmc-0.dtb"))
         try makeSampleG80CDTB().write(to: vol.mountPoint.appendingPathComponent("emmc-4.dtb"))
-        try Data("diag psk=DiagSecret99 inet 10.9.8.7\n".utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet-diag.log"))
+        try Data("diag psk=DiagSecret99 inet 10.9.8.7 wan 198.51.100.7\n".utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet-diag.log"))
         try Data("notes ssid=MyRootSSID\n".utf8).write(to: vol.mountPoint.appendingPathComponent("extra-notes.txt"))
         try Data("wifi --passphrase SnapWifiPass mac=11:22:33:44:55:66\n".utf8).write(to: diagDir.appendingPathComponent("wifi.log"))
         try Data(#"{"passphrase": "Json\"WifiPass", "password": "prefix\"LeakedSecret99", "ssid": "Json\"HomeNet", "ip": "192.168.5.6", "channel": 6}"#.utf8)
@@ -807,7 +819,8 @@ import Testing
 
         let diagText = String(decoding: try archive.read(try #require(archive.entry(named: "gizlet-diag.log")), limit: 1 << 20), as: UTF8.self)
         #expect(!diagText.contains("DiagSecret99"))
-        #expect(!diagText.contains("10.9.8.7"))
+        #expect(diagText.contains("10.9.8.7"))
+        #expect(!diagText.contains("198.51.100.7"))
 
         let wifiText = String(decoding: try archive.read(try #require(archive.entry(named: "diagnostics/wifi.log")), limit: 1 << 20), as: UTF8.self)
         #expect(!wifiText.contains("SnapWifiPass"))
@@ -818,7 +831,7 @@ import Testing
         #expect(!jsonText.contains("WifiPass"))
         #expect(!jsonText.contains("LeakedSecret99"))
         #expect(!jsonText.contains("HomeNet"))
-        #expect(!jsonText.contains("192.168.5.6"))
+        #expect(jsonText.contains("192.168.5.6"))
         #expect(jsonText.contains(#""channel": 6"#))
 
         let probeText = String(decoding: try archive.read(try #require(archive.entry(named: "diagnostics/probe.ini")), limit: 1 << 20), as: UTF8.self)
@@ -993,7 +1006,7 @@ import Testing
         try fm.createDirectory(at: diagDir, withIntermediateDirectories: true)
 
         // Files that MUST be deleted
-        for name in ["uboot.log", "gizlet.log", "gizlet-late.log", "gizlet-diag.log", "emmc-0.dtb", "emmc-5.dtb", "emmc-boot.txt"] {
+        for name in ["uboot.log", "gizlet.log", "gizlet-late.log", "gizlet-shutdown.log", "gizlet-diag.log", "emmc-0.dtb", "emmc-5.dtb", "emmc-boot.txt"] {
             try Data("old".utf8).write(to: vol.mountPoint.appendingPathComponent(name))
         }
         try Data("wifi".utf8).write(to: diagDir.appendingPathComponent("wifi.log"))
@@ -1011,7 +1024,7 @@ import Testing
 
         let removed = try CardBootLogs.clearOldLogs(on: vol)
         #expect(Set(removed) == [
-            "uboot.log", "gizlet.log", "gizlet-late.log", "gizlet-diag.log",
+            "uboot.log", "gizlet.log", "gizlet-late.log", "gizlet-shutdown.log", "gizlet-diag.log",
             "emmc-0.dtb", "emmc-5.dtb", "emmc-boot.txt",
             "diagnostics/wifi.log", "diagnostics/usb.json",
         ])
@@ -1086,5 +1099,53 @@ import Testing
             try CardBootLogs.setBoardSelection(.dtb("g80c.dtb"), on: vol)
         }
         #expect(try String(contentsOf: victim, encoding: .utf8) == "UNTOUCHED")
+    }
+
+    @Test func discoversMergesAndExportsShutdownDiagnosticLog() throws {
+        let vol = try makeVolumeDir("GIZLETBOOT")
+        try Data(sampleUBootV2.utf8).write(to: vol.mountPoint.appendingPathComponent("uboot.log"))
+        try Data(sampleGizletLog.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet.log"))
+        try Data(sampleGizletLateLog.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet-late.log"))
+        let shutdownLog = """
+        == Gizlet OS shutdown diagnostic log
+        == network
+        2: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP>
+            link/ether aa:bb:cc:dd:ee:ff brd ff:ff:ff:ff:ff:ff
+            inet 192.168.10.25/24 brd 192.168.10.255 scope global wlan0
+        -- routes
+        default via 192.168.10.1 dev wlan0 src 192.168.10.25
+        -- listening sockets
+        LISTEN 0 128 0.0.0.0:22 0.0.0.0:*
+        -- iwctl station wlan0
+                    Connected network     My Mesh WiFi
+                    ConnectedBss          11:22:33:44:55:66
+        == failed units
+        ssh.service loaded failed failed OpenBSD Secure Shell server
+        == unit logs
+        [  412.100000] gizlet iwd[412]: Roaming failed timeout on 203.0.113.88
+        """
+        try Data(shutdownLog.utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet-shutdown.log"))
+
+        let report = CardBootLogs.inspect(volumes: [vol], clientInfo: "Gizlet macOS 0.6.0")
+        #expect(report.files.map(\.displayName) == ["uboot.log", "gizlet.log", "gizlet-late.log", "gizlet-shutdown.log"])
+        #expect(report.files[3].kind == .linuxShutdownLog)
+        #expect(report.summary.contains("failed_units=ssh.service"))
+        #expect(report.summary.contains("iwd_err="))
+        #expect(report.summary.contains("Roaming failed timeout"))
+        #expect(!report.summary.contains("203.0.113.88"))
+
+        let outDir = try temporaryDirectory("shutdown-zip")
+        let zipURL = outDir.appendingPathComponent("gizlet-diagnostics.zip")
+        try CardBootLogs.exportZip(report: report, to: zipURL)
+        let archive = try ZipArchive(url: zipURL)
+        let shutText = String(decoding: try archive.read(try #require(archive.entry(named: "gizlet-shutdown.log")), limit: 1 << 20), as: UTF8.self)
+        #expect(shutText.contains("192.168.10.25/24"))
+        #expect(shutText.contains("0.0.0.0:22"))
+        #expect(shutText.contains("Connected network     [REDACTED]"))
+        #expect(shutText.contains("[REDACTED_IP]"))
+        #expect(!shutText.contains("My Mesh WiFi"))
+        #expect(!shutText.contains("11:22:33:44:55:66"))
+        #expect(!shutText.contains("203.0.113.88"))
+        try runTool("/usr/bin/unzip", ["-t", zipURL.path])
     }
 }

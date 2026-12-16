@@ -51,7 +51,7 @@ struct BootLogsSheet: View {
                     } else if isLoading {
                         HStack(spacing: 10) {
                             ProgressView().controlSize(.small)
-                            Text(l("Reading boot logs…", "正在读取启动日志…", "起動ログを読み込んでいます…", "正在讀取啟動日誌…"))
+                            Text(l("Reading diagnostic logs…", "正在读取诊断日志…", "診断ログを読み込んでいます…", "正在讀取診斷日誌…"))
                                 .foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity, minHeight: 160)
@@ -82,7 +82,7 @@ struct BootLogsSheet: View {
     private var header: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(l("Boot Logs", "启动日志", "起動ログ", "啟動日誌"))
+                Text(l("Diagnostic Logs", "诊断日志", "診断ログ", "診斷日誌"))
                     .font(.headline)
                 Text("\(disk.displayName) · \(disk.bsdName)")
                     .font(.caption)
@@ -111,10 +111,10 @@ struct BootLogsSheet: View {
     private func statusSection(_ report: BootLogReport) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             if cardRemoved {
-                Label(l("The card was removed. Reinsert it and reopen Boot Logs to continue.",
-                        "卡片已被拔出。重新插入并再次打开「启动日志」以继续。",
-                        "カードが取り外されました。挿し直してから起動ログを開き直してください。",
-                        "卡片已被拔出。重新插入並再次開啟「啟動日誌」以繼續。"),
+                Label(l("The card was removed. Reinsert it and reopen Diagnostic Logs to continue.",
+                        "卡片已被拔出。重新插入并再次打开「诊断日志」以继续。",
+                        "カードが取り外されました。挿し直してから診断ログを開き直してください。",
+                        "卡片已被拔出。重新插入並再次開啟「診斷日誌」以繼續。"),
                       systemImage: "eject.fill")
                     .font(.callout)
                     .foregroundStyle(.orange)
@@ -329,7 +329,7 @@ struct BootLogsSheet: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
-            Button(l("Export Bundle (.zip)…", "导出日志包 (.zip)…", "ログを書き出す (.zip)…", "匯出日誌包 (.zip)…")) {
+            Button(l("Export Diagnostic Bundle (.zip)…", "导出诊断日志 (.zip)…", "診断ログを書き出す (.zip)…", "匯出診斷日誌 (.zip)…")) {
                 exportZip()
             }
             .disabled(report == nil || isWorking || cardRemoved)
@@ -414,7 +414,7 @@ struct BootLogsSheet: View {
         panel.canCreateDirectories = true
         let stamp = Self.exportTimestamp()
         panel.nameFieldStringValue = report.isGizletCard
-            ? "gizlet-boot-logs-\(stamp).zip"
+            ? "gizlet-diagnostics-\(stamp).zip"
             : "stock-card-dtb-\(stamp).zip"
         guard panel.runModal() == .OK, let destination = panel.url else { return }
 
@@ -468,10 +468,10 @@ struct BootLogsSheet: View {
             if removed.isEmpty {
                 feedback = l("No old log files to clear.", "没有可清空的旧日志文件。", "消去する古いログはありません。", "沒有可清除的舊日誌檔案。")
             } else {
-                feedback = l("Cleared old logs and diagnostics/ snapshots. Put the card back in the handheld, power it on for 15 seconds, then reopen Boot Logs.",
-                             "已清空旧日志与 diagnostics/ 诊断快照。请将卡插回掌机通电 15 秒，再插回电脑重新打开「启动日志…」。",
-                             "古いログと diagnostics/ スナップショットを消去しました。カードを携帯機に戻して15秒ほど起動してから、もう一度起動ログを開いてください。",
-                             "已清除舊日誌與 diagnostics/ 診斷快照。請將卡插回掌機通電 15 秒，再插回電腦重新開啟「啟動日誌…」。")
+                feedback = l("Cleared old logs and diagnostics/ snapshots. Put the card back in the handheld, power it on for 15 seconds, then reopen Diagnostic Logs.",
+                             "已清空旧日志与 diagnostics/ 诊断快照。请将卡插回掌机通电 15 秒，再插回电脑重新打开「诊断日志…」。",
+                             "古いログと diagnostics/ スナップショットを消去しました。カードを携帯機に戻して15秒ほど起動してから、もう一度診断ログを開いてください。",
+                             "已清除舊日誌與 diagnostics/ 診斷快照。請將卡插回掌機通電 15 秒，再插回電腦重新開啟「診斷日誌…」。")
             }
         } catch {
             errorMessage = l.describe(error)
@@ -521,10 +521,10 @@ struct BootLogsSheet: View {
                      "uboot.log は記録されていますが gizlet.log がありません（Linux 起動初期で停止）。下の要約をコピーするか、診断起動オプションで diag-safe を有効にして再起動してください。",
                      "U-Boot 已寫出 uboot.log，但缺少 gizlet.log（停在 Linux 早期）。可複製下方摘要，或在下方摺疊區啟用 diag-safe 後再開機複測一次。")
         case .stage2LinuxBooted:
-            return l("Both U-Boot and Linux boot logs were read (including display probe, DRM, audio, and dmesg). Open files locally, reveal the folder, or copy the summary below.",
-                     "已读到完整 U-Boot 与 Linux 启动日志（含读屏 ID、DRM、声卡与 dmesg）。可本地打开查看、在访达中打开目录或一键复制摘要。",
-                     "U-Boot と Linux の起動ログを両方読み取りました（ディスプレイ ID、DRM、オーディオ、dmesg を含む）。ファイルを開くか、要約をコピーしてください。",
-                     "已讀到完整 U-Boot 與 Linux 啟動日誌（含讀屏 ID、DRM、音效卡與 dmesg）。可本地開啟查看、在 Finder 中開啟目錄或一鍵複製摘要。")
+            return l("Boot and diagnostic logs were read from this card. Open files locally, copy the summary, or export a redacted .zip bundle to share.",
+                     "已读到这张卡的启动与运行诊断日志。可本地打开查看、一键复制摘要，或导出自动脱敏的 .zip 日志包直接发送。",
+                     "起動ログと診断ログを読み取りました。ファイルを開く、要約をコピー、または個人情報除去済みの .zip を書き出して共有できます。",
+                     "已讀到這張卡的啟動與運行診斷日誌。可本機開啟檢視、一鍵複製摘要，或匯出自動去敏的 .zip 日誌包直接傳送。")
         case .stockCard:
             return l("Stock / other card (strictly read-only; nothing is written to this card). Reveal the folder to share stock DTB files, or copy the parsed FDT summary below.",
                      "原厂 / 其他系统卡（绝对只读，绝不写入任何字节）。可在访达中打开目录拖出原厂 DTB，或直接复制下方解析摘要。",
@@ -545,6 +545,8 @@ struct BootLogsSheet: View {
             l("Linux boot log", "Linux 启动日志", "Linux 起動ログ", "Linux 啟動日誌")
         case .linuxLateLog:
             l("15 s post-boot device/service log", "开机 15s 外设/服务日志", "起動15秒後のデバイス・サービスログ", "開機 15s 外設/服務日誌")
+        case .linuxShutdownLog:
+            l("Shutdown runtime & network log", "关机运行与网络日志", "シャットダウン時の動作・ネットワークログ", "關機運行與網路日誌")
         case .otherLog:
             l("Additional diagnostic log", "扩展诊断日志", "追加の診断ログ", "擴充診斷日誌")
         case .diagnosticSnapshot:
