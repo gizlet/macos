@@ -758,7 +758,7 @@ import Testing
         try Data("setenv bootargs console=ttyS2\n".utf8).write(to: vol.mountPoint.appendingPathComponent("emmc-boot.txt"))
         try makeSampleG80CDTB().write(to: vol.mountPoint.appendingPathComponent("emmc-0.dtb"))
         try makeSampleG80CDTB().write(to: vol.mountPoint.appendingPathComponent("emmc-4.dtb"))
-        try Data("diag psk=DiagSecret99 inet 10.9.8.7 wan 198.51.100.7\n".utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet-diag.log"))
+        try Data("diag psk=DiagSecret99\ninet 10.9.8.7 wan 198.51.100.7\n".utf8).write(to: vol.mountPoint.appendingPathComponent("gizlet-diag.log"))
         try Data("notes ssid=MyRootSSID\n".utf8).write(to: vol.mountPoint.appendingPathComponent("extra-notes.txt"))
         try Data("wifi --passphrase SnapWifiPass mac=11:22:33:44:55:66\n".utf8).write(to: diagDir.appendingPathComponent("wifi.log"))
         try Data(#"{"passphrase": "Json\"WifiPass", "password": "prefix\"LeakedSecret99", "ssid": "Json\"HomeNet", "ip": "192.168.5.6", "channel": 6}"#.utf8)
