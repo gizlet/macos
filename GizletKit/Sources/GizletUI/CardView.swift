@@ -86,11 +86,14 @@ struct CardConfirmationAlert: View {
         var text: String
         switch confirmation {
         case .updateSystem:
-            let tag = card.systemSource?.tag ?? ""
-            text = l("Writes Gizlet OS \(tag) to \(disk.bsdName), \(l.bytes(disk.size))\(volumes). Installed apps, profiles, saves, Wi-Fi networks and settings are kept. macOS asks for an administrator password to open it.",
-                     "把质子 OS \(tag) 写入 \(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)，保留已安装的应用、用户、存档、Wi-Fi 网络和设置。打开卡时 macOS 会要求输入管理员密码。",
-                     "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)に Gizlet OS \(tag) を書き込みます。インストール済みのアプリ、プロフィール、セーブデータ、Wi-Fiネットワーク、設定は保持されます。カードを開くときに macOS が管理者パスワードを求めます。",
-                     "把質子 OS \(tag) 寫入 \(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)，保留已安裝的應用、使用者、存檔、Wi-Fi 網路和設定。打開卡時 macOS 會要求輸入管理員密碼。")
+            let tag = card.systemSource(for: disk)?.tag ?? ""
+            let board = card.systemBoard(for: disk)?.displayName
+            let osLabel = board.map { l("Gizlet OS (\($0)) \(tag)", "质子 OS（\($0)）\(tag)", "Gizlet OS (\($0)) \(tag)", "質子 OS（\($0)）\(tag)") }
+                ?? l("Gizlet OS \(tag)", "质子 OS \(tag)", "Gizlet OS \(tag)", "質子 OS \(tag)")
+            text = l("Writes \(osLabel) to \(disk.bsdName), \(l.bytes(disk.size))\(volumes). Installed apps, profiles, saves, Wi-Fi networks and settings are kept. macOS asks for an administrator password to open it.",
+                     "把\(osLabel)写入 \(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)，保留已安装的应用、用户、存档、Wi-Fi 网络和设置。打开卡时 macOS 会要求输入管理员密码。",
+                     "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)に \(osLabel) を書き込みます。インストール済みのアプリ、プロフィール、セーブデータ、Wi-Fiネットワーク、設定は保持されます。カードを開くときに macOS が管理者パスワードを求めます。",
+                     "把\(osLabel)寫入 \(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)，保留已安裝的應用、使用者、存檔、Wi-Fi 網路和設定。打開卡時 macOS 會要求輸入管理員密碼。")
         case .erase:
             text = l("Everything on \(disk.bsdName), \(l.bytes(disk.size))\(volumes), is erased and cannot be recovered. macOS asks for an administrator password to write it.",
                      "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有数据都会被清除，无法恢复。写入时 macOS 会要求输入管理员密码。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)のデータはすべて消去され、復元できません。書き込み時にmacOSが管理者パスワードを求めます。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有資料都會被清除，無法恢復。寫入時 macOS 會要求輸入管理員密碼。")
@@ -385,12 +388,17 @@ struct CardPickView: View {
             let candidates = flash.listedDisks.filter { flash.canInspectBootLogs($0) }
             return candidates.count == 1 ? candidates[0] : nil
         }()
+        let cardTaskKey: String = {
+            guard let disk else { return "none" }
+            let mount = disk.volumes.first(where: { $0.name == "GIZLETBOOT" })?.mountPoint?.path ?? ""
+            return "\(disk.bsdName):\(disk.appearanceTime):\(disk.size):\(mount)"
+        }()
         Form {
             CardList(onInspectBootLogs: { bootLogsDisk = $0 })
             if let disk, card.isGizletCard(disk) {
                 SwiftUI.Section(l("This Card", "这张卡", "このカード", "這張卡")) {
                     let preview = card.preview(disk)
-                    LabeledContent(l("Handheld", "型号", "機種", "型號"), value: preview?.model ?? "—")
+                    LabeledContent(l("Handheld", "型号", "機種", "型號"), value: preview?.model ?? preview?.board?.displayName ?? "—")
                     LabeledContent(l("Last started", "上次开机", "前回の起動", "上次開機"),
                                    value: preview?.lastBoot.map { $0.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(l.locale)) } ?? "—")
                     if let config = card.boardConfig(disk), config.supportsSelection {
@@ -435,7 +443,6 @@ struct CardPickView: View {
                          : l("This build has no gizlet-card, so it can only write images to cards.", "这个版本没有带 gizlet-card，只能把镜像写入卡。", "このビルドには gizlet-card がないため、カードにイメージを書き込むことしかできません。", "這個版本沒有帶 gizlet-card，只能把映像檔寫入卡。"))
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                .task(id: disk.identity) { await card.loadPreview(disk) }
             }
             if disk != nil, flash.cardImageStatus != nil {
                 SwiftUI.Section(l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")) { CardImageStatusView() }
@@ -457,10 +464,17 @@ struct CardPickView: View {
                     Spacer()
                     if let disk, card.isGizletCard(disk) {
                         Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(disk) }
-                            .help(card.systemSource.map { l("Writes Gizlet OS \($0.tag) and keeps the apps, saves and settings.", "写入质子 OS \($0.tag)，保留应用、存档和设置。", "Gizlet OS \($0.tag) を書き込み、アプリ、セーブデータ、設定は保持します。", "寫入質子 OS \($0.tag)，保留應用、存檔和設定。") }
+                            .help(card.systemSource(for: disk).map { l("Writes Gizlet OS \($0.tag) and keeps the apps, saves and settings.", "写入质子 OS \($0.tag)，保留应用、存档和设置。", "Gizlet OS \($0.tag) を書き込み、アプリ、セーブデータ、設定は保持します。", "寫入質子 OS \($0.tag)，保留應用、存檔和設定。") }
                                   ?? l("No Gizlet OS image is on this Mac yet; this page downloads the newest one while this Mac is online.", "这台 Mac 上还没有质子 OS 镜像；联网时这个页面会下载最新的镜像。", "この Mac にはまだ Gizlet OS イメージがありません。オンラインのとき、このページが最新のイメージをダウンロードします。", "這台 Mac 上還沒有質子 OS 映像檔；連網時這個頁面會下載最新的映像檔。"))
                     }
-                    Button(l("Erase and Write…", "清空并写入…", "消去して書き込む…", "清空並寫入…")) { card.mode = .erase }
+                    Button(l("Erase and Write…", "清空并写入…", "消去して書き込む…", "清空並寫入…")) {
+                        if let disk, let board = card.systemBoard(for: disk),
+                           flash.releases[board] != nil || flash.installed[board] != nil,
+                           case .cached = flash.source {
+                            flash.source = .cached(board)
+                        }
+                        card.mode = .erase
+                    }
                         .disabled(card.isBusy || disk == nil)
                     if let disk, card.isGizletCard(disk) {
                         Button(l("Open This Card…", "打开这张卡…", "このカードを開く…", "打開這張卡…")) { Task { await card.open(disk) } }
@@ -477,9 +491,13 @@ struct CardPickView: View {
                 .environment(model)
                 .environment(\.l, l)
         }
-        // A selected card gets the newest image, so its Update System… and Erase and Write use it.
-        .task(id: disk?.identity) {
-            if let disk { await flash.refreshCardImage(reason: "\(disk.bsdName) selected") }
+        // Detect the selected Gizlet OS card's SoC from GIZLETBOOT first, then fetch the matching image.
+        .task(id: cardTaskKey) {
+            guard let disk else { return }
+            if card.isGizletCard(disk) {
+                await card.loadPreview(disk)
+            }
+            await flash.refreshCardImage(reason: "\(disk.bsdName) selected")
         }
     }
 }
@@ -523,7 +541,11 @@ struct CardEraseView: View {
             }
         }
         .task(id: card.eraseImageTaskKey) { await card.loadEraseImageFeatures() }
-        .task { await flash.refreshCardImage(reason: "Erase and Write") }
+        .task(id: flash.cardBoard) {
+            if case .cached = flash.source {
+                await flash.refreshCardImage(reason: "Erase and Write")
+            }
+        }
     }
 }
 
@@ -536,12 +558,12 @@ struct CardImageSection: View {
     var body: some View {
         @Bindable var flash = model.flashModel!
         SwiftUI.Section(l("Image", "镜像", "イメージ", "映像檔")) {
-            let boards = flash.installed.keys.sorted { $0.id < $1.id }
+            let boards = flash.eraseBoards
             Picker(l("Source", "来源", "入手元", "來源"), selection: Binding(get: {
                 if case .file = flash.source { return 1 }
                 return 0
             }, set: { choice in
-                if choice == 0 { flash.source = .cached(boards.first ?? .r36s) } else { choosingFile = true }
+                if choice == 0 { flash.source = .cached(boards.first ?? .rk3326) } else { choosingFile = true }
             })) {
                 Text(l("Downloaded Gizlet OS image", "已下载的质子 OS 镜像", "保存済みGizlet OSイメージ", "已下載的質子 OS 映像檔")).tag(0)
                 Text(l("Local file…", "本地文件…", "ローカルファイル…", "本地檔案…")).tag(1)
@@ -550,12 +572,14 @@ struct CardImageSection: View {
             .disabled(flash.isBusy)
             switch flash.source {
             case .cached(let board):
-                if let tag = flash.installed[board]?.releaseTag, boards.count == 1 {
-                    LabeledContent(l("Image", "镜像", "イメージ", "映像檔"), value: "\(board.model.uppercased()) · \(tag)")
+                let selected = boards.contains(board) ? board : (flash.cardBoard.flatMap { boards.contains($0) ? $0 : nil } ?? boards.first ?? board)
+                if boards.count == 1, let only = boards.first, let tag = flash.installed[only]?.releaseTag ?? flash.releases[only]?.tag {
+                    LabeledContent(l("Image", "镜像", "イメージ", "映像檔"), value: "\(only.displayName) · \(tag)")
                 } else if !boards.isEmpty {
-                    Picker(l("Image", "镜像", "イメージ", "映像檔"), selection: Binding(get: { board }, set: { flash.source = .cached($0) })) {
+                    Picker(l("Image", "镜像", "イメージ", "映像檔"), selection: Binding(get: { selected }, set: { flash.source = .cached($0) })) {
                         ForEach(boards, id: \.self) { option in
-                            Text("\(option.model.uppercased()) · \(flash.installed[option]?.releaseTag ?? "")").tag(option)
+                            let tag = flash.installed[option]?.releaseTag ?? flash.releases[option]?.tag ?? ""
+                            Text(tag.isEmpty ? option.displayName : "\(option.displayName) · \(tag)").tag(option)
                         }
                     }.disabled(flash.isBusy)
                 } else if flash.cardImageStatus == nil {
@@ -565,7 +589,7 @@ struct CardImageSection: View {
             case .file(let url):
                 LabeledContent(l("File", "文件", "ファイル", "檔案"), value: url.lastPathComponent)
                 if let prepared = flash.prepared, !prepared.isGizletR36S {
-                    Label(l("This image does not look like Gizlet OS for the R36S or R36MAX2.", "这个镜像看起来不是 R36S 或 R36MAX2 的质子 OS。", "このイメージはR36S・R36MAX2用のGizlet OSではない可能性があります。", "這個映像檔看起來不是 R36S 或 R36MAX2 的質子 OS。"), systemImage: "exclamationmark.triangle")
+                    Label(l("This image does not look like Gizlet OS.", "这个镜像看起来不是质子 OS 镜像。", "このイメージは Gizlet OS ではない可能性があります。", "這個映像檔看起來不是質子 OS 映像檔。"), systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
                 }
             }
@@ -606,28 +630,35 @@ struct CardImageStatusView: View {
 
     var body: some View {
         let flash = model.flashModel!
+        let osName: String = {
+            guard let board = flash.cardBoard else {
+                return l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")
+            }
+            let model = board.displayName
+            return l("Gizlet OS (\(model))", "质子 OS（\(model)）", "Gizlet OS (\(model))", "質子 OS（\(model)）")
+        }()
         switch flash.cardImageStatus {
         case .checking:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(l("Checking for the newest Gizlet OS…", "正在查询最新的质子 OS…", "最新の Gizlet OS を確認中…", "正在查詢最新的質子 OS…")).foregroundStyle(.secondary)
+                Text(l("Checking for the newest \(osName)…", "正在查询最新的\(osName)…", "最新の \(osName) を確認中…", "正在查詢最新的\(osName)…")).foregroundStyle(.secondary)
             }
         case .downloading(let tag, let system, let fraction):
             VStack(alignment: .leading, spacing: 4) {
-                Text(system ? l("Downloading the Runtime and Launcher of Gizlet OS \(tag)…", "正在下载质子 OS \(tag) 的 Runtime 和 Launcher…", "Gizlet OS \(tag) の Runtime と Launcher をダウンロード中…", "正在下載質子 OS \(tag) 的 Runtime 和 Launcher…")
-                            : l("Downloading Gizlet OS \(tag), the newest…", "正在下载最新的质子 OS \(tag)…", "最新の Gizlet OS \(tag) をダウンロード中…", "正在下載最新的質子 OS \(tag)…"))
+                Text(system ? l("Downloading the Runtime and Launcher of \(osName) \(tag)…", "正在下载\(osName) \(tag) 的 Runtime 和 Launcher…", "\(osName) \(tag) の Runtime と Launcher をダウンロード中…", "正在下載\(osName) \(tag) 的 Runtime 和 Launcher…")
+                            : l("Downloading \(osName) \(tag), the newest…", "正在下载最新的\(osName) \(tag)…", "最新の \(osName) \(tag) をダウンロード中…", "正在下載最新的\(osName) \(tag)…"))
                 ProgressView(value: fraction).progressViewStyle(.linear)
             }
         case .current(let tag):
-            Label(l("Gizlet OS \(tag), the newest, is on this Mac.", "这台 Mac 上已有最新的质子 OS \(tag)。", "最新の Gizlet OS \(tag) がこの Mac にあります。", "這台 Mac 上已有最新的質子 OS \(tag)。"), systemImage: "checkmark.circle")
+            Label(l("\(osName) \(tag), the newest, is on this Mac.", "这台 Mac 上已有最新的\(osName) \(tag)。", "最新の \(osName) \(tag) がこの Mac にあります。", "這台 Mac 上已有最新的\(osName) \(tag)。"), systemImage: "checkmark.circle")
                 .foregroundStyle(.secondary)
         case .offline(let cached, let reason):
-            problem(cached.map { l("Offline: Gizlet OS \($0), downloaded earlier, is used. A newer one is looked for once the Gizlet site can be reached.", "离线：使用之前下载的质子 OS \($0)。能连上 Gizlet 网站时会再查询更新的版本。", "オフライン：以前ダウンロードした Gizlet OS \($0) を使います。Gizlet サイトに接続できるようになると、新しいものを確認します。", "離線：使用之前下載的質子 OS \($0)。能連上 Gizlet 網站時會再查詢更新的版本。") }
-                    ?? l("No Gizlet OS image is on this Mac, and the Gizlet site cannot be reached to download one. Connect to the internet, then try again.", "这台 Mac 上没有质子 OS 镜像，也连不上 Gizlet 网站下载。请连上网络后再试。", "この Mac に Gizlet OS イメージがなく、Gizlet サイトに接続できないためダウンロードもできません。インターネットに接続してから、もう一度お試しください。", "這台 Mac 上沒有質子 OS 映像檔，也連不上 Gizlet 網站下載。請連上網路後再試。"),
+            problem(cached.map { l("Offline: \(osName) \($0), downloaded earlier, is used. A newer one is looked for once the Gizlet site can be reached.", "离线：使用之前下载的\(osName) \($0)。能连上 Gizlet 网站时会再查询更新的版本。", "オフライン：以前ダウンロードした \(osName) \($0) を使います。Gizlet サイトに接続できるようになると、新しいものを確認します。", "離線：使用之前下載的\(osName) \($0)。能連上 Gizlet 網站時會再查詢更新的版本。") }
+                    ?? l("No \(osName) image is on this Mac, and the Gizlet site cannot be reached to download one. Connect to the internet, then try again.", "这台 Mac 上没有\(osName)镜像，也连不上 Gizlet 网站下载。请连上网络后再试。", "この Mac に \(osName) イメージがなく、Gizlet サイトに接続できないためダウンロードもできません。インターネットに接続してから、もう一度お試しください。", "這台 Mac 上沒有\(osName)映像檔，也連不上 Gizlet 網站下載。請連上網路後再試。"),
                     reason: reason)
         case .failed(let tag, let cached, let reason):
-            let newest = tag ?? l("The newest Gizlet OS", "最新的质子 OS", "最新の Gizlet OS", "最新的質子 OS")
-            problem(cached.map { l("\(newest) could not be downloaded, so Gizlet OS \($0), downloaded earlier, is used.", "\(newest) 没能下载，所以使用之前下载的质子 OS \($0)。", "\(newest) をダウンロードできなかったため、以前ダウンロードした Gizlet OS \($0) を使います。", "\(newest) 沒能下載，所以使用之前下載的質子 OS \($0)。") }
+            let newest = tag.map { "\(osName) \($0)" } ?? l("The newest \(osName)", "最新的\(osName)", "最新の \(osName)", "最新的\(osName)")
+            problem(cached.map { l("\(newest) could not be downloaded, so \(osName) \($0), downloaded earlier, is used.", "\(newest) 没能下载，所以使用之前下载的\(osName) \($0)。", "\(newest) をダウンロードできなかったため、以前ダウンロードした \(osName) \($0) を使います。", "\(newest) 沒能下載，所以使用之前下載的\(osName) \($0)。") }
                     ?? l("\(newest) could not be downloaded.", "\(newest) 没能下载。", "\(newest) をダウンロードできませんでした。", "\(newest) 沒能下載。"),
                     reason: reason)
         case nil:

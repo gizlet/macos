@@ -262,4 +262,32 @@ import Testing
         let layout3 = try CardLayout.read(read3)
         #expect(try FATRootReader.file("dtbs/selection.txt", partitionStart: layout3.bootStart, partitionBytes: layout3.bootBytes, read: read3) == nil)
     }
+
+    @Test func updatesMultiSoCCardsAndRejectsCrossSoCUpdates() throws {
+        let directory = try temporaryDirectory()
+        func withSignature(_ data: Data, _ sig: UInt32) -> Data {
+            var copy = data
+            for i in 0..<4 { copy[440 + i] = UInt8((sig >> (8 * UInt32(i))) & 0xFF) }
+            return copy
+        }
+
+        // Same-SoC updates succeed on A133 and H700 while preserving the data partition.
+        for sig in [CardLayout.a133DiskSignature, CardLayout.h700DiskSignature] {
+            var newImage = withSignature(image(), sig)
+            var card = newImage
+            card.append(Data(repeating: 0xda, count: 1 << 20))
+            setInteger(4096, at: 490, in: &card, bytes: 4)
+            card[dataOffset + 2048] = 0x99
+            newImage[bootOffset + 4096] = 0x77
+            let result = try update(newImage, card: card, in: directory)
+            #expect(result[bootOffset + 4096] == 0x77)
+            #expect(result[dataOffset...] == card[dataOffset...])
+        }
+
+        // Cross-SoC update (A133 image onto an RK3326 card) is refused without touching a single byte.
+        let a133Image = withSignature(image(), CardLayout.a133DiskSignature)
+        let rk3326Card = image()
+        #expect(throws: FlashError.updateIncompatible) { try update(a133Image, card: rk3326Card, in: directory) }
+        #expect(try Data(contentsOf: directory.appendingPathComponent("card")) == rk3326Card)
+    }
 }

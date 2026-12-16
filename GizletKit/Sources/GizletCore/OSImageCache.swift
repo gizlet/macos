@@ -37,10 +37,14 @@ public struct OSImageCache: Sendable {
             for model in (try? files.contentsOfDirectory(atPath: folder.path)) ?? [] {
                 let boardFolder = folder.appendingPathComponent(model)
                 guard let board = OSBoard(vendor: vendor, model: model),
-                      let image = receipt(in: boardFolder)?.image(in: boardFolder),
+                      var image = receipt(in: boardFolder)?.image(in: boardFolder),
                       let attributes = try? files.attributesOfItem(atPath: image.url.path),
                       attributes[.type] as? FileAttributeType == .typeRegular,
                       attributes[.size] as? UInt64 == image.size else { continue }
+                // Receipts cached by older versions before multi-SoC support marked non-RK3326 images false.
+                if !image.isGizletR36S, ImagePreparer.looksLikeGizletOS(image.url) {
+                    image.isGizletR36S = true
+                }
                 installed[board] = image
             }
         }

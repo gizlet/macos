@@ -17,7 +17,9 @@ struct CardUpdate {
         let cardMBR = try readCard(0, Self.sectorSize)
         let imageStart = try Self.dataStart(imageMBR, capacity: size)
         let cardStart = try Self.dataStart(cardMBR, capacity: capacity)
-        guard imageStart == cardStart,
+        // Never allow a keep-data system update across different SoCs (different disk signatures).
+        guard Self.u32(imageMBR, 440) == Self.u32(cardMBR, 440),
+              imageStart == cardStart,
               Self.sectors(cardMBR, entry: Self.dataEntry) >= Self.sectors(imageMBR, entry: Self.dataEntry),
               Self.samePartition(imageMBR, cardMBR, entry: 446),
               Self.samePartition(imageMBR, cardMBR, entry: 462) else { throw FlashError.updateIncompatible }
@@ -65,7 +67,7 @@ struct CardUpdate {
     }
 
     private static func dataStart(_ mbr: Data, capacity: UInt64) throws -> UInt64 {
-        guard mbr.count == sectorSize, u16(mbr, 510) == 0xaa55, u32(mbr, 440) == 0x36335030,
+        guard mbr.count == sectorSize, u16(mbr, 510) == 0xaa55, CardLayout.isKnownDiskSignature(u32(mbr, 440)),
               mbr[450] == 0x0e, mbr[466] == 0x83, mbr[482] == 0x83,
               mbr[494..<510].allSatisfy({ $0 == 0 }) else { throw FlashError.updateIncompatible }
         var end: UInt64 = 1

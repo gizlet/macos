@@ -49,7 +49,7 @@ public final class FlashModel {
     public private(set) var releaseError: String?
     public var isCheckingRelease: Bool { releaseCheck != nil }
     public private(set) var prepared: PreparedImage?
-    public var source = Source.cached(.r36s) {
+    public var source = Source.cached(.rk3326) {
         didSet { if source != oldValue { prepared = nil } }
     }
     /// The boot partition `features` of each image read, by SHA-256.
@@ -64,6 +64,10 @@ public final class FlashModel {
     private var lastLoggedReleaseError: String?
     /// The TF Card page's check for its newest image, while it runs.
     private var cardImageRefresh: Task<Void, Never>?
+    /// The board `cardImageRefresh` is currently checking/downloading (`nil` while resolving the feed).
+    private var cardImageRefreshBoard: OSBoard?
+    /// The board the last `runCardImageRefresh` checked/downloaded.
+    private var lastRefreshedBoard: OSBoard?
     /// The page's last check found the site unreachable: the next release
     /// check that succeeds, such as the one every two minutes, checks again.
     private var cardImageWaitsForSite = false
@@ -77,7 +81,7 @@ public final class FlashModel {
         self.library = library
         bundles = OSBundleCache(root: app.root.launcher.appendingPathComponent("os-bundles"))
         installed = library.installed()
-        if let first = installed.keys.sorted(by: { $0.id < $1.id }).first { source = .cached(first) }
+        if let first = OSBoard.sort(installed.keys).first { source = .cached(first) }
     }
 
     var cache: URL {
@@ -137,6 +141,14 @@ public final class FlashModel {
                 guard !Task.isCancelled, siteGeneration == generation else { return }
                 releases = loaded.images
                 latestSystem = loaded.system
+                if case .cached(let chosen) = source, releases[chosen] == nil {
+                    let resolved = resolveBoard(for: chosen)
+                    if releases[resolved] != nil, installed[resolved] != nil || installed[chosen] == nil {
+                        source = .cached(resolved)
+                    } else if installed[chosen] == nil, let preferred = OSBoard.sort(releases.keys).first {
+                        source = .cached(preferred)
+                    }
+                }
                 lastReleaseCheck = Date()
                 releaseError = nil
                 if lastLoggedReleaseError != nil {
@@ -163,7 +175,57 @@ public final class FlashModel {
     }
 
     var boards: [OSBoard] {
-        Set(installed.keys).union(releases.keys).union(transfers.keys).sorted { $0.id < $1.id }
+        OSBoard.sort(Set(installed.keys).union(releases.keys).union(transfers.keys))
+    }
+
+    /// The boards Erase and Write offers: every board in the latest release (plus any
+    /// cached board whose SoC is not covered by the release); offline, the newest cached
+    /// image per canonical SoC.
+    public var eraseBoards: [OSBoard] {
+        if releases.isEmpty {
+            let byCanonical = Dictionary(grouping: installed.keys, by: \.canonical)
+            let newestPerSoC = byCanonical.values.compactMap { group in
+                group.max { lhs, rhs in
+                    let lv = installed[lhs]?.releaseTag.flatMap(ReleaseVersion.init)
+                    let rv = installed[rhs]?.releaseTag.flatMap(ReleaseVersion.init)
+                    switch (lv, rv) {
+                    case let (a?, b?): return a < b
+                    case (nil, _?): return true
+                    case (_?, nil): return false
+                    case (nil, nil): return OSBoard.sort([lhs, rhs]).first == rhs
+                    }
+                }
+            }
+            return OSBoard.sort(newestPerSoC)
+        }
+        let releaseCanonicals = Set(releases.keys.map(\.canonical))
+        let extraCached = installed.keys.filter { !releaseCanonicals.contains($0.canonical) }
+        return OSBoard.sort(Set(releases.keys).union(extraCached))
+    }
+
+    /// Maps a detected card SoC (e.g. `rockchip/rk3326`, `allwinner/h700`, `allwinner/a133`)
+    /// to the concrete board key in `releases` or `installed`, handling legacy RK3326 names
+    /// (`gameconsole/r36`, `gameconsole/r36s`) without ever crossing to a different SoC.
+    public func resolveBoard(for detected: OSBoard) -> OSBoard {
+        let candidates = detected.compatibleBoards
+        for candidate in candidates where releases[candidate] != nil {
+            return candidate
+        }
+        let cached = candidates.compactMap { candidate -> (OSBoard, ReleaseVersion?)? in
+            guard let image = installed[candidate] else { return nil }
+            return (candidate, image.releaseTag.flatMap(ReleaseVersion.init))
+        }
+        if let best = cached.max(by: { lhs, rhs in
+            switch (lhs.1, rhs.1) {
+            case let (a?, b?): return a < b
+            case (nil, _?): return true
+            case (_?, nil): return false
+            case (nil, nil): return OSBoard.sort([lhs.0, rhs.0]).first == rhs.0
+            }
+        }) {
+            return best.0
+        }
+        return detected
     }
 
     func availableImage(for board: OSBoard) -> OSImageRelease? {
@@ -257,24 +319,30 @@ public final class FlashModel {
     /// The release check the card page reuses: selecting card after card asks the site once a minute at most.
     static let releaseFreshness: TimeInterval = 60
 
-    /// The board whose image the TF Card page writes: the downloaded image chosen
-    /// when the newest release has it, else the newest release's board, else
-    /// what is on this Mac. One Gizlet OS image runs on the R36S and R36MAX2.
+    /// The board whose image the TF Card page shows and refreshes:
+    /// - For a detected Gizlet OS card (selected in the card list or opened), that card's SoC.
+    /// - Otherwise (Erase and Write, blank card, or undetected card), the chosen cached board
+    ///   when the newest release has it, else the preferred board of the newest release, else
+    ///   the preferred image already on this Mac.
     public var cardBoard: OSBoard? {
+        if let detected = app.cardModel?.activeCardBoard {
+            return resolveBoard(for: detected)
+        }
         let chosen: OSBoard? = if case .cached(let board) = source { board } else { nil }
         if let chosen, releases[chosen] != nil { return chosen }
-        if let newest = releases.keys.min(by: { $0.id < $1.id }) { return newest }
+        if let newest = OSBoard.sort(releases.keys).first { return newest }
         if let chosen, installed[chosen] != nil { return chosen }
-        return installed.keys.min { $0.id < $1.id }
+        return OSBoard.sort(installed.keys).first
     }
 
-    public var cardImageStatus: CardImageStatus? {
-        let board = cardBoard
+    public func cardImageStatus(for board: OSBoard?) -> CardImageStatus? {
         if let board, let transfer = transfers[board] {
             return .downloading(tag: transfer.tag ?? "", system: transfer.system, fraction: transfer.fraction)
         }
         // The background release check every two minutes is not shown: only the page's own.
-        if cardImageRefresh != nil { return .checking }
+        if cardImageRefresh != nil, cardImageRefreshBoard == nil || cardImageRefreshBoard == board {
+            return .checking
+        }
         let cached = board.flatMap { installed[$0]?.releaseTag }
         if let board, let error = downloadErrors[board] { return .failed(tag: releases[board]?.tag, cached: cached, reason: error) }
         if let error = releaseError { return .offline(cached: cached, reason: error) }
@@ -283,31 +351,47 @@ public final class FlashModel {
         return .current(cached)
     }
 
-    /// What "Update System…" waits for: the newest image being looked for or downloaded.
-    /// Its Runtime and Launcher need no wait: preparing the update waits for them itself.
-    public var cardImageWork: CardImageWork? {
-        switch cardImageStatus {
+    public var cardImageStatus: CardImageStatus? {
+        cardImageStatus(for: cardBoard)
+    }
+
+    /// What "Update System…" waits for for a specific board: the newest image being looked
+    /// for or downloaded. Its Runtime and Launcher need no wait: preparing the update waits
+    /// for them itself.
+    public func cardImageWork(for board: OSBoard?) -> CardImageWork? {
+        switch cardImageStatus(for: board) {
         case .checking: .checking
         case .downloading(let tag, false, _): .downloading(tag)
         default: nil
         }
     }
 
+    public var cardImageWork: CardImageWork? {
+        cardImageWork(for: cardBoard)
+    }
+
     /// Brings the TF Card page's image, and its release's system update, to the
     /// newest release on the Gizlet site, downloading what is missing or older
     /// with the same checked download as Updates. Called when a card is selected
     /// or opened and when Erase and Write shows; one runs at a time, and a
-    /// second call waits for it. Offline, the image on this Mac stays in use and
+    /// second call waits for it (and runs again if the active card's SoC changed
+    /// meanwhile). Offline, the image on this Mac stays in use and
     /// `cardImageStatus` says so.
     public func refreshCardImage(reason: String) async {
-        if let cardImageRefresh {
-            await cardImageRefresh.value
-            return
+        while let existing = cardImageRefresh {
+            await existing.value
+            guard let active = cardBoard, active != lastRefreshedBoard else { return }
         }
-        let refresh = Task { await runCardImageRefresh(reason: reason) }
+        cardImageRefreshBoard = cardBoard
+        let refresh = Task {
+            defer {
+                cardImageRefresh = nil
+                cardImageRefreshBoard = nil
+            }
+            await runCardImageRefresh(reason: reason)
+        }
         cardImageRefresh = refresh
         await refresh.value
-        cardImageRefresh = nil
     }
 
     private func runCardImageRefresh(reason: String) async {
@@ -316,10 +400,13 @@ public final class FlashModel {
             await loadRelease()
         }
         guard let board = cardBoard else {
+            lastRefreshedBoard = nil
             app.log.record("Card: no Gizlet OS image is on this Mac and the newest cannot be found (\(reason)): \(releaseError ?? "the release lists no image").")
             cardImageWaitsForSite = releaseError != nil
             return
         }
+        cardImageRefreshBoard = board
+        lastRefreshedBoard = board
         let cached = installed[board]?.releaseTag
         let plan = CardImagePlan.decide(cached: cached, cachedHasSystem: cached.map { bundles.installed($0) != nil } ?? false,
                                         newest: releaseError == nil ? releases[board]?.tag : nil)
@@ -415,7 +502,7 @@ public final class FlashModel {
         disks.first { $0.bsdName == selection }
     }
 
-    private func disksChanged(_ disks: [DiskInfo]) {
+    func disksChanged(_ disks: [DiskInfo]) {
         self.disks = disks
         app.cardModel?.disksChanged()
         if selection == nil, let first = listedDisks.first(where: { problem($0) == nil }) {
@@ -463,10 +550,10 @@ public final class FlashModel {
         guard !unchanged else { return }
         app.log.record("Card: the prepared image changed. Nothing was written.")
         prepared = nil
-        if case .cached(let board) = source {
+        if let board = installed.first(where: { $0.value == image })?.key {
             try? library.discard(board, ifMatching: image)
             installed[board] = nil
-            if let next = installed.keys.sorted(by: { $0.id < $1.id }).first { source = .cached(next) }
+            if source == .cached(board), let next = OSBoard.sort(installed.keys).first { source = .cached(next) }
             Task { await refreshCardImage(reason: "the downloaded image changed") }
             throw FlashError.image(app.l("The downloaded image changed since it was checked, so it was removed and is being downloaded again. Nothing was written.",
                                          "下载的镜像在校验后发生了变化，已删除并正在重新下载。没有写入任何内容。",

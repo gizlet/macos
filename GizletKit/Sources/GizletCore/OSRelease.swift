@@ -5,6 +5,43 @@ public struct OSBoard: Hashable, Sendable {
     public let model: String
     public var id: String { "\(vendor)/\(model)" }
     public static let r36s = OSBoard(vendor: "gameconsole", model: "r36s")!
+    public static let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
+    public static let rk3326 = OSBoard(vendor: "rockchip", model: "rk3326")!
+    public static let h700 = OSBoard(vendor: "allwinner", model: "h700")!
+    public static let a133 = OSBoard(vendor: "allwinner", model: "a133")!
+
+    /// Canonical SoC board (maps legacy `gameconsole/r36` and `gameconsole/r36s` to `rockchip/rk3326`).
+    public var canonical: OSBoard {
+        (self == .r36 || self == .r36s) ? .rk3326 : self
+    }
+
+    /// Board IDs that share this SoC's disk signature, newest naming first.
+    public var compatibleBoards: [OSBoard] {
+        switch canonical {
+        case .rk3326: [.rk3326, .r36, .r36s]
+        default: [self]
+        }
+    }
+
+    /// Short uppercase SoC/board name shown in UI labels (e.g. `RK3326`, `H700`, `A133`).
+    public var displayName: String { model.uppercased() }
+
+    /// Preferred display and fallback order: RK3326 family first, then alphabetical by `id`.
+    public static func sort(_ boards: some Sequence<OSBoard>) -> [OSBoard] {
+        boards.sorted { lhs, rhs in
+            if lhs.preferredRank != rhs.preferredRank { return lhs.preferredRank < rhs.preferredRank }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private var preferredRank: Int {
+        switch self {
+        case .rk3326: 0
+        case .r36: 1
+        case .r36s: 2
+        default: 3
+        }
+    }
 
     public init?(vendor: String, model: String) {
         for part in [vendor, model] {
