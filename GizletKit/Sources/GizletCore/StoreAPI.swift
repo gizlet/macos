@@ -45,7 +45,7 @@ public struct StoreChannels: Codable, Hashable, Sendable {
 
 /// Supported runtime platforms for `kind = "app"` (games and apps) in Store Schema 3. Legacy apps with `platform == nil` default to `.native`.
 public enum StoreGamePlatform: String, Codable, CaseIterable, Hashable, Identifiable, Sendable {
-    case native, portmaster, nes, snes, gb, gba, pce, wswan, psp
+    case native, portmaster, nes, snes, gb, gba, pce, wswan, psp, dc, naomi, atomiswave
     public var id: String { rawValue }
 }
 
