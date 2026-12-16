@@ -33,6 +33,8 @@ public final class AssetsModel {
     public private(set) var slotProgress: [String: Double] = [:]
     /// Bumped whenever hosted assets or bindings change so SwiftUI views refresh cleanly.
     public private(set) var revision = 0
+    /// Optional test hook invoked while `importArchive` holds the app reservation (for concurrency tests).
+    @ObservationIgnored var onImportArchiveReserved: (@Sendable () async -> Void)?
 
     init(app: AppModel) {
         self.app = app
@@ -210,12 +212,14 @@ public final class AssetsModel {
     }
 
     /// Explicitly binds a local folder or file (including `.zip` ROM) to `(installedApp, slot)` (`mode = .manual`).
+    /// Reserves the app so a running app's mount is never disrupted and concurrent launches wait until finished.
     public func bindManual(app installedApp: InstalledApp, slot: ManifestAsset, url: URL) {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         do {
-            let pkgDir = app.isRunning(installedApp.id) ? nil : installedApp.directory
-            _ = try store.setManualBinding(appID: installedApp.id, slot: slot, url: url, packageDir: pkgDir)
+            try app.replacing(installedApp.id) {
+                _ = try store.setManualBinding(appID: installedApp.id, slot: slot, url: url, packageDir: installedApp.directory)
+            }
             reload()
         } catch {
             let slotTitle = slot.displayTitle(for: app.l.tag)
@@ -224,6 +228,8 @@ public final class AssetsModel {
     }
 
     /// Imports a local `.zip` or `.gzla` archive into `device/user-assets/<appID>/<slot>/` (`mode = .unpacked`).
+    /// Reserves the app across extraction and mount invalidation: refuses if the app is currently running
+    /// and prevents concurrent launches until import completes.
     public func importArchive(app installedApp: InstalledApp, slot: ManifestAsset, url: URL) async {
         let key = slotKey(appID: installedApp.id, slot: slot.name)
         guard !busySlots.contains(key) else { return }
@@ -236,11 +242,15 @@ public final class AssetsModel {
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         let storeRef = store
         let appID = installedApp.id
-        let pkgDir = app.isRunning(installedApp.id) ? nil : installedApp.directory
+        let pkgDir = installedApp.directory
+        let reservedHook = onImportArchiveReserved
         do {
-            _ = try await Task.detached(priority: .userInitiated) {
-                try storeRef.importArchive(appID: appID, slot: slot, archiveURL: url, packageDir: pkgDir)
-            }.value
+            try await app.replacing(appID) {
+                if let reservedHook { await reservedHook() }
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try storeRef.importArchive(appID: appID, slot: slot, archiveURL: url, packageDir: pkgDir)
+                }.value
+            }
             reload()
         } catch {
             let slotTitle = slot.displayTitle(for: app.l.tag)
@@ -251,13 +261,10 @@ public final class AssetsModel {
     /// Unbinds a local slot and removes ONLY the managed symlink/clone in `<pkg_dir>`
     /// (and `user-assets/` if `unpacked`), NEVER touching user disk files.
     public func unbind(app installedApp: InstalledApp, slot: ManifestAsset) {
-        guard !app.isRunning(installedApp.id) else {
-            app.report(RunningApps.Refusal.running(installedApp.manifest.name(for: app.l.tag)),
-                       app.l("Quit the app first", "请先退出应用", "先にアプリを終了してください", "請先退出應用"))
-            return
-        }
         do {
-            try store.unbind(appID: installedApp.id, slot: slot.name, packageDir: installedApp.directory)
+            try app.replacing(installedApp.id) {
+                try store.unbind(appID: installedApp.id, slot: slot.name, packageDir: installedApp.directory)
+            }
             reload()
         } catch {
             let slotTitle = slot.displayTitle(for: app.l.tag)

@@ -24,17 +24,6 @@ enum CardToolEndToEnd {
 
     static var available: Bool { tool != nil && e2fsprogs("mke2fs") != nil }
 
-    /// Whether the active `gizlet-card` binary is 0.6.0+ (Schema 5, `asset_add`, `asset_remove`, Inbox v3).
-    static var supportsSchemaFive: Bool {
-        guard let tool,
-              let data = try? runTool(tool.path, ["--version"]),
-              let text = String(data: data, encoding: .utf8),
-              let version = text.split(whereSeparator: \.isWhitespace).last.map(String.init) else {
-            return false
-        }
-        return GizletVersion.compare(version, "0.6.0") >= 0
-    }
-
     static let dataStart: UInt64 = 4 << 20
     static let profile = "0123456789abcdef"
 
@@ -672,7 +661,7 @@ struct CardToolEndToEndTests {
         #expect(archivedSums.contains("bg.png") && archivedSums.contains("asset.json"))
     }
 
-    @Test("End to end (gizlet-card 0.6.0 / v0.5.0 fallback): Schema 5 install, asset_add/asset_remove, and Inbox v3")
+    @Test("End to end (gizlet-card 0.6.0): installs Schema 5 app, runs asset_add/asset_remove, and stages Inbox v3")
     func schemaFiveInstallAssetAddRemoveAndInboxV3OnRealCard() async throws {
         let directory = try temporaryDirectory()
         let disk = try CardToolEndToEnd.makeCard(in: directory)
@@ -693,30 +682,6 @@ struct CardToolEndToEndTests {
                                       title: "Japanese Voice", size: UInt64(voicePack.count), sha256: sha256(of: voicePack))
         let localSlot = ManifestAsset(name: "steam", mount: "assets/steam", kind: .dir, download: false, required: false,
                                       title: "Steam Files")
-
-        // When running against pinned gizlet-card v0.5.0 (before v0.6.0 is tagged & pinned in CI),
-        // verify our graceful upgrade-required fallback against the real v0.5.0 binary!
-        guard CardToolEndToEnd.supportsSchemaFive else {
-            do {
-                _ = try await client.assetAdd(CardAssetAddRequest(
-                    app: "io.gizlet.hello", name: "voice", mount: "assets/voice",
-                    size: voiceSlot.size!, sha256: voiceSlot.sha256!, source: .host(voiceURL)
-                ))
-                Issue.record("expected card_tool_upgrade_required on gizlet-card < 0.6.0")
-            } catch let error as CardToolError {
-                #expect(error.code == "card_tool_upgrade_required")
-            }
-            do {
-                _ = try await client.assetRemove(app: "io.gizlet.hello", name: "voice")
-                Issue.record("expected card_tool_upgrade_required on gizlet-card < 0.6.0")
-            } catch let error as CardToolError {
-                #expect(error.code == "card_tool_upgrade_required")
-            }
-            let closed = try await client.close()
-            #expect(closed.check?.ok == true)
-            #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
-            return
-        }
 
         let codeBytes = makePackage(
             manifest: splitManifestJSON(id: "io.gizlet.s5card", name: "Schema 5 Card Game", version: "1.0.0",

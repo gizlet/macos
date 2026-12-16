@@ -323,6 +323,9 @@ public final class AppModel {
     public func launch(_ app: InstalledApp) {
         guard !runningApps.isRunning(app.id) else { return }
         do {
+            if runningApps.isReserved(app.id) {
+                throw RunningApps.Refusal.busy(app.id)
+            }
             let shared = try root.prepareSharedDirectory(for: app.id)
             let saves = profileStore.saveDirectory(for: app.id)
             try FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
@@ -375,7 +378,7 @@ public final class AppModel {
     }
 
     /// Runs `body` with `id` reserved: it cannot launch meanwhile, and is refused if it runs.
-    private func replacing<T>(_ id: String, _ body: () async throws -> T) async throws -> T {
+    func replacing<T>(_ id: String, _ body: () async throws -> T) async throws -> T {
         try runningApps.reserve(id)
         busyApps.insert(id)
         defer {
@@ -385,7 +388,7 @@ public final class AppModel {
         return try await body()
     }
 
-    private func replacing<T>(_ id: String, _ body: () throws -> T) throws -> T {
+    func replacing<T>(_ id: String, _ body: () throws -> T) throws -> T {
         try runningApps.reserve(id)
         defer { runningApps.release(id) }
         return try body()
