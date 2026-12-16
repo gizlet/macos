@@ -471,6 +471,11 @@ public final class LanModel {
                     host = try await control.hostStart(request)
                 }
                 hostChanges += 1
+                guard publish?.sessionToken == token else {
+                    // Signed out while it was starting: it was the earlier account's.
+                    _ = try? await control.hostStop(gatewayID: id)
+                    return
+                }
                 hosts[id] = host
             } catch LanClientError.refused(let code, _) where code == "already_hosting" {
                 // Hosted here already: the next reading of the daemon shows it.
