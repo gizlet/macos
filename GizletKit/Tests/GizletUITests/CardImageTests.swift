@@ -726,8 +726,8 @@ private struct MultiSoCFakeRelease {
         #expect(card.resolvedUpdateBoardSelection(for: h700Catalog) == nil)
 
         // Switching selected card resets any explicit updateBoardSelection override.
-        let diskA = makeCard("disk12", bootVolume: root)
-        let diskB = makeCard("disk13", bootVolume: root)
+        let diskA = makeCard("disk12", bootVolume: root.url)
+        let diskB = makeCard("disk13", bootVolume: root.url)
         card.updateBoardSelection = .dtb("g80c.dtb")
         card.resetUpdateBoardIfDiskChanged(diskA)
         #expect(card.updateBoardSelection == nil)
@@ -785,5 +785,27 @@ private struct MultiSoCFakeRelease {
         #expect(flash.cardBoard == .a133)
         #expect(flash.installed[.rk3326]?.releaseTag == "v0.17.1")
         #expect(flash.installed[.a133]?.releaseTag == "v0.17.1")
+    }
+
+    /// Regression test (Codex P1): starting with only a cached legacy `gameconsole/r36` image,
+    /// downloading its renamed `rockchip/rk3326` replacement must switch `flash.source` to
+    /// `.cached(.rk3326)` so Erase and Write writes the newly downloaded image rather than the
+    /// stale legacy cache.
+    @Test func legacyBoardRenameSwitchesSourceAfterDownload() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .r36, signature: CardLayout.diskSignature, tag: "v0.7.3")
+        try cacheBundle(in: root, tag: "v0.7.3")
+
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        #expect(flash.source == .cached(.r36))
+        #expect(flash.cachedImage?.releaseTag == "v0.7.3")
+
+        await flash.refreshCardImage(reason: "board rename")
+
+        #expect(flash.installed[.rk3326]?.releaseTag == "v0.17.1")
+        #expect(flash.source == .cached(.rk3326))
+        #expect(flash.cardBoard == .rk3326)
+        #expect(flash.cachedImage?.releaseTag == "v0.17.1")
     }
 }

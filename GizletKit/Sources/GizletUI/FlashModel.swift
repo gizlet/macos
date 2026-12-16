@@ -278,13 +278,18 @@ public final class FlashModel {
             }
             let wasEmpty = installed.isEmpty
             installed[board] = image
-            // Switch source to the newly downloaded board only if the user hasn't picked
-            // another board while downloading, or if their chosen board is absent from both
-            // the current release and local cache.
-            if case .cached(let chosen) = source,
-               chosen != board,
-               (wasEmpty && source == sourceAtStart) || (releases[chosen] == nil && installedImage(for: chosen) == nil) {
-                source = .cached(board)
+            // Switch source to the newly downloaded board when:
+            // 1. This is the first cached image and the user did not change the picker while downloading.
+            // 2. The user's unchanged legacy alias (e.g. gameconsole/r36) was renamed to this board
+            //    (e.g. rockchip/rk3326) in the latest release.
+            // 3. The chosen board is absent from both the current release and local cache.
+            if case .cached(let chosen) = source, chosen != board {
+                let firstImage = wasEmpty && source == sourceAtStart
+                let renamedReplacement = source == sourceAtStart && chosen.compatibleBoards.contains(board) && releases[chosen] == nil
+                let chosenUnavailable = releases[chosen] == nil && installedImage(for: chosen) == nil
+                if firstImage || renamedReplacement || chosenUnavailable {
+                    source = .cached(board)
+                }
             }
             if source == .cached(board) { prepared = nil }
             if let system = latestSystem, system.tag == release.tag {
@@ -515,7 +520,8 @@ public final class FlashModel {
     /// written meanwhile; it is while only its release's system update downloads.
     var sourceReady: Bool {
         if case .cached(let board) = source {
-            return installedImage(for: board) != nil && (transfers[board].map(\.system) ?? true) && cardImageWork == nil
+            let active = resolveBoard(for: board)
+            return installedImage(for: board) != nil && (transfers[active].map(\.system) ?? true) && cardImageWork == nil
         }
         return true
     }
