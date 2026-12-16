@@ -68,22 +68,22 @@ public enum BootLogStage: String, Equatable, Hashable, Sendable {
     case stockCard = "STOCK_CARD"
 }
 
-/// Active diagnostic override flags and board selection present on `GIZLETBOOT`.
+/// Active frequency overrides and board selection present on `GIZLETBOOT`.
 public struct DiagnosticOptions: Equatable, Sendable {
-    public var diagSafe: Bool
+    /// Active override entries found on `GIZLETBOOT` (e.g. `freq.txt(cpu=816-1296,gpu=200-480)` or legacy flags).
+    public var activeOverrides: [String]
+    /// Human-readable summary parsed from `GIZLETBOOT/freq.txt` (e.g. `"cpu=816-1296, gpu=200-480"`), if present.
+    public var freqSummary: String?
     /// Normalized value of `dtbs/selection.txt` (`"auto"`, `"<board>.dtb"`, or `"invalid:<token>"`),
     /// or `nil` on older OS cards that do not ship `dtbs/`.
     public var boardSelection: String?
 
-    public init(diagSafe: Bool = false, boardSelection: String? = nil) {
-        self.diagSafe = diagSafe
-        self.boardSelection = boardSelection
-    }
+    public var hasCustomFreq: Bool { !activeOverrides.isEmpty }
 
-    public var activeOverrides: [String] {
-        var list: [String] = []
-        if diagSafe { list.append(CardBootLogs.diagSafeFileName) }
-        return list
+    public init(activeOverrides: [String] = [], freqSummary: String? = nil, boardSelection: String? = nil) {
+        self.activeOverrides = activeOverrides
+        self.freqSummary = freqSummary
+        self.boardSelection = boardSelection
     }
 }
 
@@ -398,7 +398,18 @@ public enum BootLogRedactor {
 /// to `GIZLETBOOT` volumes and refuse any symlink or path traversal outside the volume root.
 public enum CardBootLogs {
     public static let gizletBootVolumeName = "GIZLETBOOT"
-    public static let diagSafeFileName = "diag-safe"
+    public static let freqConfigFileName = "freq.txt"
+    /// Current and legacy frequency/diagnostic boot override files cleared when restoring defaults.
+    public static let resettableFreqFileNames: [String] = [
+        "freq.txt",
+        "diag-safe",
+        "overclock-cpu",
+        "overclock-gpu",
+        "cpu-freq-dynamic",
+        "cpu-freq-overclock",
+        "gpu-freq-dynamic",
+        "gpu-freq-overclock",
+    ]
     public static let dtbsDirName = "dtbs"
     public static let selectionFileName = "selection.txt"
     public static let boardsManifestFileName = "boards.json"
@@ -424,7 +435,14 @@ public enum CardBootLogs {
         "image",
         "boot.scr",
         "features",
+        "freq.txt",
         "diag-safe",
+        "overclock-cpu",
+        "overclock-gpu",
+        "cpu-freq-dynamic",
+        "cpu-freq-overclock",
+        "gpu-freq-dynamic",
+        "gpu-freq-overclock",
     ]
     private static let excludedExtensions: Set<String> = [".key", ".pem", ".p12", ".pfx"]
     private static let rootExtraLogExtensions: Set<String> = [".log", ".txt"]
@@ -807,18 +825,64 @@ public enum CardBootLogs {
 
     // MARK: - Diagnostic Flag & Board Selection Helpers (GIZLETBOOT Only)
 
-    /// Reads active diagnostic override flags (`diag-safe`) and `dtbs/selection.txt` from a volume.
+    /// Parses `GIZLETBOOT/freq.txt` into a compact summary such as `"cpu=816-1296, gpu=200-480"`,
+    /// or `nil` when no valid min/max pairs are present.
+    public static func parseFreqSummary(_ text: String) -> String? {
+        let trimmed = text.hasPrefix("\u{feff}") ? String(text.dropFirst()) : text
+        var vals: [String: UInt32] = [:]
+        for rawLine in trimmed.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+            let rawVal = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            let valid = !rawVal.isEmpty && rawVal.count <= 5 && rawVal.unicodeScalars.allSatisfy { $0.isASCII && CharacterSet.decimalDigits.contains($0) }
+            if ["cpu_min", "cpu_max", "gpu_min", "gpu_max"].contains(key) {
+                if valid, let n = UInt32(rawVal), n > 0 {
+                    vals[key] = n
+                } else {
+                    vals.removeValue(forKey: key)
+                }
+            }
+        }
+        var parts: [String] = []
+        if let cmin = vals["cpu_min"], let cmax = vals["cpu_max"], cmin <= cmax {
+            parts.append("cpu=\(cmin)-\(cmax)")
+        }
+        if let gmin = vals["gpu_min"], let gmax = vals["gpu_max"], gmin <= gmax {
+            parts.append("gpu=\(gmin)-\(gmax)")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
+    }
+
+    /// Reads active frequency overrides (`freq.txt` and legacy flags) and `dtbs/selection.txt` from a volume.
     public static func readDiagnosticOptions(volume: BootLogVolume) -> DiagnosticOptions {
         guard volume.isGizletBoot else { return DiagnosticOptions() }
         let fs = SafeVolumeFS(volume: volume)
-        let diagSafe = fs.locateRegularFile(relativePath: diagSafeFileName) != nil
+        var overrides: [String] = []
+        var freqSummary: String? = nil
+        if fs.locateRegularFile(relativePath: freqConfigFileName) != nil {
+            if let data = try? fs.readRegularFile(relativePath: freqConfigFileName, limit: 4096, truncate: true) {
+                freqSummary = parseFreqSummary(decodeText(data))
+            }
+            if let summary = freqSummary {
+                overrides.append("\(freqConfigFileName)(\(summary.replacingOccurrences(of: ", ", with: ",")))")
+            } else {
+                overrides.append(freqConfigFileName)
+            }
+        }
+        for legacy in resettableFreqFileNames where legacy != freqConfigFileName {
+            if fs.locateRegularFile(relativePath: legacy) != nil {
+                overrides.append(legacy)
+            }
+        }
         let boardSelection: String? = readBoardConfig(volume: volume).map { config in
             if let invalid = config.invalidToken {
                 return "invalid:\(invalid)"
             }
             return config.selection.rawValue
         }
-        return DiagnosticOptions(diagSafe: diagSafe, boardSelection: boardSelection)
+        return DiagnosticOptions(activeOverrides: overrides, freqSummary: freqSummary, boardSelection: boardSelection)
     }
 
     /// Reads the `GIZLETBOOT/dtbs/` board catalog, available `.dtb` files, and `selection.txt`
@@ -895,20 +959,27 @@ public enum CardBootLogs {
         }
     }
 
-    /// Creates or removes the empty `diag-safe` flag file on a writable `GIZLETBOOT` volume.
-    public static func setDiagSafe(_ enabled: Bool, on volume: BootLogVolume) throws {
-        try setDiagSafe(enabled, on: volume, verifyIdentity: nil)
+    /// Removes `freq.txt` and any legacy frequency / `diag-safe` override files from a writable
+    /// `GIZLETBOOT` volume so the handheld boots in its default safest fixed-clock state.
+    /// Returns the filenames that were removed.
+    @discardableResult
+    public static func resetFreqConfig(on volume: BootLogVolume) throws -> [String] {
+        try resetFreqConfig(on: volume, verifyIdentity: nil)
     }
 
-    static func setDiagSafe(_ enabled: Bool, on volume: BootLogVolume, verifyIdentity: (() -> Bool)?) throws {
+    @discardableResult
+    static func resetFreqConfig(on volume: BootLogVolume, verifyIdentity: (() -> Bool)?) throws -> [String] {
         guard volume.isGizletBoot, volume.isWritable else { throw BootLogsError.readOnlyVolume(volume.name) }
         let fs = SafeVolumeFS(volume: volume)
-        try fs.withValidatedWritableRoot(verifyIdentity: verifyIdentity) { dirFD in
-            if enabled {
-                try fs.createEmptyRootFile(named: diagSafeFileName, in: dirFD)
-            } else {
-                try fs.deleteRootFileIfPresent(named: diagSafeFileName, in: dirFD)
+        return try fs.withValidatedWritableRoot(verifyIdentity: verifyIdentity) { dirFD in
+            let entries = try fs.listRootEntryNames(in: dirFD)
+            var removed: [String] = []
+            for target in resettableFreqFileNames {
+                if let deleted = try fs.deleteRootFileIfPresent(named: target, in: dirFD, rootEntries: entries) {
+                    removed.append(deleted)
+                }
             }
+            return removed
         }
     }
 
@@ -916,7 +987,7 @@ public enum CardBootLogs {
     /// regular files inside `diagnostics/`) from a writable `GIZLETBOOT` and returns the removed paths.
     ///
     /// Never follows symlinks or deletes excluded/system files (`setup.ini`, `authorized_keys`,
-    /// `*.key`, `*.pem`, `features`, `diag-safe`, `Image`, `boot.scr`, or `dtbs/`).
+    /// `*.key`, `*.pem`, `features`, `freq.txt`, legacy boot flags, `Image`, `boot.scr`, or `dtbs/`).
     @discardableResult
     public static func clearOldLogs(on volume: BootLogVolume) throws -> [String] {
         try clearOldLogs(on: volume, verifyIdentity: nil)
@@ -1760,9 +1831,9 @@ public enum CardBootLogs {
             return ["(U-Boot halted at stage=\(uboot?.gizletStage ?? "unknown"))"]
         case .stage1UBootOnly:
             if hasEMMCDTB {
-                return ["(open folder to share emmc-0.dtb, or enable diag-safe and boot once more)"]
+                return ["(open folder to share emmc-0.dtb, or restore default clocks if customized and boot once more)"]
             }
-            return ["(enable diag-safe in Diagnostic Boot Options and boot once more)"]
+            return ["(restore default clocks if customized, or share uboot.log summary)"]
         case .stage2LinuxBooted:
             return ["(no key dmesg warnings)"]
         case .stockCard:
@@ -2116,23 +2187,6 @@ private struct SafeVolumeFS {
         return names
     }
 
-    func createEmptyRootFile(named name: String, in dirFD: Int32) throws {
-        guard isSafeRootFileName(name) else { throw BootLogsError.unsafePath(name) }
-        var st = stat()
-        if fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
-            guard (st.st_mode & S_IFMT) == S_IFREG else {
-                throw BootLogsError.unsafePath(name)
-            }
-        }
-        let fd = openat(dirFD, name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
-        guard fd >= 0 else {
-            if errno == ELOOP { throw BootLogsError.unsafePath(name) }
-            if errno == EROFS { throw BootLogsError.readOnlyVolume(volume.name) }
-            throw BootLogsError.io("Cannot write \(name): \(String(cString: strerror(errno)))")
-        }
-        close(fd)
-    }
-
     func writeRegularFileInSubdirectory(dirName: String, fileName: String, data: Data, in dirFD: Int32) throws {
         guard isSafeRootFileName(dirName) else { throw BootLogsError.unsafePath(dirName) }
         guard isSafeRootFileName(fileName) else { throw BootLogsError.unsafePath(fileName) }
@@ -2202,6 +2256,7 @@ private struct SafeVolumeFS {
             throw BootLogsError.unsafePath(matched)
         }
         guard unlinkat(dirFD, matched, 0) == 0 else {
+            if errno == ENOENT { return nil }
             if errno == EROFS { throw BootLogsError.readOnlyVolume(volume.name) }
             throw BootLogsError.io("Cannot remove \(matched): \(String(cString: strerror(errno)))")
         }
