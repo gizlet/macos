@@ -564,4 +564,100 @@ struct CardToolEndToEndTests {
         _ = try await client.close()
         #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
     }
+
+    @Test("End to end: installs Schema 4 split app, reuses assets on code update, and rejects stale reuse")
+    func installsSchemaFourSplitAppAndReusesAssets() async throws {
+        let directory = try temporaryDirectory()
+        let disk = try CardToolEndToEnd.makeCard(in: directory)
+        let tool = try #require(CardToolEndToEnd.tool)
+        let client = CardToolClient(transport: try CardToolProcess(tool: tool, device: .path(disk.path), offset: CardToolEndToEnd.dataStart))
+        _ = try await client.open()
+
+        let commonV1 = makeAssetPack(id: "io.gizlet.split", name: "common", mount: "assets",
+                                     files: [ZipFile(name: "bg.png", data: Data("png-v1".utf8))])
+        let assetV1 = manifestAsset(for: commonV1, name: "common", mount: "assets")
+        let commonV1URL = try write(commonV1, to: directory, name: "io.gizlet.split-assets-common-v1.gzla")
+
+        let codeV1 = makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.split", name: "Split Game", version: "1.0.0",
+                                        target: "aarch64-unknown-linux-gnu", entry: "bin/game", assets: [assetV1]),
+            files: [ZipFile(name: "bin/game", data: Data("#!/bin/sh\necho v1\n".utf8), mode: 0o100755)]
+        )
+        let codeV1URL = try write(codeV1, to: directory, name: "split-1.0.0.gzl")
+        let inspectedV1 = try HandheldPackage.inspect(codeV1URL, for: .r36)
+        let origin = StoreReference(repo: "gizlet.io/alice/split", repositoryID: nil, channel: .dev)
+
+        // 1. Fresh install with host `.gzla` archive.
+        let r1 = try await client.install(CardInstallRequest(
+            source: .host(inspectedV1.url), size: inspectedV1.size, sha256: inspectedV1.sha256,
+            id: "io.gizlet.split", origin: origin, favorite: true,
+            assets: [CardInstallAsset(name: "common", mount: "assets", size: assetV1.size, sha256: assetV1.sha256,
+                                      source: .host(commonV1URL), reuse: false)]
+        ))
+        #expect(r1.id == "io.gizlet.split" && r1.version == "1.0.0")
+
+        var contents = try await client.info()
+        let installedV1 = try #require(contents.package("io.gizlet.split"))
+        #expect(installedV1.manifest?.assets == [assetV1])
+        #expect(contents.origin(for: "io.gizlet.split")?.assets == [assetV1])
+
+        // 2. Code-only update (1.0.0 -> 1.1.0) reuses the on-card asset (0 B `.gzla` transfer!).
+        let codeV2 = makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.split", name: "Split Game", version: "1.1.0",
+                                        target: "aarch64-unknown-linux-gnu", entry: "bin/game", assets: [assetV1]),
+            files: [ZipFile(name: "bin/game", data: Data("#!/bin/sh\necho v2\n".utf8), mode: 0o100755)]
+        )
+        let codeV2URL = try write(codeV2, to: directory, name: "split-1.1.0.gzl")
+        let inspectedV2 = try HandheldPackage.inspect(codeV2URL, for: .r36)
+        let r2 = try await client.install(CardInstallRequest(
+            source: .host(inspectedV2.url), size: inspectedV2.size, sha256: inspectedV2.sha256,
+            id: "io.gizlet.split", origin: origin, favorite: false,
+            assets: [CardInstallAsset(name: "common", mount: "assets", size: assetV1.size, sha256: assetV1.sha256,
+                                      source: nil, reuse: true)]
+        ))
+        #expect(r2.version == "1.1.0" && r2.replaced == "1.0.0")
+
+        // 3. Passing `reuse: true` when the new manifest demands a different asset hash returns `reuse_invalid`;
+        //    retrying with the new `.gzla` succeeds cleanly.
+        let commonV2 = makeAssetPack(id: "io.gizlet.split", name: "common", mount: "assets",
+                                     files: [ZipFile(name: "bg.png", data: Data("png-v2".utf8))])
+        let assetV2 = manifestAsset(for: commonV2, name: "common", mount: "assets")
+        let commonV2URL = try write(commonV2, to: directory, name: "io.gizlet.split-assets-common-v2.gzla")
+        let codeV3 = makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.split", name: "Split Game", version: "1.2.0",
+                                        target: "aarch64-unknown-linux-gnu", entry: "bin/game", assets: [assetV2]),
+            files: [ZipFile(name: "bin/game", data: Data("#!/bin/sh\necho v3\n".utf8), mode: 0o100755)]
+        )
+        let codeV3URL = try write(codeV3, to: directory, name: "split-1.2.0.gzl")
+        let inspectedV3 = try HandheldPackage.inspect(codeV3URL, for: .r36)
+        do {
+            _ = try await client.install(CardInstallRequest(
+                source: .host(inspectedV3.url), size: inspectedV3.size, sha256: inspectedV3.sha256,
+                id: "io.gizlet.split", origin: origin, favorite: false,
+                assets: [CardInstallAsset(name: "common", mount: "assets", size: assetV2.size, sha256: assetV2.sha256,
+                                          source: nil, reuse: true)]
+            ))
+            Issue.record("expected reuse_invalid from gizlet-card")
+        } catch let error as CardToolError {
+            #expect(error.code == "reuse_invalid")
+        }
+
+        let r3 = try await client.install(CardInstallRequest(
+            source: .host(inspectedV3.url), size: inspectedV3.size, sha256: inspectedV3.sha256,
+            id: "io.gizlet.split", origin: origin, favorite: false,
+            assets: [CardInstallAsset(name: "common", mount: "assets", size: assetV2.size, sha256: assetV2.sha256,
+                                      source: .host(commonV2URL), reuse: false)]
+        ))
+        #expect(r3.version == "1.2.0" && r3.replaced == "1.1.0")
+        contents = try await client.info()
+        #expect(contents.package("io.gizlet.split")?.manifest?.assets == [assetV2])
+        #expect(contents.origin(for: "io.gizlet.split")?.assets == [assetV2])
+        _ = try await client.close()
+
+        // Verify on-disk layout & filesystem cleanliness.
+        #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
+        #expect(try CardToolEndToEnd.read("device/packages/apps/io.gizlet.split/assets/bg.png", from: disk, in: directory) == "png-v2")
+        let archivedSums = try #require(try CardToolEndToEnd.read("device/packages/apps/io.gizlet.split/.gizlet/assets/common.CHECKSUMS", from: disk, in: directory))
+        #expect(archivedSums.contains("bg.png") && archivedSums.contains("asset.json"))
+    }
 }

@@ -149,6 +149,52 @@ public struct CardGrowResult: Decodable, Equatable, Sendable {
     public var blocks: UInt64?
 }
 
+/// One companion `.gzla` asset pack passed to `gizlet-card` `install` (Schema 4).
+public struct CardInstallAsset: Equatable, Sendable {
+    public enum Source: Equatable, Sendable {
+        /// A `.gzla` file on this Mac (`"src"`).
+        case host(URL)
+        /// A `.gzla` file already staged in `device/inbox/` (`"inbox"`).
+        case inbox(String)
+    }
+
+    public var name: String
+    public var mount: String
+    public var size: UInt64
+    public var sha256: String
+    public var source: Source?
+    /// Ask `gizlet-card` to verify and hard-link the already-installed copy on the card (0 B transfer).
+    public var reuse: Bool
+
+    public init(name: String, mount: String = "", size: UInt64, sha256: String, source: Source? = nil, reuse: Bool = false) {
+        self.name = name
+        self.mount = mount
+        self.size = size
+        self.sha256 = sha256
+        self.source = source
+        self.reuse = reuse
+    }
+
+    var dictionary: [String: Any] {
+        var object: [String: Any] = [
+            "name": name,
+            "mount": mount,
+            "size": size,
+            "sha256": sha256,
+        ]
+        if let source {
+            switch source {
+            case .host(let url): object["src"] = url.path
+            case .inbox(let name): object["inbox"] = name
+            }
+        }
+        if reuse {
+            object["reuse"] = true
+        }
+        return object
+    }
+}
+
 /// `install`: an app the helper put in `device/packages/apps/<id>/` as the
 /// handheld's own installer does (contract §6), from a file on this Mac or one
 /// already in `device/inbox/`, recording its Store origin and starring it.
@@ -168,14 +214,18 @@ public struct CardInstallRequest: Equatable, Sendable {
     public var origin: StoreReference?
     /// Whether to star it on the Home of the profile that boots next.
     public var favorite: Bool
+    /// Companion `.gzla` asset packs for a Schema 4 split package; empty for Schemas 1–3.
+    public var assets: [CardInstallAsset]
 
-    public init(source: Source, size: UInt64, sha256: String, id: String, origin: StoreReference?, favorite: Bool) {
+    public init(source: Source, size: UInt64, sha256: String, id: String, origin: StoreReference?, favorite: Bool,
+                assets: [CardInstallAsset] = []) {
         self.source = source
         self.size = size
         self.sha256 = sha256
         self.id = id
         self.origin = origin
         self.favorite = favorite
+        self.assets = assets
     }
 
     /// The argument naming the app in `install` and `uninstall`. Not `id`: in
@@ -192,6 +242,9 @@ public struct CardInstallRequest: Equatable, Sendable {
         object["origin"] = origin.map {
             ["repo": $0.repo, "repository_id": $0.repositoryID as Any? ?? NSNull(), "channel": $0.channel.rawValue] as [String: Any]
         } ?? NSNull()
+        if !assets.isEmpty {
+            object["assets"] = assets.map(\.dictionary)
+        }
         return object
     }
 }

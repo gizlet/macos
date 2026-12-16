@@ -193,4 +193,48 @@ import zlib
         let newChecksums = try String(decoding: archive.read(#require(archive.entry(named: "CHECKSUMS")), limit: 1 << 20), as: UTF8.self)
         #expect(newChecksums == "\(sha256(of: newManifestData))  manifest.json\r\n\(sha256(of: helloScript))  bin/hello\r\n")
     }
+
+    @Test func readsAssetMetaAndStampsSchemaFourResolvedAssets() throws {
+        let dir = try temporaryDirectory()
+
+        // readAssetMeta handles explicit mount and optional mount (defaults to ""), and rejects version/target/tier.
+        let withMountURL = try write(makeAssetPack(id: "io.gizlet.sky", name: "common", mount: "assets"), to: dir, name: "common.gzla")
+        #expect(try PatchedZip.readAssetMeta(url: withMountURL) == AssetMetadata(schema: 1, id: "io.gizlet.sky", name: "common", mount: "assets"))
+
+        let rootMountURL = try write(makeAssetPack(id: "io.gizlet.sky", name: "root", mount: nil), to: dir, name: "root.gzla")
+        #expect(try PatchedZip.readAssetMeta(url: rootMountURL) == AssetMetadata(schema: 1, id: "io.gizlet.sky", name: "root", mount: ""))
+
+        let badMetaURL = try write(makeAssetPack(assetJSONOverride: #"{"schema": 1, "id": "io.gizlet.sky", "name": "common", "version": "1.0.0"}"#),
+                                   to: dir, name: "bad.gzla")
+        #expect(throws: Error.self) { try PatchedZip.readAssetMeta(url: badMetaURL) }
+
+        // One-pass zero-copy stamping promotes manifest to schema 4, defaults kind to "app", stamps version + resolvedAssets, and updates CHECKSUMS.
+        let resolved = [ManifestAsset(name: "common", mount: "assets", size: 2048, sha256: String(repeating: "c", count: 64))]
+        let srcData = makePackage(manifest: manifestJSON(id: "io.gizlet.sky", name: "Sky", version: "0.1.0"))
+        let srcURL = try write(srcData, to: dir, name: "sky.gzl")
+
+        let patched = try PatchedZip.open(url: srcURL, targetVersion: "0.1.0-dev.5", resolvedAssets: resolved)
+        #expect(patched.patched)
+        let outURL = try write(try readAll(patched, chunkSize: 256), to: dir, name: "sky-patched.gzl")
+        #expect(try sha256(of: outURL) == patched.sha256)
+
+        let archive = try ZipArchive(url: outURL)
+        let manifestData = try archive.read(#require(archive.entry(named: "manifest.json")), limit: 1 << 20)
+        let manifest = try Manifest.parse(manifestData)
+        #expect(manifest.effectiveSchema == 4)
+        #expect(manifest.kind == .app)
+        #expect(manifest.version == "0.1.0-dev.5")
+        #expect(manifest.splitAssets == resolved)
+        let checksums = try String(decoding: archive.read(#require(archive.entry(named: "CHECKSUMS")), limit: 1 << 20), as: UTF8.self)
+        #expect(checksums.contains("\(sha256(of: manifestData))  manifest.json"))
+
+        // Re-opening the already-stamped archive with identical version & assets takes the no-op fast path.
+        let noop = try PatchedZip.open(url: outURL, targetVersion: "0.1.0-dev.5", resolvedAssets: resolved)
+        #expect(!noop.patched && noop.sha256 == patched.sha256 && noop.size == patched.size)
+
+        // Changing resolvedAssets triggers patching even when the version already matches.
+        let updatedAssets = [ManifestAsset(name: "common", mount: "assets", size: 4096, sha256: String(repeating: "d", count: 64))]
+        let repatched = try PatchedZip.open(url: outURL, targetVersion: "0.1.0-dev.5", resolvedAssets: updatedAssets)
+        #expect(repatched.patched && repatched.sha256 != patched.sha256)
+    }
 }

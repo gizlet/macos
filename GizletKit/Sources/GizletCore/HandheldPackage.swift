@@ -76,11 +76,23 @@ public struct HandheldPackage: Equatable, Sendable {
             throw HandheldPackageProblem.invalid(error.detail)
         }
         do {
-            let total = zip.entries.reduce(UInt64(0)) { $0 + $1.size }
-            guard total <= AppLibrary.maxUnpackedBytes else { throw PackageError.invalid("larger than 8 GiB unpacked") }
             guard let manifestEntry = zip.entry(named: "manifest.json") else { throw PackageError.invalid("no manifest.json") }
             guard let checksumsEntry = zip.entry(named: "CHECKSUMS") else { throw PackageError.invalid("no CHECKSUMS") }
             let manifest = try Manifest.parse(zip.read(manifestEntry, limit: AppLibrary.maxManifestBytes))
+            let total = zip.entries.reduce(UInt64(0)) { $0 + $1.size }
+            if manifest.isSplit {
+                guard zip.entries.count <= Manifest.maxCombinedEntries else {
+                    throw PackageError.invalid("combined package has more than \(Manifest.maxCombinedEntries) files")
+                }
+                guard total <= Manifest.maxSplitUnpackedBytes else {
+                    throw PackageError.invalid("combined package unpacks to more than 4 GiB")
+                }
+                for entry in zip.entries where isGizletReservedPath(entry.name) {
+                    throw PackageError.invalid("package writes to reserved .gizlet/ directory at \(entry.name)")
+                }
+            } else {
+                guard total <= AppLibrary.maxUnpackedBytes else { throw PackageError.invalid("larger than 8 GiB unpacked") }
+            }
             let listed = String(decoding: try zip.read(checksumsEntry, limit: AppLibrary.maxChecksumsBytes), as: UTF8.self)
             if let rootfs = manifest.rootfs, zip.entry(named: rootfs) == nil {
                 throw PackageError.invalid("no rootfs file \(rootfs)")
@@ -89,7 +101,10 @@ public struct HandheldPackage: Equatable, Sendable {
                 throw PackageError.invalid("no payload file \(payload)")
             }
             if let entry = manifest.nonEmptyEntry, manifest.kind != .runtime && manifest.payload == nil {
-                guard zip.entry(named: entry) != nil else { throw PackageError.invalid("no entry file \(entry)") }
+                let hasRunner = !(manifest.runner?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                if !(manifest.isSplit && hasRunner) {
+                    guard zip.entry(named: entry) != nil else { throw PackageError.invalid("no entry file \(entry)") }
+                }
             }
             if let expectedID, manifest.id != expectedID { throw HandheldPackageProblem.id(expected: expectedID, found: manifest.id) }
             guard card.targets.contains(manifest.target) else { throw HandheldPackageProblem.target(manifest.target) }
@@ -112,12 +127,167 @@ public struct HandheldPackage: Equatable, Sendable {
     }
 }
 
+/// A verified `.gzla` companion asset pack (Schema 1) for a handheld package.
+public struct HandheldAssetPack: Equatable, Sendable {
+    public var url: URL
+    public var metadata: AssetMetadata
+    public var size: UInt64
+    public var sha256: String
+    /// What its mounted files (and `.gizlet/assets/<name>.CHECKSUMS`) take once unpacked, in 4 KiB blocks.
+    public var unpackedBytes: UInt64
+    public var rawUnpackedBytes: UInt64
+    public var entryCount: Int
+
+    /// Reads and checks a `.gzla` file against its declared `ManifestAsset` and app ID without unpacking to disk.
+    public static func inspect(_ url: URL, expected: ManifestAsset, appID: String) throws -> HandheldAssetPack {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        guard attributes?[.type] as? FileAttributeType == .typeRegular else {
+            throw HandheldPackageProblem.invalid("\(url.lastPathComponent) is not a regular file")
+        }
+        let size = (attributes?[.size] as? UInt64) ?? 0
+        guard size > 0, size <= Manifest.maxAssetPackBytes, size == expected.size else {
+            throw HandheldPackageProblem.invalid("\(url.lastPathComponent) has the wrong size (\(size) bytes, expected \(expected.size))")
+        }
+        let actualSHA = try GizletCore.sha256(of: url)
+        guard actualSHA == expected.sha256 else {
+            throw HandheldPackageProblem.invalid("\(url.lastPathComponent) does not match its checksum")
+        }
+        let zip: ZipArchive
+        do {
+            zip = try ZipArchive(url: url)
+        } catch let error as PackageError {
+            throw HandheldPackageProblem.invalid(error.detail)
+        }
+        do {
+            guard zip.entries.count <= Manifest.maxCombinedEntries else {
+                throw PackageError.invalid("combined package has more than \(Manifest.maxCombinedEntries) files")
+            }
+            let rawUnpacked = zip.entries.reduce(UInt64(0)) { acc, entry in
+                acc.addingReportingOverflow(entry.size).overflow ? UInt64.max : acc + entry.size
+            }
+            guard rawUnpacked <= Manifest.maxSplitUnpackedBytes else {
+                throw PackageError.invalid("combined package unpacks to more than 4 GiB")
+            }
+            guard let metaEntry = zip.entry(named: "asset.json") else {
+                throw PackageError.invalid("\(url.lastPathComponent) has no asset.json")
+            }
+            guard let checksumsEntry = zip.entry(named: "CHECKSUMS") else {
+                throw PackageError.invalid("\(url.lastPathComponent) has no CHECKSUMS")
+            }
+            let metaBytes = try zip.read(metaEntry, limit: AppLibrary.maxManifestBytes)
+            let meta = try AssetMetadata.parse(metaBytes)
+            guard meta.id == appID else {
+                throw PackageError.invalid("\(url.lastPathComponent) asset.json has id \(meta.id), expected \(appID)")
+            }
+            guard meta.name == expected.name else {
+                throw PackageError.invalid("\(url.lastPathComponent) asset.json has name \(meta.name), expected \(expected.name)")
+            }
+            guard meta.mount == expected.mount else {
+                throw PackageError.invalid("\(url.lastPathComponent) asset.json has mount \(meta.mount), expected \(expected.mount)")
+            }
+            let checksumsBytes = try zip.read(checksumsEntry, limit: AppLibrary.maxChecksumsBytes)
+            guard let checksumsText = String(data: checksumsBytes, encoding: .utf8) else {
+                throw PackageError.invalid("\(url.lastPathComponent) CHECKSUMS is not valid UTF-8")
+            }
+            let expectedHashes = try parseStrictAssetChecksums(checksumsText, context: url.lastPathComponent)
+            var sums: [String: String] = [:]
+            var unpacked: UInt64 = roundUpToBlock(UInt64(checksumsBytes.count))
+            for entry in zip.entries {
+                if hasManifestBasename(entry.name) {
+                    throw PackageError.invalid("\(url.lastPathComponent) contains forbidden manifest.json at \(entry.name)")
+                }
+                if isGizletReservedPath(entry.name) {
+                    throw PackageError.invalid("\(url.lastPathComponent) writes to reserved .gizlet/ directory at \(entry.name)")
+                }
+                if entry.name != "asset.json" && entry.name != "CHECKSUMS" {
+                    let mounted = joinAssetMount(expected.mount, entry.name)
+                    if isGizletReservedPath(mounted) || hasManifestBasename(mounted) {
+                        throw PackageError.invalid("\(url.lastPathComponent) mounts forbidden path \(mounted)")
+                    }
+                    unpacked += entry.isDirectory ? 4096 : roundUpToBlock(entry.size)
+                }
+                guard !entry.isDirectory else { continue }
+                var hasher = SHA256()
+                try zip.extract(entry) { hasher.update(bufferPointer: $0) }
+                let actual = hasher.finalize().hex
+                if entry.name != "CHECKSUMS" {
+                    sums[entry.name] = actual
+                }
+            }
+            guard Set(expectedHashes.keys) == Set(sums.keys) else {
+                let missing = Set(sums.keys).subtracting(expectedHashes.keys).sorted().first
+                if let missing {
+                    throw PackageError.invalid("\(url.lastPathComponent): \(missing) is not listed in CHECKSUMS")
+                }
+                let extra = Set(expectedHashes.keys).subtracting(sums.keys).sorted().first ?? ""
+                throw PackageError.invalid("\(url.lastPathComponent): \(extra) is listed in CHECKSUMS but missing")
+            }
+            for (path, digest) in sums where expectedHashes[path] != digest {
+                throw PackageError.invalid("\(url.lastPathComponent): \(path) does not match its checksum")
+            }
+            return HandheldAssetPack(url: url, metadata: meta, size: size, sha256: actualSHA,
+                                     unpackedBytes: unpacked, rawUnpackedBytes: rawUnpacked, entryCount: zip.entries.count)
+        } catch let error as PackageError {
+            throw HandheldPackageProblem.invalid(error.detail)
+        }
+    }
+
+    /// Validates cross-package constraints across a Schema 4 `.gzl` and its available `.gzla` packs:
+    /// combined 20,000 entries / 4 GiB limits, entry-level + file-vs-dir ancestor disjointness,
+    /// and runner `entry` presence when all assets are supplied.
+    public static func validateSplitBundle(code: HandheldPackage, assets: [String: HandheldAssetPack]) throws {
+        guard code.manifest.isSplit else { return }
+        do {
+            let codeZip = try ZipArchive(url: code.url)
+            var totalEntries = codeZip.entries.count
+            var totalUnpacked = codeZip.entries.reduce(UInt64(0)) { $0 + $1.size }
+            var claims = PackagePathClaims()
+            var regularMounted = Set<String>()
+            for entry in codeZip.entries {
+                try claims.claim(entry.name, isDirectory: entry.isDirectory)
+                if !entry.isDirectory { regularMounted.insert(foldPackagePath(entry.name)) }
+            }
+            var allPresent = true
+            for declared in code.manifest.splitAssets {
+                guard let pack = assets[declared.name] else {
+                    allPresent = false
+                    continue
+                }
+                totalEntries += pack.entryCount
+                guard totalEntries <= Manifest.maxCombinedEntries else {
+                    throw PackageError.invalid("combined package has more than \(Manifest.maxCombinedEntries) files")
+                }
+                let (nextUnpacked, overflow) = totalUnpacked.addingReportingOverflow(pack.rawUnpackedBytes)
+                guard !overflow, nextUnpacked <= Manifest.maxSplitUnpackedBytes else {
+                    throw PackageError.invalid("combined package unpacks to more than 4 GiB")
+                }
+                totalUnpacked = nextUnpacked
+                let assetZip = try ZipArchive(url: pack.url)
+                for entry in assetZip.entries where entry.name != "asset.json" && entry.name != "CHECKSUMS" {
+                    let mounted = joinAssetMount(declared.mount, entry.name)
+                    try claims.claim(mounted, isDirectory: entry.isDirectory)
+                    if !entry.isDirectory { regularMounted.insert(foldPackagePath(mounted)) }
+                }
+            }
+            if allPresent, let entryRel = code.manifest.nonEmptyEntry,
+               code.manifest.kind != .runtime && code.manifest.payload == nil {
+                guard regularMounted.contains(foldPackagePath(entryRel)) else {
+                    throw PackageError.invalid("no entry file \(entryRel)")
+                }
+            }
+        } catch let error as PackageError {
+            throw HandheldPackageProblem.invalid(error.detail)
+        }
+    }
+}
+
 extension PackageError {
     /// The message without the "Not a valid package" lead.
     var detail: String {
         switch self {
         case .invalid(let message), .unsupported(let message), .io(let message): message
         case .running(let id), .notInstalled(let id): id
+        case .assetReuseInvalid(let name, let reason): "cannot reuse asset \(name): \(reason)"
         }
     }
 }

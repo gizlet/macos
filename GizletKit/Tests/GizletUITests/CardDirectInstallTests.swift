@@ -14,6 +14,7 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
         var name: String
         var kind = "app"
         var bytes: UInt64 = 40960
+        var assets: [[String: Any]]? = nil
     }
 
     private let lock = NSLock()
@@ -31,6 +32,8 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
     var versions: [String: String] = [:]
     /// Installs that are refused, by ID, with the error code.
     var failing: [String: String] = [:]
+    /// Installs whose first `reuse: true` attempt fails with `reuse_invalid`.
+    var failReuseOnce: Set<String> = []
     /// What `check` finds; false gives a problem.
     var checkOK = true
     /// `device/info.json` as `info` returns it.
@@ -88,7 +91,9 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
             return [
                 "free_bytes": free, "boot_profile": bootProfile as Any? ?? NSNull(),
                 "packages": packages.sorted { $0.key < $1.key }.map { id, package in
-                    ["kind": package.kind, "id": id, "manifest": ["id": id, "name": package.name, "version": package.version], "bytes": package.bytes] as [String: Any]
+                    var manifest: [String: Any] = ["id": id, "name": package.name, "version": package.version]
+                    if let assets = package.assets { manifest["schema"] = 4; manifest["assets"] = assets }
+                    return ["kind": package.kind, "id": id, "manifest": manifest, "bytes": package.bytes] as [String: Any]
                 },
                 "origins": origins,
                 "info": deviceInfo,
@@ -132,10 +137,18 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
         case "install":
             let id = request[CardInstallRequest.appKey] as! String
             if let code = failing[id] { throw CardToolError(code: code, message: "\(id) is refused") }
+            if let assets = request["assets"] as? [[String: Any]],
+               assets.contains(where: { ($0["reuse"] as? Bool) == true }),
+               failReuseOnce.remove(id) != nil {
+                throw CardToolError(code: "reuse_invalid", message: "asset checksum mismatch on card")
+            }
             if let name = request["inbox"] as? String, inbox[name] == nil { throw CardToolError(code: "not_found", message: "\(name) is not in the inbox") }
             let version = versions[request["sha256"] as! String] ?? "1.0.0"
             let replaced = packages[id]?.version
-            packages[id] = Installed(version: version, name: packages[id]?.name ?? id)
+            let installedAssets = (request["assets"] as? [[String: Any]])?.map { asset -> [String: Any] in
+                ["name": asset["name"] ?? "", "mount": asset["mount"] ?? "", "size": asset["size"] ?? 0, "sha256": asset["sha256"] ?? ""]
+            }
+            packages[id] = Installed(version: version, name: packages[id]?.name ?? id, assets: installedAssets)
             if let origin = request["origin"] as? [String: Any] { origins[id] = origin } else { origins[id] = nil }
             let favorite = request["favorite"] as? Bool ?? false
             return ["id": id, "version": version, "files": 3, "bytes": 40960, "replaced": replaced as Any? ?? NSNull(), "starred": favorite] as [String: Any]
@@ -971,4 +984,158 @@ func handheldGZL(id: String, name: String, version: String, kind: String? = nil,
             #expect(textWithoutOffset.contains(needle), "\(language): \(textWithoutOffset)")
         }
     }
+
+    /// Direct install of a Schema 4 split app reuses an unchanged asset on the card (`reuse: true`, 0 B),
+    /// and if `gizlet-card` returns `reuse_invalid`, `CardModel` resolves the `.gzla` locally and retries with `src`.
+    @Test func directInstallReusesCardAssetAndFallsBackOnReuseInvalid() async throws {
+        let root = try scratchRoot()
+        let dir = root.url.appendingPathComponent("split-direct", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let assetURL = try handheldAssetPack(id: "io.gizlet.sky", name: "common", mount: "assets", in: dir)
+        let assetData = try Data(contentsOf: assetURL)
+        let assetMeta = ManifestAsset(name: "common", mount: "assets", size: UInt64(assetData.count), sha256: GizletCore.sha256(of: assetData))
+        let codeURL = try handheldSplitGZL(id: "io.gizlet.sky", name: "Sky", version: "1.1.0", assets: [assetMeta], in: dir)
+
+        let fake = FakeCard()
+        fake.packages["io.gizlet.sky"] = .init(
+            version: "1.0.0", name: "Sky",
+            assets: [["name": "common", "mount": "assets", "size": assetMeta.size, "sha256": assetMeta.sha256]]
+        )
+        fake.failReuseOnce.insert("io.gizlet.sky")
+        let model = try await open(fake, root: root)
+        let card = model.cardModel!
+
+        await card.addPackage(codeURL)
+        #expect(card.notice == nil)
+        #expect(card.changes.count == 1)
+        if case .install(let pkg) = card.changes[0] {
+            #expect(pkg.assets.count == 1 && pkg.assets[0].reuse == true && pkg.assets[0].source == assetURL)
+        } else {
+            Issue.record("expected staged split install")
+        }
+
+        // First attempt sends `reuse: true` (no `src`); FakeCard returns `reuse_invalid`;
+        // CardModel falls back automatically and retries with `src: assetURL.path`!
+        #expect(await card.writeChanges() == .written)
+        let installs = fake.requests("install")
+        #expect(installs.count == 2)
+        let firstAssets = try #require(installs[0]["assets"] as? [[String: Any]])
+        #expect(firstAssets[0]["reuse"] as? Bool == true && firstAssets[0]["src"] == nil)
+        let secondAssets = try #require(installs[1]["assets"] as? [[String: Any]])
+        #expect(secondAssets[0]["reuse"] == nil && secondAssets[0]["src"] as? String == assetURL.path)
+    }
+
+    /// Split-asset inbox staging is gated on `device/info.json` `inbox >= 2`:
+    /// cards with `inbox < 2` show a localized upgrade-OS prompt, while `inbox >= 2` stages `plan.schema == 2`.
+    @Test func gatesSplitAssetInboxStagingOnInboxVersionTwo() async throws {
+        let root = try scratchRoot()
+        let dir = root.url.appendingPathComponent("split-inbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let assetURL = try handheldAssetPack(id: "io.gizlet.svc", name: "data", mount: "data", in: dir)
+        let assetData = try Data(contentsOf: assetURL)
+        let assetMeta = ManifestAsset(name: "data", mount: "data", size: UInt64(assetData.count), sha256: GizletCore.sha256(of: assetData))
+        let svcURL = try handheldSplitGZL(id: "io.gizlet.svc", name: "Split Svc", version: "1.0.0", kind: "service", assets: [assetMeta], in: dir)
+
+        // Card with `inbox: 1` refuses split service inbox staging with upgrade notice.
+        let oldFake = FakeCard()
+        oldFake.deviceInfo["inbox"] = 1
+        let oldModel = try await open(oldFake, root: root)
+        let oldCard = oldModel.cardModel!
+        #expect(!oldCard.supportsInboxV2)
+        await oldCard.addPackage(svcURL)
+        #expect(oldCard.changes.isEmpty)
+        #expect(oldCard.notice?.message == oldModel.l.describe(CardPageError.inboxUpgradeRequired))
+
+        // Card with `inbox: 2` stages the split service using plan schema 2 and copies `.gzla` to inbox.
+        let newFake = FakeCard()
+        newFake.deviceInfo["inbox"] = 2
+        let newModel = try await open(newFake, root: root)
+        let newCard = newModel.cardModel!
+        #expect(newCard.supportsInboxV2)
+        await newCard.addPackage(svcURL)
+        if let req = newCard.serviceRequest { newCard.confirmService(req) }
+        #expect(newCard.changes.count == 1)
+        #expect(await newCard.writeChanges() == .written)
+        let stagedPlan = try #require(newFake.plan)
+        #expect(stagedPlan["schema"] as? Int == 2)
+        #expect(newFake.inbox["io.gizlet.svc-assets-data.gzla"] == assetMeta.size)
+    }
+
+    @Test func describesSplitAssetErrorsInAllFourLocales() {
+        let errors: [Error] = [
+            PackageError.assetReuseInvalid(name: "common", reason: "mismatch"),
+            StoreAPIError(status: 409, code: "launcher_upgrade_required", message: "upgrade"),
+            CardToolError(code: "reuse_invalid", message: "mismatch"),
+            CardPageError.inboxUpgradeRequired,
+        ]
+        for language in ProfileSettings.Language.allCases {
+            let l = Localizer(language: language)
+            for error in errors {
+                let text = l.describe(error)
+                #expect(!text.isEmpty, "empty error description for \(language): \(error)")
+            }
+        }
+        // Verify each locale has distinct localized wording for inboxUpgradeRequired & launcher_upgrade_required.
+        let inboxTexts = Set(ProfileSettings.Language.allCases.map { Localizer(language: $0).describe(CardPageError.inboxUpgradeRequired) })
+        #expect(inboxTexts.count == 4)
+        let upgradeTexts = Set(ProfileSettings.Language.allCases.map {
+            Localizer(language: $0).describe(StoreAPIError(status: 409, code: "launcher_upgrade_required", message: "upgrade"))
+        })
+        #expect(upgradeTexts.count == 4)
+    }
+}
+
+private func handheldAssetPack(id: String, name: String, mount: String, in directory: URL) throws -> URL {
+    let meta = #"{"schema": 1, "id": "\#(id)", "name": "\#(name)", "mount": "\#(mount)"}"#
+    let files: [(String, Data, UInt32)] = [
+        ("asset.json", Data(meta.utf8), 0o100644),
+        ("bg.png", Data("png-bytes".utf8), 0o100644),
+    ]
+    let sums = files.map { "\(SHA256.hash(data: $0.1).map { String(format: "%02x", $0) }.joined())  \($0.0)\n" }.joined()
+    let all = files + [("CHECKSUMS", Data(sums.utf8), 0o100644)]
+    let url = directory.appendingPathComponent("\(id)-assets-\(name).gzla")
+    try writeStoredZip(all, to: url)
+    return url
+}
+
+private func handheldSplitGZL(id: String, name: String, version: String, kind: String = "app",
+                              assets: [ManifestAsset], in directory: URL) throws -> URL {
+    let assetsJSON = assets.map {
+        #"{"name": "\#($0.name)", "mount": "\#($0.mount)", "size": \#($0.size), "sha256": "\#($0.sha256)"}"#
+    }.joined(separator: ", ")
+    let manifest = #"{"schema": 4, "kind": "\#(kind)", "id": "\#(id)", "name": "\#(name)", "version": "\#(version)", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/app", "assets": [\#(assetsJSON)]}"#
+    let content: [(String, Data, UInt32)] = [
+        ("manifest.json", Data(manifest.utf8), 0o100644),
+        ("bin/app", Data(repeating: 7, count: 5000), 0o100755),
+    ]
+    let sums = content.map { "\(SHA256.hash(data: $0.1).map { String(format: "%02x", $0) }.joined())  \($0.0)\n" }.joined()
+    let all = content + [("CHECKSUMS", Data(sums.utf8), 0o100644)]
+    let url = directory.appendingPathComponent("\(id)-\(version).gzl")
+    try writeStoredZip(all, to: url)
+    return url
+}
+
+private func writeStoredZip(_ files: [(String, Data, UInt32)], to url: URL) throws {
+    var out = Data(), central = Data()
+    func u16(_ value: Int, _ data: inout Data) { data.append(contentsOf: [UInt8(value & 0xFF), UInt8(value >> 8 & 0xFF)]) }
+    func u32(_ value: UInt32, _ data: inout Data) { for shift in stride(from: 0, to: 32, by: 8) { data.append(UInt8(value >> UInt32(shift) & 0xFF)) } }
+    for (path, data, mode) in files {
+        let nameBytes = Data(path.utf8)
+        let crc = data.withUnsafeBytes { UInt32(crc32(0, $0.bindMemory(to: Bytef.self).baseAddress, uInt($0.count))) }
+        let offset = UInt32(out.count)
+        u32(0x0403_4B50, &out); u16(20, &out); u16(0x800, &out); u16(0, &out); u16(0, &out); u16(0, &out)
+        u32(crc, &out); u32(UInt32(data.count), &out); u32(UInt32(data.count), &out)
+        u16(nameBytes.count, &out); u16(0, &out); out.append(nameBytes); out.append(data)
+        u32(0x0201_4B50, &central); u16(0x31E, &central); u16(20, &central); u16(0x800, &central); u16(0, &central)
+        u16(0, &central); u16(0, &central); u32(crc, &central); u32(UInt32(data.count), &central); u32(UInt32(data.count), &central)
+        u16(nameBytes.count, &central); u16(0, &central); u16(0, &central); u16(0, &central); u16(0, &central)
+        u32(mode << 16, &central); u32(offset, &central); central.append(nameBytes)
+    }
+    let centralOffset = UInt32(out.count)
+    out.append(central)
+    u32(0x0605_4B50, &out); u16(0, &out); u16(0, &out); u16(files.count, &out); u16(files.count, &out)
+    u32(UInt32(central.count), &out); u32(centralOffset, &out); u16(0, &out)
+    try out.write(to: url)
 }

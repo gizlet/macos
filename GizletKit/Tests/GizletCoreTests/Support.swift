@@ -88,6 +88,42 @@ func makePackage(manifest: String = manifestJSON(), files: [ZipFile] = [ZipFile(
     return makeZip(all)
 }
 
+/// Builds a Schema 1 `.gzla` asset pack with `asset.json`, `files`, and `CHECKSUMS`.
+func makeAssetPack(id: String = "dev.example.hello", name: String = "common", mount: String? = "assets",
+                   files: [ZipFile] = [ZipFile(name: "bg.png", data: Data("png-bytes".utf8))],
+                   assetJSONOverride: String? = nil, checksums: String? = nil, deflate: Bool = true) -> Data {
+    let metaJSON: String
+    if let assetJSONOverride {
+        metaJSON = assetJSONOverride
+    } else if let mount {
+        metaJSON = #"{"schema": 1, "id": "\#(id)", "name": "\#(name)", "mount": "\#(mount)"}"#
+    } else {
+        metaJSON = #"{"schema": 1, "id": "\#(id)", "name": "\#(name)"}"#
+    }
+    var all = [ZipFile(name: "asset.json", data: Data(metaJSON.utf8), deflate: deflate)] + files.map {
+        var file = $0
+        file.deflate = deflate && file.mode & 0o170000 == 0o100000
+        return file
+    }
+    let sums = checksums ?? all.filter { $0.mode & 0o170000 == 0o100000 }.map { "\(sha256(of: $0.data))  \($0.name)\n" }.joined()
+    all.append(ZipFile(name: "CHECKSUMS", data: Data(sums.utf8)))
+    return makeZip(all)
+}
+
+func manifestAsset(for data: Data, name: String = "common", mount: String = "assets") -> ManifestAsset {
+    ManifestAsset(name: name, mount: mount, size: UInt64(data.count), sha256: sha256(of: data))
+}
+
+func splitManifestJSON(id: String = "dev.example.hello", name: String = "Hello", kind: String = "app",
+                       version: String = "1.0.0", target: String = hostTarget, tier: String = "lite",
+                       entry: String? = "bin/hello", assets: [ManifestAsset], extra: String = "") -> String {
+    let assetsJSON = assets.map {
+        #"{"name": "\#($0.name)", "mount": "\#($0.mount)", "size": \#($0.size), "sha256": "\#($0.sha256)"}"#
+    }.joined(separator: ", ")
+    let entryPart = entry.map { #", "entry": "\#($0)""# } ?? ""
+    return #"{"schema": 4, "kind": "\#(kind)", "id": "\#(id)", "name": "\#(name)", "version": "\#(version)", "target": "\#(target)", "tier": "\#(tier)"\#(entryPart), "assets": [\#(assetsJSON)]\#(extra)}"#
+}
+
 func write(_ data: Data, to directory: URL, name: String = "package.gzl") throws -> URL {
     let url = directory.appendingPathComponent(name)
     try data.write(to: url)

@@ -821,7 +821,7 @@ struct HandheldNote: View {
                 if let breakdown = model.cardModel?.writeSizeBreakdown(forFavorite: id, onCard: nil), breakdown.runtimeCount > 0 {
                     return l.writeBreakdown(breakdown)
                 }
-                return l.bytes(package.size)
+                return l.bytes(package.totalSize)
             }()
             return l("The handheld version \(package.version) is downloaded (\(sizeDesc)). Insert the handheld’s TF card to put it on the card on the TF Card page.",
                      "掌机版 \(package.version) 已下载（\(sizeDesc)）。插上掌机的 TF 卡，就能在「TF 卡」页把它装进卡里。",

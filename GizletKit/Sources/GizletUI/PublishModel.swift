@@ -654,6 +654,7 @@ public final class PublishModel {
         scans[key] = .scanning
         let appID = states[key]?.appID ?? gizlets.first { $0.repo == key }?.appID
         let reusableArt = states[key]?.reusableArtPaths ?? []
+        let reusableAssets = states[key]?.latestReusableAssets ?? []
         let isHostedKey = StoreRepo(key)?.isHosted ?? true
         let caller = currentCaller()
         let client = caller.client, scanner = scanner, l = l
@@ -670,7 +671,8 @@ public final class PublishModel {
                     result = .failed(.hostedMismatch(hosted))
                 } else {
                     result = .ready(try await Task.detached {
-                        try scanner.scan(folder: folder, gizletToml: toml, inspect: inspect, reusableArt: reusableArt)
+                        try scanner.scan(folder: folder, gizletToml: toml, inspect: inspect,
+                                         reusableArt: reusableArt, reusableAssets: reusableAssets)
                     }.value)
                 }
             } catch PublishProjectError.noGizletToml {
@@ -680,6 +682,37 @@ public final class PublishModel {
             }
             guard let self, isCurrent(caller), scanGenerations[key] == generation else { return }
             scans[key] = result
+        }
+    }
+
+    /// Switches an asset pack slot between reusing the previous release (`0 B`) and uploading the local `.gzla`.
+    public func setAssetReuse(_ name: String, reuse: Bool, for key: String) {
+        guard case .ready(var scan) = scans[key] else { return }
+        scan.setAssetReuse(name, reuse: reuse)
+        scans[key] = .ready(scan)
+    }
+
+    /// Validates and assigns a user-picked `.gzla` file to asset slot `name` of `key`.
+    public func chooseAssetFile(_ url: URL, forAsset name: String, of key: String) {
+        guard case .ready(let scan) = scans[key],
+              let expected = scan.inspect.assets.first(where: { $0.name == name }) else { return }
+        let appID = scan.inspect.appID
+        let generation = scanGenerations[key]
+        let scanner = scanner
+        Task { [weak self] in
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let asset = try await Task.detached(priority: .userInitiated) {
+                    try scanner.inspectChosenAsset(url, expected: expected, appID: appID)
+                }.value
+                guard let self, self.scanGenerations[key] == generation, case .ready(var current) = self.scans[key] else { return }
+                current.setLocalAsset(asset)
+                self.scans[key] = .ready(current)
+            } catch {
+                guard let self, self.scanGenerations[key] == generation else { return }
+                self.say(.failure, self.l.publishError(error))
+            }
         }
     }
 
@@ -725,7 +758,8 @@ public final class PublishModel {
         let key = repo.key
         do {
             // Step 1: Reserve build #N and immediately persist the reservation + upload_token before Step 2.
-            let opened = try await caller.client.openBuild(repo, gizletToml: scan.gizletToml, art: scan.buildArt)
+            let opened = try await caller.client.openBuild(repo, gizletToml: scan.gizletToml,
+                                                           art: scan.buildArt, assets: scan.buildAssets)
             guard isCurrent(caller) else { return }
 
             let reserved = PendingUpload(reserving: opened, repo: key, scan: scan)
@@ -766,7 +800,12 @@ public final class PublishModel {
                     else {
                         throw PublishProjectError.fileChanged(url.lastPathComponent)
                     }
-                    let patched = try PatchedZip.open(url: url, targetVersion: targetVersion)
+                    let subset = reserved.resolvedManifestAssets(for: pkg.assetNames)
+                    guard subset.count == pkg.assetNames.count else {
+                        throw PublishAPIError(status: 0, code: "bad_answer", message: "gizlet.io omitted a declared asset from resolved_assets")
+                    }
+                    let patched = try PatchedZip.open(url: url, targetVersion: targetVersion,
+                                                      resolvedAssets: subset.isEmpty ? nil : subset)
                     return (package: pkg, patched: patched)
                 }
             }.value
@@ -781,7 +820,7 @@ public final class PublishModel {
 
             settings.uploads[key] = pending
             saveSettings()
-            app?.log.record("Publish: opened build #\(pending.build) of \(key); \(pending.blobs.count) of \(reserved.reservedFiles.count + reserved.reservedPackages.count) files to send.")
+            app?.log.record("Publish: opened build #\(pending.build) of \(key); \(pending.blobs.count) of \(reserved.reservedFiles.count + reserved.reservedAssets.count + reserved.reservedPackages.count) files to send.")
             upload = Upload(repo: key, phase: .sending, pending: pending, build: pending.build, tag: pending.tag)
             await loadState(key)
             guard isCurrent(caller) else { return }

@@ -113,6 +113,39 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+/// One shared asset pack (`.gzla`) referenced by a split `StorePackage`.
+public struct StoreAsset: Codable, Hashable, Sendable {
+    public var name: String
+    public var mount: String
+    public var file: String
+    public var size: UInt64?
+    public var sha256: String?
+    public var url: URL?
+
+    public init(name: String, mount: String = "", file: String, size: UInt64? = nil, sha256: String? = nil, url: URL? = nil) {
+        self.name = name
+        self.mount = mount
+        self.file = file
+        self.size = size
+        self.sha256 = sha256
+        self.url = url
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, mount, file, size, sha256, url
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        mount = try container.decodeIfPresent(String.self, forKey: .mount) ?? ""
+        file = try container.decode(String.self, forKey: .file)
+        size = try container.decodeIfPresent(UInt64.self, forKey: .size)
+        sha256 = try container.decodeIfPresent(String.self, forKey: .sha256)
+        url = try container.decodeIfPresent(URL.self, forKey: .url)
+    }
+}
+
 public struct StorePackage: Codable, Hashable, Sendable {
     public var file: String
     public var target: String
@@ -126,15 +159,16 @@ public struct StorePackage: Codable, Hashable, Sendable {
     public var args: [String]?
     public var payload: String?
     public var mountNames: [String]?
+    public var assets: [StoreAsset]?
 
     enum CodingKeys: String, CodingKey {
-        case file, target, tier, size, sha256, url, rootfs, runner, runtimes, args, payload
+        case file, target, tier, size, sha256, url, rootfs, runner, runtimes, args, payload, assets
         case mountNames = "mount_names"
     }
 
     public init(file: String, target: String, tier: String, size: UInt64? = nil, sha256: String? = nil, url: URL? = nil,
                 rootfs: String? = nil, runner: String? = nil, runtimes: [String]? = nil, args: [String]? = nil,
-                payload: String? = nil, mountNames: [String]? = nil) {
+                payload: String? = nil, mountNames: [String]? = nil, assets: [StoreAsset]? = nil) {
         self.file = file
         self.target = target
         self.tier = tier
@@ -147,6 +181,15 @@ public struct StorePackage: Codable, Hashable, Sendable {
         self.args = args
         self.payload = payload
         self.mountNames = mountNames
+        self.assets = assets
+    }
+
+    public var splitAssets: [StoreAsset] { assets ?? [] }
+
+    /// Total download size of code package plus all declared `.gzla` asset packs.
+    public var totalSize: UInt64? {
+        guard let size else { return nil }
+        return splitAssets.reduce(size) { $0 + ($1.size ?? 0) }
     }
 }
 
@@ -449,7 +492,7 @@ public struct StoreClient: Sendable {
     /// (`gizlet.io/<owner>/<slug>`), which this Launcher installs.
     private var catalogQuery: [URLQueryItem] {
         [URLQueryItem(name: "kind", value: "app"), URLQueryItem(name: "channel", value: StoreChannel.dev.rawValue),
-         URLQueryItem(name: "hosted", value: "1")]
+         URLQueryItem(name: "hosted", value: "1"), URLQueryItem(name: "split", value: "1")]
     }
 
     public func featured() async throws -> StoreFeatured {
@@ -487,7 +530,7 @@ public struct StoreClient: Sendable {
             do {
                 let offer: StoreOffer = try await get("/v1/gizlets/\(try repoPath(repo))/install", [
                     URLQueryItem(name: "target", value: target), URLQueryItem(name: "tier", value: platform.tier),
-                    URLQueryItem(name: "channel", value: channel.rawValue),
+                    URLQueryItem(name: "channel", value: channel.rawValue), URLQueryItem(name: "split", value: "1"),
                 ])
                 return rewrite(offer)
             } catch let error as StoreAPIError where error.code == "no_compatible_package" {
@@ -530,7 +573,7 @@ public struct StoreClient: Sendable {
     }
 
     public func updates(_ installed: [InstalledItem]) async throws -> [StoreUpdateStatus] {
-        struct Body: Encodable { var target: String; var tier: String; var installed: [InstalledItem] }
+        struct Body: Encodable { var target: String; var tier: String; var split: Bool; var installed: [InstalledItem] }
         struct Answer: Decodable { var gizlets: [StoreUpdateStatus] }
         guard !installed.isEmpty else { return [] }
         var statuses: [StoreUpdateStatus] = []
@@ -544,7 +587,7 @@ public struct StoreClient: Sendable {
                 request.httpMethod = "POST"
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 let batch = Array(ask[start..<min(start + 200, ask.count)])
-                request.httpBody = try JSONEncoder().encode(Body(target: target, tier: platform.tier, installed: batch))
+                request.httpBody = try JSONEncoder().encode(Body(target: target, tier: platform.tier, split: true, installed: batch))
                 let answer: Answer = try await send(request)
                 // Each answer names the channel it was asked for, even from a Store that does not echo it,
                 // so an update is never installed for a channel the app has left since.
@@ -571,6 +614,11 @@ public struct StoreClient: Sendable {
     private func rewrite(_ package: StorePackage) -> StorePackage {
         var copy = package
         copy.url = copy.url.map(site.assetURL(for:))
+        copy.assets = copy.assets?.map { asset in
+            var copy = asset
+            copy.url = copy.url.map(site.assetURL(for:))
+            return copy
+        }
         return copy
     }
 

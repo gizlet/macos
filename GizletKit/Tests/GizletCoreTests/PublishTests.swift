@@ -885,4 +885,178 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
             """.utf8))
         #expect(runtimeSummary.effectiveGamePlatform == nil)
     }
+
+    @Test func scansAutoReusesAndUploadsSplitAssetBuilds() async throws {
+        let dir = try temporaryDirectory()
+        let dist = dir.appendingPathComponent("dist", isDirectory: true)
+        try FileManager.default.createDirectory(at: dist, withIntermediateDirectories: true)
+
+        let toml = """
+            id = "io.gizlet.rocket-snail"
+            name = "Rocket Snail"
+            hosted = "gizlet.io/idy/rocket-snail"
+            [[assets]]
+            name = "common"
+            mount = "assets"
+            [[assets]]
+            name = "audio"
+            mount = "audio"
+            [[packages]]
+            target = "\(hostTarget)"
+            tier = "lite"
+            assets = ["common", "audio"]
+            """
+        try Data(toml.utf8).write(to: dir.appendingPathComponent("gizlet.toml"))
+
+        let commonLocal = makeAssetPack(id: "io.gizlet.rocket-snail", name: "common", mount: "assets",
+                                        files: [ZipFile(name: "bg.png", data: Data("local-bg".utf8))])
+        let audioLocal = makeAssetPack(id: "io.gizlet.rocket-snail", name: "audio", mount: "audio",
+                                       files: [ZipFile(name: "bgm.ogg", data: Data("ogg-bytes".utf8))])
+        let commonURL = try write(commonLocal, to: dist, name: "io.gizlet.rocket-snail-assets-common.gzla")
+        let audioURL = try write(audioLocal, to: dist, name: "io.gizlet.rocket-snail-assets-audio.gzla")
+        let codeBytes = makePackage(manifest: manifestJSON(id: "io.gizlet.rocket-snail", name: "Rocket Snail", version: "0.1.0"))
+        let codeURL = try write(codeBytes, to: dist, name: "rocket-snail.gzl")
+
+        let prevCommonSHA = String(repeating: "e", count: 64)
+        let prevCommon = HostedState.ReusableAsset(name: "common", mount: "assets", file: "io.gizlet.rocket-snail-assets-common.gzla",
+                                                   size: 9000, sha256: prevCommonSHA)
+
+        let inspect = HostedInspect(
+            appID: "io.gizlet.rocket-snail", name: "Rocket Snail", version: "0.1.0", hosted: "gizlet.io/idy/rocket-snail",
+            files: [],
+            assets: [
+                HostedInspect.Asset(name: "common", mount: "assets", file: "io.gizlet.rocket-snail-assets-common.gzla"),
+                HostedInspect.Asset(name: "audio", mount: "audio", file: "io.gizlet.rocket-snail-assets-audio.gzla"),
+            ],
+            packages: [HostedInspect.Package(target: hostTarget, tier: "lite", platform: "macos", assets: ["common", "audio"])]
+        )
+
+        let scanner = ProjectScanner()
+        var scan = try scanner.scan(folder: dir, gizletToml: toml, inspect: inspect, reusableAssets: [prevCommon])
+        #expect(scan.isComplete)
+        // `common` matches `latest_reusable_assets` (same name & mount) so it auto-defaults to reuse (0 B),
+        // while `audio` has no previous reusable asset so its local `.gzla` is staged for upload.
+        #expect(scan.reusedAssets == [prevCommon])
+        #expect(scan.assets.map(\.name) == ["audio"])
+        #expect(scan.discoveredAssets["common"]?.url.resolvingSymlinksInPath() == commonURL.resolvingSymlinksInPath())
+        #expect(scan.totalBytes == UInt64(codeBytes.count) + UInt64(audioLocal.count))
+        #expect(scan.buildAssets == [
+            BuildAsset.reuse(name: "common"),
+            BuildAsset.file(name: "audio", size: UInt64(audioLocal.count), sha256: sha256(of: audioLocal)),
+        ])
+
+        // Toggling reuse off switches to the local `.gzla`, and toggling back restores 0 B reuse.
+        let fpReuse = scan.fingerprint
+        scan.setAssetReuse("common", reuse: false)
+        #expect(scan.reusedAssets.isEmpty && Set(scan.assets.map(\.name)) == ["common", "audio"])
+        #expect(scan.fingerprint != fpReuse)
+        scan.setAssetReuse("common", reuse: true)
+        #expect(scan.reusedAssets == [prevCommon] && scan.assets.map(\.name) == ["audio"])
+        #expect(scan.fingerprint == fpReuse)
+
+        // End-to-end Stage 1 -> Stage 2 -> Stage 3 (with 409 incomplete retry for `.gzla`) -> Stage 4.
+        let host = testHost()
+        let audioSHA = sha256(of: audioLocal)
+        final class Store: @unchecked Sendable {
+            let lock = NSLock()
+            var uploaded: [String: Data] = [:]
+            var submitCount = 0
+        }
+        let store = Store()
+        let client = publishClient(host) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/manage"):
+                return .json(200, """
+                    {"kind": "hosted", "can_manage": true, "repo": "gizlet.io/idy/rocket-snail", "owner": "idy", "slug": "rocket-snail",
+                     "id": "io.gizlet.rocket-snail", "name": "Rocket Snail", "version": "0.1.0", "next_build": 5, "latest_art": [],
+                     "latest_reusable_assets": [{"name": "common", "mount": "assets", "file": "io.gizlet.rocket-snail-assets-common.gzla", "size": 9000, "sha256": "\(prevCommonSHA)"}],
+                     "builds": [{"build": 4, "tag": "v0.1.0-dev.4", "version": "0.1.0-dev.4", "channel": "dev", "status": "ready", "role": "latest",
+                                 "is_stable": false, "is_previous_stable": false, "promotable": true, "platforms": ["macos"], "has_assets": true}]}
+                    """)
+            case ("POST", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds"):
+                let reqAssets = request.json["assets"] as? [[String: Any]] ?? []
+                #expect(reqAssets.count == 2)
+                #expect(reqAssets[0]["name"] as? String == "common" && reqAssets[0]["reuse"] as? Bool == true)
+                #expect(reqAssets[1]["name"] as? String == "audio" && reqAssets[1]["sha256"] as? String == audioSHA)
+                return .json(201, """
+                    {"build": 5, "tag": "v0.1.0-dev.5", "version": "0.1.0-dev.5", "status": "reserved", "part_size": 16777216,
+                     "upload_token": "tok_5",
+                     "resolved_assets": [
+                       {"name": "common", "mount": "assets", "file": "io.gizlet.rocket-snail-assets-common.gzla", "size": 9000, "sha256": "\(prevCommonSHA)", "reused": true},
+                       {"name": "audio", "mount": "audio", "file": "io.gizlet.rocket-snail-assets-audio.gzla", "size": \(audioLocal.count), "sha256": "\(audioSHA)", "reused": false}
+                     ],
+                     "missing_art": [],
+                     "missing_assets": [{"sha256": "\(audioSHA)", "size": \(audioLocal.count), "parts": 1}]}
+                    """)
+            case ("PUT", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds/5/packages"):
+                let pkgs = request.json["packages"] as? [[String: Any]] ?? []
+                let pkgSHA = pkgs.first?["sha256"] as? String ?? ""
+                let pkgSize = pkgs.first?["size"] as? Int ?? 0
+                return .json(200, """
+                    {"build": 5, "status": "uploading", "part_size": 16777216,
+                     "missing": [
+                       {"sha256": "\(pkgSHA)", "size": \(pkgSize), "parts": 1},
+                       {"sha256": "\(audioSHA)", "size": \(audioLocal.count), "parts": 1}
+                     ]}
+                    """)
+            case ("PUT", let path) where path.hasPrefix("/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds/5/blobs/"):
+                let parts = path.split(separator: "/")
+                let blobSHA = String(parts[parts.count - 2])
+                store.lock.withLock { store.uploaded[blobSHA] = request.body }
+                return .json(200, #"{"part": 1, "received": \#(request.body.count), "complete": true}"#)
+            case ("POST", "/api/v1/gizlets/gizlet.io/idy/rocket-snail/builds/5/submit"):
+                let n = store.lock.withLock { store.submitCount += 1; return store.submitCount }
+                if n == 1 {
+                    return .error(409, "incomplete", #", "missing": ["\#(audioSHA)"]"#)
+                }
+                return .json(200, #"{"build": 5, "tag": "v0.1.0-dev.5", "status": "checking"}"#)
+            default:
+                return .error(404, "not_found")
+            }
+        }
+
+        let state = try await client.state(snail)
+        #expect(state.latestReusableAssets == [prevCommon])
+        #expect(state.builds.first?.hasAssets == true)
+
+        let opened = try await client.openBuild(snail, gizletToml: toml, art: [], assets: scan.buildAssets)
+        #expect(opened.resolvedAssets.count == 2 && opened.missingAssets.map(\.sha256) == [audioSHA])
+
+        // Persist reservation before Stage 2, round-trip through JSON (simulating restart), then complete Stage 2..4!
+        let reserved = PendingUpload(reserving: opened, repo: snail.key, scan: scan)
+        let restored = try JSONDecoder().decode(PendingUpload.self, from: try JSONEncoder().encode(reserved))
+        #expect(restored.reservedAssets.map { URL(fileURLWithPath: $0.file).resolvingSymlinksInPath().path } == [audioURL.resolvingSymlinksInPath().path])
+        #expect(restored.resolvedAssets == opened.resolvedAssets)
+
+        let pkg = restored.reservedPackages[0]
+        let subset = restored.resolvedManifestAssets(for: pkg.assetNames)
+        #expect(subset.map(\.name) == ["common", "audio"])
+        let patched = try PatchedZip.open(url: codeURL, targetVersion: restored.version, resolvedAssets: subset)
+        let registered = try await client.registerPackages(
+            snail, build: restored.build,
+            packages: [BuildPackage(target: pkg.target, tier: pkg.tier, size: patched.size, sha256: patched.sha256)],
+            uploadToken: restored.uploadToken
+        )
+        let pending = try restored.completingRegistration(registered, patchedPackages: [(package: pkg, patched: patched)])
+        #expect(pending.totals["assets"] == UInt64(audioLocal.count))
+        #expect(pending.blobs.first(where: { $0.platform == "macos" })?.resolvedAssets == subset)
+
+        // Persist finalized pending upload and upload from disk WITHOUT preloadedZips (proving resume re-stamps Schema 4!).
+        let resumed = try JSONDecoder().decode(PendingUpload.self, from: try JSONEncoder().encode(pending))
+        let uploader = BuildUploader(client: client, sleep: { _ in })
+        let (done, submitted) = try await uploader.finish(resumed)
+        #expect(done.submitted && submitted.tag == "v0.1.0-dev.5")
+        #expect(store.lock.withLock { store.submitCount } == 2)
+
+        // Verify the uploaded `.gzl` has schema 4 + both resolved assets stamped cleanly, and `audio.gzla` was uploaded intact.
+        let uploadedCode = try #require(store.lock.withLock { store.uploaded[patched.sha256] })
+        let uploadedCodeURL = try write(uploadedCode, to: dir, name: "uploaded.gzl")
+        let uploadedManifest = try AppLibrary.readManifest(of: uploadedCodeURL)
+        #expect(uploadedManifest.effectiveSchema == 4)
+        #expect(uploadedManifest.version == "0.1.0-dev.5")
+        #expect(uploadedManifest.splitAssets == subset)
+        #expect(store.lock.withLock { store.uploaded[audioSHA] } == audioLocal)
+        // Reused `common` was NEVER uploaded (0 B)!
+        #expect(store.lock.withLock { store.uploaded[prevCommonSHA] } == nil)
+    }
 }

@@ -537,6 +537,7 @@ func platformSymbol(_ platform: String) -> String {
     case "windows": "pc"
     case "macos": "laptopcomputer"
     case "web": "globe"
+    case "assets": "archivebox"
     default: "doc"
     }
 }
@@ -617,7 +618,7 @@ private struct ProjectDetails: View {
                 Task { await publish.publishStable(build, of: state.repo) }
             }
         } message: { build in
-            Text("\(state.name) (\(state.repo))\n\n" + promoteMessage(build))
+            Text("\(state.name) (\(state.repo))\n\n" + l.promoteMessage(for: build, in: state))
         }
     }
 
@@ -633,30 +634,6 @@ private struct ProjectDetails: View {
             return l("Roll Back to Stable", "回滚为稳定版", "安定版にロールバック", "回滾為穩定版")
         }
         return l("Set as Stable", "设为稳定版", "安定版に設定", "設為穩定版")
-    }
-
-    private func promoteMessage(_ build: HostedBuild) -> String {
-        let tag = build.tag
-        var text = build.isPreviousStable
-            ? l("Point the stable channel back to \(tag) immediately:", "立即将稳定版通道切回 \(tag)：",
-                "安定版チャンネルをすぐに \(tag) へ戻します：", "立即將穩定版通道切回 \(tag)：")
-            : l("Point the stable channel to \(tag) immediately:", "立即将稳定版通道指向 \(tag)：",
-                "安定版チャンネルをすぐに \(tag) へ向けます：", "立即將穩定版通道指向 \(tag)：")
-        text += "\n\n• " + l("Takes effect instantly with no repackaging; every byte stays identical.",
-                             "无需重新打包，秒级生效；包内容逐字节不变。",
-                             "再パッケージなしで即時反映され、パッケージ内容は 1 バイトも変わりません。",
-                             "無需重新打包，秒級生效；套件內容逐位元組不變。")
-        text += "\n• " + l("Handhelds, Macs and Windows PCs on the stable channel receive \(tag).",
-                           "stable 通道的掌机、Mac 和 Windows 会收到 \(tag)。",
-                           "安定版チャンネルの携帯機、Mac、Windows に \(tag) が届きます。",
-                           "stable 通道的掌機、Mac 和 Windows 會收到 \(tag)。")
-        if let current = state.stableTag, current != tag {
-            text += "\n• " + l("\(current) is kept as the previous stable release for one-click rollback.",
-                               "\(current) 会保留为上一稳定版，随时可一键回滚。",
-                               "\(current) は前の安定版として保持され、いつでもロールバックできます。",
-                               "\(current) 會保留為上一穩定版，隨時可一鍵回滾。")
-        }
-        return text
     }
 }
 
@@ -838,6 +815,7 @@ private struct UploadProject: View {
     @Environment(\.l) private var l
     let state: HostedState
     @State private var choosing = false
+    @State private var pickingAsset: String?
 
     var body: some View {
         let publish = model.publishModel!
@@ -847,6 +825,14 @@ private struct UploadProject: View {
         }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
             if case .success(let folder) = result { publish.setFolder(folder, for: state.repo) }
+        }
+        .fileImporter(isPresented: Binding(get: { pickingAsset != nil }, set: { if !$0 { pickingAsset = nil } }),
+                      allowedContentTypes: [.zip, .data]) { result in
+            let slot = pickingAsset
+            pickingAsset = nil
+            if let slot, case .success(let file) = result {
+                publish.chooseAssetFile(file, forAsset: slot, of: state.repo)
+            }
         }
     }
 
@@ -953,12 +939,26 @@ private struct UploadProject: View {
                 NoticeBox(text: l("\(files), which gizlet.toml names, is not in the folder. Add it, then choose Scan Again.", "gizlet.toml 用到的 \(files) 在文件夹里没找到。补上后点「重新扫描」。",
                                "gizlet.toml が指定している \(files) がフォルダにありません。追加してから「再スキャン」を選んでください。", "gizlet.toml 用到的 \(files) 在資料夾裡沒找到。補上後點「重新掃描」。"))
             }
+            if !scan.missingAssets.isEmpty {
+                let names = scan.missingAssets.map(\.file).joined(separator: ", ")
+                NoticeBox(text: l("gizlet.toml declares shared asset pack(s) \(names), which were not found locally or in the previous release. Build or choose the .gzla file, then try again.",
+                                  "gizlet.toml 声明了共享资源包 \(names)，本地文件夹中未找到且无法沿用上一版。请构建或手动选择对应 .gzla 文件后再试。",
+                                  "gizlet.toml で宣言された共有アセットパック \(names) が見つからず、前回版も再利用できません。.gzla ファイルをビルドまたは選択してください。",
+                                  "gizlet.toml 宣告了共享資源包 \(names)，本地資料夾中找不到且無法沿用上一版。請建置或手動選擇對應 .gzla 檔案後再試。"))
+            }
             if scan.isComplete {
                 let base = scan.inspect.version ?? state.version
                 let platforms = orderedPlatforms(scan.packages.map(\.platform)).map(l.platform)
                 LabeledContent(l("Expected version", "预计版本", "予定バージョン", "預計版本"), value: "v\(base)-dev.\(state.nextBuild)")
                 LabeledContent(l("Platforms", "目标平台", "プラットフォーム", "目標平台"), value: ListFormatter.localizedString(byJoining: platforms))
                 Text(summary(publish, scan)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if !scan.inspect.assets.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(l("Shared assets (.gzla)", "共享资源包（.gzla）", "共有アセット（.gzla）", "共享資源包（.gzla）"))
+                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    assetRows(publish, scan)
+                }
             }
             DisclosureGroup(l("Package details", "安装包明细", "パッケージの詳細", "安裝套件明細")) {
                 platformRows(scan).padding(.top, 6)
@@ -983,21 +983,102 @@ private struct UploadProject: View {
 
     private func summary(_ publish: PublishModel, _ scan: ProjectScan) -> String {
         let packages = scan.packages.count, files = scan.files.count, reused = scan.reusedFiles.count
+        let assetCount = scan.assets.count, reusedAssets = scan.reusedAssets.count
+        var assetSuffix = ""
+        if assetCount > 0 || reusedAssets > 0 {
+            if reusedAssets > 0 && assetCount == 0 {
+                assetSuffix = l(" · \(reusedAssets) shared \(reusedAssets == 1 ? "asset" : "assets") reused (0 B)",
+                                " · 沿用 \(reusedAssets) 个共享资源包（0 B）",
+                                " · 共有アセット \(reusedAssets) 個を再利用（0 B）",
+                                " · 沿用 \(reusedAssets) 個共享資源包（0 B）")
+            } else if reusedAssets > 0 {
+                assetSuffix = l(" · \(assetCount) shared \(assetCount == 1 ? "asset" : "assets") (\(reusedAssets) reused, 0 B)",
+                                " · \(assetCount) 个共享资源包（另沿用 \(reusedAssets) 个，0 B）",
+                                " · 共有アセット \(assetCount) 個（\(reusedAssets) 個を再利用、0 B）",
+                                " · \(assetCount) 個共享資源包（另沿用 \(reusedAssets) 個，0 B）")
+            } else {
+                assetSuffix = l(" · \(assetCount) shared \(assetCount == 1 ? "asset" : "assets")",
+                                " · \(assetCount) 个共享资源包",
+                                " · 共有アセット \(assetCount) 個",
+                                " · \(assetCount) 個共享資源包")
+            }
+        }
         if reused > 0 {
             let size = l.bytes(scan.totalBytes)
-            return l("\(packages) packages, \(files) store files (\(reused) reused), \(size) in all",
-                     "\(packages) 个包，\(files) 个商店文件（沿用 \(reused) 个），共 \(size)",
-                     "パッケージ \(packages) 個、ストア用ファイル \(files) 個（\(reused) 個を再利用）、合計 \(size)",
-                     "\(packages) 個套件，\(files) 個商店檔案（沿用 \(reused) 個），共 \(size)")
+            return l("\(packages) packages, \(files) store files (\(reused) reused)\(assetSuffix), \(size) in all",
+                     "\(packages) 个包，\(files) 个商店文件（沿用 \(reused) 个）\(assetSuffix)，共 \(size)",
+                     "パッケージ \(packages) 個、ストア用ファイル \(files) 個（\(reused) 個を再利用）\(assetSuffix)、合計 \(size)",
+                     "\(packages) 個套件，\(files) 個商店檔案（沿用 \(reused) 個）\(assetSuffix)，共 \(size)")
         }
         if publish.storeFilesUnchanged(state.repo, scan) {
-            let size = l.bytes(scan.packages.reduce(0) { $0 + $1.size })
-            return l("\(packages) packages; the store files have not changed and are not sent; \(size) in all", "\(packages) 个包；商店文件没变，不用传，共 \(size)",
-                     "パッケージ \(packages) 個。ストア用ファイルは変更がないので送信しません。合計 \(size)", "\(packages) 個套件；商店檔案沒變，不用傳，共 \(size)")
+            let size = l.bytes(scan.packages.reduce(0) { $0 + $1.size } + scan.assets.reduce(0) { $0 + $1.size })
+            return l("\(packages) packages\(assetSuffix); the store files have not changed and are not sent; \(size) in all",
+                     "\(packages) 个包\(assetSuffix)；商店文件没变，不用传，共 \(size)",
+                     "パッケージ \(packages) 個\(assetSuffix)。ストア用ファイルは変更がないので送信しません。合計 \(size)",
+                     "\(packages) 個套件\(assetSuffix)；商店檔案沒變，不用傳，共 \(size)")
         }
         let size = l.bytes(scan.totalBytes)
-        return l("\(packages) packages and \(files) store files, \(size) in all", "\(packages) 个包和 \(files) 个商店文件，共 \(size)",
-                 "パッケージ \(packages) 個とストア用ファイル \(files) 個、合計 \(size)", "\(packages) 個套件和 \(files) 個商店檔案，共 \(size)")
+        return l("\(packages) packages and \(files) store files\(assetSuffix), \(size) in all",
+                 "\(packages) 个包和 \(files) 个商店文件\(assetSuffix)，共 \(size)",
+                 "パッケージ \(packages) 個とストア用ファイル \(files) 個\(assetSuffix)、合計 \(size)",
+                 "\(packages) 個套件和 \(files) 個商店檔案\(assetSuffix)，共 \(size)")
+    }
+
+    /// One row per `[[assets]]` slot `gizlet.toml` declares, with "Use previous · 0 B" toggle and `.gzla` picker.
+    @ViewBuilder private func assetRows(_ publish: PublishModel, _ scan: ProjectScan) -> some View {
+        InsetList {
+            ForEach(Array(scan.inspect.assets.enumerated()), id: \.element.name) { index, wanted in
+                let isReused = scan.reusedAssets.contains { $0.name == wanted.name }
+                let local = scan.assets.first { $0.name == wanted.name } ?? scan.discoveredAssets[wanted.name]
+                let prev = scan.reusableAssetOptions[wanted.name]
+                let missing = !isReused && !scan.assets.contains { $0.name == wanted.name }
+                if index > 0 { Divider().padding(.leading, 46) }
+                HStack(spacing: 10) {
+                    IconTile(symbol: "archivebox", tint: missing ? .orange : isReused ? .green : .secondary, size: 26)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(wanted.name).fontWeight(.medium)
+                            Text(wanted.mount.isEmpty ? "/" : wanted.mount)
+                                .font(.caption.monospaced()).foregroundStyle(.secondary)
+                        }
+                        if isReused, let prev {
+                            let localDiffers = local.map { $0.sha256 != prev.sha256 } ?? false
+                            Text(localDiffers
+                                 ? l("Use previous · 0 B (local .gzla differs)", "沿用上一版 · 0 B（本地 .gzla 有变动）",
+                                     "前回を再利用 · 0 B（ローカル .gzla に変更あり）", "沿用上一版 · 0 B（本地 .gzla 有變動）")
+                                 : l("Use previous · 0 B", "沿用上一版 · 0 B", "前回を再利用 · 0 B", "沿用上一版 · 0 B"))
+                                .font(.caption).foregroundStyle(localDiffers ? .orange : .secondary)
+                        } else if let chosen = scan.assets.first(where: { $0.name == wanted.name }) {
+                            Text("\(chosen.url.lastPathComponent) · \(l.bytes(chosen.size))")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        } else {
+                            Text(wanted.file)
+                                .font(.caption.monospaced()).foregroundStyle(.orange).lineLimit(1).truncationMode(.middle)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    if isReused, let local {
+                        Button(l("Use Local", "改用本地", "ローカルを使う", "改用本地")) {
+                            publish.setAssetReuse(wanted.name, reuse: false, for: state.repo)
+                        }
+                        .controlSize(.small)
+                        .help(l.bytes(local.size))
+                    } else if !isReused, prev != nil {
+                        Button(l("Use Previous · 0 B", "沿用上一版 · 0 B", "前回を再利用 · 0 B", "沿用上一版 · 0 B")) {
+                            publish.setAssetReuse(wanted.name, reuse: true, for: state.repo)
+                        }
+                        .controlSize(.small)
+                    }
+                    Button(l("Choose .gzla…", "选择 .gzla…", ".gzla を選択…", "選擇 .gzla…")) {
+                        pickingAsset = wanted.name
+                    }
+                    .controlSize(.small)
+                    Image(systemName: missing ? "xmark.circle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(missing ? Color.orange : Color.green)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 8)
+            }
+        }
     }
 
     /// One row per platform `gizlet.toml` lists: what was found for it, or that nothing was.
@@ -1037,7 +1118,9 @@ private struct UploadProgress: View {
     var body: some View {
         let publish = model.publishModel!
         let fractions = upload.fractions
-        let platforms = orderedPlatforms(Array(fractions.keys).filter { $0 != "files" }) + (fractions["files"] != nil ? ["files"] : [])
+        let special = ["assets", "files"]
+        let platforms = orderedPlatforms(Array(fractions.keys).filter { !special.contains($0) })
+            + special.filter { fractions[$0] != nil }
         if let tag = upload.tag { Text(tag).font(.headline).textSelection(.enabled) }
         if !platforms.isEmpty {
             InsetList {

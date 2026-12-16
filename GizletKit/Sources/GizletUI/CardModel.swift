@@ -241,6 +241,8 @@ public final class CardModel {
     public private(set) var cardUpdates: [String: StoreUpdateStatus] = [:]
     /// Apps whose update is downloading, to be added as changes once it is in.
     private var awaitingUpdate: Set<String> = []
+    /// Starred favorites downloading missing `.gzla` asset packs before staging.
+    private var awaitingFavorite: Set<String> = []
     /// Apps or favorites whose runtime dependencies are downloading before staging.
     public private(set) var awaitingDependencies: Set<String> = []
     private var dependencyTasks: [String: Task<Void, Never>] = [:]
@@ -544,6 +546,7 @@ public final class CardModel {
         systemImage = nil
         cardUpdates = [:]
         awaitingUpdate = []
+        awaitingFavorite = []
         awaitingDependencies = []
         for task in dependencyTasks.values { task.cancel() }
         dependencyTasks = [:]
@@ -685,6 +688,9 @@ public final class CardModel {
     /// Whether this card's system applies changes written from a computer.
     public var supportsInbox: Bool { session?.boot.supportsInbox ?? false }
 
+    /// Whether this card's Gizlet OS supports Inbox schema 2 (split-asset packages in `plan.json`).
+    public var supportsInboxV2: Bool { (session?.contents.info?.inbox ?? 1) >= 2 }
+
     /// Whether apps can be changed: a writable data partition, a system that
     /// applies the inbox, and no waiting plan from a newer desktop version.
     public var appsEditable: Bool {
@@ -723,19 +729,35 @@ public final class CardModel {
     private func loadPending() {
         guard let session else { return }
         // A package also checked in the handheld cache has its unpacked size known; see `CardPlan.pending`.
-        onCard = CardPlan.pending(on: session.contents, unpackedSizes: handheld.inspected.mapValues(\.unpackedBytes))
+        var sizes = handheld.inspected.mapValues(\.unpackedBytes)
+        for (sha, pack) in handheld.inspectedAssets { sizes[sha] = pack.unpackedBytes }
+        onCard = CardPlan.pending(on: session.contents, unpackedSizes: sizes)
         changes = onCard
         autoStagedRuntimes = [:]
     }
 
-    /// A cached package's unpacked size became known: waiting changes of it take it,
+    /// A cached package's or asset pack's unpacked size became known: waiting changes of it take it,
     /// on the page and in what the card holds alike, so neither looks changed.
     func unpackedSizeKnown(sha256: String, bytes: UInt64) {
         func sized(_ list: [CardChange]) -> [CardChange] {
             list.map { change in
-                guard case .install(var package) = change, package.sha256 == sha256, package.unpackedBytes != bytes else { return change }
-                package.unpackedBytes = bytes
-                return .install(package)
+                guard case .install(var package) = change else { return change }
+                var changed = false
+                if package.sha256 == sha256 {
+                    let assetsUnpacked = package.assets.reduce(UInt64(0)) { $0 + $1.unpackedBytes }
+                    let target = bytes + assetsUnpacked
+                    if package.unpackedBytes != target {
+                        package.unpackedBytes = target
+                        changed = true
+                    }
+                }
+                for index in package.assets.indices where package.assets[index].sha256 == sha256 && package.assets[index].unpackedBytes != bytes {
+                    let oldAssetBytes = package.assets[index].unpackedBytes
+                    package.assets[index].unpackedBytes = bytes
+                    package.unpackedBytes = (package.unpackedBytes >= oldAssetBytes ? package.unpackedBytes - oldAssetBytes : 0) + bytes
+                    changed = true
+                }
+                return changed ? .install(package) : change
             }
         }
         onCard = sized(onCard)
@@ -799,6 +821,13 @@ public final class CardModel {
 
     /// Adds an install (plus any required shared runtimes), asking first when it puts a service on the card that is not there already.
     private func add(_ staged: StagedPackage, name: String, runtimes: [StagedPackage] = []) {
+        if staged.isSplit && !CardChange.install(staged).isDirect(appsDirect: appsDirect) && !supportsInboxV2 {
+            notice = Notice(
+                title: l("Update Gizlet OS first", "请先更新质子 OS", "先に Gizlet OS を更新してください", "請先更新質子 OS"),
+                message: app.l.describe(CardPageError.inboxUpgradeRequired)
+            )
+            return
+        }
         if session?.contents.needsServiceConfirmation(id: staged.id, kind: staged.kind) ?? (staged.kind == .service) {
             serviceRequest = ServiceRequest(name: name, change: .install(staged), capabilities: staged.capabilities ?? [],
                                             runtimes: runtimes, unprivileged: session?.contents.info?.unprivileged == true)
@@ -886,19 +915,26 @@ public final class CardModel {
             return
         }
         awaitingUpdate.insert(package.id)
-        handheld.start(package.id, repo: origin.repo, channel: origin.channel)
+        let cardAssets = Set((package.manifest?.assets ?? origin.assets ?? []).map(\.sha256))
+        handheld.start(package.id, repo: origin.repo, channel: origin.channel, skipAssetSHAs: cardAssets)
     }
 
     public func isDownloadingUpdate(_ id: String) -> Bool {
         (awaitingUpdate.contains(id) && handheld.downloading[id] != nil) || awaitingDependencies.contains(id)
     }
 
-    /// A package downloaded for a waiting update.
+    /// A package downloaded for a waiting update or favorite install.
     func packageArrived(_ id: String) {
-        guard awaitingUpdate.remove(id) != nil, let package = session?.contents.package(id), appsEditable,
-              let offer = update(for: package), let cached = offer.package, let staged = staged(cached, favorite: false) else { return }
-        let offers = cardUpdates[id]?.runtimes ?? []
-        stageWithDependencies(staged, name: package.name(for: l.tag), extraOffers: offers)
+        if awaitingUpdate.remove(id) != nil, let package = session?.contents.package(id), appsEditable,
+           let offer = update(for: package), let cached = offer.package, let staged = staged(cached, favorite: false) {
+            let offers = cardUpdates[id]?.runtimes ?? []
+            stageWithDependencies(staged, name: package.name(for: l.tag), extraOffers: offers)
+            return
+        }
+        if awaitingFavorite.remove(id) != nil, appsEditable, let cached = handheld.packages[id],
+           fits(cached) == nil, let staged = staged(cached, favorite: true) {
+            stageWithDependencies(staged, name: handheld.name(of: id), extraOffers: cached.runtimes ?? [])
+        }
     }
 
     /// Why a cached package cannot go on this card; nil when it can.
@@ -914,12 +950,37 @@ public final class CardModel {
         return nil
     }
 
-    func staged(_ cached: CachedHandheldPackage, favorite: Bool) -> StagedPackage? {
+    /// Whether the card already holds a matching asset pack for `appID` so we can ask `gizlet-card` / inbox to reuse it (0 B).
+    nonisolated static func canReuseAssetOnCard(appID: String, asset: ManifestAsset, in contents: CardContents?) -> Bool {
+        guard let contents else { return false }
+        if let manifestAssets = contents.package(appID)?.manifest?.assets {
+            return manifestAssets.contains(asset)
+        }
+        if let originAssets = contents.origin(for: appID)?.assets {
+            return originAssets.contains(asset)
+        }
+        return false
+    }
+
+    func staged(_ cached: CachedHandheldPackage, favorite: Bool, onCard contents: CardContents? = nil) -> StagedPackage? {
         guard let url = cached.url, let checked = handheld.inspected[cached.sha256] else { return nil }
+        let cardContents = contents ?? session?.contents
+        var stagedAssets: [StagedAsset] = []
+        var totalUnpacked = checked.unpackedBytes
+        for asset in cached.splitAssets {
+            let assetURL = handheld.cache.cachedAssetURL(for: asset)
+            let reusable = Self.canReuseAssetOnCard(appID: cached.id, asset: asset.manifestAsset, in: cardContents)
+            if assetURL == nil && !reusable { return nil }
+            let assetUnpacked = handheld.inspectedAssets[asset.sha256]?.unpackedBytes ?? roundUpToBlock(asset.size)
+            totalUnpacked += assetUnpacked
+            stagedAssets.append(StagedAsset(name: asset.name, mount: asset.mount, file: asset.file, size: asset.size,
+                                            sha256: asset.sha256, unpackedBytes: assetUnpacked, source: assetURL,
+                                            reuse: reusable, downloadURL: asset.url))
+        }
         return StagedPackage(id: cached.id, version: cached.version, kind: cached.packageKind, file: url.lastPathComponent, size: cached.size,
-                             sha256: cached.sha256, unpackedBytes: checked.unpackedBytes, source: url, store: cached.store, favorite: favorite,
+                             sha256: cached.sha256, unpackedBytes: totalUnpacked, source: url, store: cached.store, favorite: favorite,
                              name: handheld.name(of: cached.id), capabilities: checked.manifest.capabilities,
-                             runtimeDependencies: checked.manifest.runtimeDependencies)
+                             runtimeDependencies: checked.manifest.runtimeDependencies, assets: stagedAssets)
     }
 
     /// Pending installs with no row of their own, listed by themselves with
@@ -948,9 +1009,15 @@ public final class CardModel {
     }
 
     /// Installs a favorite from its downloaded package; a service is confirmed first.
+    /// If a split favorite had its `.gzla` skipped during an earlier card update, downloads the missing packs first.
     public func install(favorite id: String) {
-        guard appsEditable, let cached = handheld.packages[id], fits(cached) == nil, let staged = staged(cached, favorite: true) else { return }
-        stageWithDependencies(staged, name: handheld.name(of: id), extraOffers: cached.runtimes ?? [])
+        guard appsEditable, let cached = handheld.packages[id], fits(cached) == nil else { return }
+        if let staged = staged(cached, favorite: true) {
+            stageWithDependencies(staged, name: handheld.name(of: id), extraOffers: cached.runtimes ?? [])
+        } else if cached.splitAssets.contains(where: { handheld.cache.cachedAssetURL(for: $0) == nil }) {
+            awaitingFavorite.insert(id)
+            handheld.start(id, repo: cached.repo, channel: cached.channel)
+        }
     }
 
     /// Adds the service the alert showed; dismissing it has already cleared `serviceRequest`.
@@ -1098,25 +1165,63 @@ public final class CardModel {
         return resolved
     }
 
-    /// "Open .gzl File…": checks the package as the handheld will before it becomes a change.
+    /// "Open .gzl File…": checks the package (and any sibling `.gzla` asset packs for Schema 4)
+    /// as the handheld will before it becomes a change.
     public func addPackage(_ url: URL) async {
         guard appsEditable, let session else { return }
         let target = session.target
+        let contents = session.contents
         let generation = sessionGeneration
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         do {
-            let package = try await Task.detached(priority: .userInitiated) { try HandheldPackage.inspect(url, for: target) }.value
+            let (package, stagedAssets, totalUnpacked) = try await Task.detached(priority: .userInitiated) { () -> (HandheldPackage, [StagedAsset], UInt64) in
+                let package = try HandheldPackage.inspect(url, for: target)
+                let manifest = package.manifest
+                guard CardPlan.isInboxName(package.inboxName) else {
+                    throw HandheldPackageProblem.invalid("the version \(manifest.version) has characters a card file name cannot hold")
+                }
+                var stagedAssets: [StagedAsset] = []
+                var inspectedAssets: [String: HandheldAssetPack] = [:]
+                var totalUnpacked = package.unpackedBytes
+                if manifest.isSplit {
+                    let folder = url.deletingLastPathComponent()
+                    let fm = FileManager.default
+                    for declared in manifest.splitAssets {
+                        let fileName = assetPackFileName(id: manifest.id, name: declared.name)
+                        guard CardPlan.isInboxName(fileName) else {
+                            throw HandheldPackageProblem.invalid("asset file name \(fileName) is not a safe inbox name")
+                        }
+                        let sibling = folder.appendingPathComponent(fileName)
+                        let reusable = Self.canReuseAssetOnCard(appID: manifest.id, asset: declared, in: contents)
+                        if fm.fileExists(atPath: sibling.path) {
+                            let pack = try HandheldAssetPack.inspect(sibling, expected: declared, appID: manifest.id)
+                            inspectedAssets[declared.name] = pack
+                            totalUnpacked += pack.unpackedBytes
+                            stagedAssets.append(StagedAsset(name: declared.name, mount: declared.mount, file: fileName,
+                                                            size: declared.size, sha256: declared.sha256,
+                                                            unpackedBytes: pack.unpackedBytes, source: sibling, reuse: reusable))
+                        } else if reusable {
+                            let estimate = roundUpToBlock(declared.size)
+                            totalUnpacked += estimate
+                            stagedAssets.append(StagedAsset(name: declared.name, mount: declared.mount, file: fileName,
+                                                            size: declared.size, sha256: declared.sha256,
+                                                            unpackedBytes: estimate, source: nil, reuse: true))
+                        } else {
+                            throw HandheldPackageProblem.invalid("missing asset pack \(fileName)")
+                        }
+                    }
+                    try HandheldAssetPack.validateSplitBundle(code: package, assets: inspectedAssets)
+                }
+                return (package, stagedAssets, totalUnpacked)
+            }.value
             // Checked for this card: dropped if it was closed, or another opened, meanwhile.
             guard generation == sessionGeneration, appsEditable else { return }
             let manifest = package.manifest
-            guard CardPlan.isInboxName(package.inboxName) else {
-                throw HandheldPackageProblem.invalid("the version \(manifest.version) has characters a card file name cannot hold")
-            }
             let staged = StagedPackage(id: manifest.id, version: manifest.version, kind: manifest.kind, file: package.inboxName, size: package.size,
-                                       sha256: package.sha256, unpackedBytes: package.unpackedBytes, source: url, store: nil, favorite: false,
+                                       sha256: package.sha256, unpackedBytes: totalUnpacked, source: url, store: nil, favorite: false,
                                        name: manifest.name(for: l.tag), capabilities: manifest.capabilities,
-                                       runtimeDependencies: manifest.runtimeDependencies)
+                                       runtimeDependencies: manifest.runtimeDependencies, assets: stagedAssets)
             let runtimes = try await resolveRuntimeDependencies(for: manifest.runtimeDependencies, extraOffers: [],
                                                               target: target, contents: self.session?.contents)
             guard generation == sessionGeneration, appsEditable else { return }
@@ -1245,7 +1350,11 @@ public final class CardModel {
                 unknownRuntimeCount += 1
             }
         }
-        return WriteSizeBreakdown(appBytes: cached.size, runtimeBytes: runtimeBytes,
+        let reusableAssetBytes = cached.splitAssets.filter {
+            Self.canReuseAssetOnCard(appID: cached.id, asset: $0.manifestAsset, in: contents)
+        }.reduce(UInt64(0)) { $0 + $1.size }
+        let appBytes = cached.totalSize > reusableAssetBytes ? cached.totalSize - reusableAssetBytes : cached.size
+        return WriteSizeBreakdown(appBytes: appBytes, runtimeBytes: runtimeBytes,
                                   runtimeCount: runtimeCount, unknownRuntimeCount: unknownRuntimeCount)
     }
 
@@ -1259,7 +1368,7 @@ public final class CardModel {
                 runtimeBytes += pkg.size
                 runtimeCount += 1
             } else {
-                appBytes += pkg.size
+                appBytes += pkg.totalTransferSize
             }
         }
         return WriteSizeBreakdown(appBytes: appBytes, runtimeBytes: runtimeBytes, runtimeCount: runtimeCount)
@@ -1275,7 +1384,7 @@ public final class CardModel {
         var unknownRuntimeCount = 0
         for id in chosen {
             guard let cached = handheld.packages[id] else { continue }
-            appBytes += cached.size
+            appBytes += cached.totalSize
             let specs = handheld.inspected[cached.sha256]?.manifest.runtimeDependencies ?? []
             let plan = planRuntimeDependencies(for: specs, extraOffers: cached.runtimes ?? [],
                                                target: .r36, contents: nil)
@@ -1426,6 +1535,9 @@ public final class CardModel {
             advance(to: checkStep)
             try await requireCheck()
             if let stage = try firstStage.get() {
+                if stage.plan?.schema == InboxPlan.splitSchema && !supportsInboxV2 {
+                    throw CardPageError.inboxUpgradeRequired
+                }
                 advance(to: stageStep)
                 try stop.checkpoint()
                 helperWriting = true
@@ -1470,7 +1582,7 @@ public final class CardModel {
                 try stop.checkpoint()
                 appsStarted = true
                 do {
-                    let result = try await client.install(installRequest(package)) { progress in
+                    let result = try await installPackageWithReuseFallback(package, using: client) { progress in
                         Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
                     }
                     apps[index].status = .done
@@ -1531,9 +1643,38 @@ public final class CardModel {
     }
 
     /// What `install` is asked for a package: from this Mac, or from the inbox an earlier write left it in.
+    /// Companion assets marked `reuse` send `reuse: true` with 0 B host transfer; on `reuse_invalid`,
+    /// `installPackageWithReuseFallback` fetches the missing `.gzla` and retries with `src`.
     func installRequest(_ package: StagedPackage) -> CardInstallRequest {
-        CardInstallRequest(source: package.source.map { .host($0) } ?? .inbox(package.file), size: package.size, sha256: package.sha256,
-                           id: package.id, origin: package.store, favorite: package.favorite)
+        let installAssets = package.assets.map { asset -> CardInstallAsset in
+            if asset.reuse {
+                return CardInstallAsset(name: asset.name, mount: asset.mount, size: asset.size, sha256: asset.sha256,
+                                        source: nil, reuse: true)
+            }
+            return CardInstallAsset(name: asset.name, mount: asset.mount, size: asset.size, sha256: asset.sha256,
+                                    source: asset.source.map { .host($0) } ?? .inbox(asset.file), reuse: false)
+        }
+        return CardInstallRequest(source: package.source.map { .host($0) } ?? .inbox(package.file), size: package.size, sha256: package.sha256,
+                                  id: package.id, origin: package.store, favorite: package.favorite, assets: installAssets)
+    }
+
+    /// Runs `client.install` for `package`; if `gizlet-card` reports `reuse_invalid`, ensures every
+    /// reused `.gzla` is present on this Mac (downloading from Store if needed) and retries once with `src`.
+    private func installPackageWithReuseFallback(_ package: StagedPackage, using client: CardToolClient,
+                                                 progress: @escaping @Sendable (CardProgress) -> Void) async throws -> CardInstallResult {
+        do {
+            return try await client.install(installRequest(package), progress: progress)
+        } catch let error as CardToolError where error.code == "reuse_invalid" && package.assets.contains(where: \.reuse) {
+            app.log.record("Card: on-card asset reuse for \(package.id) failed verification (\(error.message)); falling back to full .gzla transfer.")
+            var fallback = package
+            for index in fallback.assets.indices where fallback.assets[index].reuse {
+                let asset = fallback.assets[index]
+                let localURL = try await handheld.ensureAsset(asset, appID: package.id)
+                fallback.assets[index].source = localURL
+                fallback.assets[index].reuse = false
+            }
+            return try await client.install(installRequest(fallback), progress: progress)
+        }
     }
 
     /// The apps a write changes, none done yet: uninstalls, then installs, as `write` lists them.
@@ -1613,7 +1754,8 @@ public final class CardModel {
             var gone: [CardChange] = []
             for change in chosen where !kept.contains(where: { $0.key == change.key }) {
                 switch change {
-                case .install(let package) where package.source == nil && present[package.file] != package.size:
+                case .install(let package) where (package.source == nil && present[package.file] != package.size)
+                    || package.assets.contains(where: { !$0.reuse && $0.source == nil && present[$0.file] != $0.size }):
                     gone.append(change)
                 case .system(let system) where system.source == nil && present[system.directory] == nil:
                     gone.append(change)
@@ -1977,7 +2119,8 @@ public final class CardModel {
     /// Whether a favorite goes on the new card: downloaded, an R36 runs it, ticked, and a service confirmed.
     public func isChosenForErase(_ id: String) -> Bool {
         guard includeFavorites, let cached = handheld.packages[id], cached.packageKind != .runtime,
-              handheld.inspected[cached.sha256] != nil, fits(cached) == nil else { return false }
+              handheld.inspected[cached.sha256] != nil, fits(cached) == nil,
+              cached.splitAssets.allSatisfy({ handheld.cache.cachedAssetURL(for: $0) != nil }) else { return false }
         if cached.packageKind == .service { return checkedServices.contains(id) }
         return !uncheckedFavorites.contains(id)
     }
@@ -2004,7 +2147,7 @@ public final class CardModel {
         var runtimePackages: [StagedPackage] = []
         var seenRuntimes = Set<String>()
         for id in eraseCandidates.filter(isChosenForErase) {
-            guard let cached = handheld.packages[id], let pkg = staged(cached, favorite: true) else { continue }
+            guard let cached = handheld.packages[id], let pkg = staged(cached, favorite: true, onCard: CardContents(freeBytes: 0)) else { continue }
             let plan = planRuntimeDependencies(for: pkg.runtimeDependencies, extraOffers: cached.runtimes ?? [],
                                                target: .r36, contents: nil)
             for rt in plan.ready where seenRuntimes.insert(rt.id).inserted {
@@ -2021,7 +2164,7 @@ public final class CardModel {
         var runtimePackages: [StagedPackage] = []
         var seenRuntimes = Set<String>()
         for id in eraseCandidates.filter(isChosenForErase) {
-            guard let cached = handheld.packages[id], let pkg = staged(cached, favorite: true) else { continue }
+            guard let cached = handheld.packages[id], let pkg = staged(cached, favorite: true, onCard: CardContents(freeBytes: 0)) else { continue }
             let runtimes = try await resolveRuntimeDependencies(for: pkg.runtimeDependencies,
                                                               extraOffers: cached.runtimes ?? [],
                                                               target: target, contents: nil)
@@ -2238,6 +2381,10 @@ public final class CardModel {
             advance(to: next)
             try stop.checkpoint()
             let stage = try write.plan(made: [], id: InboxPlan.newID(), from: fromLine, created: Date())
+            if stage.plan?.schema == InboxPlan.splitSchema {
+                let info = try await client.info()
+                guard (info.info?.inbox ?? 1) >= 2 else { throw CardPageError.inboxUpgradeRequired }
+            }
             let result = try await client.stage(plan: stage.plan, files: stage.files, dirs: stage.dirs) { progress in
                 Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
             }
@@ -2249,7 +2396,7 @@ public final class CardModel {
             try stop.checkpoint()
             appsStarted = true
             do {
-                let result = try await client.install(installRequest(package)) { progress in
+                let result = try await installPackageWithReuseFallback(package, using: client) { progress in
                     Task { @MainActor [weak self] in self?.setFraction(progress.fraction) }
                 }
                 results[index].status = .done
@@ -2689,6 +2836,8 @@ public enum CardPageError: Error, Equatable, LocalizedError {
     case checkFailed([String])
     /// The image's system does not apply changes from a computer.
     case imageWithoutInbox
+    /// Staging a split-asset package into the inbox requires Gizlet OS with inbox schema 2.
+    case inboxUpgradeRequired
     /// The apps chosen for a new card do not fit on it by this many bytes; nothing was written.
     case notEnoughSpace(UInt64)
 
@@ -2697,6 +2846,7 @@ public enum CardPageError: Error, Equatable, LocalizedError {
         case .dataErrors: "The data partition has errors; the desktop does not change it"
         case .checkFailed(let problems): "The data partition check failed: \(problems.joined(separator: "; "))"
         case .imageWithoutInbox: "This image's system does not take apps from a computer; Gizlet OS 0.5.0 or later does"
+        case .inboxUpgradeRequired: "This card's Gizlet OS does not support split-asset packages in the inbox yet; update Gizlet OS first"
         case .notEnoughSpace(let missing): "The chosen apps do not fit on this card: \(missing) bytes short"
         }
     }

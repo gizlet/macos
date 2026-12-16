@@ -58,3 +58,56 @@ public func runtimeSpecProblem(_ spec: String) -> String? {
 public func isSHA256Hex(_ value: String) -> Bool {
     value.utf8.count == 64 && value.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
 }
+
+/// An asset pack name: 1–32 ASCII bytes matching `^[a-z0-9][a-z0-9._-]{0,31}$`,
+/// with no `..` substring.
+public func isValidAssetName(_ name: String) -> Bool {
+    let bytes = Array(name.utf8)
+    guard (1...32).contains(bytes.count), !name.contains("..") else { return false }
+    let first = bytes[0]
+    guard (0x61...0x7A).contains(first) || (0x30...0x39).contains(first) else { return false }
+    return bytes.dropFirst().allSatisfy { b in
+        (0x61...0x7A).contains(b) || (0x30...0x39).contains(b) || b == 0x2E || b == 0x5F || b == 0x2D
+    }
+}
+
+/// Whether `path` sits inside the reserved top-level `.gizlet/` directory (case-insensitive).
+public func isGizletReservedPath(_ path: String) -> Bool {
+    path.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first?.lowercased() == ".gizlet"
+}
+
+/// Whether `path`'s final segment is `manifest.json` (case-insensitive).
+public func hasManifestBasename(_ path: String) -> Bool {
+    path.split(separator: "/").last?.lowercased() == "manifest.json"
+}
+
+/// Why `mount` is not a valid asset mount path; nil when valid.
+/// Empty string `""` mounts at the app root. Non-empty mounts must be a normalized
+/// relative POSIX path (<= 200 UTF-8 bytes, no control chars) outside `.gizlet/`.
+public func assetMountProblem(_ mount: String) -> String? {
+    if mount.isEmpty { return nil }
+    if mount.utf8.count > 200 { return "is longer than 200 bytes" }
+    if mount.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }) { return "contains control characters" }
+    if let problem = relativePathProblem(mount) { return problem }
+    if isGizletReservedPath(mount) { return "cannot mount inside .gizlet/" }
+    return nil
+}
+
+public func isValidAssetMount(_ mount: String) -> Bool {
+    assetMountProblem(mount) == nil
+}
+
+/// Canonical `.gzla` file name for an app's split asset pack (`<id>-assets-<name>.gzla`).
+public func assetPackFileName(id: String, name: String) -> String {
+    "\(id)-assets-\(name).gzla"
+}
+
+/// Joins an asset mount prefix (possibly empty) with a relative path inside the `.gzla`.
+public func joinAssetMount(_ mount: String, _ relativePath: String) -> String {
+    mount.isEmpty ? relativePath : "\(mount)/\(relativePath)"
+}
+
+/// Canonical macOS path fold (NFD + lowercase), matching `ZipArchive` duplicate/collision checks.
+public func foldPackagePath(_ path: String) -> String {
+    path.decomposedStringWithCanonicalMapping.lowercased()
+}

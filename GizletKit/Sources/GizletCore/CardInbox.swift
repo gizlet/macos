@@ -5,6 +5,7 @@ import Foundation
 /// A package's `manifest.json` on the card, read leniently: a card may hold
 /// packages from Store versions this one does not know.
 public struct CardManifest: Decodable, Equatable, Sendable {
+    public var schema: Int?
     public var id: String?
     public var name: String?
     public var names: [String: String]?
@@ -18,6 +19,7 @@ public struct CardManifest: Decodable, Equatable, Sendable {
     public var platform: String?
     public var payload: String?
     public var rootfs: String?
+    public var assets: [ManifestAsset]?
 
     public func name(for language: String) -> String? { localized(names ?? [:], language) ?? name }
 
@@ -83,18 +85,21 @@ public struct CardOrigin: Decodable, Equatable, Sendable {
     public var tag: String?
     public var sha256: String?
     public var channel: StoreChannel
+    public var assets: [ManifestAsset]?
 
     enum CodingKeys: String, CodingKey {
-        case repo, category, version, tag, sha256, channel
+        case repo, category, version, tag, sha256, channel, assets
         case repositoryID = "repository_id"
     }
 
-    public init(repo: String, category: String? = nil, repositoryID: UInt64? = nil, version: String? = nil, channel: StoreChannel = .stable) {
+    public init(repo: String, category: String? = nil, repositoryID: UInt64? = nil, version: String? = nil,
+                channel: StoreChannel = .stable, assets: [ManifestAsset]? = nil) {
         self.repo = repo
         self.category = category
         self.repositoryID = repositoryID
         self.version = version
         self.channel = channel
+        self.assets = assets?.isEmpty == true ? nil : assets
     }
 
     public init(from decoder: Decoder) throws {
@@ -106,6 +111,8 @@ public struct CardOrigin: Decodable, Equatable, Sendable {
         tag = try? container.decodeIfPresent(String.self, forKey: .tag)
         sha256 = try? container.decodeIfPresent(String.self, forKey: .sha256)
         channel = (try? container.decodeIfPresent(StoreChannel.self, forKey: .channel)) ?? .stable
+        let decodedAssets = try? container.decodeIfPresent([ManifestAsset].self, forKey: .assets)
+        assets = decodedAssets?.isEmpty == true ? nil : decodedAssets
     }
 
     /// `owner/repo` for display; a hosted gizlet keeps its whole key, `gizlet.io/<owner>/<slug>`.
@@ -246,7 +253,7 @@ public struct CardContents: Decodable, Equatable, Sendable {
         info = try? container.decodeIfPresent(CardDeviceInfo.self, forKey: .info)
         if container.contains(.plan), (try? container.decodeNil(forKey: .plan)) == false {
             let plan = try? container.decode(InboxPlan.self, forKey: .plan)
-            self.plan = plan?.schema == InboxPlan.schema ? plan : nil
+            self.plan = plan.flatMap { InboxPlan.supportedSchemas.contains($0.schema) ? $0 : nil }
             planUnreadable = self.plan == nil
         }
         results = try? container.decodeIfPresent(InboxResults.self, forKey: .results)
@@ -318,8 +325,11 @@ private struct LossyMap<Value: Decodable>: Decodable {
 // MARK: plan.json
 
 /// `device/inbox/plan.json`: the changes the handheld makes at its next boot.
+/// Uses `schema: 1` when no change carries split assets and `schema: 2` when any change does.
 public struct InboxPlan: Codable, Equatable, Sendable {
     public static let schema = 1
+    public static let splitSchema = 2
+    public static let supportedSchemas: Set<Int> = [1, 2]
 
     public var schema: Int
     public var id: String
@@ -328,7 +338,7 @@ public struct InboxPlan: Codable, Equatable, Sendable {
     public var changes: [PlanChange]
 
     public init(id: String, from: String, created: String, changes: [PlanChange]) {
-        schema = Self.schema
+        schema = changes.contains { !($0.assets?.isEmpty ?? true) } ? Self.splitSchema : Self.schema
         self.id = id
         self.from = from
         self.created = created
@@ -355,6 +365,40 @@ public struct InboxPlan: Codable, Equatable, Sendable {
     }
 }
 
+/// One companion `.gzla` asset pack inside a `plan.json` `install` change (Inbox schema 2).
+public struct PlanAsset: Codable, Equatable, Hashable, Sendable {
+    public var name: String
+    public var mount: String
+    public var size: UInt64
+    public var sha256: String
+    public var file: String?
+    public var reuse: Bool?
+
+    public init(name: String, mount: String = "", size: UInt64, sha256: String, file: String? = nil, reuse: Bool? = nil) {
+        self.name = name
+        self.mount = mount
+        self.size = size
+        self.sha256 = sha256
+        self.file = file
+        self.reuse = reuse == true ? true : nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, mount, size, sha256, file, reuse
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        mount = try container.decodeIfPresent(String.self, forKey: .mount) ?? ""
+        size = try container.decode(UInt64.self, forKey: .size)
+        sha256 = try container.decode(String.self, forKey: .sha256)
+        file = try container.decodeIfPresent(String.self, forKey: .file)
+        let r = try container.decodeIfPresent(Bool.self, forKey: .reuse)
+        reuse = r == true ? true : nil
+    }
+}
+
 /// One change of a plan: `uninstall`, `install` (a new install or an update) or `system`.
 public struct PlanChange: Codable, Equatable, Sendable {
     public var op: String
@@ -370,9 +414,10 @@ public struct PlanChange: Codable, Equatable, Sendable {
     public var favorite: Bool?
     public var tag: String?
     public var dir: String?
+    public var assets: [PlanAsset]?
 
     enum CodingKeys: String, CodingKey {
-        case op, id, kind, file, version, size, sha256, repo, channel, favorite, tag, dir
+        case op, id, kind, file, version, size, sha256, repo, channel, favorite, tag, dir, assets
         case repositoryID = "repository_id"
     }
 
@@ -447,6 +492,48 @@ extension InboxResults.Result {
 
 // MARK: Changes
 
+/// One companion `.gzla` asset pack belonging to a `StagedPackage`.
+public struct StagedAsset: Equatable, Hashable, Sendable {
+    public var name: String
+    public var mount: String
+    /// Its `.gzla` filename in `device/inbox/` (or canonical `<id>-assets-<name>.gzla`).
+    public var file: String
+    public var size: UInt64
+    public var sha256: String
+    /// What its files take once unpacked, in 4 KiB blocks.
+    public var unpackedBytes: UInt64
+    /// Local `.gzla` file on this Mac; nil when already in `device/inbox/` or reusing on-card.
+    public var source: URL?
+    /// Reuse the already-installed verified copy on the card (0 B transfer).
+    public var reuse: Bool
+    /// Store download URL for on-demand fallback if on-card reuse verification fails (`reuse_invalid`).
+    public var downloadURL: URL?
+
+    public init(name: String, mount: String = "", file: String, size: UInt64, sha256: String, unpackedBytes: UInt64,
+                source: URL?, reuse: Bool = false, downloadURL: URL? = nil) {
+        self.name = name
+        self.mount = mount
+        self.file = file
+        self.size = size
+        self.sha256 = sha256
+        self.unpackedBytes = unpackedBytes
+        self.source = source
+        self.reuse = reuse
+        self.downloadURL = downloadURL
+    }
+
+    public var manifestAsset: ManifestAsset {
+        ManifestAsset(name: name, mount: mount, size: size, sha256: sha256)
+    }
+
+    /// Its entry in `plan.json`: omits `file` when reusing on-card with no staged inbox file.
+    public var planAsset: PlanAsset {
+        PlanAsset(name: name, mount: mount, size: size, sha256: sha256,
+                  file: reuse ? nil : file,
+                  reuse: reuse ? true : nil)
+    }
+}
+
 /// A package the card will install: a file from the handheld cache or a local
 /// `.gzl`, or one already in the inbox from an earlier write (`source` nil).
 public struct StagedPackage: Equatable, Sendable {
@@ -457,7 +544,7 @@ public struct StagedPackage: Equatable, Sendable {
     public var file: String
     public var size: UInt64
     public var sha256: String
-    /// What it takes once unpacked, in 4 KiB blocks.
+    /// What it takes once unpacked, in 4 KiB blocks (code + all declared assets).
     public var unpackedBytes: UInt64
     public var source: URL?
     public var store: StoreReference?
@@ -468,10 +555,12 @@ public struct StagedPackage: Equatable, Sendable {
     public var capabilities: [String]?
     /// Shared runtime specs this package depends on, when this Mac read it; not part of the plan.
     public var runtimeDependencies: [String]
+    /// Companion `.gzla` asset packs for a Schema 4 split package.
+    public var assets: [StagedAsset]
 
     public init(id: String, version: String, kind: PackageKind, file: String, size: UInt64, sha256: String, unpackedBytes: UInt64,
                 source: URL?, store: StoreReference?, favorite: Bool, name: String? = nil, capabilities: [String]? = nil,
-                runtimeDependencies: [String] = []) {
+                runtimeDependencies: [String] = [], assets: [StagedAsset] = []) {
         self.id = id
         self.version = version
         self.kind = kind
@@ -485,11 +574,18 @@ public struct StagedPackage: Equatable, Sendable {
         self.name = name
         self.capabilities = capabilities
         self.runtimeDependencies = runtimeDependencies
+        self.assets = assets
     }
+
+    public var isSplit: Bool { !assets.isEmpty }
+    public var totalTransferSize: UInt64 { size + assets.filter { !$0.reuse }.reduce(0) { $0 + $1.size } }
+    public var totalPackageSize: UInt64 { size + assets.reduce(0) { $0 + $1.size } }
 
     public var change: PlanChange {
         PlanChange(op: "install", id: id, kind: kind.rawValue, file: file, version: version, size: size, sha256: sha256,
-                   repo: store?.repo, repositoryID: store?.repositoryID, channel: store?.channel.rawValue, favorite: favorite ? true : nil)
+                   repo: store?.repo, repositoryID: store?.repositoryID, channel: store?.channel.rawValue,
+                   favorite: favorite ? true : nil,
+                   assets: assets.isEmpty ? nil : assets.map(\.planAsset))
     }
 }
 
@@ -623,6 +719,7 @@ public enum CardPlan {
         var uninstalls: [PlanChange] = [], runtimeUninstalls: [PlanChange] = []
         var runtimeInstalls: [PlanChange] = [], otherInstalls: [PlanChange] = [], systems: [PlanChange] = []
         var files: [CardStageFile] = [], dirs: [CardStageDirectory] = []
+        var seenFiles = Set<String>()
         for change in changes {
             switch change {
             case .uninstall(_, let kind):
@@ -638,7 +735,16 @@ public enum CardPlan {
                 } else {
                     otherInstalls.append(change.planChange)
                 }
-                files.append(CardStageFile(name: package.file, src: package.source?.path, size: package.size, sha256: package.sha256))
+                if seenFiles.insert(package.file).inserted {
+                    files.append(CardStageFile(name: package.file, src: package.source?.path, size: package.size, sha256: package.sha256))
+                }
+                for asset in package.assets {
+                    guard let assetFile = asset.planAsset.file else { continue }
+                    guard isInboxName(assetFile) else { throw CardPlanError.badName(assetFile) }
+                    if seenFiles.insert(assetFile).inserted {
+                        files.append(CardStageFile(name: assetFile, src: asset.source?.path, size: asset.size, sha256: asset.sha256))
+                    }
+                }
             case .system(let system):
                 guard isInboxName(system.directory) else { throw CardPlanError.badName(system.directory) }
                 systems.append(change.planChange)
@@ -652,16 +758,24 @@ public enum CardPlan {
 
     /// Checks, before anything is written, that every file and folder the
     /// changes copy from this Mac is still there as it was checked: each
-    /// package with its size and SHA-256, each system update with its manifest.
+    /// package (and non-reused `.gzla` asset pack) with its size and SHA-256,
+    /// each system update with its manifest.
     public static func checkSources(_ changes: [CardChange]) throws {
         let fm = FileManager.default
         for change in changes {
             switch change {
             case .install(let package):
-                guard let source = package.source else { continue }
-                let attributes = try? fm.attributesOfItem(atPath: source.path)
-                guard attributes?[.type] as? FileAttributeType == .typeRegular, attributes?[.size] as? UInt64 == package.size,
-                      (try? sha256(of: source)) == package.sha256 else { throw CardPlanError.sourceChanged(package.file) }
+                if let source = package.source {
+                    let attributes = try? fm.attributesOfItem(atPath: source.path)
+                    guard attributes?[.type] as? FileAttributeType == .typeRegular, attributes?[.size] as? UInt64 == package.size,
+                          (try? sha256(of: source)) == package.sha256 else { throw CardPlanError.sourceChanged(package.file) }
+                }
+                for asset in package.assets where !asset.reuse {
+                    guard let source = asset.source else { continue }
+                    let attributes = try? fm.attributesOfItem(atPath: source.path)
+                    guard attributes?[.type] as? FileAttributeType == .typeRegular, attributes?[.size] as? UInt64 == asset.size,
+                          (try? sha256(of: source)) == asset.sha256 else { throw CardPlanError.sourceChanged(asset.file) }
+                }
             case .system(let system):
                 guard let source = system.source else { continue }
                 var isDirectory: ObjCBool = false
@@ -675,13 +789,21 @@ public enum CardPlan {
 
     /// The files and folders on this Mac the changes copy, which must stay until they are written or dropped.
     public static func sources(of changes: [CardChange]) -> Set<URL> {
-        Set(changes.compactMap { change -> URL? in
+        var result = Set<URL>()
+        for change in changes {
             switch change {
-            case .install(let package): package.source?.standardizedFileURL
-            case .system(let system): system.source?.standardizedFileURL
-            case .uninstall: nil
+            case .install(let package):
+                if let source = package.source { result.insert(source.standardizedFileURL) }
+                for asset in package.assets {
+                    if let source = asset.source { result.insert(source.standardizedFileURL) }
+                }
+            case .system(let system):
+                if let source = system.source { result.insert(source.standardizedFileURL) }
+            case .uninstall:
+                break
             }
-        })
+        }
+        return result
     }
 
     /// The installs among `changes` of packages that have no row of their own
@@ -727,10 +849,30 @@ public enum CardPlan {
                 if let repo = change.repo {
                     store = StoreReference(repo: repo, repositoryID: change.repositoryID, channel: StoreChannel(rawValue: change.channel ?? "") ?? .stable)
                 }
+                var stagedAssets: [StagedAsset] = []
+                if let planAssets = change.assets, !planAssets.isEmpty {
+                    for pa in planAssets {
+                        let reuse = pa.reuse == true
+                        if let assetFile = pa.file {
+                            guard present[assetFile] == pa.size else { return nil }
+                            let assetUnpacked = unpackedSizes[pa.sha256] ?? entries[assetFile]?.unpackedEstimate ?? roundUpToBlock(pa.size)
+                            stagedAssets.append(StagedAsset(name: pa.name, mount: pa.mount, file: assetFile, size: pa.size,
+                                                            sha256: pa.sha256, unpackedBytes: assetUnpacked, source: nil, reuse: reuse))
+                        } else if reuse {
+                            let assetUnpacked = unpackedSizes[pa.sha256] ?? roundUpToBlock(pa.size)
+                            stagedAssets.append(StagedAsset(name: pa.name, mount: pa.mount, file: assetPackFileName(id: id, name: pa.name),
+                                                            size: pa.size, sha256: pa.sha256, unpackedBytes: assetUnpacked, source: nil, reuse: true))
+                        } else {
+                            return nil
+                        }
+                    }
+                }
+                let codeUnpacked = unpackedSizes[sha256] ?? entries[file]?.unpackedEstimate ?? roundUpToBlock(size)
+                let totalUnpacked = codeUnpacked + stagedAssets.reduce(UInt64(0)) { $0 + $1.unpackedBytes }
                 return .install(StagedPackage(id: id, version: version, kind: PackageKind(rawValue: change.kind ?? "") ?? .app, file: file,
                                               size: size, sha256: sha256,
-                                              unpackedBytes: unpackedSizes[sha256] ?? entries[file]?.unpackedEstimate ?? roundUpToBlock(size), source: nil,
-                                              store: store, favorite: change.favorite ?? false))
+                                              unpackedBytes: totalUnpacked, source: nil,
+                                              store: store, favorite: change.favorite ?? false, assets: stagedAssets))
             case "system":
                 guard let tag = change.tag, let bytes = present[SystemStage.directoryName(tag)] else { return nil }
                 return .system(SystemStage(tag: tag, source: nil, bytes: bytes))
@@ -882,10 +1024,18 @@ public struct CardSpace: Equatable, Sendable {
         let direct = changes.filter { $0.isDirect(appsDirect: appsDirect) }
         let handheld = changes.filter { !$0.isDirect(appsDirect: appsDirect) }
         var stage: UInt64 = 0
+        var stagedNames = Set<String>()
         for change in handheld {
             switch change {
-            case .install(let package) where package.source != nil && present[package.file] != package.size:
-                stage += roundUpToBlock(package.size)
+            case .install(let package):
+                if package.source != nil && present[package.file] != package.size && stagedNames.insert(package.file).inserted {
+                    stage += roundUpToBlock(package.size)
+                }
+                for asset in package.assets where !asset.reuse {
+                    if asset.source != nil && present[asset.file] != asset.size && stagedNames.insert(asset.file).inserted {
+                        stage += roundUpToBlock(asset.size)
+                    }
+                }
             case .system(let system) where system.source != nil && present[system.directory] == nil:
                 stage += system.bytes
             default:
@@ -893,7 +1043,12 @@ public struct CardSpace: Equatable, Sendable {
             }
         }
         // The margin covers what writing adds besides the files; nothing from this Mac, none is needed.
-        let copiesApps = changes.contains { if case .install(let package) = $0 { package.kind != .service && package.source != nil } else { false } }
+        let copiesApps = changes.contains {
+            if case .install(let package) = $0 {
+                return package.kind != .service && (package.source != nil || package.assets.contains { !$0.reuse && $0.source != nil })
+            }
+            return false
+        }
         let margin = stage > 0 || copiesApps ? reserve : 0
         var shortfall = Int64(stage + (stage > 0 ? reserve : 0)) - Int64(free)
         // The stage writes its files and the plan, then deletes what the plan no longer names.
@@ -901,20 +1056,35 @@ public struct CardSpace: Equatable, Sendable {
         // This Mac: apps uninstalled, then installed one at a time beside the version each replaces.
         for case .uninstall(let id, _) in direct { available += Int64(installed[id] ?? 0) }
         for case .install(let package) in direct {
-            shortfall = max(shortfall, Int64(package.unpackedBytes + margin) - available)
-            available += Int64(installed[package.id] ?? 0) - Int64(package.unpackedBytes)
+            let reused = package.assets.filter(\.reuse).reduce(UInt64(0)) { $0 + $1.unpackedBytes }
+            let neededUnpacked = package.unpackedBytes > reused ? package.unpackedBytes - reused : 0
+            let oldBytes = installed[package.id] ?? 0
+            let freedOld = oldBytes > reused ? oldBytes - reused : 0
+            shortfall = max(shortfall, Int64(neededUnpacked + margin) - available)
+            available += Int64(freedOld) - Int64(neededUnpacked)
         }
         // The stage after the apps deletes the packages of those installed from the inbox.
-        for case .install(let package) in direct where package.source == nil {
-            available += Int64(present[package.file].map { roundUpToBlock($0) } ?? 0)
+        for case .install(let package) in direct {
+            if package.source == nil {
+                available += Int64(present[package.file].map { roundUpToBlock($0) } ?? 0)
+            }
+            for asset in package.assets where !asset.reuse && asset.source == nil {
+                available += Int64(present[asset.file].map { roundUpToBlock($0) } ?? 0)
+            }
         }
         // The handheld, at its next start: uninstalls, then installs, then the system.
         for case .uninstall(let id, _) in handheld { available += Int64(installed[id] ?? 0) }
         for change in handheld {
             switch change {
             case .install(let package):
-                shortfall = max(shortfall, Int64(package.unpackedBytes + margin) - available)
-                available += Int64(roundUpToBlock(package.size)) + Int64(installed[package.id] ?? 0) - Int64(package.unpackedBytes)
+                let reused = package.assets.filter(\.reuse).reduce(UInt64(0)) { $0 + $1.unpackedBytes }
+                let neededUnpacked = package.unpackedBytes > reused ? package.unpackedBytes - reused : 0
+                let oldBytes = installed[package.id] ?? 0
+                let freedOld = oldBytes > reused ? oldBytes - reused : 0
+                let stagedArchiveBytes = roundUpToBlock(package.size)
+                    + package.assets.filter { !$0.reuse }.reduce(UInt64(0)) { $0 + roundUpToBlock($1.size) }
+                shortfall = max(shortfall, Int64(neededUnpacked + margin) - available)
+                available += Int64(stagedArchiveBytes) + Int64(freedOld) - Int64(neededUnpacked)
             case .system(let system):
                 shortfall = max(shortfall, Int64(system.bytes + margin) - available)
             default:
