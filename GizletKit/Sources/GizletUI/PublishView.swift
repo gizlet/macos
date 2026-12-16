@@ -955,7 +955,10 @@ private struct UploadProject: View {
             }
             if !scan.inspect.assets.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(l("Shared assets (.gzla)", "共享资源包（.gzla）", "共有アセット（.gzla）", "共享資源包（.gzla）"))
+                    let hasLocalOnly = scan.inspect.assets.contains { !$0.download }
+                    Text(hasLocalOnly
+                         ? l("Asset slots", "资源槽位", "アセットスロット", "資源槽位")
+                         : l("Shared assets (.gzla)", "共享资源包（.gzla）", "共有アセット（.gzla）", "共享資源包（.gzla）"))
                         .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                     assetRows(publish, scan)
                 }
@@ -1024,60 +1027,105 @@ private struct UploadProject: View {
                  "\(packages) 個套件和 \(files) 個商店檔案\(assetSuffix)，共 \(size)")
     }
 
-    /// One row per `[[assets]]` slot `gizlet.toml` declares, with "Use previous · 0 B" toggle and `.gzla` picker.
+    /// One row per `[[assets]]` slot `gizlet.toml` declares, with "Use previous · 0 B" toggle and `.gzla` picker
+    /// for hosted slots, or a "Not uploaded (local lookup)" badge for `download = false` local slots.
     @ViewBuilder private func assetRows(_ publish: PublishModel, _ scan: ProjectScan) -> some View {
         InsetList {
             ForEach(Array(scan.inspect.assets.enumerated()), id: \.element.name) { index, wanted in
-                let isReused = scan.reusedAssets.contains { $0.name == wanted.name }
-                let local = scan.assets.first { $0.name == wanted.name } ?? scan.discoveredAssets[wanted.name]
-                let prev = scan.reusableAssetOptions[wanted.name]
-                let missing = !isReused && !scan.assets.contains { $0.name == wanted.name }
                 if index > 0 { Divider().padding(.leading, 46) }
-                HStack(spacing: 10) {
-                    IconTile(symbol: "archivebox", tint: missing ? .orange : isReused ? .green : .secondary, size: 26)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(wanted.name).fontWeight(.medium)
-                            Text(wanted.mount.isEmpty ? "/" : wanted.mount)
-                                .font(.caption.monospaced()).foregroundStyle(.secondary)
+                if !wanted.download {
+                    HStack(spacing: 10) {
+                        IconTile(symbol: wanted.kind == .file ? "doc" : "folder", tint: .secondary, size: 26)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(wanted.displayTitle(for: l.tag)).fontWeight(.medium)
+                                if wanted.displayTitle(for: l.tag) != wanted.name {
+                                    Text(wanted.name).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                }
+                                Text(wanted.mount.isEmpty ? "/" : wanted.mount)
+                                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                                if !wanted.required {
+                                    Text(l("Optional", "可选", "任意", "可選"))
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6).padding(.vertical, 1)
+                                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Text(l("Not uploaded (local lookup)", "不上传（本地查找）", "アップロードなし（ローカル検索）", "不上傳（本地查找）"))
+                                .font(.caption).foregroundStyle(.secondary)
                         }
-                        if isReused, let prev {
-                            let localDiffers = local.map { $0.sha256 != prev.sha256 } ?? false
-                            Text(localDiffers
-                                 ? l("Use previous · 0 B (local .gzla differs)", "沿用上一版 · 0 B（本地 .gzla 有变动）",
-                                     "前回を再利用 · 0 B（ローカル .gzla に変更あり）", "沿用上一版 · 0 B（本地 .gzla 有變動）")
-                                 : l("Use previous · 0 B", "沿用上一版 · 0 B", "前回を再利用 · 0 B", "沿用上一版 · 0 B"))
-                                .font(.caption).foregroundStyle(localDiffers ? .orange : .secondary)
-                        } else if let chosen = scan.assets.first(where: { $0.name == wanted.name }) {
-                            Text("\(chosen.url.lastPathComponent) · \(l.bytes(chosen.size))")
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                        } else {
-                            Text(wanted.file)
-                                .font(.caption.monospaced()).foregroundStyle(.orange).lineLimit(1).truncationMode(.middle)
-                        }
+                        Spacer(minLength: 8)
+                        Text(l("Not uploaded (local lookup)", "不上传（本地查找）", "アップロードなし（ローカル検索）", "不上傳（本地查找）"))
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.blue)
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(Color.green)
                     }
-                    Spacer(minLength: 8)
-                    if isReused, let local {
-                        Button(l("Use Local", "改用本地", "ローカルを使う", "改用本地")) {
-                            publish.setAssetReuse(wanted.name, reuse: false, for: state.repo)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                } else {
+                    let isReused = scan.reusedAssets.contains { $0.name == wanted.name }
+                    let local = scan.assets.first { $0.name == wanted.name } ?? scan.discoveredAssets[wanted.name]
+                    let prev = scan.reusableAssetOptions[wanted.name]
+                    let missing = !isReused && !scan.assets.contains { $0.name == wanted.name }
+                    HStack(spacing: 10) {
+                        IconTile(symbol: "archivebox", tint: missing ? .orange : isReused ? .green : .secondary, size: 26)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(wanted.displayTitle(for: l.tag)).fontWeight(.medium)
+                                if wanted.displayTitle(for: l.tag) != wanted.name {
+                                    Text(wanted.name).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                }
+                                Text(wanted.mount.isEmpty ? "/" : wanted.mount)
+                                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                                if !wanted.required {
+                                    Text(l("Optional DLC", "可选 DLC", "任意 DLC", "可選 DLC"))
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6).padding(.vertical, 1)
+                                        .background(Color.purple.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(.purple)
+                                }
+                            }
+                            if isReused, let prev {
+                                let localDiffers = local.map { $0.sha256 != prev.sha256 } ?? false
+                                Text(localDiffers
+                                     ? l("Use previous · 0 B (local .gzla differs)", "沿用上一版 · 0 B（本地 .gzla 有变动）",
+                                         "前回を再利用 · 0 B（ローカル .gzla に変更あり）", "沿用上一版 · 0 B（本地 .gzla 有變動）")
+                                     : l("Use previous · 0 B", "沿用上一版 · 0 B", "前回を再利用 · 0 B", "沿用上一版 · 0 B"))
+                                    .font(.caption).foregroundStyle(localDiffers ? .orange : .secondary)
+                            } else if let chosen = scan.assets.first(where: { $0.name == wanted.name }) {
+                                Text("\(chosen.url.lastPathComponent) · \(l.bytes(chosen.size))")
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            } else {
+                                Text(wanted.file)
+                                    .font(.caption.monospaced()).foregroundStyle(.orange).lineLimit(1).truncationMode(.middle)
+                            }
+                        }
+                        Spacer(minLength: 8)
+                        if isReused, let local {
+                            Button(l("Use Local", "改用本地", "ローカルを使う", "改用本地")) {
+                                publish.setAssetReuse(wanted.name, reuse: false, for: state.repo)
+                            }
+                            .controlSize(.small)
+                            .help(l.bytes(local.size))
+                        } else if !isReused, prev != nil {
+                            Button(l("Use Previous · 0 B", "沿用上一版 · 0 B", "前回を再利用 · 0 B", "沿用上一版 · 0 B")) {
+                                publish.setAssetReuse(wanted.name, reuse: true, for: state.repo)
+                            }
+                            .controlSize(.small)
+                        }
+                        Button(l("Choose .gzla…", "选择 .gzla…", ".gzla を選択…", "選擇 .gzla…")) {
+                            pickingAsset = wanted.name
+                            choosingAsset = true
                         }
                         .controlSize(.small)
-                        .help(l.bytes(local.size))
-                    } else if !isReused, prev != nil {
-                        Button(l("Use Previous · 0 B", "沿用上一版 · 0 B", "前回を再利用 · 0 B", "沿用上一版 · 0 B")) {
-                            publish.setAssetReuse(wanted.name, reuse: true, for: state.repo)
-                        }
-                        .controlSize(.small)
+                        Image(systemName: missing ? "xmark.circle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(missing ? Color.orange : Color.green)
                     }
-                    Button(l("Choose .gzla…", "选择 .gzla…", ".gzla を選択…", "選擇 .gzla…")) {
-                        pickingAsset = wanted.name
-                        choosingAsset = true
-                    }
-                    .controlSize(.small)
-                    Image(systemName: missing ? "xmark.circle.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(missing ? Color.orange : Color.green)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
                 }
-                .padding(.horizontal, 10).padding(.vertical, 8)
             }
         }
     }

@@ -102,7 +102,8 @@ public struct HandheldPackage: Equatable, Sendable {
             }
             if let entry = manifest.nonEmptyEntry, manifest.kind != .runtime && manifest.payload == nil {
                 let hasRunner = !(manifest.runner?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                if !(manifest.isSplit && hasRunner) {
+                let entryInLocal = manifest.effectiveSchema >= 5 && manifest.entryInLocalAsset(entry)
+                if !(manifest.isSplit && hasRunner) && !entryInLocal {
                     guard zip.entry(named: entry) != nil else { throw PackageError.invalid("no entry file \(entry)") }
                 }
             }
@@ -140,16 +141,19 @@ public struct HandheldAssetPack: Equatable, Sendable {
 
     /// Reads and checks a `.gzla` file against its declared `ManifestAsset` and app ID without unpacking to disk.
     public static func inspect(_ url: URL, expected: ManifestAsset, appID: String) throws -> HandheldAssetPack {
+        guard expected.download, let expectedSize = expected.size, let expectedSHA = expected.sha256 else {
+            throw HandheldPackageProblem.invalid("asset \(expected.name) is not a downloadable pack")
+        }
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         guard attributes?[.type] as? FileAttributeType == .typeRegular else {
             throw HandheldPackageProblem.invalid("\(url.lastPathComponent) is not a regular file")
         }
         let size = (attributes?[.size] as? UInt64) ?? 0
-        guard size > 0, size <= Manifest.maxAssetPackBytes, size == expected.size else {
-            throw HandheldPackageProblem.invalid("\(url.lastPathComponent) has the wrong size (\(size) bytes, expected \(expected.size))")
+        guard size > 0, size <= Manifest.maxAssetPackBytes, size == expectedSize else {
+            throw HandheldPackageProblem.invalid("\(url.lastPathComponent) has the wrong size (\(size) bytes, expected \(expectedSize))")
         }
         let actualSHA = try GizletCore.sha256(of: url)
-        guard actualSHA == expected.sha256 else {
+        guard actualSHA == expectedSHA else {
             throw HandheldPackageProblem.invalid("\(url.lastPathComponent) does not match its checksum")
         }
         let zip: ZipArchive
@@ -247,10 +251,13 @@ public struct HandheldAssetPack: Equatable, Sendable {
                 try claims.claim(entry.name, isDirectory: entry.isDirectory)
                 if !entry.isDirectory { regularMounted.insert(foldPackagePath(entry.name)) }
             }
-            var allPresent = true
-            for declared in code.manifest.splitAssets {
+            for declared in code.manifest.localOnlyAssets where !declared.mount.isEmpty {
+                try claims.claim(declared.mount, isDirectory: declared.kind == .dir)
+            }
+            var allHostedPresent = true
+            for declared in code.manifest.hostedAssets {
                 guard let pack = assets[declared.name] else {
-                    allPresent = false
+                    if declared.required { allHostedPresent = false }
                     continue
                 }
                 totalEntries += pack.entryCount
@@ -269,10 +276,13 @@ public struct HandheldAssetPack: Equatable, Sendable {
                     if !entry.isDirectory { regularMounted.insert(foldPackagePath(mounted)) }
                 }
             }
-            if allPresent, let entryRel = code.manifest.nonEmptyEntry,
+            if allHostedPresent, let entryRel = code.manifest.nonEmptyEntry,
                code.manifest.kind != .runtime && code.manifest.payload == nil {
-                guard regularMounted.contains(foldPackagePath(entryRel)) else {
-                    throw PackageError.invalid("no entry file \(entryRel)")
+                let entryInLocal = code.manifest.effectiveSchema >= 5 && code.manifest.entryInLocalAsset(entryRel)
+                if !entryInLocal {
+                    guard regularMounted.contains(foldPackagePath(entryRel)) else {
+                        throw PackageError.invalid("no entry file \(entryRel)")
+                    }
                 }
             }
         } catch let error as PackageError {
@@ -288,6 +298,7 @@ extension PackageError {
         case .invalid(let message), .unsupported(let message), .io(let message): message
         case .running(let id), .notInstalled(let id): id
         case .assetReuseInvalid(let name, let reason): "cannot reuse asset \(name): \(reason)"
+        case .assetRequired(let name): "asset \(name) is required and cannot be removed"
         }
     }
 }

@@ -539,8 +539,8 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         let cache = HandheldCache(directory: directory)
         let package = handheldPackage(target: CardTarget.musl)
         let session = StubProtocol.session([
-            "\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=1": noGNU,
-            "\(installURL)?target=\(CardTarget.musl)&tier=lite&channel=stable&split=1": offer(package),
+            "\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=2": noGNU,
+            "\(installURL)?target=\(CardTarget.musl)&tier=lite&channel=stable&split=2": offer(package),
         ])
         let cached = try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session)
         let name = "io.gizlet.live-0.9.1-\(CardTarget.musl)-lite.gzl"
@@ -557,7 +557,7 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         let directory = try temporaryDirectory()
         let cache = HandheldCache(directory: directory)
         let first = handheldPackage(version: "0.9.1", target: gnu)
-        var session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=dev&split=1": offer(first, version: "0.9.1", target: gnu)])
+        var session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=dev&split=2": offer(first, version: "0.9.1", target: gnu)])
         _ = try await cache.update(repo: "github.com/gizlet/live", channel: .dev, site: site, session: session)
         // The same package again is not downloaded again.
         let download = "https://dl.test/live-0.9.1-\(gnu).gzl"
@@ -565,7 +565,7 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         _ = try await cache.update(repo: "github.com/gizlet/live", channel: .dev, site: site, session: session)
         #expect(StubProtocol.requests.filter { $0.url?.absoluteString == download }.count == downloads)
         let second = handheldPackage(version: "0.9.2", target: gnu)
-        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=dev&split=1": offer(second, version: "0.9.2", target: gnu)])
+        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=dev&split=2": offer(second, version: "0.9.2", target: gnu)])
         let newer = try await cache.update(repo: "github.com/gizlet/live", channel: .dev, site: site, session: session)
         #expect(newer.version == "0.9.2")
         #expect(cache.package("io.gizlet.live") == newer)
@@ -586,7 +586,7 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         let directory = try temporaryDirectory()
         let cache = HandheldCache(directory: directory)
         let good = handheldPackage(version: "0.9.5", target: gnu)
-        let session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=1": offer(good, version: "0.9.5", target: gnu)])
+        let session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=2": offer(good, version: "0.9.5", target: gnu)])
         let cached = try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session)
         let file = try #require(cached.url)
         var damaged = good
@@ -632,7 +632,7 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         let directory = try temporaryDirectory()
         let cache = HandheldCache(directory: directory)
         let package = handheldPackage(version: "2.0.0", target: gnu)
-        let session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=1": offer(package, version: "2.0.0", target: gnu)])
+        let session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=2": offer(package, version: "2.0.0", target: gnu)])
         let folder = directory.appendingPathComponent("io.gizlet.live")
         StubProtocol.onLoad["https://dl.test/live-2.0.0-\(gnu).gzl"] = {
             // As collectGarbage or a refresh would, while the download is under way.
@@ -658,7 +658,7 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
               {"file": "live.gzl", "target": "\(gnu)", "tier": "lite", "size": \(spare.count), "sha256": "\(sha256(of: spare))", "url": "\(spareURL)"}]}
             """
         let session = StubProtocol.session([
-            "\(installURL)?target=\(gnu)&tier=lite&channel=dev&split=1": offer(handheldPackage(version: "0.9.1", target: gnu), version: "0.9.1", target: gnu),
+            "\(installURL)?target=\(gnu)&tier=lite&channel=dev&split=2": offer(handheldPackage(version: "0.9.1", target: gnu), version: "0.9.1", target: gnu),
             "https://store.test/api/v1/gizlets/github.com/gizlet/live/releases/v0.9.0": .init(status: 200, body: Data(release.utf8)),
             spareURL: .init(status: 200, body: spare),
         ])
@@ -691,9 +691,9 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
               {"file": "live.gzl", "target": "\(gnu)", "tier": "lite", "size": \(older.count), "sha256": "\(sha256(of: older))", "url": "\(olderURL)"}]}
             """
         let session = StubProtocol.session([
-            "\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=1": noGNU,
-            "\(installURL)?target=\(CardTarget.musl)&tier=lite&channel=stable&split=1": noGNU,
-            "\(installURL)?target=aarch64-apple-darwin&tier=full&channel=stable&split=1": offer(Data("mac".utf8), version: "0.9.0", target: "aarch64-apple-darwin"),
+            "\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=2": noGNU,
+            "\(installURL)?target=\(CardTarget.musl)&tier=lite&channel=stable&split=2": noGNU,
+            "\(installURL)?target=aarch64-apple-darwin&tier=full&channel=stable&split=2": offer(Data("mac".utf8), version: "0.9.0", target: "aarch64-apple-darwin"),
             "https://store.test/api/v1/gizlets/github.com/gizlet/live/releases/v0.8.0": .init(status: 200, body: Data(release.utf8)),
             olderURL: .init(status: 200, body: older),
         ])
@@ -717,13 +717,13 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         let detail = #"{"repo": "github.com/gizlet/live", "id": "io.gizlet.live", "name": "Live", "kind": "app", "targets": ["aarch64-apple-darwin"], "tiers": ["full"]}"#
         let notFound = StubProtocol.Response(status: 404, body: Data(#"{"error": {"code": "not_found", "message": "no stable release"}}"#.utf8))
         let session = StubProtocol.session([
-            "\(installURL)?target=\(gnu)&tier=lite&channel=dev&split=1": noGNU,
-            "\(installURL)?target=\(CardTarget.musl)&tier=lite&channel=dev&split=1": noGNU,
+            "\(installURL)?target=\(gnu)&tier=lite&channel=dev&split=2": noGNU,
+            "\(installURL)?target=\(CardTarget.musl)&tier=lite&channel=dev&split=2": noGNU,
             "https://store.test/api/v1/gizlets/github.com/gizlet/live/releases/v0.7.0": .init(status: 200, body: Data(release.utf8)),
             "https://store.test/api/v1/gizlets/github.com/gizlet/live": .init(status: 200, body: Data(detail.utf8)),
-            "\(installURL)?target=\(gnu)&tier=full&channel=stable&split=1": notFound,
-            "\(installURL)?target=\(gnu)&tier=full&channel=dev&split=1": noGNU,
-            "\(installURL)?target=aarch64-apple-darwin&tier=full&channel=dev&split=1": offer(Data("mac".utf8), version: "0.7.1", target: "aarch64-apple-darwin"),
+            "\(installURL)?target=\(gnu)&tier=full&channel=stable&split=2": notFound,
+            "\(installURL)?target=\(gnu)&tier=full&channel=dev&split=2": noGNU,
+            "\(installURL)?target=aarch64-apple-darwin&tier=full&channel=dev&split=2": offer(Data("mac".utf8), version: "0.7.1", target: "aarch64-apple-darwin"),
             spareURL: .init(status: 200, body: spare),
         ])
         let pinned = try await cache.download(repo: "github.com/gizlet/live", tag: "v0.7.0", channel: .dev, site: site, session: session)
@@ -735,10 +735,10 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
     @Test func keepsFilesPendingChangesCopy() async throws {
         let directory = try temporaryDirectory()
         let cache = HandheldCache(directory: directory)
-        var session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=1": offer(handheldPackage(version: "1.0.0", target: gnu), version: "1.0.0", target: gnu)])
+        var session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=2": offer(handheldPackage(version: "1.0.0", target: gnu), version: "1.0.0", target: gnu)])
         let old = try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session)
         let pending = try #require(old.url)
-        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=1": offer(handheldPackage(version: "1.0.1", target: gnu), version: "1.0.1", target: gnu)])
+        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=2": offer(handheldPackage(version: "1.0.1", target: gnu), version: "1.0.1", target: gnu)])
         let new = try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session)
         cache.removeOlderVersions(of: "io.gizlet.live", keeping: new, protecting: [pending])
         #expect(FileManager.default.fileExists(atPath: pending.path))
@@ -762,12 +762,12 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         var damaged = good
         damaged[damaged.count / 2] ^= 0xFF
         StubProtocol.responses["https://dl.test/live-0.9.3-\(gnu).gzl"] = .init(status: 200, body: damaged)
-        var session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=1": response])
+        var session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=2": response])
         await #expect(throws: DownloadError.checksumMismatch) { try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session) }
         // The Store's checksum matches, but the package inside is another app.
         let other = handheldPackage(id: "io.gizlet.other", version: "0.9.4", target: gnu)
         response = offer(other, version: "0.9.4", target: gnu)
-        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=1": response])
+        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=2": response])
         await #expect(throws: HandheldPackageProblem.id(expected: "io.gizlet.live", found: "io.gizlet.other")) {
             try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session)
         }
@@ -777,8 +777,8 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
     @Test func saysWhenThereIsNoHandheldPackage() async throws {
         let cache = HandheldCache(directory: try temporaryDirectory())
         let session = StubProtocol.session([
-            "\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=1": noGNU,
-            "\(installURL)?target=\(CardTarget.musl)&tier=lite&channel=stable&split=1": noGNU,
+            "\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=2": noGNU,
+            "\(installURL)?target=\(CardTarget.musl)&tier=lite&channel=stable&split=2": noGNU,
         ])
         await #expect(throws: HandheldCacheError.noHandheldPackage) { try await cache.update(repo: "github.com/gizlet/live", channel: .stable, site: site, session: session) }
     }
@@ -931,7 +931,7 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
     }
 
     @Test func aPlanOfANewerSchemaIsKeptAsUnreadable() throws {
-        let json = #"{"free_bytes": 1, "plan": {"schema": 3, "id": "x", "changes": []}}"#
+        let json = #"{"free_bytes": 1, "plan": {"schema": 4, "id": "x", "changes": []}}"#
         let contents = try JSONDecoder().decode(CardContents.self, from: Data(json.utf8))
         #expect(contents.plan == nil)
         #expect(contents.planUnreadable)
@@ -1325,6 +1325,57 @@ final class FakeCardTool: CardToolTransport, @unchecked Sendable {
         let client = CardToolClient(transport: tool)
         await #expect(throws: CardToolError.self) { try await client.check() }
     }
+
+    @Test func assetAddAndRemoveSpeakV06ProtocolAndGracefullyFlagOlderCardTool() async throws {
+        let v06 = FakeCardTool { request, id in
+            switch request["op"] as? String {
+            case "asset_add":
+                [#"{"id":\#(id),"ok":true,"result":{"id":"io.gizlet.sky","name":"voice","mount":"assets/voice","files":2,"bytes":8192,"replaced":false}}"#]
+            case "asset_remove":
+                [#"{"id":\#(id),"ok":true,"result":{"id":"io.gizlet.sky","name":"voice","removed":true,"files":2,"bytes":8192}}"#]
+            default:
+                [#"{"id":\#(id),"ok":false,"error":{"code":"invalid","message":"no"}}"#]
+            }
+        }
+        let clientV06 = CardToolClient(transport: v06)
+        let added = try await clientV06.assetAdd(CardAssetAddRequest(
+            app: "io.gizlet.sky", name: "voice", mount: "assets/voice",
+            size: 123, sha256: sha, source: .host(URL(fileURLWithPath: "/tmp/voice.gzla"))
+        ))
+        #expect(added == CardAssetAddResult(id: "io.gizlet.sky", name: "voice", mount: "assets/voice", files: 2, bytes: 8192, replaced: false))
+        let addReq = try #require(v06.requests.first)
+        #expect(addReq["op"] as? String == "asset_add")
+        #expect(addReq["app"] as? String == "io.gizlet.sky")
+        #expect(addReq["id"] as? Int == 1)
+        let addAsset = try #require(addReq["asset"] as? [String: Any])
+        #expect(addAsset["name"] as? String == "voice" && addAsset["mount"] as? String == "assets/voice" && addAsset["src"] as? String == "/tmp/voice.gzla")
+
+        let removed = try await clientV06.assetRemove(app: "io.gizlet.sky", name: "voice")
+        #expect(removed == CardAssetRemoveResult(id: "io.gizlet.sky", name: "voice", removed: true, files: 2, bytes: 8192))
+        let remReq = try #require(v06.requests.last)
+        #expect(remReq["op"] as? String == "asset_remove" && remReq["app"] as? String == "io.gizlet.sky" && remReq["name"] as? String == "voice")
+
+        // Older v0.5.0 helper returning `unsupported` / `unknown operation` maps cleanly to `card_tool_upgrade_required`.
+        let v05 = FakeCardTool { _, id in
+            [#"{"id":\#(id),"ok":false,"error":{"code":"invalid","message":"unknown operation: asset_add"}}"#]
+        }
+        let clientV05 = CardToolClient(transport: v05)
+        do {
+            _ = try await clientV05.assetAdd(CardAssetAddRequest(
+                app: "io.gizlet.sky", name: "voice", mount: "assets/voice",
+                size: 123, sha256: sha, source: .host(URL(fileURLWithPath: "/tmp/voice.gzla"))
+            ))
+            Issue.record("expected card_tool_upgrade_required")
+        } catch let error as CardToolError {
+            #expect(error.code == "card_tool_upgrade_required")
+        }
+        do {
+            _ = try await clientV05.assetRemove(app: "io.gizlet.sky", name: "voice")
+            Issue.record("expected card_tool_upgrade_required")
+        } catch let error as CardToolError {
+            #expect(error.code == "card_tool_upgrade_required")
+        }
+    }
 }
 
 final class Seen: @unchecked Sendable {
@@ -1567,26 +1618,26 @@ final class Seen: @unchecked Sendable {
                 {"repo": "gizlet.io/alice/sky", "repository_id": null, "id": "io.gizlet.sky", "name": "Sky", "kind": "app",
                  "version": "\(version)", "tag": "v\(version)",
                  "package": {"file": "sky.gzl", "target": "\(gnu)", "tier": "lite", "size": \(code.count), "sha256": "\(sha256(of: code))", "url": "\(codeRemote)",
-                             "assets": [{"name": "common", "mount": "assets", "file": "io.gizlet.sky-assets-common.gzla", "size": \(assetMeta.size), "sha256": "\(assetMeta.sha256)", "url": "\(assetRemote)"}]}}
+                             "assets": [{"name": "common", "mount": "assets", "file": "io.gizlet.sky-assets-common.gzla", "size": \(assetMeta.size!), "sha256": "\(assetMeta.sha256!)", "url": "\(assetRemote)"}]}}
                 """.utf8))
         }
 
         let beforeAsset = StubProtocol.requests.filter { $0.url?.absoluteString == assetRemote }.count
-        var session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=1": splitOffer(version: "1.0.0", code: codeBytesV1, codeRemote: v1Remote)])
+        var session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=2": splitOffer(version: "1.0.0", code: codeBytesV1, codeRemote: v1Remote)])
         let cached1 = try await cache.update(repo: "gizlet.io/alice/sky", channel: .stable, site: site, session: session)
         #expect(cached1.splitAssets.count == 1)
-        #expect(cached1.totalSize == UInt64(codeBytesV1.count) + assetMeta.size)
-        #expect(cache.cachedAssetURL(for: cached1.splitAssets[0]) == cache.assetURL(sha256: assetMeta.sha256))
+        #expect(cached1.totalSize == UInt64(codeBytesV1.count) + assetMeta.size!)
+        #expect(cache.cachedAssetURL(for: cached1.splitAssets[0]) == cache.assetURL(sha256: assetMeta.sha256!))
         #expect(StubProtocol.requests.filter { $0.url?.absoluteString == assetRemote }.count == beforeAsset + 1)
 
         // Code-only update to 1.1.0 reuses cached `.gzla` by SHA-256 without re-downloading it (0 B)!
-        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=1": splitOffer(version: "1.1.0", code: codeBytesV2, codeRemote: v2Remote)])
+        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=2": splitOffer(version: "1.1.0", code: codeBytesV2, codeRemote: v2Remote)])
         let cached2 = try await cache.update(repo: "gizlet.io/alice/sky", channel: .stable, site: site, session: session)
         #expect(cached2.version == "1.1.0")
         #expect(StubProtocol.requests.filter { $0.url?.absoluteString == assetRemote }.count == beforeAsset + 1)
 
         // Removing older version keeps the shared `.gzla` because 1.1.0 still references it; pruning all removes it unless protected.
-        let cachedAssetPath = cache.assetURL(sha256: assetMeta.sha256)
+        let cachedAssetPath = cache.assetURL(sha256: assetMeta.sha256!)
         cache.removeOlderVersions(of: "io.gizlet.sky", keeping: cached2)
         #expect(FileManager.default.fileExists(atPath: cachedAssetPath.path))
         cache.prune(keeping: [], protecting: [cachedAssetPath])
@@ -1595,7 +1646,7 @@ final class Seen: @unchecked Sendable {
         #expect(!FileManager.default.fileExists(atPath: cachedAssetPath.path))
 
         // Updating with `skipAssetSHAs` downloads only the code `.gzl` (0 B `.gzla` transfer).
-        let skipped = try await cache.update(repo: "gizlet.io/alice/sky", channel: .stable, site: site, session: session, skipAssetSHAs: [assetMeta.sha256])
+        let skipped = try await cache.update(repo: "gizlet.io/alice/sky", channel: .stable, site: site, session: session, skipAssetSHAs: [assetMeta.sha256!])
         #expect(skipped.version == "1.1.0")
         #expect(StubProtocol.requests.filter { $0.url?.absoluteString == assetRemote }.count == beforeAsset + 1)
         #expect(!FileManager.default.fileExists(atPath: cachedAssetPath.path))
@@ -1613,9 +1664,9 @@ final class Seen: @unchecked Sendable {
             files: [ZipFile(name: "readme.txt", data: Data("v3".utf8))]
         )
         let v3Remote = "https://dl.test/sky-1.2.0.gzl"
-        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=1": splitOffer(version: "1.2.0", code: codeBytesV3, codeRemote: v3Remote)])
+        session = StubProtocol.session(["\(installURL)?target=\(gnu)&tier=lite&channel=stable&split=2": splitOffer(version: "1.2.0", code: codeBytesV3, codeRemote: v3Remote)])
         let reusedDespiteCorruptCache = try await cache.update(repo: "gizlet.io/alice/sky", channel: .stable, site: site, session: session,
-                                                               skipAssetSHAs: [assetMeta.sha256])
+                                                               skipAssetSHAs: [assetMeta.sha256!])
         #expect(reusedDespiteCorruptCache.version == "1.2.0")
         #expect(FileManager.default.fileExists(atPath: try #require(reusedDespiteCorruptCache.url).path))
         #expect(StubProtocol.requests.filter { $0.url?.absoluteString == assetRemote }.count == beforeAsset + 1)
@@ -1625,5 +1676,60 @@ final class Seen: @unchecked Sendable {
         #expect(repaired.version == "1.2.0")
         #expect(StubProtocol.requests.filter { $0.url?.absoluteString == assetRemote }.count == beforeAsset + 2)
         #expect(try Data(contentsOf: cachedAssetPath) == assetBytes)
+    }
+
+    @Test func buildsAndRoundTripsInboxPlanSchemaThreeForAssetAddAndRemove() throws {
+        let dir = try temporaryDirectory()
+        let dlcData = Data("dlc-bytes".utf8)
+        let dlcSHA = sha256(of: dlcData)
+        let dlcURL = dir.appendingPathComponent("io.gizlet.sky-assets-voice.gzla")
+        try dlcData.write(to: dlcURL)
+
+        let staged = StagedAsset(name: "voice", mount: "assets/voice", file: "io.gizlet.sky-assets-voice.gzla",
+                                 size: UInt64(dlcData.count), sha256: dlcSHA, unpackedBytes: 4096,
+                                 source: dlcURL, reuse: false)
+        let changes: [CardChange] = [
+            .assetAdd(appID: "io.gizlet.sky", asset: staged),
+            .assetRemove(appID: "io.gizlet.sky", name: "music"),
+        ]
+        try CardPlan.checkSources(changes)
+        #expect(CardPlan.sources(of: changes) == Set([dlcURL]))
+
+        let built = try CardPlan.build(changes, id: "p3", from: "Gizlet for macOS test", created: Date())
+        let plan = try #require(built.plan)
+        #expect(plan.schema == InboxPlan.assetSlotsSchema)
+        #expect(plan.changes.map(\.op) == ["asset_add", "asset_remove"])
+        #expect(plan.changes[0].name == "voice" && plan.changes[0].mount == "assets/voice" && plan.changes[0].file == "io.gizlet.sky-assets-voice.gzla")
+        #expect(plan.changes[1].name == "music" && plan.changes[1].id == "io.gizlet.sky")
+        #expect(built.files.map(\.name) == ["io.gizlet.sky-assets-voice.gzla"])
+
+        let encoded = String(decoding: try JSONEncoder().encode(plan), as: UTF8.self)
+        let contentsJSON = """
+            {"free_bytes": 33554432,
+             "packages": [],
+             "origins": {},
+             "info": {"schema": 1, "model": "R36S", "targets": ["\(gnu)"], "tier": "lite", "base": "v0.11.0", "inbox": 3},
+             "plan": \(encoded),
+             "inbox": [{"name": "io.gizlet.sky-assets-voice.gzla", "bytes": \(dlcData.count)}],
+             "profiles": []}
+            """
+        let contents = try JSONDecoder().decode(CardContents.self, from: Data(contentsJSON.utf8))
+        #expect(contents.plan?.schema == 3 && !contents.planUnreadable)
+        let pending = CardPlan.pending(on: contents)
+        #expect(pending.count == 2)
+        if case .assetAdd(let id, let asset) = pending[0] {
+            #expect(id == "io.gizlet.sky" && asset.name == "voice" && asset.mount == "assets/voice")
+        } else {
+            Issue.record("expected assetAdd")
+        }
+        if case .assetRemove(let id, let name) = pending[1] {
+            #expect(id == "io.gizlet.sky" && name == "music")
+        } else {
+            Issue.record("expected assetRemove")
+        }
+
+        let write = CardWrite.make(changes, onCard: [], cardPlan: nil)
+        #expect(write.assetAdds.count == 1 && write.assetRemoves.count == 1)
+        #expect(CardSpace.estimate(free: 33554432, changes: changes, inbox: [], appsDirect: true).fits)
     }
 }

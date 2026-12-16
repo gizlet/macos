@@ -439,7 +439,7 @@ import Testing
         for path in ["/api/v1/featured", "/api/v1/gizlets", "/api/v1/gizlets/gizlet.io/idy/sky/install"] {
             let req = try #require(StubProtocol.requests.last { $0.url?.path == path })
             let items = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
-            #expect(items.contains(URLQueryItem(name: "split", value: "1")), "missing split=1 on \(path)")
+            #expect(items.contains(URLQueryItem(name: "split", value: "2")), "missing split=2 on \(path)")
         }
         let updateReq = try #require(StubProtocol.requests.last { $0.url?.path == "/api/v1/updates" })
         var bodyData = updateReq.httpBody ?? Data()
@@ -454,7 +454,7 @@ import Testing
             }
         }
         let body = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
-        #expect(body["split"] as? Bool == true)
+        #expect(body["split"] as? Int == 2)
     }
 
     @Test func storeInstallerInstallsSplitAppReusesAssetsAndFallsBackOnTamper() async throws {
@@ -480,7 +480,7 @@ import Testing
                 {"repo":"\(repo)","repository_id":null,"id":"io.gizlet.sky","name":"Sky","kind":"app",
                  "version":"\(version)","tag":"v\(version)",
                  "package":{"file":"sky.gzl","target":"\(hostTarget)","tier":"lite","size":\(code.count),"sha256":"\(sha256(of: code))","url":"\(codeURL)",
-                            "assets":[{"name":"common","mount":"assets","file":"io.gizlet.sky-assets-common.gzla","size":\(assetMeta.size),"sha256":"\(assetMeta.sha256)","url":"\(assetURL)"}]}}
+                            "assets":[{"name":"common","mount":"assets","file":"io.gizlet.sky-assets-common.gzla","size":\(assetMeta.size!),"sha256":"\(assetMeta.sha256!)","url":"\(assetURL)"}]}}
                 """.utf8)
         }
 
@@ -521,5 +521,144 @@ import Testing
         #expect(app3.manifest.version == "1.2.0")
         #expect(try Data(contentsOf: app3.directory.appendingPathComponent("assets/map.bin")) == Data("map-data-v1".utf8))
         #expect(StubProtocol.requests.filter { $0.url?.absoluteString == assetURL }.count == beforeAssetReqs + 2)
+    }
+
+    @Test("Schema 5 DLC lifecycle: preserves installed optional DLC on hot update, skips unchecked DLC, preserves local data, and prompts base update on GC'd DLC")
+    func schemaFiveDLCLifecycleHotUpdatePreservationAndGCBaseGamePrompt() async throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("root", isDirectory: true))
+        let library = AppLibrary(root: root)
+        let localStore = LocalAssetStore(root: root)
+
+        let basePack = makeAssetPack(id: "io.gizlet.s5", name: "base", mount: "assets/base",
+                                     files: [ZipFile(name: "core.dat", data: Data("core-v1".utf8))])
+        let voicePack = makeAssetPack(id: "io.gizlet.s5", name: "voice", mount: "assets/voice",
+                                      files: [ZipFile(name: "v1.ogg", data: Data("voice-v1".utf8))])
+        let musicPack = makeAssetPack(id: "io.gizlet.s5", name: "music", mount: "assets/music",
+                                      files: [ZipFile(name: "m1.ogg", data: Data("music-v1".utf8))])
+        let voicePackV2 = makeAssetPack(id: "io.gizlet.s5", name: "voice", mount: "assets/voice",
+                                        files: [ZipFile(name: "v2.ogg", data: Data("voice-v2".utf8))])
+
+        let baseSlot = ManifestAsset(name: "base", mount: "assets/base", kind: .dir, download: true, required: true,
+                                     size: UInt64(basePack.count), sha256: sha256(of: basePack))
+        let voiceSlot = ManifestAsset(name: "voice", mount: "assets/voice", kind: .dir, download: true, required: false,
+                                      title: "Voice", size: UInt64(voicePack.count), sha256: sha256(of: voicePack))
+        let musicSlot = ManifestAsset(name: "music", mount: "assets/music", kind: .dir, download: true, required: false,
+                                      title: "Music", size: UInt64(musicPack.count), sha256: sha256(of: musicPack))
+        let localRomSlot = ManifestAsset(name: "rom", mount: "roms/game.gba", kind: .file, download: false, required: false)
+
+        let v1Code = makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.s5", name: "Schema5 Game", version: "1.0.0",
+                                        assets: [baseSlot, voiceSlot, localRomSlot]),
+            files: [ZipFile(name: "bin/hello", data: Data("#!/bin/sh\necho v1\n".utf8), mode: 0o100755)]
+        )
+        let v2Code = makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.s5", name: "Schema5 Game", version: "1.1.0",
+                                        assets: [baseSlot, voiceSlot, musicSlot, localRomSlot]),
+            files: [ZipFile(name: "bin/hello", data: Data("#!/bin/sh\necho v2\n".utf8), mode: 0o100755)]
+        )
+
+        // Pre-populate out-of-pkg_dir local asset index & user-assets to confirm zero auto-scan & preservation on hot update.
+        let romFile = dir.appendingPathComponent("game.gba")
+        try Data("ROMDATA".utf8).write(to: romFile)
+        var seedIndex = AssetIndex()
+        seedIndex.volumes["path:\(dir.path)"] = AssetIndex.Volume(
+            label: "Test",
+            root: dir.path,
+            scannedAt: 1000,
+            matches: [
+                "io.gizlet.s5": [
+                    "rom": [AssetMatch(path: romFile.path, ruleIndex: 0)]
+                ]
+            ]
+        )
+        try localStore.saveIndex(seedIndex)
+        let userFile = root.userAssetDirectory(for: "io.gizlet.s5", slot: "custom").appendingPathComponent("keep.txt")
+        try FileManager.default.createDirectory(at: userFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: userFile)
+
+        let baseURL = "https://dl.store.test/s5-base.gzla"
+        let voiceURL = "https://dl.store.test/s5-voice.gzla"
+        let musicURL = "https://dl.store.test/s5-music.gzla"
+        let v1URL = "https://dl.store.test/s5-1.0.0.gzl"
+        let v2URL = "https://dl.store.test/s5-1.1.0.gzl"
+
+        func offerBody(version: String, code: Data, codeURL: String, includeMusic: Bool, voice: Data = voicePack) -> Data {
+            var assets = [
+                #"{"name":"base","mount":"assets/base","kind":"dir","download":true,"required":true,"file":"io.gizlet.s5-assets-base.gzla","size":\#(basePack.count),"sha256":"\#(sha256(of: basePack))","url":"\#(baseURL)"}"#,
+                #"{"name":"voice","mount":"assets/voice","kind":"dir","download":true,"required":false,"title":"Voice","file":"io.gizlet.s5-assets-voice.gzla","size":\#(voice.count),"sha256":"\#(sha256(of: voice))","url":"\#(voiceURL)"}"#,
+                #"{"name":"rom","mount":"roms/game.gba","kind":"file","download":false,"required":false}"#,
+            ]
+            if includeMusic {
+                assets.append(#"{"name":"music","mount":"assets/music","kind":"dir","download":true,"required":false,"title":"Music","file":"io.gizlet.s5-assets-music.gzla","size":\#(musicPack.count),"sha256":"\#(sha256(of: musicPack))","url":"\#(musicURL)"}"#)
+            }
+            return Data("""
+                {"repo":"gizlet.io/alice/s5","repository_id":null,"id":"io.gizlet.s5","name":"Schema5 Game","kind":"app",
+                 "version":"\(version)","tag":"v\(version)",
+                 "package":{"file":"s5.gzl","target":"\(hostTarget)","tier":"lite","size":\(code.count),"sha256":"\(sha256(of: code))","url":"\(codeURL)",
+                            "assets":[\(assets.joined(separator: ","))]}}
+                """.utf8)
+        }
+
+        let installEndpoint = "https://store.test/api/v1/gizlets/gizlet.io/alice/s5/install"
+        let releaseV1Endpoint = "https://store.test/api/v1/gizlets/gizlet.io/alice/s5/releases/v1.0.0"
+        let releaseV1Body = Data("""
+            {"repo":"gizlet.io/alice/s5","id":"io.gizlet.s5","version":"1.0.0","tag":"v1.0.0",
+             "packages":[{"file":"s5.gzl","target":"\(hostTarget)","tier":"lite","size":\(v1Code.count),"sha256":"\(sha256(of: v1Code))","url":"\(v1URL)",
+                          "assets":[{"name":"base","mount":"assets/base","kind":"dir","download":true,"required":true,"file":"io.gizlet.s5-assets-base.gzla","size":\(basePack.count),"sha256":"\(sha256(of: basePack))","url":"\(baseURL)"},
+                                    {"name":"voice","mount":"assets/voice","kind":"dir","download":true,"required":false,"file":"io.gizlet.s5-assets-voice.gzla","size":\(voicePack.count),"sha256":"\(sha256(of: voicePack))","url":"\(voiceURL)"}]}]}
+            """.utf8)
+
+        let site = GizletSite(origin: URL(string: "https://store.test")!, isOverride: true, mirrors: .empty, preferences: SitePreferences(), location: nil)
+        let session = StubProtocol.session([
+            installEndpoint: .init(status: 200, body: offerBody(version: "1.0.0", code: v1Code, codeURL: v1URL, includeMusic: false)),
+            releaseV1Endpoint: .init(status: 200, body: releaseV1Body),
+            v1URL: .init(status: 200, body: v1Code),
+            v2URL: .init(status: 200, body: v2Code),
+            baseURL: .init(status: 200, body: basePack),
+            voiceURL: .init(status: 200, body: voicePack),
+            musicURL: .init(status: 200, body: musicPack),
+        ])
+        let client = StoreClient(site: site, platform: Platform(targets: [hostTarget]), session: session)
+        let installer = StoreInstaller(library: library, client: client, downloader: Downloader(session: session))
+
+        let beforeVoice = StubProtocol.requests.filter { $0.url?.absoluteString == voiceURL }.count
+        let beforeMusic = StubProtocol.requests.filter { $0.url?.absoluteString == musicURL }.count
+
+        // 1. Fresh install downloads ONLY required hosted slot (`base`), skips optional `voice` and local `rom`.
+        //    Also auto-binds `rom` from cache with 0 manual scans!
+        let app1 = try await installer.install(repo: "gizlet.io/alice/s5", localAssetStore: localStore,
+                                               isRunning: { _ in false }, progress: { _, _ in })
+        #expect(app1.manifest.version == "1.0.0")
+        #expect(library.installedHostedAssets(of: "io.gizlet.s5") == ["base"])
+        #expect(StubProtocol.requests.filter { $0.url?.absoluteString == voiceURL }.count == beforeVoice)
+        #expect(localStore.manualScanCount == 0)
+        #expect(localStore.loadBindings().binding(appID: "io.gizlet.s5", slot: "rom")?.path == romFile.path)
+
+        // 2. Single-DLC download installs `voice`.
+        try await installer.installDLC(appID: "io.gizlet.s5", slotName: "voice", isRunning: { _ in false })
+        #expect(library.installedHostedAssets(of: "io.gizlet.s5") == ["base", "voice"])
+        #expect(StubProtocol.requests.filter { $0.url?.absoluteString == voiceURL }.count == beforeVoice + 1)
+
+        // 3. Hot update to 1.1.0 preserves installed `voice` (0 B re-download!), does NOT auto-download unchecked `music`,
+        //    and preserves out-of-pkg_dir `asset-index.json`, `asset-bindings.json`, and `user-assets/`.
+        StubProtocol.responses[installEndpoint] = .init(status: 200, body: offerBody(version: "1.1.0", code: v2Code, codeURL: v2URL, includeMusic: true))
+        let app2 = try await installer.install(repo: "gizlet.io/alice/s5", localAssetStore: localStore,
+                                               isRunning: { _ in false }, progress: { _, _ in })
+        #expect(app2.manifest.version == "1.1.0")
+        #expect(library.installedHostedAssets(of: "io.gizlet.s5") == ["base", "voice"])
+        #expect(StubProtocol.requests.filter { $0.url?.absoluteString == voiceURL }.count == beforeVoice + 1)
+        #expect(StubProtocol.requests.filter { $0.url?.absoluteString == musicURL }.count == beforeMusic)
+        #expect(localStore.loadBindings().binding(appID: "io.gizlet.s5", slot: "rom")?.path == romFile.path)
+        #expect(FileManager.default.fileExists(atPath: userFile.path))
+
+        // 4. Uninstall optional DLC `voice`, then simulate Store GC'ing old v1.1.0 voice hash (newer release replaced it).
+        try installer.removeDLC(appID: "io.gizlet.s5", slotName: "voice", isRunning: { _ in false })
+        #expect(library.installedHostedAssets(of: "io.gizlet.s5") == ["base"])
+        StubProtocol.responses[releaseV1Endpoint] = .init(status: 404, body: Data(#"{"error":{"code":"not_found","message":"gc"}}"#.utf8))
+        StubProtocol.responses[installEndpoint] = .init(status: 200, body: offerBody(version: "2.0.0", code: v2Code, codeURL: v2URL, includeMusic: true, voice: voicePackV2))
+        await #expect(throws: StoreInstallError.updateBaseGameForDLC(appName: "Schema5 Game", slotName: "voice")) {
+            try await installer.installDLC(appID: "io.gizlet.s5", slotName: "voice", isRunning: { _ in false })
+        }
     }
 }

@@ -237,4 +237,49 @@ import zlib
         let repatched = try PatchedZip.open(url: outURL, targetVersion: "0.1.0-dev.5", resolvedAssets: updatedAssets)
         #expect(repatched.patched && repatched.sha256 != patched.sha256)
     }
+
+    @Test func stampsSchemaFiveAssetsAndPreservesNonHostedOnPartialUpdate() throws {
+        let dir = try temporaryDirectory()
+        let hostedHash = String(repeating: "a", count: 64)
+        let hostedHashV2 = String(repeating: "b", count: 64)
+        let resolved: [ManifestAsset] = [
+            ManifestAsset(name: "voice", mount: "voice", kind: .dir, download: true, required: false,
+                          title: "Voice Pack", titles: ["zh-CN": "语音包"], size: 4096, sha256: hostedHash),
+            ManifestAsset(name: "rom", mount: "rom/game.gba", kind: .file, download: false, required: true,
+                          title: "GBA ROM",
+                          detect: [DetectRule(extensions: [".gba"], checks: [DetectCheck(offset: 160, equals: .single("TEST"))])]),
+        ]
+        let srcURL = try write(makePackage(manifest: manifestJSON(id: "io.gizlet.s5zip", name: "S5", version: "0.1.0")),
+                               to: dir, name: "s5.gzl")
+
+        let patched = try PatchedZip.open(url: srcURL, targetVersion: "0.1.0-dev.3", resolvedAssets: resolved)
+        #expect(patched.patched)
+        let outURL = try write(try readAll(patched, chunkSize: 512), to: dir, name: "s5-out.gzl")
+        let archive = try ZipArchive(url: outURL)
+        let manifestData = try archive.read(#require(archive.entry(named: "manifest.json")), limit: 1 << 20)
+        let parsed = try Manifest.parse(manifestData)
+        #expect(parsed.effectiveSchema == 5)
+        #expect(parsed.splitAssets.count == 2)
+        #expect(parsed.splitAssets[0].required == false && parsed.splitAssets[0].sha256 == hostedHash)
+        #expect(parsed.splitAssets[1].download == false && parsed.splitAssets[1].size == nil && parsed.splitAssets[1].sha256 == nil)
+        #expect(parsed.splitAssets[1].kind == .file && parsed.splitAssets[1].detect?.count == 1)
+
+        // No-op fast path when version and Schema 5 assets already match!
+        let noop = try PatchedZip.open(url: outURL, targetVersion: "0.1.0-dev.3", resolvedAssets: resolved)
+        #expect(!noop.patched && noop.sha256 == patched.sha256)
+
+        // Partial hosted update preserves the download=false slot untouched!
+        let partialUpdate = [
+            ManifestAsset(name: "voice", mount: "voice", kind: .dir, download: true, required: false,
+                          title: "Voice Pack", titles: ["zh-CN": "语音包"], size: 8192, sha256: hostedHashV2)
+        ]
+        let merged = try PatchedZip.open(url: outURL, targetVersion: "0.1.0-dev.4", resolvedAssets: partialUpdate)
+        #expect(merged.patched)
+        let mergedURL = try write(try readAll(merged, chunkSize: 512), to: dir, name: "s5-merged.gzl")
+        let mergedManifest = try AppLibrary.readManifest(of: mergedURL)
+        #expect(mergedManifest.effectiveSchema == 5)
+        #expect(mergedManifest.splitAssets.count == 2)
+        #expect(mergedManifest.splitAssets[0].sha256 == hostedHashV2)
+        #expect(mergedManifest.splitAssets[1].name == "rom" && mergedManifest.splitAssets[1].download == false)
+    }
 }

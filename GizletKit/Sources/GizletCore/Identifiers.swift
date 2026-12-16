@@ -111,3 +111,47 @@ public func joinAssetMount(_ mount: String, _ relativePath: String) -> String {
 public func foldPackagePath(_ path: String) -> String {
     path.decomposedStringWithCanonicalMapping.lowercased()
 }
+
+/// Whether two normalized asset mount paths overlap (identical, either empty, or one is an ancestor of the other).
+public func assetMountsOverlap(_ a: String, _ b: String) -> Bool {
+    if a.isEmpty || b.isEmpty { return true }
+    let fa = foldPackagePath(a)
+    let fb = foldPackagePath(b)
+    return fa == fb || fa.hasPrefix(fb + "/") || fb.hasPrefix(fa + "/")
+}
+
+/// Environment variable name for a slot (`GIZLET_ASSET_<UPPER_SNAKE_NAME>_PATH`).
+public func assetEnvironmentVariableName(for slotName: String) -> String {
+    let mapped = slotName.utf8.map { byte -> Character in
+        if (0x61...0x7A).contains(byte) { return Character(UnicodeScalar(byte - 32)) }
+        if (0x41...0x5A).contains(byte) || (0x30...0x39).contains(byte) { return Character(UnicodeScalar(byte)) }
+        return "_"
+    }
+    return "GIZLET_ASSET_\(String(mapped))_PATH"
+}
+
+/// Valid lowercase dot-prefixed extension for `[[assets.detect]].extensions` (e.g. `.gba`, `.iso`).
+public func isValidDetectExtension(_ ext: String) -> Bool {
+    let bytes = Array(ext.utf8)
+    guard bytes.count >= 2, bytes.count <= 17, bytes[0] == 0x2E, !ext.contains(".."), !ext.hasSuffix(".") else {
+        return false
+    }
+    let second = bytes[1]
+    guard (0x61...0x7A).contains(second) || (0x30...0x39).contains(second) else { return false }
+    return bytes.dropFirst(2).allSatisfy { b in
+        (0x61...0x7A).contains(b) || (0x30...0x39).contains(b) || b == 0x2E || b == 0x5F || b == 0x2B || b == 0x2D
+    }
+}
+
+/// Valid single-segment directory name for `[[assets.detect]].dirs` (spaces allowed, e.g. `"GTA San Andreas"`).
+public func isValidDetectDirName(_ name: String) -> Bool {
+    guard !name.isEmpty, name.count <= 200, !name.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+    guard name != ".", name != ".." else { return false }
+    return !name.utf8.contains(where: { $0 == 0x2F || $0 == 0x5C || $0 == 0x3A || $0 < 0x20 || $0 == 0x7F })
+}
+
+/// Valid normalized relative POSIX path for `[[assets.detect]]` (`files`, `exclude`, `root`, `zip_entries`).
+public func isValidDetectPath(_ path: String) -> Bool {
+    guard path.utf8.count <= 200, !path.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }) else { return false }
+    return relativePathProblem(path) == nil
+}

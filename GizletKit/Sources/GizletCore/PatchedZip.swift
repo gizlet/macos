@@ -180,21 +180,46 @@ public struct PatchedZip: Sendable {
         return ParsedDirectory(fileSize: fileSize, dirOffset: dirOffset, entries: entries)
     }
 
-    private static func matchesResolvedAssets(_ raw: Any?, expected: [ManifestAsset]) -> Bool {
-        guard let list = raw as? [[String: Any]], list.count == expected.count else { return false }
-        for (dict, asset) in zip(list, expected) {
-            guard (dict["name"] as? String) == asset.name,
-                  ((dict["mount"] as? String) ?? "") == asset.mount,
-                  let num = dict["size"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID(),
-                  num.uint64Value == asset.size,
-                  (dict["sha256"] as? String) == asset.sha256 else {
-                return false
+    private static func formatManifestAsset(_ asset: ManifestAsset, schema: Int) throws -> [String: Any] {
+        if schema == 4 {
+            guard let size = asset.size, let sha = asset.sha256 else {
+                throw ZipPatchError.invalid("Schema 4 asset \(asset.name) is missing size or sha256")
             }
+            return ["name": asset.name, "mount": asset.mount, "size": size, "sha256": sha]
         }
-        return true
+        var dict: [String: Any] = [
+            "name": asset.name,
+            "kind": asset.kind.rawValue,
+            "mount": asset.mount,
+            "download": asset.download,
+            "required": asset.required,
+        ]
+        if let title = asset.title, !title.isEmpty {
+            dict["title"] = title
+        }
+        if let titles = asset.titles, !titles.isEmpty {
+            dict["titles"] = titles
+        }
+        if let detect = asset.detect, !detect.isEmpty {
+            let encoded = try JSONEncoder.sorted.encode(detect)
+            dict["detect"] = try JSONSerialization.jsonObject(with: encoded)
+        }
+        if asset.download {
+            if let size = asset.size { dict["size"] = size }
+            if let sha = asset.sha256 { dict["sha256"] = sha }
+        }
+        return dict
     }
 
-    /// Opens `url`, stamps `targetVersion` (and Schema 4 `assets` when `resolvedAssets` is non-empty)
+    private static func canonicalJSON(_ value: Any) -> String? {
+        guard JSONSerialization.isValidJSONObject(value),
+              let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// Opens `url`, stamps `targetVersion` (and Schema 4/5 `assets` when `resolvedAssets` is non-empty)
     /// into `manifest.json` + `CHECKSUMS` in one zero-copy pass when needed, and computes the final
     /// SHA-256 by streaming segments without copying the archive.
     public static func open(url: URL, targetVersion: String, resolvedAssets: [ManifestAsset]? = nil) throws -> PatchedZip {
@@ -228,14 +253,65 @@ public struct PatchedZip: Sendable {
         }
 
         let desiredAssets = resolvedAssets ?? []
+        var targetSchema: Int?
+        var normalizedAssets: [[String: Any]]?
+        if !desiredAssets.isEmpty {
+            let existingSchema = (manifestObj["schema"] as? NSNumber).flatMap {
+                CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.intValue : nil
+            }
+            let existingAssets = manifestObj["assets"] as? [[String: Any]]
+            let resolvedByName = Dictionary(uniqueKeysWithValues: desiredAssets.map { ($0.name, $0) })
+            let isPartialHostedUpdate: Bool = {
+                guard existingSchema == 5, let existingAssets, existingAssets.count > desiredAssets.count else { return false }
+                let allDesiredAreHostedAndExist = desiredAssets.allSatisfy { asset in
+                    asset.download && existingAssets.contains { e in
+                        (e["name"] as? String) == asset.name && ((e["download"] as? Bool) ?? true)
+                    }
+                }
+                let allExistingCoveredOrLocal = existingAssets.allSatisfy { e in
+                    guard let name = e["name"] as? String else { return false }
+                    return resolvedByName[name] != nil || (e["download"] as? Bool) == false
+                }
+                return allDesiredAreHostedAndExist && allExistingCoveredOrLocal
+            }()
+            if isPartialHostedUpdate, let existingAssets {
+                targetSchema = 5
+                normalizedAssets = try existingAssets.map { existing in
+                    guard let name = existing["name"] as? String, let upd = resolvedByName[name] else {
+                        return existing
+                    }
+                    var merged = existing
+                    merged["name"] = upd.name
+                    merged["mount"] = upd.mount
+                    merged["download"] = true
+                    if let size = upd.size { merged["size"] = size }
+                    if let sha = upd.sha256 { merged["sha256"] = sha }
+                    if let title = upd.title, !title.isEmpty { merged["title"] = title }
+                    if let titles = upd.titles, !titles.isEmpty { merged["titles"] = titles }
+                    if let detect = upd.detect, !detect.isEmpty {
+                        let encoded = try JSONEncoder.sorted.encode(detect)
+                        merged["detect"] = try JSONSerialization.jsonObject(with: encoded)
+                    }
+                    if merged["kind"] == nil { merged["kind"] = upd.kind.rawValue }
+                    if merged["required"] == nil { merged["required"] = upd.required }
+                    return merged
+                }
+            } else {
+                let schema = desiredAssets.contains(where: \.usesSchema5) ? 5 : 4
+                targetSchema = schema
+                normalizedAssets = try desiredAssets.map { try formatManifestAsset($0, schema: schema) }
+            }
+        }
+
         let versionMatches = (manifestObj["version"] as? String) == targetVersion
         let schemaMatches: Bool = {
-            guard !desiredAssets.isEmpty else { return true }
+            guard let targetSchema, let normalizedAssets else { return true }
             let schemaOK = (manifestObj["schema"] as? NSNumber).map {
-                CFGetTypeID($0) != CFBooleanGetTypeID() && $0.intValue == 4
+                CFGetTypeID($0) != CFBooleanGetTypeID() && $0.intValue == targetSchema
             } ?? false
             let kindOK = (manifestObj["kind"] as? String).map { !$0.isEmpty } ?? false
-            return schemaOK && kindOK && matchesResolvedAssets(manifestObj["assets"], expected: desiredAssets)
+            guard schemaOK && kindOK, let existingAssets = manifestObj["assets"] else { return false }
+            return canonicalJSON(existingAssets) == canonicalJSON(normalizedAssets)
         }()
 
         let segments: [Segment]
@@ -250,14 +326,12 @@ public struct PatchedZip: Sendable {
             patched = false
         } else {
             manifestObj["version"] = targetVersion
-            if !desiredAssets.isEmpty {
-                manifestObj["schema"] = 4
+            if let targetSchema, let normalizedAssets {
+                manifestObj["schema"] = targetSchema
                 if (manifestObj["kind"] as? String)?.isEmpty ?? true {
                     manifestObj["kind"] = "app"
                 }
-                manifestObj["assets"] = desiredAssets.map { asset -> [String: Any] in
-                    ["name": asset.name, "mount": asset.mount, "size": asset.size, "sha256": asset.sha256]
-                }
+                manifestObj["assets"] = normalizedAssets
             }
             let jsonBytes = try JSONSerialization.data(withJSONObject: manifestObj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
             var manifestBytes = jsonBytes

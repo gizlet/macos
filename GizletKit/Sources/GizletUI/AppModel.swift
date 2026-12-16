@@ -130,6 +130,7 @@ public final class AppModel {
     public var publishModel: PublishModel!
     public var remoteModel: RemoteModel!
     public var lanModel: LanModel!
+    public var assetsModel: AssetsModel!
 
     public var l: Localizer { Localizer.resolve(settings.language) }
 
@@ -179,6 +180,7 @@ public final class AppModel {
         publishModel = PublishModel(app: self, tokens: tokens)
         remoteModel = RemoteModel(app: self)
         lanModel = LanModel(app: self)
+        assetsModel = AssetsModel(app: self)
         log.record("Gizlet Launcher \(updateModel.currentVersion) on \(ProcessInfo.processInfo.operatingSystemVersionString) (\(platform.targets.joined(separator: ", "))).")
     }
 
@@ -245,6 +247,7 @@ public final class AppModel {
     public func refreshApps() {
         apps = library.list()
         storeOrigins = store.origins()
+        assetsModel?.reload()
     }
 
     public var visibleApps: [InstalledApp] {
@@ -320,10 +323,16 @@ public final class AppModel {
     public func launch(_ app: InstalledApp) {
         guard !runningApps.isRunning(app.id) else { return }
         do {
+            if runningApps.isReserved(app.id) {
+                throw RunningApps.Refusal.busy(app.id)
+            }
             let shared = try root.prepareSharedDirectory(for: app.id)
             let saves = profileStore.saveDirectory(for: app.id)
             try FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
             var environment = ProcessInfo.processInfo.environment
+            for key in Array(environment.keys) where key == "GIZLET_ASSETS_JSON" || key.hasPrefix("GIZLET_ASSET_") {
+                environment.removeValue(forKey: key)
+            }
             environment["GIZLET_APP_ID"] = app.id
             environment["GIZLET_APP_DIR"] = app.directory.path
             environment["GIZLET_SHARED_DIR"] = shared.path
@@ -333,6 +342,18 @@ public final class AppModel {
             environment["GIZLET_PROFILE_ID"] = profile.id
             for key in ["GIZLET_PREFIX", "GIZLET_MIRROR", "GIZLET_PAGE", "GIZLET_INPUT_CONFIG"] { environment.removeValue(forKey: key) }
             if let path = profileStore.inputConfigPath { environment["GIZLET_INPUT_CONFIG"] = path }
+            if !app.manifest.splitAssets.isEmpty {
+                let hostedInstalled = Set(library.installedHostedAssets(of: app.id))
+                let assetPlan = try AssetMounter.prepareLaunch(
+                    app: app,
+                    store: assetsModel.store,
+                    installedHostedAssets: hostedInstalled,
+                    language: l.tag
+                )
+                for (key, value) in assetPlan.environment {
+                    environment[key] = value
+                }
+            }
             // Its own process group, so Quit ends what it starts too; the running
             // list notices the group ending on its next look.
             try runningApps.launch(app.id, profile: profile.id) {
@@ -357,7 +378,7 @@ public final class AppModel {
     }
 
     /// Runs `body` with `id` reserved: it cannot launch meanwhile, and is refused if it runs.
-    private func replacing<T>(_ id: String, _ body: () async throws -> T) async throws -> T {
+    func replacing<T>(_ id: String, _ body: () async throws -> T) async throws -> T {
         try runningApps.reserve(id)
         busyApps.insert(id)
         defer {
@@ -367,7 +388,7 @@ public final class AppModel {
         return try await body()
     }
 
-    private func replacing<T>(_ id: String, _ body: () throws -> T) throws -> T {
+    func replacing<T>(_ id: String, _ body: () throws -> T) throws -> T {
         try runningApps.reserve(id)
         defer { runningApps.release(id) }
         return try body()
@@ -385,6 +406,8 @@ public final class AppModel {
                                            "\(manifest.name) 原来自 \(origin.repo)，之后不再从商店更新。", "\(manifest.name)は\(origin.repo)から入手したアプリです。今後はストアの更新を受け取れません。", "\(manifest.name) 原來自 \(origin.repo)，之後不再從商店更新。"))
             }
             let app = try replacing(manifest.id) { try store.installFile(url, isRunning: liveRunning) }
+            // Consult existing asset-index.json cache only (0 disk traversal).
+            _ = try? assetsModel.store.autoBindFromCache(for: app.manifest)
             refreshApps()
             appUpdates.removeValue(forKey: app.id)
             section = .library
@@ -461,8 +484,9 @@ public final class AppModel {
         guard let update = appUpdates[id], !busyApps.contains(id) else { return }
         do {
             let name = apps.first(where: { $0.id == id })?.manifest.name ?? id
+            let localStore = assetsModel.store
             _ = try await download(id: id, name: name) { store, check, begin, progress in
-                try await store.upgrade(update, isRunning: check, beginInstall: begin, progress: progress)
+                try await store.upgrade(update, localAssetStore: localStore, isRunning: check, beginInstall: begin, progress: progress)
             }
         } catch is CancellationError {
         } catch {
@@ -470,10 +494,32 @@ public final class AppModel {
         }
     }
 
-    func storeInstall(_ repo: String, appID: String, name: String, channel: StoreChannel, progress: @escaping StoreProgress) async throws -> InstalledApp {
-        try await download(id: appID, name: name, progress: progress) { store, check, begin, report in
-            try await store.install(repo: repo, channel: channel, isRunning: check, beginInstall: begin, progress: report)
+    func storeInstall(_ repo: String, appID: String, name: String, channel: StoreChannel,
+                      selectedOptionalAssets: Set<String> = [], progress: @escaping StoreProgress) async throws -> InstalledApp {
+        let localStore = assetsModel.store
+        return try await download(id: appID, name: name, progress: progress) { store, check, begin, report in
+            try await store.install(repo: repo, channel: channel, selectedOptionalAssets: selectedOptionalAssets,
+                                    localAssetStore: localStore, isRunning: check, beginInstall: begin, progress: report)
         }
+    }
+
+    func downloadDLC(appID: String, slotName: String, progress: @escaping StoreProgress) async throws {
+        await ensureSiteReady()
+        let store = self.store
+        let check = self.liveRunning
+        try await replacing(appID) {
+            try await store.installDLC(appID: appID, slotName: slotName, isRunning: check, progress: progress)
+        }
+        refreshApps()
+    }
+
+    func removeDLC(appID: String, slotName: String) throws {
+        let store = self.store
+        let check = self.liveRunning
+        try replacing(appID) {
+            try store.removeDLC(appID: appID, slotName: slotName, isRunning: check)
+        }
+        refreshApps()
     }
 
     typealias StoreProgress = @Sendable (UInt64, UInt64?) -> Void

@@ -701,12 +701,13 @@ public final class RemoteModel {
         if let list { self.show(list, on: id) }
     }
 
-    /// Discovers regular sibling `<id>-assets-<name>.gzla` files next to a local Schema 4 `.gzl`.
+    /// Discovers regular sibling `<id>-assets-<name>.gzla` files next to a local Schema 4/5 `.gzl`
+    /// for hosted (`download == true`) asset slots only. Never copies local disk directories (`download == false`).
     private static func siblingAssets(for package: URL) -> [HandheldAssetUpload] {
         guard let manifest = try? AppLibrary.readManifest(of: package), manifest.isSplit else { return [] }
         let folder = package.deletingLastPathComponent()
         let fm = FileManager.default
-        return manifest.splitAssets.compactMap { asset in
+        return manifest.hostedAssets.compactMap { asset in
             let fileName = assetPackFileName(id: manifest.id, name: asset.name)
             let url = folder.appendingPathComponent(fileName)
             var st = stat()
@@ -722,7 +723,7 @@ public final class RemoteModel {
         programs[id] = list
         // An update stays offered while the copy it was found for is still installed; the Store is asked again anyway.
         updates[id] = updates[id].map { HandheldOrigins.keep($0, for: list) }
-        Task { await self.checkUpdates(id) }
+        Task { [weak self] in await self?.checkUpdates(id) }
     }
 
     /// The channel a program is updated on, when it was installed from the Store.
@@ -779,32 +780,67 @@ public final class RemoteModel {
         return try HandheldOrigins.records(download)
     }
 
-    /// Installs the update the Store has for a program, from the channel it is on.
+    /// Installs the update the Store has for a program, from the channel it is on,
+    /// preserving any optional hosted DLC packs currently installed on the handheld.
     public func update(_ program: HandheldProgram, on id: String) async {
         guard let update = updates[id]?[program.id], HandheldOrigins.sameCopy(update.program, program), let source = update.program.source else { return }
         // Where the Store says the app is now, which a renamed repository changes.
         let repo = update.status.repo.isEmpty ? source : update.status.repo
         updating[id] = program.id
         defer { if updating[id] == program.id { updating[id] = nil } }
+        let installedAssets = await installedHostedAssetNames(for: program, on: id)
         // It replaces only the copy it was found for.
-        if await installStore(repo, channel: update.channel, tag: update.status.tag, replacing: update, on: id) {
+        if await installStore(repo, channel: update.channel, tag: update.status.tag, replacing: update,
+                              includeOptionalAssets: installedAssets, on: id) {
             updates[id]?[program.id] = nil
         }
     }
 
-    /// Installs a starred gizlet's handheld package kept on this Mac (along with any companion `.gzla`
-    /// asset packs, fetching missing or damaged ones on demand), as the Store release it is.
-    public func installFavorite(_ gizlet: String, on id: String) async {
+    /// Reads the hosted asset slot names currently installed for `program` on handheld `id`:
+    /// 1) `program.installedAssets` reported by `GET /api/apps`,
+    /// 2) `.gizlet/assets/*.CHECKSUMS` listed under the handheld's package directory,
+    /// 3) `device/store/origins.json` `assets` list as fallback.
+    private func installedHostedAssetNames(for program: HandheldProgram, on id: String) async -> Set<String> {
+        if let reported = program.installedAssets {
+            return Set(reported)
+        }
+        if let link = links[id] {
+            let device = infos[id]?.places.first { $0.id == "device" }?.path ?? "/data/device"
+            let kindDir = program.isService ? "services" : "apps"
+            let assetsDir = HandheldPath.join(device, "packages/\(kindDir)/\(program.id)/.gizlet/assets")
+            if let listing = try? await link.list(assetsDir) {
+                let names = listing.entries.compactMap { entry -> String? in
+                    guard !entry.dir, entry.name.hasSuffix(".CHECKSUMS") else { return nil }
+                    let stem = String(entry.name.dropLast(".CHECKSUMS".count))
+                    return isValidAssetName(stem) ? stem : nil
+                }
+                return Set(names)
+            }
+            if origins[id] == nil {
+                let deviceOriginsPath = HandheldPath.join(device, HandheldOrigins.file)
+                if let data = try? await link.read(deviceOriginsPath, limit: HandheldOrigins.limit) {
+                    let parsed = HandheldOrigins.read(data)
+                    if !parsed.isEmpty { origins[id] = parsed }
+                }
+            }
+        }
+        return Set((origins[id]?[program.id]?.assets ?? []).map(\.name))
+    }
+
+    /// Installs a starred gizlet's handheld package kept on this Mac (along with required hosted `.gzla`
+    /// packs and any explicitly selected optional hosted DLCs; never copying local disk directories).
+    public func installFavorite(_ gizlet: String, selectedOptionalAssets: Set<String> = [], on id: String) async {
         guard let package = app.handheldModel.packages[gizlet], let url = package.url else { return }
         await run(id, "install") { link, turn in
             var companionAssets: [HandheldAssetUpload] = []
-            for asset in package.splitAssets {
+            for asset in package.hostedAssets where asset.required || selectedOptionalAssets.contains(asset.name) {
                 let staged = StagedAsset(name: asset.name, mount: asset.mount, file: asset.file, size: asset.size,
                                          sha256: asset.sha256, unpackedBytes: 0, source: nil, reuse: false, downloadURL: asset.url)
                 let assetURL = try await self.app.handheldModel.ensureAsset(staged, appID: package.id)
                 companionAssets.append(HandheldAssetUpload(fileName: assetPackFileName(id: package.id, name: asset.name), url: assetURL))
             }
-            try await self.performInstall(url, origin: HandheldOrigin(package), assets: companionAssets, link: link, turn: turn)
+            try await self.performInstall(url, origin: HandheldOrigin(package, includedOptionalAssets: selectedOptionalAssets),
+                                          assets: companionAssets, link: link, turn: turn)
         }
     }
 
@@ -1008,7 +1044,7 @@ public final class RemoteModel {
     /// handheld, from the same repository and on that channel: an update never brings back an app
     /// uninstalled meanwhile, nor replaces one installed since.
     public func installStore(_ repo: String, channel: StoreChannel, tag: String? = nil, replacing expected: HandheldUpdate? = nil,
-                             on id: String) async -> Bool {
+                             includeOptionalAssets: Set<String> = [], on id: String) async -> Bool {
         notes[id] = nil
         if connections[id] != .connected {
             connect(id)
@@ -1026,13 +1062,15 @@ public final class RemoteModel {
             let cache = HandheldCache(directory: temp)
             let progress: @Sendable (UInt64, UInt64?) -> Void = { done, total in report(done, total ?? 0) }
             let package = if let tag {
-                try await cache.download(repo: repo, tag: tag, channel: channel, site: self.app.site, session: self.storeSession, progress: progress)
+                try await cache.download(repo: repo, tag: tag, channel: channel, site: self.app.site, session: self.storeSession,
+                                         includeOptionalAssets: includeOptionalAssets, progress: progress)
             } else {
-                try await cache.update(repo: repo, channel: channel, site: self.app.site, session: self.storeSession, progress: progress)
+                try await cache.update(repo: repo, channel: channel, site: self.app.site, session: self.storeSession,
+                                       includeOptionalAssets: includeOptionalAssets, progress: progress)
             }
             guard let file = package.url else { throw HandheldCacheError.noHandheldPackage }
             var companionAssets: [HandheldAssetUpload] = []
-            for asset in package.splitAssets {
+            for asset in package.hostedAssets where asset.required || includeOptionalAssets.contains(asset.name) {
                 guard let assetURL = cache.cachedAssetURL(for: asset) else {
                     throw StoreInstallError.badPackage
                 }
@@ -1048,7 +1086,7 @@ public final class RemoteModel {
                                               "\(name)のアップデートが別のリポジトリのものになったため、インストールしませんでした。アップデートを確認し直しています。",
                                               "\(name)的更新現在來自另一個倉庫，所以沒有安裝。已重新檢查它的更新。"))
                 self.updates[id]?[expected.program.id] = nil
-                Task { await self.checkUpdates(id) }
+                Task { [weak self] in await self?.checkUpdates(id) }
                 return
             }
             // An update goes only to the copy it was found for: checked before the upload, and
@@ -1068,7 +1106,9 @@ public final class RemoteModel {
                 try await check?()
                 let uploads = try await self.uploadsFolder(link, turn)
                 self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
-                result = try await link.install(file, uploads: uploads, origin: HandheldOrigin(package), assets: companionAssets, check: check, progress: self.reporter(id))
+                result = try await link.install(file, uploads: uploads,
+                                                origin: HandheldOrigin(package, includedOptionalAssets: includeOptionalAssets),
+                                                assets: companionAssets, check: check, progress: self.reporter(id))
             } catch let stale as StaleUpdate {
                 guard self.isCurrent(turn), let name = expected?.program.name else { return }
                 self.origins[id] = stale.records

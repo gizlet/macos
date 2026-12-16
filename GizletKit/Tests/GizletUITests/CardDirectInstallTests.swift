@@ -15,6 +15,8 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
         var kind = "app"
         var bytes: UInt64 = 40960
         var assets: [[String: Any]]? = nil
+        var installedAssets: [String]? = nil
+        var schema: Int? = nil
     }
 
     private let lock = NSLock()
@@ -92,8 +94,10 @@ final class FakeCard: CardToolTransport, @unchecked Sendable {
                 "free_bytes": free, "boot_profile": bootProfile as Any? ?? NSNull(),
                 "packages": packages.sorted { $0.key < $1.key }.map { id, package in
                     var manifest: [String: Any] = ["id": id, "name": package.name, "version": package.version]
-                    if let assets = package.assets { manifest["schema"] = 4; manifest["assets"] = assets }
-                    return ["kind": package.kind, "id": id, "manifest": manifest, "bytes": package.bytes] as [String: Any]
+                    if let assets = package.assets { manifest["schema"] = package.schema ?? 4; manifest["assets"] = assets }
+                    var entry: [String: Any] = ["kind": package.kind, "id": id, "manifest": manifest, "bytes": package.bytes]
+                    if let installedAssets = package.installedAssets { entry["installed_assets"] = installedAssets }
+                    return entry
                 },
                 "origins": origins,
                 "info": deviceInfo,
@@ -1000,7 +1004,7 @@ func handheldGZL(id: String, name: String, version: String, kind: String? = nil,
         let fake = FakeCard()
         fake.packages["io.gizlet.sky"] = .init(
             version: "1.0.0", name: "Sky",
-            assets: [["name": "common", "mount": "assets", "size": assetMeta.size, "sha256": assetMeta.sha256]]
+            assets: [["name": "common", "mount": "assets", "size": assetMeta.size!, "sha256": assetMeta.sha256!]]
         )
         fake.failReuseOnce.insert("io.gizlet.sky")
         let model = try await open(fake, root: root)
@@ -1085,6 +1089,287 @@ func handheldGZL(id: String, name: String, version: String, kind: String? = nil,
         })
         #expect(upgradeTexts.count == 4)
     }
+
+    @Test("Schema 5 UI invariants: AppModel never auto-scans, CardModel gates Inbox v3 and skips local/optional slots, and all new errors localize cleanly in 4 locales")
+    func schemaFiveAppModelZeroAutoScanCardModelInboxV3AndFourLocaleErrors() async throws {
+        let root = try scratchRoot()
+        let dir = root.url.appendingPathComponent("s5-card", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let baseURL = try handheldAssetPack(id: "io.gizlet.s5ui", name: "base", mount: "assets/base", in: dir)
+        let baseData = try Data(contentsOf: baseURL)
+        let baseMeta = ManifestAsset(name: "base", mount: "assets/base", kind: .dir, download: true, required: true,
+                                     size: UInt64(baseData.count), sha256: GizletCore.sha256(of: baseData))
+        let voiceURL = try handheldAssetPack(id: "io.gizlet.s5ui", name: "voice", mount: "assets/voice", in: dir)
+        let voiceData = try Data(contentsOf: voiceURL)
+        try FileManager.default.removeItem(at: voiceURL)
+        let voiceMeta = ManifestAsset(name: "voice", mount: "assets/voice", kind: .dir, download: true, required: false,
+                                      title: "Voice", size: UInt64(voiceData.count), sha256: GizletCore.sha256(of: voiceData))
+        let localMeta = ManifestAsset(name: "rom", mount: "roms/game.gba", kind: .file, download: false, required: false,
+                                      title: "ROM")
+        let codeURL = try handheldSplitGZL(id: "io.gizlet.s5ui", name: "S5 UI", version: "1.0.0",
+                                           assets: [baseMeta, voiceMeta, localMeta], in: dir)
+
+        let fake = FakeCard()
+        fake.deviceInfo["inbox"] = 2
+        let model = try await open(fake, root: root)
+        let card = model.cardModel!
+
+        // Zero automatic disk scanning invariant on AppModel initialization & card open.
+        #expect(model.assetsModel.store.manualScanCount == 0)
+
+        // Inbox v3 gating check.
+        #expect(card.supportsInboxV2)
+        #expect(!card.supportsInboxV3)
+
+        // Adding a Schema 5 package stages ONLY the required hosted slot (`base`), skipping `download: false` and optional `voice`.
+        await card.addPackage(codeURL)
+        #expect(card.notice == nil)
+        #expect(card.changes.count == 1)
+        if case .install(let pkg) = card.changes[0] {
+            #expect(pkg.assets.map(\.name) == ["base"])
+        } else {
+            Issue.record("expected staged Schema 5 install")
+        }
+
+        // All new Schema 5 / Local Assets / Card v0.6.0 errors have non-empty, distinct 4-locale descriptions.
+        let newErrors: [Error] = [
+            PackageError.assetRequired("base"),
+            StoreInstallError.updateBaseGameForDLC(appName: "Sky", slotName: "voice"),
+            LocalAssetError.forbiddenPath("/System"),
+            LocalAssetError.symlinkRejected("/tmp/link"),
+            LocalAssetError.wrongKind(expected: .dir, path: "/tmp/file"),
+            LocalAssetError.invalidArchive("bad zip"),
+            LocalAssetError.missingRequired(appID: "io.gizlet.sky", slot: "rom", title: "ROM"),
+            LocalAssetError.offlineRequired(appID: "io.gizlet.sky", slot: "rom", title: "ROM", path: "/Volumes/SD/game.gba"),
+            LocalAssetError.mountFailed("clonefile failed"),
+            CardToolError(code: "asset_required", message: "required"),
+            CardToolError(code: "card_tool_upgrade_required", message: "upgrade"),
+            CardPageError.inboxUpgradeRequiredV3,
+        ]
+        for error in newErrors {
+            let localized = ProfileSettings.Language.allCases.map { Localizer(language: $0).describe(error) }
+            #expect(localized.allSatisfy { !$0.isEmpty }, "empty localization for \(error)")
+            #expect(Set(localized).count == 4, "expected 4 distinct locale strings for \(error): \(localized)")
+        }
+    }
+
+    @Test("Regression P2: card update does not skip omitted optional DLC promoted to required with same sha256")
+    func updatePromotesOmittedOptionalDLCToRequiredAndDownloadsItWithoutSkipping() async throws {
+        let root = try scratchRoot()
+        let dir = root.url.appendingPathComponent("promo-dlc", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let baseURL = try handheldAssetPack(id: "io.gizlet.promo", name: "base", mount: "assets/base", in: dir)
+        let baseData = try Data(contentsOf: baseURL)
+        let baseSHA = GizletCore.sha256(of: baseData)
+        let voiceURL = try handheldAssetPack(id: "io.gizlet.promo", name: "voice", mount: "assets/voice", in: dir)
+        let voiceData = try Data(contentsOf: voiceURL)
+        let voiceSHA = GizletCore.sha256(of: voiceData)
+
+        let baseMeta = ManifestAsset(name: "base", mount: "assets/base", kind: .dir, download: true, required: true,
+                                     size: UInt64(baseData.count), sha256: baseSHA)
+        // In v1.1.0, `voice` is promoted from optional (`required: false`) to `required: true` with the SAME sha256!
+        let voiceRequiredMeta = ManifestAsset(name: "voice", mount: "assets/voice", kind: .dir, download: true, required: true,
+                                              title: "Voice", size: UInt64(voiceData.count), sha256: voiceSHA)
+        let codeV2URL = try handheldSplitGZL(id: "io.gizlet.promo", name: "Promo", version: "1.1.0",
+                                             assets: [baseMeta, voiceRequiredMeta], in: dir)
+        let codeV2Data = try Data(contentsOf: codeV2URL)
+        let codeV2SHA = GizletCore.sha256(of: codeV2Data)
+
+        let fake = FakeCard()
+        fake.deviceInfo["inbox"] = 3
+        fake.packages["io.gizlet.promo"] = .init(
+            version: "1.0.0", name: "Promo",
+            assets: [
+                ["name": "base", "mount": "assets/base", "kind": "dir", "download": true, "required": true, "size": baseData.count, "sha256": baseSHA],
+                ["name": "voice", "mount": "assets/voice", "kind": "dir", "download": true, "required": false, "size": voiceData.count, "sha256": voiceSHA],
+            ],
+            installedAssets: ["base"],
+            schema: 5
+        )
+        fake.origins["io.gizlet.promo"] = [
+            "repo": "gizlet.io/alice/promo", "version": "1.0.0", "tag": "v1.0.0", "channel": "stable",
+            "assets": [["name": "base", "mount": "assets/base", "size": baseData.count, "sha256": baseSHA]],
+        ]
+
+        let host = "promo\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(10)).test"
+        setenv("GIZLET_MIRROR", "https://\(host)", 1)
+        let model = try await open(fake, root: root)
+        unsetenv("GIZLET_MIRROR")
+        let card = model.cardModel!
+
+        let pkg = try #require(card.session?.contents.package("io.gizlet.promo"))
+        let origin = card.session?.contents.origin(for: "io.gizlet.promo")
+        // Verify skip set contains ONLY `baseSHA` (actually installed), NOT `voiceSHA` (declared optional, omitted)!
+        #expect(CardModel.installedCardAssetSHAs(for: pkg, origin: origin) == [baseSHA])
+        #expect(!CardModel.canReuseAssetOnCard(appID: "io.gizlet.promo", asset: voiceRequiredMeta, in: card.session?.contents))
+
+        final class FetchLog: @unchecked Sendable {
+            let lock = NSLock()
+            var paths: [String] = []
+        }
+        let log = FetchLog()
+        let offerJSON = Data("""
+            {"repo": "gizlet.io/alice/promo", "repository_id": null, "id": "io.gizlet.promo", "name": "Promo", "kind": "app",
+             "version": "1.1.0", "tag": "v1.1.0",
+             "package": {"file": "promo.gzl", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": \(codeV2Data.count), "sha256": "\(codeV2SHA)", "url": "https://\(host)/dl/promo-1.1.0.gzl",
+                         "assets": [
+                           {"name": "base", "mount": "assets/base", "kind": "dir", "download": true, "required": true, "file": "io.gizlet.promo-assets-base.gzla", "size": \(baseData.count), "sha256": "\(baseSHA)", "url": "https://\(host)/dl/base.gzla"},
+                           {"name": "voice", "mount": "assets/voice", "kind": "dir", "download": true, "required": true, "file": "io.gizlet.promo-assets-voice.gzla", "size": \(voiceData.count), "sha256": "\(voiceSHA)", "url": "https://\(host)/dl/voice.gzla"}
+                         ]}}
+            """.utf8)
+        model.handheldModel.session = CardTestURLProtocol.serve(host) { path in
+            log.lock.withLock { log.paths.append(path) }
+            switch path {
+            case "/api/v1/gizlets/gizlet.io/alice/promo/install": return (200, offerJSON)
+            case "/dl/promo-1.1.0.gzl": return (200, codeV2Data)
+            case "/dl/base.gzla": return (200, baseData)
+            case "/dl/voice.gzla": return (200, voiceData)
+            default: return (404, Data(#"{"error":{"code":"not_found","message":"no"}}"#.utf8))
+            }
+        }
+        // Seed the cached update offer by placing the v1.1.0 status directly via a cached update check or triggering download.
+        // Call `update(pkg)` after seeding `cardUpdates` via the update path? `cardUpdates` is `private(set)`,
+        // so seed a cached v1.0.1 offer? Even cleaner: test via `HandheldCache.update` using `installedCardAssetSHAs`
+        // AND verify `staged` stages `base` (reuse: true) + `voice` (reuse: false, downloaded)!
+        let skipSHAs = CardModel.installedCardAssetSHAs(for: pkg, origin: origin)
+        let keepOptional = CardModel.installedCardAssetNames(for: pkg, origin: origin)
+        let downloaded = try await model.handheldModel.cache.update(
+            repo: "gizlet.io/alice/promo", channel: .stable, site: model.site,
+            session: model.handheldModel.session, skipAssetSHAs: skipSHAs, includeOptionalAssets: keepOptional
+        )
+        #expect(downloaded.version == "1.1.0")
+        let fetched = log.lock.withLock { log.paths }
+        // `base.gzla` was skipped (reused on card); `voice.gzla` WAS downloaded because it wasn't installed on card!
+        #expect(!fetched.contains("/dl/base.gzla"))
+        #expect(fetched.contains("/dl/voice.gzla"))
+        #expect(model.handheldModel.cache.cachedAssetURL(for: downloaded.hostedAssets.first { $0.name == "voice" }!) != nil)
+    }
+
+    @Test("Regression P2: base-app uninstall clears pending DLC changes and ignores in-flight DLC downloads")
+    func baseAppUninstallClearsPendingAndInFlightDLCAdditionsAndRemovals() async throws {
+        let root = try scratchRoot()
+        let dir = root.url.appendingPathComponent("dlc-uninstall", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let voiceURL = try handheldAssetPack(id: "io.gizlet.dlcapp", name: "voice", mount: "assets/voice", in: dir)
+        let voiceData = try Data(contentsOf: voiceURL)
+        let voiceSHA = GizletCore.sha256(of: voiceData)
+        let musicURL = try handheldAssetPack(id: "io.gizlet.dlcapp", name: "music", mount: "assets/music", in: dir)
+        let musicData = try Data(contentsOf: musicURL)
+        let musicSHA = GizletCore.sha256(of: musicData)
+
+        let musicSlot = ManifestAsset(name: "music", mount: "assets/music", kind: .dir, download: true, required: false,
+                                      title: "Music", size: UInt64(musicData.count), sha256: musicSHA)
+
+        let fake = FakeCard()
+        fake.deviceInfo["inbox"] = 3
+        fake.packages["io.gizlet.dlcapp"] = .init(
+            version: "1.0.0", name: "DLC App",
+            assets: [
+                ["name": "voice", "mount": "assets/voice", "kind": "dir", "download": true, "required": false, "size": voiceData.count, "sha256": voiceSHA],
+                ["name": "music", "mount": "assets/music", "kind": "dir", "download": true, "required": false, "size": musicData.count, "sha256": musicSHA],
+            ],
+            installedAssets: ["voice"],
+            schema: 5
+        )
+        fake.origins["io.gizlet.dlcapp"] = [
+            "repo": "gizlet.io/alice/dlcapp", "version": "1.0.0", "tag": "v1.0.0", "channel": "stable",
+            "assets": [["name": "voice", "mount": "assets/voice", "size": voiceData.count, "sha256": voiceSHA]],
+        ]
+
+        let host = "dlc\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(10)).test"
+        setenv("GIZLET_MIRROR", "https://\(host)", 1)
+        let model = try await open(fake, root: root)
+        unsetenv("GIZLET_MIRROR")
+        let card = model.cardModel!
+        let pkg = try #require(card.session?.contents.package("io.gizlet.dlcapp"))
+
+        let entered = DispatchSemaphore(value: 0)
+        let gate = DispatchSemaphore(value: 0)
+        let offerJSON = Data("""
+            {"repo": "gizlet.io/alice/dlcapp", "repository_id": null, "id": "io.gizlet.dlcapp", "name": "DLC App", "kind": "app",
+             "version": "1.0.0", "tag": "v1.0.0",
+             "package": {"file": "dlcapp.gzl", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": 100, "sha256": "\(String(repeating: "a", count: 64))", "url": "https://\(host)/dl/app.gzl",
+                         "assets": [
+                           {"name": "music", "mount": "assets/music", "kind": "dir", "download": true, "required": false, "file": "io.gizlet.dlcapp-assets-music.gzla", "size": \(musicData.count), "sha256": "\(musicSHA)", "url": "https://\(host)/dl/music.gzla"}
+                         ]}}
+            """.utf8)
+        model.handheldModel.session = CardTestURLProtocol.serve(host) { path in
+            if path == "/dl/music.gzla" {
+                entered.signal()
+                _ = gate.wait(timeout: .now() + 5)
+                return (200, musicData)
+            }
+            if path == "/api/v1/gizlets/gizlet.io/alice/dlcapp/install" {
+                return (200, offerJSON)
+            }
+            return (404, Data(#"{"error":{"code":"not_found","message":"no"}}"#.utf8))
+        }
+
+        // 1. Stage removing `voice` AND start an in-flight download to add `music`.
+        card.removeCardAsset("voice", from: pkg)
+        #expect(card.changes.count == 1)
+        card.addCardAsset(musicSlot, to: pkg)
+        let musicKey = CardChange.assetKey(appID: pkg.id, name: "music")
+        #expect(card.awaitingCardAssets.contains(musicKey))
+        // Wait until the HTTP download is actually in flight on the background queue.
+        let started = await Task.detached { entered.wait(timeout: .now() + 5) == .success }.value
+        #expect(started)
+
+        // 2. Stage uninstalling the base app -> immediately clears `.assetRemove("voice")` and cancels in-flight `music`!
+        card.uninstall(pkg)
+        #expect(card.changes == [.uninstall(id: "io.gizlet.dlcapp", kind: .app)])
+        #expect(card.awaitingCardAssets.isEmpty)
+
+        // 3. Release the paused HTTP download and let any trailing task continuation settle -> MUST remain only `.uninstall` with no error notice!
+        gate.signal()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        #expect(card.changes == [.uninstall(id: "io.gizlet.dlcapp", kind: .app)])
+        #expect(card.notice == nil)
+
+        // 4. Attempting to add or remove a DLC while base-app uninstall is staged is cleanly ignored.
+        card.removeCardAsset("voice", from: pkg)
+        card.addCardAsset(musicSlot, to: pkg)
+        #expect(card.changes == [.uninstall(id: "io.gizlet.dlcapp", kind: .app)])
+        #expect(card.awaitingCardAssets.isEmpty)
+    }
+}
+
+private final class CardTestURLProtocol: URLProtocol {
+    typealias Handler = @Sendable (String) -> (Int, Data)
+    nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
+    private static let lock = NSLock()
+
+    static func serve(_ host: String, _ handler: @escaping Handler) -> URLSession {
+        lock.withLock { handlers[host] = handler }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CardTestURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let host = request.url?.host ?? ""
+        let path = request.url?.path ?? ""
+        let handler = Self.lock.withLock { Self.handlers[host] }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        DispatchQueue.global().async {
+            let (status, data) = handler(path)
+            let response = HTTPURLResponse(url: self.request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: [:])!
+            self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocol(self, didLoad: data)
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    override func stopLoading() {}
 }
 
 private func handheldAssetPack(id: String, name: String, mount: String, in directory: URL) throws -> URL {
@@ -1102,10 +1387,9 @@ private func handheldAssetPack(id: String, name: String, mount: String, in direc
 
 private func handheldSplitGZL(id: String, name: String, version: String, kind: String = "app",
                               assets: [ManifestAsset], in directory: URL) throws -> URL {
-    let assetsJSON = assets.map {
-        #"{"name": "\#($0.name)", "mount": "\#($0.mount)", "size": \#($0.size), "sha256": "\#($0.sha256)"}"#
-    }.joined(separator: ", ")
-    let manifest = #"{"schema": 4, "kind": "\#(kind)", "id": "\#(id)", "name": "\#(name)", "version": "\#(version)", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/app", "assets": [\#(assetsJSON)]}"#
+    let schema = assets.contains(where: \.usesSchema5) ? 5 : 4
+    let assetsJSON = String(decoding: try JSONEncoder().encode(assets), as: UTF8.self)
+    let manifest = #"{"schema": \#(schema), "kind": "\#(kind)", "id": "\#(id)", "name": "\#(name)", "version": "\#(version)", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/app", "assets": \#(assetsJSON)}"#
     let content: [(String, Data, UInt32)] = [
         ("manifest.json", Data(manifest.utf8), 0o100644),
         ("bin/app", Data(repeating: 7, count: 5000), 0o100755),

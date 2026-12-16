@@ -591,7 +591,7 @@ struct CardToolEndToEndTests {
         let r1 = try await client.install(CardInstallRequest(
             source: .host(inspectedV1.url), size: inspectedV1.size, sha256: inspectedV1.sha256,
             id: "io.gizlet.split", origin: origin, favorite: true,
-            assets: [CardInstallAsset(name: "common", mount: "assets", size: assetV1.size, sha256: assetV1.sha256,
+            assets: [CardInstallAsset(name: "common", mount: "assets", size: assetV1.size!, sha256: assetV1.sha256!,
                                       source: .host(commonV1URL), reuse: false)]
         ))
         #expect(r1.id == "io.gizlet.split" && r1.version == "1.0.0")
@@ -612,7 +612,7 @@ struct CardToolEndToEndTests {
         let r2 = try await client.install(CardInstallRequest(
             source: .host(inspectedV2.url), size: inspectedV2.size, sha256: inspectedV2.sha256,
             id: "io.gizlet.split", origin: origin, favorite: false,
-            assets: [CardInstallAsset(name: "common", mount: "assets", size: assetV1.size, sha256: assetV1.sha256,
+            assets: [CardInstallAsset(name: "common", mount: "assets", size: assetV1.size!, sha256: assetV1.sha256!,
                                       source: nil, reuse: true)]
         ))
         #expect(r2.version == "1.1.0" && r2.replaced == "1.0.0")
@@ -634,7 +634,7 @@ struct CardToolEndToEndTests {
             _ = try await client.install(CardInstallRequest(
                 source: .host(inspectedV3.url), size: inspectedV3.size, sha256: inspectedV3.sha256,
                 id: "io.gizlet.split", origin: origin, favorite: false,
-                assets: [CardInstallAsset(name: "common", mount: "assets", size: assetV2.size, sha256: assetV2.sha256,
+                assets: [CardInstallAsset(name: "common", mount: "assets", size: assetV2.size!, sha256: assetV2.sha256!,
                                           source: nil, reuse: true)]
             ))
             Issue.record("expected reuse_invalid from gizlet-card")
@@ -645,7 +645,7 @@ struct CardToolEndToEndTests {
         let r3 = try await client.install(CardInstallRequest(
             source: .host(inspectedV3.url), size: inspectedV3.size, sha256: inspectedV3.sha256,
             id: "io.gizlet.split", origin: origin, favorite: false,
-            assets: [CardInstallAsset(name: "common", mount: "assets", size: assetV2.size, sha256: assetV2.sha256,
+            assets: [CardInstallAsset(name: "common", mount: "assets", size: assetV2.size!, sha256: assetV2.sha256!,
                                       source: .host(commonV2URL), reuse: false)]
         ))
         #expect(r3.version == "1.2.0" && r3.replaced == "1.1.0")
@@ -659,5 +659,93 @@ struct CardToolEndToEndTests {
         #expect(try CardToolEndToEnd.read("device/packages/apps/io.gizlet.split/assets/bg.png", from: disk, in: directory) == "png-v2")
         let archivedSums = try #require(try CardToolEndToEnd.read("device/packages/apps/io.gizlet.split/.gizlet/assets/common.CHECKSUMS", from: disk, in: directory))
         #expect(archivedSums.contains("bg.png") && archivedSums.contains("asset.json"))
+    }
+
+    @Test("End to end (gizlet-card 0.6.0): installs Schema 5 app, runs asset_add/asset_remove, and stages Inbox v3")
+    func schemaFiveInstallAssetAddRemoveAndInboxV3OnRealCard() async throws {
+        let directory = try temporaryDirectory()
+        let disk = try CardToolEndToEnd.makeCard(in: directory)
+        let tool = try #require(CardToolEndToEnd.tool)
+        let client = CardToolClient(transport: try CardToolProcess(tool: tool, device: .path(disk.path), offset: CardToolEndToEnd.dataStart))
+        _ = try await client.open()
+
+        let basePack = makeAssetPack(id: "io.gizlet.s5card", name: "base", mount: "assets/base",
+                                     files: [ZipFile(name: "core.bin", data: Data("core".utf8))])
+        let voicePack = makeAssetPack(id: "io.gizlet.s5card", name: "voice", mount: "assets/voice",
+                                      files: [ZipFile(name: "jp.ogg", data: Data("jp-voice".utf8))])
+        let baseURL = try write(basePack, to: directory, name: "io.gizlet.s5card-assets-base.gzla")
+        let voiceURL = try write(voicePack, to: directory, name: "io.gizlet.s5card-assets-voice.gzla")
+
+        let baseSlot = ManifestAsset(name: "base", mount: "assets/base", kind: .dir, download: true, required: true,
+                                     size: UInt64(basePack.count), sha256: sha256(of: basePack))
+        let voiceSlot = ManifestAsset(name: "voice", mount: "assets/voice", kind: .dir, download: true, required: false,
+                                      title: "Japanese Voice", size: UInt64(voicePack.count), sha256: sha256(of: voicePack))
+        let localSlot = ManifestAsset(name: "steam", mount: "assets/steam", kind: .dir, download: false, required: false,
+                                      title: "Steam Files")
+
+        let codeBytes = makePackage(
+            manifest: splitManifestJSON(id: "io.gizlet.s5card", name: "Schema 5 Card Game", version: "1.0.0",
+                                        target: "aarch64-unknown-linux-gnu", entry: "bin/game",
+                                        assets: [baseSlot, voiceSlot, localSlot]),
+            files: [ZipFile(name: "bin/game", data: Data("#!/bin/sh\necho s5\n".utf8), mode: 0o100755)]
+        )
+        let codeURL = try write(codeBytes, to: directory, name: "s5card-1.0.0.gzl")
+        let inspected = try HandheldPackage.inspect(codeURL, for: .r36)
+        let origin = StoreReference(repo: "gizlet.io/alice/s5card", repositoryID: nil, channel: .stable)
+
+        // 1. Install Schema 5 app passing ONLY the required hosted slot (`base`); optional `voice` and `download=false` `steam` are omitted.
+        let r1 = try await client.install(CardInstallRequest(
+            source: .host(inspected.url), size: inspected.size, sha256: inspected.sha256,
+            id: "io.gizlet.s5card", origin: origin, favorite: false,
+            assets: [CardInstallAsset(name: "base", mount: "assets/base", size: baseSlot.size!, sha256: baseSlot.sha256!,
+                                      source: .host(baseURL), reuse: false)]
+        ))
+        #expect(r1.id == "io.gizlet.s5card" && r1.version == "1.0.0")
+        var contents = try await client.info()
+        #expect(contents.package("io.gizlet.s5card")?.installedAssets == ["base"])
+
+        // 2. Add optional DLC `voice` via v0.6.0 `asset_add`.
+        let added = try await client.assetAdd(CardAssetAddRequest(
+            app: "io.gizlet.s5card", name: "voice", mount: "assets/voice",
+            size: voiceSlot.size!, sha256: voiceSlot.sha256!, source: .host(voiceURL)
+        ))
+        #expect(added.id == "io.gizlet.s5card" && added.name == "voice" && added.files >= 2)
+        contents = try await client.info()
+        #expect(contents.package("io.gizlet.s5card")?.installedAssets == ["base", "voice"])
+
+        // 3. Attempting to remove required `base` slot returns `asset_required`.
+        do {
+            _ = try await client.assetRemove(app: "io.gizlet.s5card", name: "base")
+            Issue.record("expected asset_required for required slot")
+        } catch let error as CardToolError {
+            #expect(error.code == "asset_required")
+        }
+
+        // 4. Removing optional `voice` slot succeeds and updates `installed_assets`.
+        let removed = try await client.assetRemove(app: "io.gizlet.s5card", name: "voice")
+        #expect(removed.removed)
+        contents = try await client.info()
+        #expect(contents.package("io.gizlet.s5card")?.installedAssets == ["base"])
+
+        // 5. Stage Inbox v3 plan with `asset_add` and `asset_remove` changes (distinct slot keys).
+        let stagedVoice = StagedAsset(name: "voice", mount: "assets/voice", file: "io.gizlet.s5card-assets-voice.gzla",
+                                      size: voiceSlot.size!, sha256: voiceSlot.sha256!, unpackedBytes: 4096,
+                                      source: voiceURL, reuse: false)
+        let built = try CardPlan.build([
+            .assetAdd(appID: "io.gizlet.s5card", asset: stagedVoice),
+            .assetRemove(appID: "io.gizlet.s5card", name: "music"),
+        ], id: InboxPlan.newID(), from: "Gizlet for macOS test", created: Date())
+        let plan = try #require(built.plan)
+        #expect(plan.schema == InboxPlan.assetSlotsSchema)
+        _ = try await client.stage(plan: plan, files: built.files, dirs: built.dirs)
+        contents = try await client.info()
+        #expect(contents.plan?.schema == 3)
+        #expect(contents.plan?.changes.map(\.op) == ["asset_add", "asset_remove"])
+
+        let closed = try await client.close()
+        #expect(closed.check?.ok == true)
+        #expect(try CardToolEndToEnd.fsckClean(disk, in: directory))
+        #expect(try CardToolEndToEnd.read("device/packages/apps/io.gizlet.s5card/assets/base/core.bin", from: disk, in: directory) == "core")
+        #expect(try CardToolEndToEnd.read("device/packages/apps/io.gizlet.s5card/assets/voice/jp.ogg", from: disk, in: directory) == nil)
     }
 }

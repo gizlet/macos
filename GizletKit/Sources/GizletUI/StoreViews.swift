@@ -578,11 +578,43 @@ struct StoreDetailView: View {
 
                 HandheldNote(item: info, detail: detail)
 
+                if let macPkg = detail?.package(for: model.platform), macPkg.requiresLocalAssets {
+                    Label(l("Requires local game files on this Mac (e.g. Steam or your own ROM/data folder). No copyrighted assets are bundled.",
+                            "需要本机已有的原版游戏文件（如 Steam 库或本地目录/ROM）。本商店安装包不包含版权素材。",
+                            "この Mac 上に元のゲームファイル（Steam やお手持ちの ROM / データフォルダ）が必要です。著作権素材は含まれません。",
+                            "需要本機已有的原版遊戲檔案（如 Steam 庫或本地目錄/ROM）。本商店安裝套件不包含版權素材。"),
+                          systemImage: "folder.badge.questionmark")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
                 HStack(spacing: 12) {
                     channelRow(info)
                     if let installed = model.storeModel.installed(info) {
                         Spacer(minLength: 0)
                         UninstallButton(app: installed, uninstalling: $uninstalling)
+                    }
+                }
+
+                if let installed = model.storeModel.installed(info), !installed.manifest.splitAssets.isEmpty {
+                    AppAssetsSection(app: installed)
+                } else if let macPkg = detail?.package(for: model.platform), !macPkg.optionalHostedAssets.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ShelfHeader(title: l("Optional Expansions", "可选扩展包", "任意の拡張パック", "可選擴充包"))
+                        ForEach(macPkg.optionalHostedAssets, id: \.name) { asset in
+                            HStack {
+                                Image(systemName: "puzzlepiece.extension").foregroundStyle(.secondary)
+                                Text(asset.displayTitle(for: l.tag))
+                                Spacer()
+                                if let size = asset.size {
+                                    Text(l.bytes(size)).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
                     }
                 }
 

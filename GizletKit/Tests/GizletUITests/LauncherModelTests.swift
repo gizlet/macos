@@ -236,3 +236,107 @@ func launcherLog(_ root: DataRoot) -> String {
         #expect(model.cardModel.checkedServices.contains("io.example.sync"))
     }
 }
+
+@MainActor @Test("Regression P2: archive import reserves app against concurrent launch and refuses while running")
+func archiveImportReservesAppAgainstConcurrentLaunchAndRefusesWhileRunning() async throws {
+    let root = try scratchRoot()
+    let model = englishModel(root)
+    let id = "dev.example.importlock"
+    let package = root.apps.appendingPathComponent(id, isDirectory: true)
+    try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+
+    let slot = ManifestAsset(name: "gamedata", mount: "assets/data", kind: .dir, download: false, required: true, title: "Game Data")
+    let manifest = #"{"schema":5,"kind":"app","id":"\#(id)","name":"ImportLock","version":"1.0.0","target":"\#(model.platform.primaryTarget)","tier":"lite","entry":"run","assets":[{"name":"gamedata","mount":"assets/data","kind":"dir","download":false,"required":true,"title":"Game Data"}]}"#
+    try Data(manifest.utf8).write(to: package.appendingPathComponent("manifest.json"))
+    let script = """
+        #!/bin/sh
+        set -eu
+        cp "assets/data/ver.txt" "$GIZLET_SAVE_DIR/seen.txt"
+        sleep 30
+        """
+    let entry = package.appendingPathComponent("run")
+    try Data(script.utf8).write(to: entry)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: entry.path)
+    let app = try #require(model.library.app(id))
+
+    let zipV1 = root.url.appendingPathComponent("v1.zip")
+    let zipV2 = root.url.appendingPathComponent("v2.zip")
+    try writeStoredArchive([("ver.txt", Data("v1".utf8))], to: zipV1)
+    try writeStoredArchive([("ver.txt", Data("v2".utf8))], to: zipV2)
+
+    // 1. Hold import mid-flight while reserved: concurrent `model.launch(app)` MUST be refused without mounting or launching!
+    let (enteredStream, enteredContinuation) = AsyncStream<Void>.makeStream()
+    let (releaseStream, releaseContinuation) = AsyncStream<Void>.makeStream()
+    model.assetsModel.onImportArchiveReserved = {
+        enteredContinuation.yield()
+        enteredContinuation.finish()
+        for await _ in releaseStream { break }
+    }
+    let importTask = Task { await model.assetsModel.importArchive(app: app, slot: slot, url: zipV1) }
+    for await _ in enteredStream { break }
+    #expect(model.runningApps.isReserved(id))
+    #expect(model.busyApps.contains(id))
+
+    model.launch(app)
+    #expect(!model.runningApps.isRunning(id))
+    #expect(model.notice != nil)
+    #expect(!FileManager.default.fileExists(atPath: app.directory.appendingPathComponent("assets/data").path))
+
+    // Finish v1 import cleanly.
+    releaseContinuation.yield()
+    releaseContinuation.finish()
+    await importTask.value
+    model.assetsModel.onImportArchiveReserved = nil
+    #expect(!model.runningApps.isReserved(id))
+    #expect(!model.busyApps.contains(id))
+    model.notice = nil
+
+    // 2. Launch the app with v1 mounted; while it is running, importing v2 MUST be refused without disturbing mounted v1!
+    model.launch(app)
+    #expect(model.notice == nil)
+    #expect(model.runningApps.isRunning(id))
+    defer { model.stop(id) }
+
+    let seenFile = model.profileStore.saveDirectory(for: id).appendingPathComponent("seen.txt")
+    for _ in 0..<200 {
+        if FileManager.default.fileExists(atPath: seenFile.path) { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect((try? String(contentsOf: seenFile, encoding: .utf8)) == "v1")
+    let mountedVer = app.directory.appendingPathComponent("assets/data/ver.txt")
+    #expect(try String(contentsOf: mountedVer, encoding: .utf8) == "v1")
+
+    await model.assetsModel.importArchive(app: app, slot: slot, url: zipV2)
+    #expect(model.notice != nil)
+    #expect(try String(contentsOf: mountedVer, encoding: .utf8) == "v1")
+    #expect(try String(contentsOf: root.userAssetDirectory(for: id, slot: "gamedata").appendingPathComponent("ver.txt"), encoding: .utf8) == "v1")
+
+    model.stop(id)
+    for _ in 0..<200 {
+        if !model.runningApps.isRunning(id) { break }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+}
+
+private func writeStoredArchive(_ files: [(String, Data)], to url: URL) throws {
+    var out = Data(), central = Data()
+    func u16(_ value: Int, _ data: inout Data) { data.append(contentsOf: [UInt8(value & 0xFF), UInt8(value >> 8 & 0xFF)]) }
+    func u32(_ value: UInt32, _ data: inout Data) { for shift in stride(from: 0, to: 32, by: 8) { data.append(UInt8(value >> UInt32(shift) & 0xFF)) } }
+    for (name, body) in files {
+        let nameData = Data(name.utf8)
+        let crc = crc32(body)
+        let offset = UInt32(out.count)
+        u32(0x0403_4B50, &out); u16(20, &out); u16(0x800, &out); u16(0, &out); u16(0, &out); u16(0, &out)
+        u32(crc, &out); u32(UInt32(body.count), &out); u32(UInt32(body.count), &out)
+        u16(nameData.count, &out); u16(0, &out); out.append(nameData); out.append(body)
+        u32(0x0201_4B50, &central); u16(0x31E, &central); u16(20, &central); u16(0x800, &central); u16(0, &central)
+        u16(0, &central); u16(0, &central); u32(crc, &central); u32(UInt32(body.count), &central); u32(UInt32(body.count), &central)
+        u16(nameData.count, &central); u16(0, &central); u16(0, &central); u16(0, &central); u16(0, &central)
+        u32(0o100644 << 16, &central); u32(offset, &central); central.append(nameData)
+    }
+    let centralOffset = UInt32(out.count)
+    out.append(central)
+    u32(0x0605_4B50, &out); u16(0, &out); u16(0, &out); u16(files.count, &out); u16(files.count, &out)
+    u32(UInt32(central.count), &out); u32(centralOffset, &out); u16(0, &out)
+    try out.write(to: url)
+}

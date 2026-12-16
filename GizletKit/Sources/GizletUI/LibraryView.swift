@@ -7,6 +7,7 @@ struct LibraryView: View {
     @Environment(\.l) private var l
     @State private var selection: String?
     @State private var uninstalling: InstalledApp?
+    @State private var managingAssets: InstalledApp?
     @State private var reordering = false
     @FocusState private var focused: Bool
 
@@ -67,6 +68,7 @@ struct LibraryView: View {
             }
         }
         .sheet(isPresented: $reordering) { FavoriteOrderSheet(draft: model.favoriteOrder) }
+        .sheet(item: $managingAssets) { app in AppAssetsSheet(app: app) }
         .onChange(of: model.profile.id) { reordering = false }
         .toolbar {
             ToolbarItemGroup {
@@ -95,6 +97,11 @@ struct LibraryView: View {
         }
         if let origin = model.storeOrigins[app.id] {
             ChannelPicker(appID: app.id, current: origin.channel, channels: model.storeModel.channels(of: origin.repo))
+        }
+        if !app.manifest.splitAssets.isEmpty {
+            Button(l("Assets & Expansions…", "资源与扩展包…", "アセットと拡張パック…", "資源與擴充包…")) {
+                managingAssets = app
+            }
         }
         Divider()
         Button(l("Show Saves in Finder", "在访达中显示存档", "Finderでセーブデータを表示", "在訪達中顯示存檔")) {
@@ -341,6 +348,10 @@ struct LibraryTile<Actions: View>: View {
                     } else if model.appUpdates[app.id] != nil {
                         Text(l("Update", "可更新", "更新", "可更新")).font(.caption.weight(.semibold))
                             .padding(.horizontal, 8).padding(.vertical, 4).background(.blue, in: Capsule()).foregroundStyle(.white)
+                    } else if model.assetsModel.hasMissingRequiredAsset(for: app) {
+                        Label(l("Missing files", "缺少资源", "ファイル不足", "缺少資源"), systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8).padding(.vertical, 4).background(.orange, in: Capsule()).foregroundStyle(.white)
                     }
                 }
                 .padding(10)

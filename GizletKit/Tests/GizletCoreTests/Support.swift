@@ -117,11 +117,11 @@ func manifestAsset(for data: Data, name: String = "common", mount: String = "ass
 func splitManifestJSON(id: String = "dev.example.hello", name: String = "Hello", kind: String = "app",
                        version: String = "1.0.0", target: String = hostTarget, tier: String = "lite",
                        entry: String? = "bin/hello", assets: [ManifestAsset], extra: String = "") -> String {
-    let assetsJSON = assets.map {
-        #"{"name": "\#($0.name)", "mount": "\#($0.mount)", "size": \#($0.size), "sha256": "\#($0.sha256)"}"#
-    }.joined(separator: ", ")
+    let schema = assets.contains(where: \.usesSchema5) ? 5 : 4
+    let assetsData = (try? JSONEncoder().encode(assets)) ?? Data("[]".utf8)
+    let assetsJSON = String(decoding: assetsData, as: UTF8.self)
     let entryPart = entry.map { #", "entry": "\#($0)""# } ?? ""
-    return #"{"schema": 4, "kind": "\#(kind)", "id": "\#(id)", "name": "\#(name)", "version": "\#(version)", "target": "\#(target)", "tier": "\#(tier)"\#(entryPart), "assets": [\#(assetsJSON)]\#(extra)}"#
+    return #"{"schema": \#(schema), "kind": "\#(kind)", "id": "\#(id)", "name": "\#(name)", "version": "\#(version)", "target": "\#(target)", "tier": "\#(tier)"\#(entryPart), "assets": \#(assetsJSON)\#(extra)}"#
 }
 
 func write(_ data: Data, to directory: URL, name: String = "package.gzl") throws -> URL {

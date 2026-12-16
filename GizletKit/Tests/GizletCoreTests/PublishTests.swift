@@ -1059,4 +1059,59 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         // Reused `common` was NEVER uploaded (0 B)!
         #expect(store.lock.withLock { store.uploaded[prevCommonSHA] } == nil)
     }
+
+    @Test func schemaFiveProjectScanSkipsDownloadFalseSlotsAndExcludesThemFromBuildAssets() throws {
+        let dir = try temporaryDirectory()
+        let folder = try makeProject(dir)
+        let dist = folder.appendingPathComponent("dist", isDirectory: true)
+        try FileManager.default.createDirectory(at: dist, withIntermediateDirectories: true)
+
+        let code = makePackage(manifest: manifestJSON(id: "io.gizlet.local-pub", name: "Local Pub", version: "0.1.0", target: "aarch64-apple-darwin", tier: "full"))
+        _ = try write(code, to: dist, name: "local-pub.gzl")
+
+        let hostedGzla = makeAssetPack(id: "io.gizlet.local-pub", name: "dlc", mount: "dlc",
+                                       files: [ZipFile(name: "extra.bin", data: Data("extra".utf8))])
+        _ = try write(hostedGzla, to: dist, name: "io.gizlet.local-pub-assets-dlc.gzla")
+
+        let inspect = HostedInspect(
+            appID: "io.gizlet.local-pub",
+            name: "Local Pub",
+            version: "0.1.0",
+            files: [],
+            assets: [
+                HostedInspect.Asset(name: "rom", kind: .file, mount: "rom/game.gba", download: false, required: true, title: "GBA ROM"),
+                HostedInspect.Asset(name: "dlc", kind: .dir, mount: "dlc", download: true, required: false, title: "Bonus DLC",
+                                    file: "io.gizlet.local-pub-assets-dlc.gzla"),
+            ],
+            packages: [
+                HostedInspect.Package(target: "aarch64-apple-darwin", tier: "full", platform: "macos",
+                                      assets: ["rom", "dlc"], schema: 5)
+            ]
+        )
+
+        let scanner = ProjectScanner()
+        let scan = try scanner.scan(folder: folder, gizletToml: "id = \"io.gizlet.local-pub\"\n", inspect: inspect)
+        #expect(scan.isComplete)
+        #expect(scan.missingAssets.isEmpty)
+        #expect(scan.assets.map(\.name) == ["dlc"])
+        #expect(scan.buildAssets.count == 1)
+        if case .file(let name, _, _) = scan.buildAssets[0] {
+            #expect(name == "dlc")
+        } else {
+            Issue.record("expected only hosted asset in buildAssets")
+        }
+
+        // Verify ResolvedBuildAsset decodes unhosted slot cleanly without size/sha256/file!
+        let serverResolvedJSON = """
+            [
+              {"name":"rom","kind":"file","mount":"rom/game.gba","download":false,"required":true,"title":"GBA ROM"},
+              {"name":"dlc","kind":"dir","mount":"dlc","download":true,"required":false,"title":"Bonus DLC","file":"io.gizlet.local-pub-assets-dlc.gzla","size":\(hostedGzla.count),"sha256":"\(sha256(of: hostedGzla))","reused":false}
+            ]
+            """
+        let resolved = try JSONDecoder().decode([ResolvedBuildAsset].self, from: Data(serverResolvedJSON.utf8))
+        #expect(resolved.count == 2)
+        #expect(!resolved[0].download && resolved[0].size == nil && resolved[0].sha256 == nil)
+        #expect(resolved[0].manifestAsset.download == false && resolved[0].manifestAsset.size == nil)
+        #expect(resolved[1].download && resolved[1].required == false && resolved[1].size == UInt64(hostedGzla.count))
+    }
 }

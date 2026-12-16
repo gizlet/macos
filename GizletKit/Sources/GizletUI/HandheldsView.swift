@@ -848,6 +848,7 @@ private struct HandheldApps: View {
     let device: AccountDevice
     @State private var picking = false
     @State private var removing: HandheldProgram?
+    @State private var choosingDLCsForFavorite: String?
 
     var body: some View {
         let remote = model.remoteModel!
@@ -862,7 +863,13 @@ private struct HandheldApps: View {
                                "ストアで gizlet をお気に入りにすると、携帯機用パッケージがここに保存されます", "在商店裡收藏 gizlet，它的掌機套件會保存在這裡"))
                     }
                     ForEach(favorites, id: \.id) { favorite in
-                        Button(favorite.name) { Task { await remote.installFavorite(favorite.id, on: device.id) } }
+                        Button(favorite.name) {
+                            if let pkg = model.handheldModel.packages[favorite.id], !pkg.optionalHostedAssets.isEmpty {
+                                choosingDLCsForFavorite = favorite.id
+                            } else {
+                                Task { await remote.installFavorite(favorite.id, on: device.id) }
+                            }
+                        }
                     }
                 }
                 .fixedSize()
@@ -916,6 +923,71 @@ private struct HandheldApps: View {
         } message: { _ in
             Text(l("Its saves on the handheld stay.", "掌机上的存档会保留。", "携帯機のセーブデータは残ります。", "掌機上的存檔會保留。"))
         }
+        .sheet(isPresented: Binding(get: { choosingDLCsForFavorite != nil }, set: { if !$0 { choosingDLCsForFavorite = nil } })) {
+            if let favID = choosingDLCsForFavorite, let pkg = model.handheldModel.packages[favID] {
+                HandheldFavoriteDLCSheet(
+                    appName: model.handheldModel.name(of: favID),
+                    package: pkg
+                ) { selected in
+                    choosingDLCsForFavorite = nil
+                    Task { await remote.installFavorite(favID, selectedOptionalAssets: selected, on: device.id) }
+                }
+                .environment(\.l, l)
+            }
+        }
+    }
+}
+
+private struct HandheldFavoriteDLCSheet: View {
+    @Environment(\.l) private var l
+    @Environment(\.dismiss) private var dismiss
+    let appName: String
+    let package: CachedHandheldPackage
+    let onInstall: (Set<String>) -> Void
+    @State private var selected: Set<String> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(l("Install \(appName)", "安装 \(appName)", "\(appName) をインストール", "安裝 \(appName)"))
+                .font(.title3.bold())
+            Text(l("Choose optional expansion packs to send to the handheld. Local disk files on this Mac are never copied across devices.",
+                   "选择要一并发送到掌机的可选扩展包。本机磁盘上的本地资源目录不会跨设备复制。",
+                   "携帯機に一緒に送る任意の拡張パックを選択してください。この Mac のローカルファイルはデバイス間でコピーされません。",
+                   "選擇要一併傳送到掌機的可選擴充包。本機磁碟上的本地資源目錄不會跨裝置複製。"))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(package.optionalHostedAssets, id: \.name) { asset in
+                    Toggle(isOn: Binding(
+                        get: { selected.contains(asset.name) },
+                        set: { on in if on { selected.insert(asset.name) } else { selected.remove(asset.name) } }
+                    )) {
+                        HStack {
+                            Text(asset.displayTitle(for: l.tag))
+                            Spacer()
+                            Text(l.bytes(asset.size)).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.checkbox)
+                }
+            }
+            .padding(12)
+            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+            HStack {
+                Text(l("Total: \(l.bytes(package.totalSize(includingOptional: selected)))",
+                       "总计：\(l.bytes(package.totalSize(includingOptional: selected)))",
+                       "合計：\(l.bytes(package.totalSize(includingOptional: selected)))",
+                       "總計：\(l.bytes(package.totalSize(includingOptional: selected)))"))
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button(l("Cancel", "取消", "キャンセル", "取消")) { dismiss() }
+                Button(l("Install", "安装", "インストール", "安裝")) { onInstall(selected) }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
     }
 }
 

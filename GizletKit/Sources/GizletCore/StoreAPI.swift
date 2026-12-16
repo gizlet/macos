@@ -113,18 +113,32 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
-/// One shared asset pack (`.gzla`) referenced by a split `StorePackage`.
+/// One asset slot referenced by a Schema 4 or Schema 5 `StorePackage`.
 public struct StoreAsset: Codable, Hashable, Sendable {
     public var name: String
     public var mount: String
-    public var file: String
+    public var kind: AssetKind
+    public var download: Bool
+    public var required: Bool
+    public var title: String?
+    public var titles: [String: String]?
+    public var detect: [DetectRule]?
+    public var file: String?
     public var size: UInt64?
     public var sha256: String?
     public var url: URL?
 
-    public init(name: String, mount: String = "", file: String, size: UInt64? = nil, sha256: String? = nil, url: URL? = nil) {
+    public init(name: String, mount: String = "", kind: AssetKind = .dir, download: Bool = true, required: Bool = true,
+                title: String? = nil, titles: [String: String]? = nil, detect: [DetectRule]? = nil,
+                file: String? = nil, size: UInt64? = nil, sha256: String? = nil, url: URL? = nil) {
         self.name = name
         self.mount = mount
+        self.kind = kind
+        self.download = download
+        self.required = required
+        self.title = title
+        self.titles = titles?.isEmpty == true ? nil : titles
+        self.detect = detect?.isEmpty == true ? nil : detect
         self.file = file
         self.size = size
         self.sha256 = sha256
@@ -132,18 +146,110 @@ public struct StoreAsset: Codable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case name, mount, file, size, sha256, url
+        case name, mount, kind, download, required, title, titles, detect, file, size, sha256, url
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         name = try container.decode(String.self, forKey: .name)
         mount = try container.decodeIfPresent(String.self, forKey: .mount) ?? ""
-        file = try container.decode(String.self, forKey: .file)
+        kind = try container.decodeIfPresent(AssetKind.self, forKey: .kind) ?? .dir
+        download = try container.decodeIfPresent(Bool.self, forKey: .download) ?? true
+        required = try container.decodeIfPresent(Bool.self, forKey: .required) ?? true
+        title = try container.decodeIfPresent(String.self, forKey: .title)
+        let decodedTitles = try container.decodeIfPresent([String: String].self, forKey: .titles)
+        titles = decodedTitles?.isEmpty == true ? nil : decodedTitles
+        let decodedDetect = try container.decodeIfPresent([DetectRule].self, forKey: .detect)
+        detect = decodedDetect?.isEmpty == true ? nil : decodedDetect
+        file = try container.decodeIfPresent(String.self, forKey: .file)
         size = try container.decodeIfPresent(UInt64.self, forKey: .size)
         sha256 = try container.decodeIfPresent(String.self, forKey: .sha256)
         url = try container.decodeIfPresent(URL.self, forKey: .url)
     }
+
+    public func displayTitle(for language: String) -> String {
+        if let local = localized(titles ?? [:], language), !local.isEmpty { return local }
+        if let title, !title.isEmpty { return title }
+        return name
+    }
+
+    public var manifestAsset: ManifestAsset {
+        ManifestAsset(name: name, mount: mount, kind: kind, download: download, required: required,
+                      title: title, titles: titles, detect: detect,
+                      size: download ? size : nil, sha256: download ? sha256 : nil)
+    }
+}
+
+/// One aggregated detection entry returned by `GET /api/v1/asset-rules.json`.
+public struct StoreAssetRuleEntry: Codable, Equatable, Hashable, Sendable {
+    public var repo: String
+    public var id: String
+    public var name: String
+    public var names: [String: String]?
+    public var asset: String
+    public var kind: AssetKind
+    public var mount: String
+    public var required: Bool
+    public var download: Bool
+    public var detect: [DetectRule]
+
+    public init(repo: String, id: String, name: String, names: [String: String]? = nil,
+                asset: String, kind: AssetKind = .dir, mount: String = "",
+                required: Bool = true, download: Bool = false, detect: [DetectRule]) {
+        self.repo = repo
+        self.id = id
+        self.name = name
+        self.names = names?.isEmpty == true ? nil : names
+        self.asset = asset
+        self.kind = kind
+        self.mount = mount
+        self.required = required
+        self.download = download
+        self.detect = detect
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case repo, id, name, names, asset, kind, mount, required, download, detect
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try c.decode(String.self, forKey: .repo)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        let decodedNames = try c.decodeIfPresent([String: String].self, forKey: .names)
+        names = decodedNames?.isEmpty == true ? nil : decodedNames
+        asset = try c.decode(String.self, forKey: .asset)
+        kind = try c.decodeIfPresent(AssetKind.self, forKey: .kind) ?? .dir
+        mount = try c.decodeIfPresent(String.self, forKey: .mount) ?? ""
+        required = try c.decodeIfPresent(Bool.self, forKey: .required) ?? true
+        download = try c.decodeIfPresent(Bool.self, forKey: .download) ?? false
+        detect = try c.decodeIfPresent([DetectRule].self, forKey: .detect) ?? []
+    }
+}
+
+/// Response of `GET /api/v1/asset-rules.json`.
+public struct StoreAssetRules: Codable, Equatable, Sendable {
+    public var schema: Int
+    public var generatedAt: String?
+    public var entries: [StoreAssetRuleEntry]
+
+    public init(schema: Int = 1, generatedAt: String? = nil, entries: [StoreAssetRuleEntry] = []) {
+        self.schema = schema
+        self.generatedAt = generatedAt
+        self.entries = entries
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schema, entries
+        case generatedAt = "generated_at"
+    }
+}
+
+/// Result of conditional `GET /api/v1/asset-rules.json` with `If-None-Match`.
+public enum StoreAssetRulesFetch: Equatable, Sendable {
+    case notModified(etag: String?)
+    case updated(StoreAssetRules, etag: String?)
 }
 
 public struct StorePackage: Codable, Hashable, Sendable {
@@ -185,11 +291,15 @@ public struct StorePackage: Codable, Hashable, Sendable {
     }
 
     public var splitAssets: [StoreAsset] { assets ?? [] }
+    public var hostedAssets: [StoreAsset] { splitAssets.filter(\.download) }
+    public var requiredHostedAssets: [StoreAsset] { splitAssets.filter { $0.download && $0.required } }
+    public var optionalHostedAssets: [StoreAsset] { splitAssets.filter { $0.download && !$0.required } }
+    public var requiresLocalAssets: Bool { splitAssets.contains { !$0.download && $0.required } }
 
-    /// Total download size of code package plus all declared `.gzla` asset packs.
+    /// Total download size of code package plus all required hosted `.gzla` asset packs.
     public var totalSize: UInt64? {
         guard let size else { return nil }
-        return splitAssets.reduce(size) { $0 + ($1.size ?? 0) }
+        return requiredHostedAssets.reduce(size) { $0 + ($1.size ?? 0) }
     }
 }
 
@@ -492,7 +602,7 @@ public struct StoreClient: Sendable {
     /// (`gizlet.io/<owner>/<slug>`), which this Launcher installs.
     private var catalogQuery: [URLQueryItem] {
         [URLQueryItem(name: "kind", value: "app"), URLQueryItem(name: "channel", value: StoreChannel.dev.rawValue),
-         URLQueryItem(name: "hosted", value: "1"), URLQueryItem(name: "split", value: "1")]
+         URLQueryItem(name: "hosted", value: "1"), URLQueryItem(name: "split", value: "2")]
     }
 
     public func featured() async throws -> StoreFeatured {
@@ -530,7 +640,7 @@ public struct StoreClient: Sendable {
             do {
                 let offer: StoreOffer = try await get("/v1/gizlets/\(try repoPath(repo))/install", [
                     URLQueryItem(name: "target", value: target), URLQueryItem(name: "tier", value: platform.tier),
-                    URLQueryItem(name: "channel", value: channel.rawValue), URLQueryItem(name: "split", value: "1"),
+                    URLQueryItem(name: "channel", value: channel.rawValue), URLQueryItem(name: "split", value: "2"),
                 ])
                 return rewrite(offer)
             } catch let error as StoreAPIError where error.code == "no_compatible_package" {
@@ -573,7 +683,7 @@ public struct StoreClient: Sendable {
     }
 
     public func updates(_ installed: [InstalledItem]) async throws -> [StoreUpdateStatus] {
-        struct Body: Encodable { var target: String; var tier: String; var split: Bool; var installed: [InstalledItem] }
+        struct Body: Encodable { var target: String; var tier: String; var split: Int; var installed: [InstalledItem] }
         struct Answer: Decodable { var gizlets: [StoreUpdateStatus] }
         guard !installed.isEmpty else { return [] }
         var statuses: [StoreUpdateStatus] = []
@@ -587,7 +697,7 @@ public struct StoreClient: Sendable {
                 request.httpMethod = "POST"
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 let batch = Array(ask[start..<min(start + 200, ask.count)])
-                request.httpBody = try JSONEncoder().encode(Body(target: target, tier: platform.tier, split: true, installed: batch))
+                request.httpBody = try JSONEncoder().encode(Body(target: target, tier: platform.tier, split: 2, installed: batch))
                 let answer: Answer = try await send(request)
                 // Each answer names the channel it was asked for, even from a Store that does not echo it,
                 // so an update is never installed for a channel the app has left since.
@@ -602,6 +712,47 @@ public struct StoreClient: Sendable {
             ask.removeAll { item in !answered.contains { $0.status == "no_package" && $0.appID == item.id } }
         }
         return statuses
+    }
+
+    /// Fetches `GET /api/v1/asset-rules.json` with conditional `If-None-Match` support (`304 Not Modified`).
+    public func assetRules(ifNoneMatch etag: String? = nil) async throws -> StoreAssetRulesFetch {
+        let url = api.appendingPathComponent("/v1/asset-rules.json")
+        guard site.allows(url) else {
+            throw StoreAPIError(status: 0, code: "bad_url", message: "The Gizlet Store URL is not allowed")
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let etag, !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch let error as URLError where [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .timedOut, .dnsLookupFailed].contains(error.code) {
+            throw StoreAPIError.offline
+        }
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        let responseETag = http?.value(forHTTPHeaderField: "ETag")
+        if status == 304 {
+            return .notModified(etag: responseETag ?? etag)
+        }
+        guard (200..<300).contains(status) else {
+            if let failure = try? JSONDecoder().decode(APIFailure.self, from: data) {
+                throw StoreAPIError(status: status, code: failure.error.code, message: failure.error.message)
+            }
+            throw StoreAPIError(status: status, code: "http_\(status)", message: "The Gizlet Store answered \(status)")
+        }
+        do {
+            let rules = try JSONDecoder().decode(StoreAssetRules.self, from: data)
+            return .updated(rules, etag: responseETag)
+        } catch {
+            throw StoreAPIError(status: status, code: "bad_answer", message: "The Gizlet Store sent an answer this version cannot read")
+        }
     }
 
     private func rewrite(_ summary: StoreSummary) -> StoreSummary {

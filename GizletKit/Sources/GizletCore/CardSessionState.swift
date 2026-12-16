@@ -409,6 +409,8 @@ public struct CardChangeTag: Equatable, Sendable {
         case install
         case update(to: String)
         case uninstall
+        case assetAdd(String)
+        case assetRemove(String)
         case system(String)
     }
 
@@ -439,6 +441,8 @@ public struct CardChangeTag: Equatable, Sendable {
         switch change {
         case .uninstall: action = .uninstall
         case .install(let package): action = installed ? .update(to: package.version) : .install
+        case .assetAdd(_, let asset): action = .assetAdd(asset.name)
+        case .assetRemove(_, let name): action = .assetRemove(name)
         case .system(let stage): action = .system(stage.tag)
         }
         let state: State = !written.contains(change) ? .edit : change.isDirect(appsDirect: appsDirect) ? .inInbox : .onCard

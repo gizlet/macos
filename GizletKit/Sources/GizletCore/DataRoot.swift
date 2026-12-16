@@ -33,9 +33,25 @@ public struct DataRoot: Sendable, Equatable {
     public var settings: URL { device.appendingPathComponent("settings", isDirectory: true) }
     public var apps: URL { device.appendingPathComponent("packages/apps", isDirectory: true) }
     public var store: URL { device.appendingPathComponent("store", isDirectory: true) }
+    public var userAssets: URL { device.appendingPathComponent("user-assets", isDirectory: true) }
+    public var appCaches: URL { device.appendingPathComponent("cache/apps", isDirectory: true) }
     public var launcher: URL { device.appendingPathComponent("launcher", isDirectory: true) }
     public var profiles: URL { url.appendingPathComponent("profiles", isDirectory: true) }
     public var currentProfileFile: URL { device.appendingPathComponent("current-profile") }
+
+    public var assetIndexFile: URL { store.appendingPathComponent("asset-index.json") }
+    public var assetBindingsFile: URL { store.appendingPathComponent("asset-bindings.json") }
+    public var assetRootsFile: URL { store.appendingPathComponent("asset-roots.json") }
+    public var assetRulesFile: URL { store.appendingPathComponent("asset-rules.json") }
+    public var assetRulesETagFile: URL { store.appendingPathComponent("asset-rules.etag") }
+
+    public func romCacheDirectory(for appID: String) -> URL {
+        appCaches.appendingPathComponent(appID, isDirectory: true).appendingPathComponent("rom-cache", isDirectory: true)
+    }
+
+    public func userAssetDirectory(for appID: String, slot: String) -> URL {
+        userAssets.appendingPathComponent(appID, isDirectory: true).appendingPathComponent(slot, isDirectory: true)
+    }
 
     /// Creates `GIZLET_SHARED_DIR` under the configured prefix. Open each directory
     /// without following links before creating its child, including on a relaunch.
