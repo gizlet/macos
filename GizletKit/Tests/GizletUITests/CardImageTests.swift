@@ -531,4 +531,47 @@ private struct MultiSoCFakeRelease {
         #expect(model.cardModel.confirming == nil)
         #expect(model.cardModel.notice?.message.contains("A133") == true)
     }
+
+    /// Regression test (board rename + failed download): if this Mac has a legacy
+    /// `gameconsole/r36` image cached and the release now lists `rockchip/rk3326`
+    /// whose download fails, status, Update System, and Erase & Write fall back
+    /// to the compatible legacy RK3326 image instead of claiming no image exists.
+    @Test func boardRenameDownloadFailureFallsBackToLegacyCachedImage() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .r36, signature: CardLayout.diskSignature, tag: "v0.7.3")
+        try cacheBundle(in: root, tag: "v0.7.3")
+        let (model, release) = try multiSoCModel(root, release: "v0.17.1")
+        let origin = try #require(release).origin
+        // Drop the RK3326 image asset so downloading the renamed board fails after the manifest succeeds.
+        FakeSiteProtocol.drop(["\(origin)/assets/releases/v0.17.1/soc/rockchip/rk3326/gizlet-os-rk3326.img.gz"])
+
+        let flash = model.flashModel!
+        let rkBoot = root.url.appendingPathComponent("boot-rk3326", isDirectory: true)
+        try FileManager.default.createDirectory(at: rkBoot, withIntermediateDirectories: true)
+        try Data("setenv gizlet_root PARTUUID=36335030-02\n".utf8).write(to: rkBoot.appendingPathComponent("boot.scr"))
+        let rkDisk = makeCard("disk8", bootVolume: rkBoot)
+        flash.disksChanged([rkDisk])
+        flash.selection = rkDisk.bsdName
+
+        await model.cardModel.loadPreview(rkDisk)
+        await flash.refreshCardImage(reason: "disk8 selected")
+        #expect(flash.cardBoard == .rk3326)
+        guard case .failed(let tag, let cached, let reason) = flash.cardImageStatus else {
+            Issue.record("expected failed with legacy fallback, got \(String(describing: flash.cardImageStatus))")
+            return
+        }
+        #expect(tag == "v0.17.1")
+        #expect(cached == "v0.7.3")
+        #expect(!reason.isEmpty)
+        #expect(model.cardModel.systemSource(for: rkDisk)?.tag == "v0.7.3")
+        #expect(model.cardModel.systemSource(for: rkDisk)?.image == flash.installed[.r36])
+        model.cardModel.requestSystemUpdate(rkDisk)
+        #expect(model.cardModel.notice == nil)
+        #expect(model.cardModel.confirming == .updateSystem(rkDisk))
+
+        // Erase and Write pointing at the renamed board also falls back to the compatible legacy cache.
+        flash.source = .cached(.rk3326)
+        #expect(flash.sourceReady)
+        #expect(flash.cachedImage == flash.installed[.r36])
+    }
 }

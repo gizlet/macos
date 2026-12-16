@@ -469,7 +469,7 @@ struct CardPickView: View {
                     }
                     Button(l("Erase and Write…", "清空并写入…", "消去して書き込む…", "清空並寫入…")) {
                         if let disk, let board = card.systemBoard(for: disk),
-                           flash.releases[board] != nil || flash.installed[board] != nil,
+                           flash.releases[board] != nil || flash.installedImage(for: board) != nil,
                            case .cached = flash.source {
                             flash.source = .cached(board)
                         }

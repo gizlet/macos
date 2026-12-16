@@ -1526,7 +1526,7 @@ public final class CardModel {
     /// The downloaded image a system update of `disk` (or the active card) writes, with its release.
     public func systemSource(for disk: DiskInfo? = nil) -> (image: PreparedImage, tag: String)? {
         guard let board = systemBoard(for: disk),
-              let image = flash.installed[board],
+              let image = flash.installedImage(for: board),
               let tag = image.releaseTag,
               image.isGizletR36S else { return nil }
         return (image, tag)
@@ -2583,7 +2583,7 @@ public final class CardModel {
     var eraseImageTaskKey: String {
         switch flash.source {
         case .cached(let board):
-            return "cached:\(board.id):\(flash.installed[board]?.sha256 ?? "none")"
+            return "cached:\(board.id):\(flash.installedImage(for: board)?.sha256 ?? "none")"
         case .file(let url):
             return "file:\(url.path):\(flash.prepared?.sha256 ?? "raw")"
         }
@@ -2942,8 +2942,12 @@ public final class CardModel {
         guard let source = systemSource(for: chosen) else {
             let board = systemBoard(for: chosen)
             if fromList, session != nil { _ = try? await endSession(eject: false) }
-            refuse(.noImage, disk: chosen.bsdName, board: board)
-            Task { await flash.refreshCardImage(reason: "\(chosen.bsdName) board detected") }
+            if let work = flash.cardImageWork(for: board) {
+                refuse(.imageComing(work), disk: chosen.bsdName, board: board)
+            } else {
+                refuse(.noImage, disk: chosen.bsdName, board: board)
+                Task { await flash.refreshCardImage(reason: "\(chosen.bsdName) board detected") }
+            }
             return
         }
         app.log.record("Card: updating only the boot and system areas of \(chosen.bsdName) (\(tool == nil ? "no gizlet-card" : readOnly != nil ? "read-only data partition" : "a newer Launcher's plan is waiting")).")

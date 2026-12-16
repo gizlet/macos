@@ -203,6 +203,24 @@ public final class FlashModel {
         return OSBoard.sort(Set(releases.keys).union(extraCached))
     }
 
+    /// The best cached image compatible with `board`: prefers `board` itself, then falls back
+    /// to compatible legacy aliases (e.g. `gameconsole/r36` / `gameconsole/r36s` for
+    /// `rockchip/rk3326`), newest version first. Never crosses to a different SoC.
+    public func installedImage(for board: OSBoard) -> PreparedImage? {
+        if let exact = installed[board] { return exact }
+        return board.compatibleBoards.compactMap { candidate -> (PreparedImage, ReleaseVersion?)? in
+            guard let image = installed[candidate] else { return nil }
+            return (image, image.releaseTag.flatMap(ReleaseVersion.init))
+        }.max { lhs, rhs in
+            switch (lhs.1, rhs.1) {
+            case let (a?, b?): return a < b
+            case (nil, _?): return true
+            case (_?, nil): return false
+            case (nil, nil): return false
+            }
+        }?.0
+    }
+
     /// Maps a detected card SoC (e.g. `rockchip/rk3326`, `allwinner/h700`, `allwinner/a133`)
     /// to the concrete board key in `releases` or `installed`, handling legacy RK3326 names
     /// (`gameconsole/r36`, `gameconsole/r36s`) without ever crossing to a different SoC.
@@ -343,12 +361,12 @@ public final class FlashModel {
         if cardImageRefresh != nil, cardImageRefreshBoard == nil || cardImageRefreshBoard == board {
             return .checking
         }
-        let cached = board.flatMap { installed[$0]?.releaseTag }
+        let cached = board.flatMap { installedImage(for: $0)?.releaseTag }
         if let board, let error = downloadErrors[board] { return .failed(tag: releases[board]?.tag, cached: cached, reason: error) }
         if let error = releaseError { return .offline(cached: cached, reason: error) }
-        guard let board, let cached, let newest = releases[board]?.tag,
-              let local = ReleaseVersion(cached), let remote = ReleaseVersion(newest), local >= remote else { return nil }
-        return .current(cached)
+        guard let board, let exactCached = installed[board]?.releaseTag, let newest = releases[board]?.tag,
+              let local = ReleaseVersion(exactCached), let remote = ReleaseVersion(newest), local >= remote else { return nil }
+        return .current(exactCached)
     }
 
     public var cardImageStatus: CardImageStatus? {
@@ -466,14 +484,14 @@ public final class FlashModel {
     /// written meanwhile; it is while only its release's system update downloads.
     var sourceReady: Bool {
         if case .cached(let board) = source {
-            return installed[board] != nil && (transfers[board].map(\.system) ?? true) && cardImageWork == nil
+            return installedImage(for: board) != nil && (transfers[board].map(\.system) ?? true) && cardImageWork == nil
         }
         return true
     }
 
     /// The downloaded image of the source, when it is one.
     var cachedImage: PreparedImage? {
-        if case .cached(let board) = source { return installed[board] }
+        if case .cached(let board) = source { return installedImage(for: board) }
         return nil
     }
 
@@ -522,7 +540,7 @@ public final class FlashModel {
         if let prepared { return prepared }
         switch source {
         case .cached(let board):
-            guard let image = installed[board] else {
+            guard let image = installedImage(for: board) else {
                 throw FlashError.image(app.l("No Gizlet OS image is on this Mac yet. This page downloads the newest one by itself while this Mac is online.",
                                              "这台 Mac 上还没有质子 OS 镜像。联网时，这个页面会自动下载最新的镜像。",
                                              "この Mac にはまだ Gizlet OS イメージがありません。オンラインのとき、このページが最新のイメージを自動でダウンロードします。",
