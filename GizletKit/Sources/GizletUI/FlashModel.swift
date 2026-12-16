@@ -26,7 +26,7 @@ public final class FlashModel {
     private var library: OSImageCache
     let bundles: OSBundleCache
     /// The session images and system updates download with; tests give their own.
-    var session: URLSession = .shared {
+    var session: URLSession = GizletHTTP.session {
         didSet { library = OSImageCache(root: imagesRoot, session: session) }
     }
     /// Makes the release feed of a site; tests give one with their own key and session.

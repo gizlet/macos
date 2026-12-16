@@ -801,18 +801,18 @@ public enum PartUpload: Equatable, Sendable {
 public struct PublishClient: Sendable {
     public static let deviceClientID = "gizlet-desktop"
     /// `X-Gizlet-Client`, so builds record where they came from.
-    public static let clientName = "macos"
+    public static let clientName = GizletHTTP.clientName
 
     public var site: GizletSite
     public var api: URL
     public var token: String?
     var session: URLSession
 
-    public init(site: GizletSite = .default, token: String? = nil, session: URLSession = .shared) {
+    public init(site: GizletSite = .default, token: String? = nil, session: URLSession = GizletHTTP.session) {
         self.init(api: site.storeAPI, site: site, token: token, session: session)
     }
 
-    public init(api: URL, site: GizletSite = .default, token: String? = nil, session: URLSession = .shared) {
+    public init(api: URL, site: GizletSite = .default, token: String? = nil, session: URLSession = GizletHTTP.session) {
         self.site = site
         self.api = api
         self.token = token

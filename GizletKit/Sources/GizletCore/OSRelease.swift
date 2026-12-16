@@ -44,14 +44,14 @@ public struct OSReleaseFeed: Sendable {
     var verifier: SSHSignatureVerifier
     var session: URLSession
 
-    public init(site: GizletSite = .default, key: String = TrustedKeys.osRelease, session: URLSession = .shared) throws {
+    public init(site: GizletSite = .default, key: String = TrustedKeys.osRelease, session: URLSession = GizletHTTP.session) throws {
         self.site = site
         self.latestURL = site.osReleaseLatestURL
         verifier = try SSHSignatureVerifier(key: key, namespace: TrustedKeys.osReleaseNamespace)
         self.session = session
     }
 
-    public init(latestURL: URL, site: GizletSite? = nil, key: String = TrustedKeys.osRelease, session: URLSession = .shared) throws {
+    public init(latestURL: URL, site: GizletSite? = nil, key: String = TrustedKeys.osRelease, session: URLSession = GizletHTTP.session) throws {
         if let site {
             self.site = site
         } else if let origin = GizletSite.originURL(for: latestURL) {

@@ -67,7 +67,7 @@ public struct UpdateFeed: Sendable {
     var verifier: SSHSignatureVerifier
     var session: URLSession
 
-    public init(site: GizletSite = .default, key: String = TrustedKeys.launcherUpdate, session: URLSession = .shared) throws {
+    public init(site: GizletSite = .default, key: String = TrustedKeys.launcherUpdate, session: URLSession = GizletHTTP.session) throws {
         self.site = site
         self.url = site.updateFeedURL
         self.releases = site.updateReleasesURL
@@ -76,7 +76,7 @@ public struct UpdateFeed: Sendable {
     }
 
     public init(url: URL, releases: URL, site: GizletSite = .default,
-                key: String = TrustedKeys.launcherUpdate, session: URLSession = .shared) throws {
+                key: String = TrustedKeys.launcherUpdate, session: URLSession = GizletHTTP.session) throws {
         self.site = site
         self.url = url
         self.releases = releases

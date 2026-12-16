@@ -56,7 +56,7 @@ public struct OSBundleCache: Sendable {
     /// and keeps it as the only bundle besides those of `keeping`. Installs and
     /// pruning hold the cache's lock, across processes too: a second install of
     /// the same release waits, then finds it complete.
-    public func install(_ bundle: OSSystemBundle, keeping: Set<String> = [], session: URLSession = .shared,
+    public func install(_ bundle: OSSystemBundle, keeping: Set<String> = [], session: URLSession = GizletHTTP.session,
                         progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }) async throws -> URL {
         if let existing = installed(bundle.tag) { return existing.folder }
         let lock = try await acquireLock()

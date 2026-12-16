@@ -146,7 +146,7 @@ public struct HandheldCache: Sendable {
     /// record. It must match the Store's size and SHA-256
     /// and pass the handheld's checks. Older versions stay until
     /// `removeOlderVersions`, which spares the files pending card changes copy.
-    public func update(repo: String, channel: StoreChannel, site: GizletSite, target: CardTarget = .r36, session: URLSession = .shared,
+    public func update(repo: String, channel: StoreChannel, site: GizletSite, target: CardTarget = .r36, session: URLSession = GizletHTTP.session,
                        progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }) async throws -> CachedHandheldPackage {
         let client = StoreClient(site: site, platform: target.platform, session: session)
         let offer: StoreOffer
@@ -161,7 +161,7 @@ public struct HandheldCache: Sendable {
     /// Downloads release `tag`'s handheld package, as `update` does for the newest on `channel`:
     /// the row of a build the Publish page shows, which may be a spare or an earlier stable one.
     /// `channel` is the one it is installed on, and its updates come from.
-    public func download(repo: String, tag: String, channel: StoreChannel, site: GizletSite, session: URLSession = .shared,
+    public func download(repo: String, tag: String, channel: StoreChannel, site: GizletSite, session: URLSession = GizletHTTP.session,
                          progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }) async throws -> CachedHandheldPackage {
         let client = StoreClient(site: site, platform: CardTarget.r36.platform, session: session)
         let current = try await Self.offerIfAny { try await client.offer(repo, channel: channel) }
@@ -242,7 +242,7 @@ public struct HandheldCache: Sendable {
     /// Downloads a `StoreRuntimePackage` directly from its offer metadata when ready,
     /// falling back to querying `/install` on its repository otherwise.
     public func downloadRuntime(_ runtime: StoreRuntimePackage, target: CardTarget = .r36, site: GizletSite,
-                                session: URLSession = .shared,
+                                session: URLSession = GizletHTTP.session,
                                 progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }) async throws -> CachedHandheldPackage {
         let channel = runtime.channel ?? .stable
         if let rawURL = runtime.url, let sha256 = runtime.sha256, let size = runtime.size {

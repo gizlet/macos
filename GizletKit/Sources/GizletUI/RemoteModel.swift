@@ -51,7 +51,7 @@ public final class RemoteModel {
     var resolve: @Sendable (HandheldBrowser.Service) async -> String? = { await HandheldBrowser.resolve($0) }
     /// Makes the connection to a handheld; tests pass a session of their own.
     /// The session Store requests go out on: updates of the handhelds' apps and the packages installed on them.
-    var storeSession: URLSession = .shared
+    var storeSession: URLSession = GizletHTTP.session
     var makeLink: (String, String, URL, @escaping @Sendable (String) async throws -> String) -> HandheldLink = {
         HandheldLink(deviceID: $0, key: $1, base: $2, ticket: $3)
     }
