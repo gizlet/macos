@@ -160,6 +160,37 @@ public struct ProjectFile: Equatable, Sendable {
     public var modified: Date
 }
 
+/// A shared `.gzla` asset pack found in the project folder for one `[[assets]]` entry.
+public struct ProjectAsset: Equatable, Sendable {
+    public var name: String
+    public var mount: String
+    public var file: String
+    public var url: URL
+    public var size: UInt64
+    public var sha256: String
+    public var modified: Date
+
+    public init(name: String, mount: String = "", file: String, url: URL, size: UInt64, sha256: String, modified: Date) {
+        self.name = name
+        self.mount = mount
+        self.file = file
+        self.url = url
+        self.size = size
+        self.sha256 = sha256
+        self.modified = modified
+    }
+}
+
+/// A `.gzla` found in the packages folder, by its `asset.json`.
+public struct FoundAsset: Equatable, Sendable {
+    public var url: URL
+    public var id: String
+    public var name: String
+    public var mount: String
+    public var size: UInt64
+    public var modified: Date
+}
+
 /// The package a project has for one `[[packages]]` entry: the newest `.gzl` of its target and tier.
 public struct ProjectPackage: Equatable, Sendable {
     public var url: URL
@@ -170,6 +201,20 @@ public struct ProjectPackage: Equatable, Sendable {
     public var size: UInt64
     public var sha256: String
     public var modified: Date
+    /// Subset of `[[assets]]` names mounted by this package.
+    public var assetNames: [String]
+
+    public init(url: URL, target: String, tier: String, platform: String, size: UInt64, sha256: String,
+                modified: Date, assetNames: [String] = []) {
+        self.url = url
+        self.target = target
+        self.tier = tier
+        self.platform = platform
+        self.size = size
+        self.sha256 = sha256
+        self.modified = modified
+        self.assetNames = assetNames
+    }
 }
 
 /// A `.gzl` found in the packages folder, by its `manifest.json`.
@@ -182,7 +227,7 @@ public struct FoundPackage: Equatable, Sendable {
 }
 
 /// What a project folder holds for a build: its `gizlet.toml`, the store files
-/// it names and the newest package for each `[[packages]]` entry.
+/// it names, any shared `.gzla` asset packs, and the newest package for each `[[packages]]` entry.
 public struct ProjectScan: Equatable, Sendable {
     public var folder: URL
     public var packageFolder: URL
@@ -191,17 +236,62 @@ public struct ProjectScan: Equatable, Sendable {
     public var files: [ProjectFile]
     /// Store art paths absent locally that will be reused from the previous ready release.
     public var reusedFiles: [String]
+    /// Local `.gzla` asset packs that will be uploaded with this build.
+    public var assets: [ProjectAsset]
+    /// Shared `.gzla` asset packs reused from the previous ready release (0 B upload).
+    public var reusedAssets: [HostedState.ReusableAsset]
+    /// Local `.gzla` asset packs discovered on disk (even if currently toggled to reuse), keyed by asset `name`.
+    public var discoveredAssets: [String: ProjectAsset]
+    /// Reusable `.gzla` asset options from the latest ready release matching `name` & `mount`, keyed by asset `name`.
+    public var reusableAssetOptions: [String: HostedState.ReusableAsset]
     public var packages: [ProjectPackage]
     public var missingPackages: [HostedInspect.Package]
     public var missingFiles: [String]
+    public var missingAssets: [HostedInspect.Asset]
+
+    public init(folder: URL, packageFolder: URL, gizletToml: String, inspect: HostedInspect, files: [ProjectFile],
+                reusedFiles: [String], packages: [ProjectPackage], missingPackages: [HostedInspect.Package], missingFiles: [String],
+                assets: [ProjectAsset] = [], reusedAssets: [HostedState.ReusableAsset] = [],
+                discoveredAssets: [String: ProjectAsset] = [:], reusableAssetOptions: [String: HostedState.ReusableAsset] = [:],
+                missingAssets: [HostedInspect.Asset] = []) {
+        self.folder = folder
+        self.packageFolder = packageFolder
+        self.gizletToml = gizletToml
+        self.inspect = inspect
+        self.files = files
+        self.reusedFiles = reusedFiles
+        self.assets = assets
+        self.reusedAssets = reusedAssets
+        self.discoveredAssets = discoveredAssets
+        self.reusableAssetOptions = reusableAssetOptions
+        self.packages = packages
+        self.missingPackages = missingPackages
+        self.missingFiles = missingFiles
+        self.missingAssets = missingAssets
+    }
 
     /// Whether everything `gizlet.toml` lists is there (or reusable from the previous release), so it can be uploaded.
-    public var isComplete: Bool { missingPackages.isEmpty && missingFiles.isEmpty }
-    public var totalBytes: UInt64 { files.reduce(0) { $0 + $1.size } + packages.reduce(0) { $0 + $1.size } }
+    public var isComplete: Bool { missingPackages.isEmpty && missingFiles.isEmpty && missingAssets.isEmpty }
+    public var totalBytes: UInt64 {
+        files.reduce(0) { $0 + $1.size }
+            + assets.reduce(0) { $0 + $1.size }
+            + packages.reduce(0) { $0 + $1.size }
+    }
 
     public var buildArt: [BuildArt] {
         files.map { BuildArt.file(path: $0.path, size: $0.size, sha256: $0.sha256) }
             + reusedFiles.map { BuildArt.reuse(path: $0) }
+    }
+    public var buildAssets: [BuildAsset] {
+        inspect.assets.compactMap { wanted in
+            if reusedAssets.contains(where: { $0.name == wanted.name }) {
+                return BuildAsset.reuse(name: wanted.name)
+            }
+            if let asset = assets.first(where: { $0.name == wanted.name }) {
+                return BuildAsset.file(name: asset.name, size: asset.size, sha256: asset.sha256)
+            }
+            return nil
+        }
     }
     public var buildPackages: [BuildPackage] { packages.map { BuildPackage(target: $0.target, tier: $0.tier, size: $0.size, sha256: $0.sha256) } }
 
@@ -210,18 +300,54 @@ public struct ProjectScan: Equatable, Sendable {
         let lines = ["toml \(sha256(of: Data(gizletToml.utf8)))"]
             + files.map { "file \($0.path) \($0.sha256)" }.sorted()
             + reusedFiles.map { "reuse \($0)" }.sorted()
+            + assets.map { "asset \($0.name) \($0.mount) \($0.sha256)" }.sorted()
+            + reusedAssets.map { "reuse-asset \($0.name) \($0.mount) \($0.sha256)" }.sorted()
             + packages.map { "package \($0.target) \($0.tier) \($0.sha256)" }.sorted()
         return sha256(of: Data(lines.joined(separator: "\n").utf8))
     }
 
-    /// The local file holding `sha256`, to upload it.
-    public func file(for sha256: String) -> URL? {
-        packages.first { $0.sha256 == sha256 }?.url ?? files.first { $0.sha256 == sha256 }?.url
+    /// Toggles whether asset `name` reuses the previous release (`0 B`) or uploads the local `.gzla`.
+    public mutating func setAssetReuse(_ name: String, reuse: Bool) {
+        guard let wanted = inspect.assets.first(where: { $0.name == name }) else { return }
+        if reuse, let prev = reusableAssetOptions[name] {
+            assets.removeAll { $0.name == name }
+            missingAssets.removeAll { $0.name == name }
+            if !reusedAssets.contains(where: { $0.name == name }) {
+                reusedAssets.append(prev)
+            }
+        } else if !reuse {
+            reusedAssets.removeAll { $0.name == name }
+            if let local = discoveredAssets[name] {
+                missingAssets.removeAll { $0.name == name }
+                assets.removeAll { $0.name == name }
+                assets.append(local)
+            } else if !missingAssets.contains(where: { $0.name == name }) {
+                missingAssets.append(wanted)
+            }
+        }
     }
 
-    /// What a blob is, for progress: a package's platform, or `files` for store files.
+    /// Assigns a user-chosen local `.gzla` file to asset slot `name` (disabling reuse for that slot).
+    public mutating func setLocalAsset(_ asset: ProjectAsset) {
+        discoveredAssets[asset.name] = asset
+        reusedAssets.removeAll { $0.name == asset.name }
+        missingAssets.removeAll { $0.name == asset.name }
+        assets.removeAll { $0.name == asset.name }
+        assets.append(asset)
+    }
+
+    /// The local file holding `sha256`, to upload it.
+    public func file(for sha256: String) -> URL? {
+        packages.first { $0.sha256 == sha256 }?.url
+            ?? assets.first { $0.sha256 == sha256 }?.url
+            ?? files.first { $0.sha256 == sha256 }?.url
+    }
+
+    /// What a blob is, for progress: a package's platform, `assets` for `.gzla` packs, or `files` for store files.
     public func platform(for sha256: String) -> String {
-        packages.first { $0.sha256 == sha256 }?.platform ?? "files"
+        if let platform = packages.first(where: { $0.sha256 == sha256 })?.platform { return platform }
+        if assets.contains(where: { $0.sha256 == sha256 }) { return "assets" }
+        return "files"
     }
 }
 
@@ -261,10 +387,35 @@ public final class ProjectScanner: @unchecked Sendable {
         return newest.values.sorted { ($0.target, $0.tier) < ($1.target, $1.tier) }
     }
 
+    /// The `.gzla` asset packs directly in `folder` whose `asset.json` reads, the newest
+    /// (by modification date) for each `(id, name, mount)`.
+    public static func newestAssets(in folder: URL) -> [FoundAsset] {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
+        let items = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []
+        var newest: [String: FoundAsset] = [:]
+        for url in items where url.pathExtension.lowercased() == "gzla" {
+            guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true,
+                  let meta = try? PatchedZip.readAssetMeta(url: url)
+            else { continue }
+            let found = FoundAsset(url: url, id: meta.id, name: meta.name, mount: meta.mount,
+                                   size: UInt64(values.fileSize ?? 0),
+                                   modified: values.contentModificationDate ?? .distantPast)
+            let slot = "\(found.id)\n\(found.name)\n\(found.mount)"
+            if let current = newest[slot], current.modified > found.modified || (current.modified == found.modified && current.url.lastPathComponent > found.url.lastPathComponent) {
+                continue
+            }
+            newest[slot] = found
+        }
+        return newest.values.sorted { ($0.id, $0.name, $0.mount) < ($1.id, $1.name, $1.mount) }
+    }
+
     /// Scans `folder` against what `inspect` read from its `gizlet.toml`, reading only the exact
-    /// store art paths named in `gizlet.toml` (reusing any missing path listed in `reusableArt`)
-    /// and the `.gzl` files in `dist/` (or `folder`). Never recursively walks the project folder.
+    /// store art paths named in `gizlet.toml` (reusing any missing path listed in `reusableArt`),
+    /// the `.gzla` asset packs (auto-defaulting `reuse: true` when matching `reusableAssets` with
+    /// the same `name` and `mount`), and the `.gzl` files in `dist/` (or `folder`).
+    /// Never recursively walks the project folder.
     public func scan(folder: URL, gizletToml: String, inspect: HostedInspect, reusableArt: Set<String> = [],
+                     reusableAssets: [HostedState.ReusableAsset] = [],
                      hashed: (@Sendable (UInt64) -> Void)? = nil) throws -> ProjectScan {
         var done: UInt64 = 0
         var files: [ProjectFile] = []
@@ -298,10 +449,58 @@ public final class ProjectScanner: @unchecked Sendable {
             }
             let sha = try hash(package.url, size: package.size, modified: package.modified) { done += $0; hashed?(done) }
             packages.append(ProjectPackage(url: package.url, target: package.target, tier: package.tier, platform: wanted.platform,
-                                           size: package.size, sha256: sha, modified: package.modified))
+                                           size: package.size, sha256: sha, modified: package.modified,
+                                           assetNames: wanted.assets ?? []))
         }
+
+        let foundAssets = inspect.assets.isEmpty ? [] : Self.newestAssets(in: packageFolder)
+        var assets: [ProjectAsset] = []
+        var reusedAssets: [HostedState.ReusableAsset] = []
+        var discoveredAssets: [String: ProjectAsset] = [:]
+        var reusableAssetOptions: [String: HostedState.ReusableAsset] = [:]
+        var missingAssets: [HostedInspect.Asset] = []
+        for wanted in inspect.assets {
+            let prev = reusableAssets.first { $0.name == wanted.name && $0.mount == wanted.mount }
+            if let prev { reusableAssetOptions[wanted.name] = prev }
+            if let local = foundAssets.first(where: { $0.id == inspect.appID && $0.name == wanted.name && $0.mount == wanted.mount }) {
+                let sha = try hash(local.url, size: local.size, modified: local.modified) { done += $0; hashed?(done) }
+                discoveredAssets[wanted.name] = ProjectAsset(name: wanted.name, mount: wanted.mount, file: wanted.file,
+                                                             url: local.url, size: local.size, sha256: sha, modified: local.modified)
+            }
+            // Auto-default reuse: true when matching latest_reusable_assets (same name & mount).
+            if let prev {
+                reusedAssets.append(prev)
+            } else if let local = discoveredAssets[wanted.name] {
+                assets.append(local)
+            } else {
+                missingAssets.append(wanted)
+            }
+        }
+
         return ProjectScan(folder: folder, packageFolder: packageFolder, gizletToml: gizletToml, inspect: inspect, files: files,
-                           reusedFiles: reusedFiles, packages: packages, missingPackages: missingPackages, missingFiles: missingFiles)
+                           reusedFiles: reusedFiles, packages: packages, missingPackages: missingPackages, missingFiles: missingFiles,
+                           assets: assets, reusedAssets: reusedAssets, discoveredAssets: discoveredAssets,
+                           reusableAssetOptions: reusableAssetOptions, missingAssets: missingAssets)
+    }
+
+    /// Validates and hashes a user-chosen `.gzla` file for an expected `HostedInspect.Asset` slot.
+    public func inspectChosenAsset(_ url: URL, expected: HostedInspect.Asset, appID: String) throws -> ProjectAsset {
+        let meta = try PatchedZip.readAssetMeta(url: url)
+        guard meta.id == appID else {
+            throw ZipPatchError.invalid("\(url.lastPathComponent): asset.json has id \(meta.id), expected \(appID)")
+        }
+        guard meta.name == expected.name else {
+            throw ZipPatchError.invalid("\(url.lastPathComponent): asset.json has name \(meta.name), expected \(expected.name)")
+        }
+        guard meta.mount == expected.mount else {
+            throw ZipPatchError.invalid("\(url.lastPathComponent): asset.json has mount \(meta.mount), expected \(expected.mount)")
+        }
+        guard let info = Self.info(url), info.size > 0, info.size <= Manifest.maxAssetPackBytes else {
+            throw PublishProjectError.unreadable("\(url.lastPathComponent) is empty or exceeds 1 GiB")
+        }
+        let sha = try hash(url, size: info.size, modified: info.modified) { _ in }
+        return ProjectAsset(name: expected.name, mount: expected.mount, file: expected.file,
+                            url: url, size: info.size, sha256: sha, modified: info.modified)
     }
 
     public static func info(_ url: URL) -> (size: UInt64, modified: Date)? {

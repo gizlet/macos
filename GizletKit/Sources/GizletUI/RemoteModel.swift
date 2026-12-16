@@ -676,20 +676,44 @@ public final class RemoteModel {
         }
     }
 
-    /// Sends a `.gzl` to the handheld and installs it there, replacing what has its app ID. With
-    /// `origin`, the Store release it is, the handheld records it so it is updated from there.
-    public func install(_ file: URL, origin: HandheldOrigin? = nil, on id: String) async {
+    /// Sends a `.gzl` (and any companion `.gzla` asset packs beside it for Schema 4) to the handheld
+    /// and installs it there, replacing what has its app ID. With `origin`, the Store release it is,
+    /// the handheld records it so it is updated from there.
+    public func install(_ file: URL, origin: HandheldOrigin? = nil, assets: [HandheldAssetUpload]? = nil, on id: String) async {
         await run(id, "install") { link, turn in
-            let uploads = try await self.uploadsFolder(link, turn)
-            self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
-            defer { self.show(turn, nil) }
-            let installed = try await link.install(file, uploads: uploads, origin: origin, progress: self.reporter(id))
-            let list = try? await link.programs()
-            guard self.isCurrent(turn) else { return }
-            self.say(id, .success, installed.updated
-                ? self.l("Updated \(installed.name) to \(installed.version).", "已把\(installed.name)更新到 \(installed.version)。", "\(installed.name)を \(installed.version) に更新しました。", "已把\(installed.name)更新到 \(installed.version)。")
-                : self.l("Installed \(installed.name) \(installed.version).", "已安装\(installed.name) \(installed.version)。", "\(installed.name) \(installed.version) をインストールしました。", "已安裝\(installed.name) \(installed.version)。"))
-            if let list { self.show(list, on: id) }
+            let companionAssets = assets ?? Self.siblingAssets(for: file)
+            try await self.performInstall(file, origin: origin, assets: companionAssets, link: link, turn: turn)
+        }
+    }
+
+    private func performInstall(_ file: URL, origin: HandheldOrigin?, assets: [HandheldAssetUpload],
+                                link: HandheldLink, turn: Turn) async throws {
+        let id = turn.id
+        let uploads = try await self.uploadsFolder(link, turn)
+        self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
+        defer { self.show(turn, nil) }
+        let installed = try await link.install(file, uploads: uploads, origin: origin, assets: assets, progress: self.reporter(id))
+        let list = try? await link.programs()
+        guard self.isCurrent(turn) else { return }
+        self.say(id, .success, installed.updated
+            ? self.l("Updated \(installed.name) to \(installed.version).", "已把\(installed.name)更新到 \(installed.version)。", "\(installed.name)を \(installed.version) に更新しました。", "已把\(installed.name)更新到 \(installed.version)。")
+            : self.l("Installed \(installed.name) \(installed.version).", "已安装\(installed.name) \(installed.version)。", "\(installed.name) \(installed.version) をインストールしました。", "已安裝\(installed.name) \(installed.version)。"))
+        if let list { self.show(list, on: id) }
+    }
+
+    /// Discovers regular sibling `<id>-assets-<name>.gzla` files next to a local Schema 4 `.gzl`.
+    private static func siblingAssets(for package: URL) -> [HandheldAssetUpload] {
+        guard let manifest = try? AppLibrary.readManifest(of: package), manifest.isSplit else { return [] }
+        let folder = package.deletingLastPathComponent()
+        let fm = FileManager.default
+        return manifest.splitAssets.compactMap { asset in
+            let fileName = assetPackFileName(id: manifest.id, name: asset.name)
+            let url = folder.appendingPathComponent(fileName)
+            var st = stat()
+            guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, fm.isReadableFile(atPath: url.path) else {
+                return nil
+            }
+            return HandheldAssetUpload(fileName: fileName, url: url)
         }
     }
 
@@ -768,10 +792,20 @@ public final class RemoteModel {
         }
     }
 
-    /// Installs a starred gizlet's handheld package kept on this Mac, as the Store release it is.
+    /// Installs a starred gizlet's handheld package kept on this Mac (along with any companion `.gzla`
+    /// asset packs, fetching missing or damaged ones on demand), as the Store release it is.
     public func installFavorite(_ gizlet: String, on id: String) async {
         guard let package = app.handheldModel.packages[gizlet], let url = package.url else { return }
-        await install(url, origin: HandheldOrigin(package), on: id)
+        await run(id, "install") { link, turn in
+            var companionAssets: [HandheldAssetUpload] = []
+            for asset in package.splitAssets {
+                let staged = StagedAsset(name: asset.name, mount: asset.mount, file: asset.file, size: asset.size,
+                                         sha256: asset.sha256, unpackedBytes: 0, source: nil, reuse: false, downloadURL: asset.url)
+                let assetURL = try await self.app.handheldModel.ensureAsset(staged, appID: package.id)
+                companionAssets.append(HandheldAssetUpload(fileName: assetPackFileName(id: package.id, name: asset.name), url: assetURL))
+            }
+            try await self.performInstall(url, origin: HandheldOrigin(package), assets: companionAssets, link: link, turn: turn)
+        }
     }
 
     /// Starred gizlets whose handheld package is on this Mac, by name.
@@ -997,6 +1031,13 @@ public final class RemoteModel {
                 try await cache.update(repo: repo, channel: channel, site: self.app.site, session: self.storeSession, progress: progress)
             }
             guard let file = package.url else { throw HandheldCacheError.noHandheldPackage }
+            var companionAssets: [HandheldAssetUpload] = []
+            for asset in package.splitAssets {
+                guard let assetURL = cache.cachedAssetURL(for: asset) else {
+                    throw StoreInstallError.badPackage
+                }
+                companionAssets.append(HandheldAssetUpload(fileName: assetPackFileName(id: package.id, name: asset.name), url: assetURL))
+            }
             // An update installs only the app it was found for, from that repository; an explicit
             // install takes whatever the Store has under the name.
             if let expected, !expected.fits(package) {
@@ -1027,7 +1068,7 @@ public final class RemoteModel {
                 try await check?()
                 let uploads = try await self.uploadsFolder(link, turn)
                 self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
-                result = try await link.install(file, uploads: uploads, origin: HandheldOrigin(package), check: check, progress: self.reporter(id))
+                result = try await link.install(file, uploads: uploads, origin: HandheldOrigin(package), assets: companionAssets, check: check, progress: self.reporter(id))
             } catch let stale as StaleUpdate {
                 guard self.isCurrent(turn), let name = expected?.program.name else { return }
                 self.origins[id] = stale.records

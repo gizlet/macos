@@ -1259,6 +1259,47 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(fallback.hero.map(\.repo) == ["github.com/gizlet/one", "github.com/gizlet/three", "github.com/gizlet/two"])
         #expect(fallback.sections.map(\.id) == ["games", "apps"])
     }
+
+    @Test func promoteMessageIncludesSingleVersionAssetGcNoticeInAllFourLocales() throws {
+        let withAssetsJSON = """
+            {"kind": "hosted", "can_manage": true, "repo": "gizlet.io/idy/sky", "owner": "idy", "slug": "sky",
+             "id": "io.gizlet.sky", "name": "Sky", "version": "0.1.0", "next_build": 5, "stable_tag": "v0.1.0",
+             "latest_art": [],
+             "latest_reusable_assets": [{"name": "common", "mount": "assets", "file": "io.gizlet.sky-assets-common.gzla", "size": 1024, "sha256": "\(String(repeating: "a", count: 64))"}],
+             "builds": [
+               {"build": 4, "tag": "v0.1.0-dev.4", "version": "0.1.0-dev.4", "channel": "dev", "status": "ready", "role": "latest",
+                "is_stable": false, "is_previous_stable": false, "promotable": true, "platforms": ["macos"], "has_assets": true}
+             ]}
+            """
+        let singleJSON = """
+            {"kind": "hosted", "can_manage": true, "repo": "gizlet.io/idy/plain", "owner": "idy", "slug": "plain",
+             "id": "io.gizlet.plain", "name": "Plain", "version": "0.1.0", "next_build": 2, "stable_tag": "v0.1.0",
+             "latest_art": [], "builds": [
+               {"build": 1, "tag": "v0.1.0-dev.1", "version": "0.1.0-dev.1", "channel": "dev", "status": "ready", "role": "latest",
+                "is_stable": false, "is_previous_stable": false, "promotable": true, "platforms": ["macos"], "has_assets": false}
+             ]}
+            """
+        let splitState = try JSONDecoder().decode(HostedState.self, from: Data(withAssetsJSON.utf8))
+        let plainState = try JSONDecoder().decode(HostedState.self, from: Data(singleJSON.utf8))
+        let splitBuild = try #require(splitState.builds.first)
+        let plainBuild = try #require(plainState.builds.first)
+
+        for (language, needle) in [
+            (ProfileSettings.Language.english, "reclaimed immediately"),
+            (.chinese, "立即回收"),
+            (.japanese, "即座に回収"),
+            (.traditionalChinese, "立即回收"),
+        ] {
+            let l = Localizer(language: language)
+            let splitMsg = l.promoteMessage(for: splitBuild, in: splitState)
+            #expect(splitMsg.contains(needle), "\(language): \(splitMsg)")
+            #expect(splitMsg.contains(".gzla"), "\(language): \(splitMsg)")
+            let plainMsg = l.promoteMessage(for: plainBuild, in: plainState)
+            #expect(!plainMsg.contains(".gzla"), "\(language): \(plainMsg)")
+            // Also verify "assets" platform label is localized across all 4 languages.
+            #expect(!l.platform("assets").isEmpty && l.platform("assets") != "assets")
+        }
+    }
 }
 
 /// A package with `manifest.json`, one entry and its `CHECKSUMS`, stored, as a `.gzl` build writes one.

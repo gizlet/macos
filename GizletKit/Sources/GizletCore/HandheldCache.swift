@@ -1,5 +1,43 @@
 import Foundation
 
+/// One cached companion `.gzla` asset pack stored by content hash under `device/store/handheld/assets/<sha256>.gzla`.
+public struct CachedHandheldAsset: Codable, Equatable, Hashable, Sendable {
+    public var name: String
+    public var mount: String
+    public var file: String
+    public var size: UInt64
+    public var sha256: String
+    /// Rewritten Store URL for on-demand re-download (e.g. `reuse_invalid` recovery).
+    public var url: URL?
+
+    public init(name: String, mount: String = "", file: String, size: UInt64, sha256: String, url: URL? = nil) {
+        self.name = name
+        self.mount = mount
+        self.file = file
+        self.size = size
+        self.sha256 = sha256
+        self.url = url
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, mount, file, size, sha256, url
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        mount = try container.decodeIfPresent(String.self, forKey: .mount) ?? ""
+        file = try container.decode(String.self, forKey: .file)
+        size = try container.decode(UInt64.self, forKey: .size)
+        sha256 = try container.decode(String.self, forKey: .sha256)
+        url = try container.decodeIfPresent(URL.self, forKey: .url)
+    }
+
+    public var manifestAsset: ManifestAsset {
+        ManifestAsset(name: name, mount: mount, size: size, sha256: sha256)
+    }
+}
+
 /// A handheld package kept on this Mac to put on cards offline:
 /// `device/store/handheld/<id>/<id>-<version>-<target>-<tier>.gzl`, with
 /// `<file>.json` holding the fields of its `install` change.
@@ -14,16 +52,18 @@ public struct CachedHandheldPackage: Codable, Equatable, Sendable {
     public var channel: StoreChannel
     /// Runtime dependencies from the Store offer when downloaded.
     public var runtimes: [StoreRuntimePackage]?
+    /// Companion `.gzla` asset packs for a Schema 4 split package (stored by SHA-256 under `assets/`).
+    public var assets: [CachedHandheldAsset]?
     /// The package file, beside its record; not part of the record.
     public var url: URL?
 
     enum CodingKeys: String, CodingKey {
-        case id, version, kind, size, sha256, repo, channel, runtimes
+        case id, version, kind, size, sha256, repo, channel, runtimes, assets
         case repositoryID = "repository_id"
     }
 
     public init(id: String, version: String, kind: String, size: UInt64, sha256: String, repo: String, repositoryID: UInt64?,
-                channel: StoreChannel, runtimes: [StoreRuntimePackage]? = nil, url: URL? = nil) {
+                channel: StoreChannel, runtimes: [StoreRuntimePackage]? = nil, assets: [CachedHandheldAsset]? = nil, url: URL? = nil) {
         self.id = id
         self.version = version
         self.kind = kind
@@ -33,12 +73,15 @@ public struct CachedHandheldPackage: Codable, Equatable, Sendable {
         self.repositoryID = repositoryID
         self.channel = channel
         self.runtimes = runtimes
+        self.assets = assets?.isEmpty == true ? nil : assets
         self.url = url
     }
 
     public var packageKind: PackageKind { PackageKind(rawValue: kind) ?? .app }
     public var file: String { url?.lastPathComponent ?? "" }
     public var store: StoreReference { StoreReference(repo: repo, repositoryID: repositoryID, channel: channel) }
+    public var splitAssets: [CachedHandheldAsset] { assets ?? [] }
+    public var totalSize: UInt64 { size + splitAssets.reduce(0) { $0 + $1.size } }
 }
 
 public enum HandheldCacheError: Error, Equatable, LocalizedError {
@@ -71,6 +114,25 @@ public struct HandheldCache: Sendable {
 
     func folder(_ id: String) -> URL { directory.appendingPathComponent(id, isDirectory: true) }
 
+    /// Content-addressed store for shared `.gzla` asset packs (`<sha256>.gzla`), reused across
+    /// versions and platforms without re-downloading unchanged assets.
+    public var assetsDirectory: URL { directory.appendingPathComponent("assets", isDirectory: true) }
+
+    /// Path of the cached `.gzla` blob with content hash `sha256`.
+    public func assetURL(sha256: String) -> URL {
+        assetsDirectory.appendingPathComponent("\(sha256).gzla")
+    }
+
+    /// Returns the cached `.gzla` URL if it is present as a regular file with `asset.size`.
+    public func cachedAssetURL(for asset: CachedHandheldAsset) -> URL? {
+        guard isSHA256Hex(asset.sha256) else { return nil }
+        let url = assetURL(sha256: asset.sha256)
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              attributes[.size] as? UInt64 == asset.size else { return nil }
+        return url
+    }
+
     /// Every complete cached package, by ID.
     public func all() -> [String: CachedHandheldPackage] {
         let ids = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
@@ -81,7 +143,7 @@ public struct HandheldCache: Sendable {
         return found
     }
 
-    /// The cached package of `id`: a record whose file is there with its size.
+    /// The cached package of `id`: a record whose file (and every declared `.gzla`) is there with its size.
     public func package(_ id: String) -> CachedHandheldPackage? {
         guard isValidAppID(id) else { return nil }
         let folder = folder(id)
@@ -93,6 +155,9 @@ public struct HandheldCache: Sendable {
                   package.id == id, isSHA256Hex(package.sha256),
                   let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
                   attributes[.type] as? FileAttributeType == .typeRegular, attributes[.size] as? UInt64 == package.size else { return nil }
+            for asset in package.splitAssets where cachedAssetURL(for: asset) == nil {
+                return nil
+            }
             package.url = file
             return package
         }
@@ -104,19 +169,41 @@ public struct HandheldCache: Sendable {
     public func remove(_ id: String, protecting: Set<URL> = []) {
         guard isValidAppID(id) else { return }
         removeFiles(in: folder(id), keeping: [], protecting: protecting)
+        pruneAssets(protecting: protecting)
     }
 
     /// Removes every cached package whose ID is not in `keeping`, except package files in `protecting`.
     public func prune(keeping: Set<String>, protecting: Set<URL> = []) {
-        for id in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] where !keeping.contains(id) {
+        for id in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] where isValidAppID(id) && !keeping.contains(id) {
             removeFiles(in: directory.appendingPathComponent(id), keeping: [], protecting: protecting)
         }
+        pruneAssets(protecting: protecting)
     }
 
     /// Removes the versions of `id` other than `current`, except package files in `protecting`.
     public func removeOlderVersions(of id: String, keeping current: CachedHandheldPackage, protecting: Set<URL> = []) {
         guard isValidAppID(id), current.id == id, !current.file.isEmpty else { return }
         removeFiles(in: folder(id), keeping: [current.file, current.file + ".json"], protecting: protecting)
+        pruneAssets(protecting: protecting)
+    }
+
+    /// Removes cached `.gzla` files not referenced by any remaining `.gzl.json` record or in `protecting`.
+    private func pruneAssets(protecting: Set<URL>) {
+        HandheldDownloads.shared.ifIdle(assetsDirectory) {
+            let fm = FileManager.default
+            var keptFiles = Set<String>()
+            for id in (try? fm.contentsOfDirectory(atPath: directory.path)) ?? [] where isValidAppID(id) {
+                let dir = folder(id)
+                for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where name.hasSuffix(".gzl.json") {
+                    guard let data = try? Data(contentsOf: dir.appendingPathComponent(name)),
+                          let record = try? JSONDecoder().decode(CachedHandheldPackage.self, from: data) else { continue }
+                    for asset in record.splitAssets {
+                        keptFiles.insert("\(asset.sha256).gzla")
+                    }
+                }
+            }
+            removeFilesNow(in: assetsDirectory, keeping: keptFiles, protecting: protecting)
+        }
     }
 
     /// Removes everything in `folder` but the names in `keeping` and the
@@ -147,6 +234,7 @@ public struct HandheldCache: Sendable {
     /// and pass the handheld's checks. Older versions stay until
     /// `removeOlderVersions`, which spares the files pending card changes copy.
     public func update(repo: String, channel: StoreChannel, site: GizletSite, target: CardTarget = .r36, session: URLSession = GizletHTTP.session,
+                       skipAssetSHAs: Set<String> = [],
                        progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }) async throws -> CachedHandheldPackage {
         let client = StoreClient(site: site, platform: target.platform, session: session)
         let offer: StoreOffer
@@ -155,7 +243,7 @@ public struct HandheldCache: Sendable {
         } catch let error as StoreAPIError where ["no_compatible_package", "not_found"].contains(error.code) {
             throw HandheldCacheError.noHandheldPackage
         }
-        return try await download(offer, channel: channel, site: site, session: session, progress: progress)
+        return try await download(offer, channel: channel, site: site, session: session, skipAssetSHAs: skipAssetSHAs, progress: progress)
     }
 
     /// Downloads release `tag`'s handheld package, as `update` does for the newest on `channel`:
@@ -218,6 +306,7 @@ public struct HandheldCache: Sendable {
     }
 
     func download(_ offer: StoreOffer, channel: StoreChannel, site: GizletSite, session: URLSession,
+                  skipAssetSHAs: Set<String> = [],
                   progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> CachedHandheldPackage {
         let package = offer.package
         guard isValidAppID(offer.appID) else { throw HandheldCacheError.badOffer("id \(offer.appID)") }
@@ -235,6 +324,8 @@ public struct HandheldCache: Sendable {
             rawURL: rawURL, sha256: sha256, size: size, repo: offer.repo,
             repositoryID: offer.repositoryID, channel: channel,
             runtimes: offer.runtimes.isEmpty ? nil : offer.runtimes,
+            storeAssets: package.splitAssets,
+            skipAssetSHAs: skipAssetSHAs,
             target: .r36, site: site, session: session, progress: progress
         )
     }
@@ -257,42 +348,161 @@ public struct HandheldCache: Sendable {
                 id: runtime.id, version: runtime.version, kind: PackageKind.runtime.rawValue, fileName: candidate,
                 rawURL: rawURL, sha256: sha256, size: size, repo: runtime.repo,
                 repositoryID: runtime.repositoryID, channel: channel, runtimes: nil,
+                storeAssets: [],
                 target: target, site: site, session: session, progress: progress
             )
         }
         return try await update(repo: runtime.repo, channel: channel, site: site, session: session, progress: progress)
     }
 
+    /// Downloads (or returns the verified cached copy of) a single `.gzla` asset pack by content hash.
+    /// Used both during split-package caching and for on-demand recovery after `reuse_invalid`.
+    @discardableResult
+    public func downloadAsset(name: String, mount: String, size: UInt64, sha256: String, rawURL: URL, expectedID: String,
+                              site: GizletSite, session: URLSession = GizletHTTP.session,
+                              progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }) async throws -> URL {
+        let url = site.assetURL(for: rawURL)
+        guard isValidAppID(expectedID), isValidAssetName(name), isValidAssetMount(mount),
+              isSHA256Hex(sha256), size > 0, size <= Manifest.maxAssetPackBytes, site.allows(url) else {
+            throw StoreInstallError.badPackage
+        }
+        let destination = assetURL(sha256: sha256)
+        let manifestAsset = ManifestAsset(name: name, mount: mount, size: size, sha256: sha256)
+        if let attributes = try? FileManager.default.attributesOfItem(atPath: destination.path),
+           attributes[.type] as? FileAttributeType == .typeRegular,
+           attributes[.size] as? UInt64 == size,
+           (try? GizletCore.sha256(of: destination)) == sha256,
+           (try? HandheldAssetPack.inspect(destination, expected: manifestAsset, appID: expectedID)) != nil {
+            return destination
+        }
+        HandheldDownloads.shared.begin(assetsDirectory)
+        defer { HandheldDownloads.shared.end(assetsDirectory) }
+        try FileManager.default.ensureDirectory(assetsDirectory)
+        try await Downloader(session: session).download(url, to: destination, size: size, sha256: sha256,
+                                                        limit: Manifest.maxAssetPackBytes, progress: progress)
+        do {
+            _ = try HandheldAssetPack.inspect(destination, expected: manifestAsset, appID: expectedID)
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
+        return destination
+    }
+
     private func fetchAndRecord(
         id: String, version: String, kind: String, fileName name: String,
         rawURL: URL, sha256: String, size: UInt64, repo: String, repositoryID: UInt64?,
-        channel: StoreChannel, runtimes: [StoreRuntimePackage]?, target: CardTarget,
+        channel: StoreChannel, runtimes: [StoreRuntimePackage]?, storeAssets: [StoreAsset],
+        skipAssetSHAs: Set<String> = [], target: CardTarget,
         site: GizletSite, session: URLSession, progress: @escaping @Sendable (UInt64, UInt64?) -> Void
     ) async throws -> CachedHandheldPackage {
         let url = site.assetURL(for: rawURL)
         guard isSHA256Hex(sha256), size > 0, size <= Self.packageLimit, site.allows(url) else { throw StoreInstallError.badPackage }
-        // The cached file is trusted only while it still hashes to its record: one damaged
+
+        // Validate and resolve companion `.gzla` asset descriptors.
+        var cachedAssets: [CachedHandheldAsset] = []
+        if !storeAssets.isEmpty {
+            guard storeAssets.count <= Manifest.maxAssets, kind != PackageKind.runtime.rawValue else {
+                throw StoreInstallError.badPackage
+            }
+            var seenNames = Set<String>()
+            for asset in storeAssets {
+                guard let assetRawURL = asset.url, let assetSHA = asset.sha256, let assetSize = asset.size else {
+                    throw StoreInstallError.notReady
+                }
+                let assetRemoteURL = site.assetURL(for: assetRawURL)
+                let assetFile = asset.file.isEmpty ? assetPackFileName(id: id, name: asset.name) : asset.file
+                guard isValidAssetName(asset.name), seenNames.insert(asset.name).inserted,
+                      isValidAssetMount(asset.mount), CardPlan.isInboxName(assetFile),
+                      isSHA256Hex(assetSHA), assetSize > 0, assetSize <= Manifest.maxAssetPackBytes,
+                      site.allows(assetRemoteURL) else {
+                    throw StoreInstallError.badPackage
+                }
+                cachedAssets.append(CachedHandheldAsset(name: asset.name, mount: asset.mount, file: assetFile,
+                                                        size: assetSize, sha256: assetSHA, url: assetRemoteURL))
+            }
+        }
+        let normalizedAssets: [CachedHandheldAsset]? = cachedAssets.isEmpty ? nil : cachedAssets
+
+        // The cached files are trusted only while they still hash to their record: one damaged
         // without its size changing is downloaded again, under the same name.
         if let cached = self.package(id), cached.sha256 == sha256, cached.channel == channel,
            cached.repo.lowercased() == repo.lowercased(), cached.runtimes == runtimes,
+           cached.assets == normalizedAssets,
            let cachedURL = cached.url, (try? GizletCore.sha256(of: cachedURL)) == sha256 {
-            return cached
+            let assetsIntact = cachedAssets.allSatisfy { asset in
+                if skipAssetSHAs.contains(asset.sha256) { return true }
+                guard let local = cachedAssetURL(for: asset) else { return false }
+                return (try? GizletCore.sha256(of: local)) == asset.sha256
+            }
+            if assetsIntact { return cached }
         }
+
         let folder = folder(id)
-        // Cleanup leaves the folder alone from before it is created until the record is written.
+        // Cleanup leaves the folders alone from before they are created until the record is written.
         HandheldDownloads.shared.begin(folder)
-        defer { HandheldDownloads.shared.end(folder) }
+        if !cachedAssets.isEmpty { HandheldDownloads.shared.begin(assetsDirectory) }
+        defer {
+            if !cachedAssets.isEmpty { HandheldDownloads.shared.end(assetsDirectory) }
+            HandheldDownloads.shared.end(folder)
+        }
         try FileManager.default.ensureDirectory(folder)
+        if !cachedAssets.isEmpty { try FileManager.default.ensureDirectory(assetsDirectory) }
+
+        // Determine which `.gzla` blobs are already cached or reusable on card (0 B host transfer).
+        var missingAssets: [CachedHandheldAsset] = []
+        for asset in cachedAssets {
+            if skipAssetSHAs.contains(asset.sha256) { continue }
+            let local = assetURL(sha256: asset.sha256)
+            let ok = (try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? UInt64) == asset.size
+                && (try? GizletCore.sha256(of: local)) == asset.sha256
+            if !ok { missingAssets.append(asset) }
+        }
+
+        let totalBytes = size + missingAssets.reduce(UInt64(0)) { $0 + $1.size }
+        var completedBytes: UInt64 = 0
+
         let file = folder.appendingPathComponent(name)
-        try await Downloader(session: session).download(url, to: file, size: size, sha256: sha256, limit: Self.packageLimit, progress: progress)
+        let codeBase = completedBytes
+        try await Downloader(session: session).download(url, to: file, size: size, sha256: sha256, limit: Self.packageLimit) { partDone, _ in
+            progress(codeBase + partDone, totalBytes)
+        }
+        completedBytes += size
+
+        for asset in missingAssets {
+            guard let remoteURL = asset.url else { throw StoreInstallError.notReady }
+            let dest = assetURL(sha256: asset.sha256)
+            let assetBase = completedBytes
+            try await Downloader(session: session).download(remoteURL, to: dest, size: asset.size, sha256: asset.sha256,
+                                                            limit: Manifest.maxAssetPackBytes) { partDone, _ in
+                progress(assetBase + partDone, totalBytes)
+            }
+            completedBytes += asset.size
+        }
+
         do {
-            _ = try HandheldPackage.inspect(file, for: target, expectedID: id)
+            let inspectedCode = try HandheldPackage.inspect(file, for: target, expectedID: id)
+            guard inspectedCode.manifest.splitAssets == cachedAssets.map(\.manifestAsset) else {
+                throw HandheldCacheError.badOffer("manifest assets do not match Store offer")
+            }
+            if !cachedAssets.isEmpty {
+                var inspectedAssets: [String: HandheldAssetPack] = [:]
+                for asset in cachedAssets {
+                    if skipAssetSHAs.contains(asset.sha256) { continue }
+                    guard let local = cachedAssetURL(for: asset) else {
+                        throw StoreInstallError.badPackage
+                    }
+                    inspectedAssets[asset.name] = try HandheldAssetPack.inspect(local, expected: asset.manifestAsset, appID: id)
+                }
+                try HandheldAssetPack.validateSplitBundle(code: inspectedCode, assets: inspectedAssets)
+            }
         } catch {
             try? FileManager.default.removeItem(at: file)
             throw error
         }
         var record = CachedHandheldPackage(id: id, version: version, kind: kind, size: size, sha256: sha256,
-                                           repo: repo, repositoryID: repositoryID, channel: channel, runtimes: runtimes)
+                                           repo: repo, repositoryID: repositoryID, channel: channel,
+                                           runtimes: runtimes, assets: normalizedAssets)
         try writeAtomically(JSONEncoder.sorted.encode(record), to: folder.appendingPathComponent(name + ".json"))
         record.url = file
         return record

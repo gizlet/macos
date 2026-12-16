@@ -14,10 +14,12 @@ public struct PendingUpload: Codable, Equatable, Sendable {
         public var sourceSize: UInt64?
         public var parts: Int
         public var file: String
-        /// `gizlet-os`, `windows`, `macos`, `web`, or `files` for store art.
+        /// `gizlet-os`, `windows`, `macos`, `web`, `assets` for `.gzla` packs, or `files` for store art.
         public var platform: String
         /// Non-nil for `.gzl` packages whose `manifest.json` + `CHECKSUMS` are zero-copy patched to this version.
         public var targetVersion: String?
+        /// Resolved Schema 4 assets stamped into `manifest.json` during zero-copy patching (for resumable uploads).
+        public var resolvedAssets: [ManifestAsset]?
         /// The source file's modification date when it was prepared; a file changed since is refused.
         public var modified: Date
         public var done: [Int]
@@ -26,10 +28,11 @@ public struct PendingUpload: Codable, Equatable, Sendable {
             case sha256, size, parts, file, platform, modified, done
             case sourceSize = "source_size"
             case targetVersion = "target_version"
+            case resolvedAssets = "resolved_assets"
         }
 
         public init(sha256: String, size: UInt64, sourceSize: UInt64? = nil, parts: Int, file: String, platform: String,
-                    targetVersion: String? = nil, modified: Date, done: [Int] = []) {
+                    targetVersion: String? = nil, resolvedAssets: [ManifestAsset]? = nil, modified: Date, done: [Int] = []) {
             self.sha256 = sha256
             self.size = size
             self.sourceSize = sourceSize
@@ -37,6 +40,7 @@ public struct PendingUpload: Codable, Equatable, Sendable {
             self.file = file
             self.platform = platform
             self.targetVersion = targetVersion
+            self.resolvedAssets = resolvedAssets?.isEmpty == true ? nil : resolvedAssets
             self.modified = modified
             self.done = done
         }
@@ -57,18 +61,53 @@ public struct PendingUpload: Codable, Equatable, Sendable {
         public var file: String
         public var sourceSize: UInt64
         public var modified: Date
+        /// Subset of `[[assets]]` names mounted by this package.
+        public var assetNames: [String]
 
         enum CodingKeys: String, CodingKey {
             case target, tier, platform, file, modified
             case sourceSize = "source_size"
+            case assetNames = "assets"
         }
 
-        public init(target: String, tier: String, platform: String, file: String, sourceSize: UInt64, modified: Date) {
+        public init(target: String, tier: String, platform: String, file: String, sourceSize: UInt64, modified: Date,
+                    assetNames: [String] = []) {
             self.target = target
             self.tier = tier
             self.platform = platform
             self.file = file
             self.sourceSize = sourceSize
+            self.modified = modified
+            self.assetNames = assetNames
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            target = try container.decode(String.self, forKey: .target)
+            tier = try container.decode(String.self, forKey: .tier)
+            platform = try container.decode(String.self, forKey: .platform)
+            file = try container.decode(String.self, forKey: .file)
+            sourceSize = try container.decode(UInt64.self, forKey: .sourceSize)
+            modified = try container.decode(Date.self, forKey: .modified)
+            assetNames = try container.decodeIfPresent([String].self, forKey: .assetNames) ?? []
+        }
+    }
+
+    /// A local `.gzla` asset pack saved with a Step 1 build reservation until Step 2 finishes.
+    public struct ReservedAsset: Codable, Equatable, Sendable {
+        public var name: String
+        public var mount: String
+        public var file: String
+        public var size: UInt64
+        public var sha256: String
+        public var modified: Date
+
+        public init(name: String, mount: String = "", file: String, size: UInt64, sha256: String, modified: Date) {
+            self.name = name
+            self.mount = mount
+            self.file = file
+            self.size = size
+            self.sha256 = sha256
             self.modified = modified
         }
     }
@@ -107,6 +146,9 @@ public struct PendingUpload: Codable, Equatable, Sendable {
     public var packagesRegistered: Bool
     public var reservedPackages: [ReservedPackage]
     public var reservedFiles: [ReservedFile]
+    public var reservedAssets: [ReservedAsset]
+    /// Authoritative `resolved_assets` returned by Step 1 (`POST .../builds`), persisted across restarts.
+    public var resolvedAssets: [ResolvedBuildAsset]
 
     enum CodingKeys: String, CodingKey {
         case repo, build, tag, version, fingerprint, totals, blobs, submitted
@@ -116,11 +158,14 @@ public struct PendingUpload: Codable, Equatable, Sendable {
         case packagesRegistered = "packages_registered"
         case reservedPackages = "reserved_packages"
         case reservedFiles = "reserved_files"
+        case reservedAssets = "reserved_assets"
+        case resolvedAssets = "resolved_assets"
     }
 
     public init(repo: String, build: Int, tag: String, version: String, partSize: UInt64, uploadToken: String = "",
                 expiresAt: String?, fingerprint: String, totals: [String: UInt64], blobs: [Blob], submitted: Bool = false,
-                packagesRegistered: Bool = true, reservedPackages: [ReservedPackage] = [], reservedFiles: [ReservedFile] = []) {
+                packagesRegistered: Bool = true, reservedPackages: [ReservedPackage] = [], reservedFiles: [ReservedFile] = [],
+                reservedAssets: [ReservedAsset] = [], resolvedAssets: [ResolvedBuildAsset] = []) {
         self.repo = repo
         self.build = build
         self.tag = tag
@@ -135,6 +180,8 @@ public struct PendingUpload: Codable, Equatable, Sendable {
         self.packagesRegistered = packagesRegistered
         self.reservedPackages = reservedPackages
         self.reservedFiles = reservedFiles
+        self.reservedAssets = reservedAssets
+        self.resolvedAssets = resolvedAssets
     }
 
     public init(from decoder: Decoder) throws {
@@ -153,23 +200,38 @@ public struct PendingUpload: Codable, Equatable, Sendable {
         packagesRegistered = try container.decodeIfPresent(Bool.self, forKey: .packagesRegistered) ?? true
         reservedPackages = try container.decodeIfPresent([ReservedPackage].self, forKey: .reservedPackages) ?? []
         reservedFiles = try container.decodeIfPresent([ReservedFile].self, forKey: .reservedFiles) ?? []
+        reservedAssets = try container.decodeIfPresent([ReservedAsset].self, forKey: .reservedAssets) ?? []
+        resolvedAssets = try container.decodeIfPresent([ResolvedBuildAsset].self, forKey: .resolvedAssets) ?? []
+    }
+
+    /// Returns the ordered subset of `resolvedAssets` to stamp into a package's Schema 4 `manifest.json`.
+    public func resolvedManifestAssets(for assetNames: [String]) -> [ManifestAsset] {
+        guard !assetNames.isEmpty else { return [] }
+        let byName = Dictionary(uniqueKeysWithValues: resolvedAssets.map { ($0.name, $0.manifestAsset) })
+        return assetNames.compactMap { byName[$0] }
     }
 
     /// Persists a Step 1 reservation immediately so a transient failure or restart before Step 2 resumes this same build.
     public init(reserving opened: OpenedBuild, repo: String, scan: ProjectScan) {
         var totals: [String: UInt64] = [:]
         for pkg in scan.packages { totals[pkg.platform, default: 0] += pkg.size }
+        for asset in scan.assets { totals["assets", default: 0] += asset.size }
         for file in scan.files { totals["files", default: 0] += file.size }
         self.init(
             repo: repo, build: opened.build, tag: opened.tag, version: opened.version, partSize: opened.partSize,
             uploadToken: opened.uploadToken, expiresAt: opened.expiresAt, fingerprint: scan.fingerprint,
             totals: totals, blobs: [], submitted: false, packagesRegistered: false,
             reservedPackages: scan.packages.map {
-                ReservedPackage(target: $0.target, tier: $0.tier, platform: $0.platform, file: $0.url.path, sourceSize: $0.size, modified: $0.modified)
+                ReservedPackage(target: $0.target, tier: $0.tier, platform: $0.platform, file: $0.url.path,
+                                sourceSize: $0.size, modified: $0.modified, assetNames: $0.assetNames)
             },
             reservedFiles: scan.files.map {
                 ReservedFile(path: $0.path, file: $0.url.path, size: $0.size, sha256: $0.sha256, modified: $0.modified)
-            }
+            },
+            reservedAssets: scan.assets.map {
+                ReservedAsset(name: $0.name, mount: $0.mount, file: $0.url.path, size: $0.size, sha256: $0.sha256, modified: $0.modified)
+            },
+            resolvedAssets: opened.resolvedAssets
         )
     }
 
@@ -181,6 +243,7 @@ public struct PendingUpload: Codable, Equatable, Sendable {
         for missing in registered.missing where !nextBlobs.contains(where: { $0.sha256 == missing.sha256 }) {
             if let match = patchedPackages.first(where: { $0.patched.sha256 == missing.sha256 }) {
                 let size = missing.size ?? match.patched.size
+                let subset = resolvedManifestAssets(for: match.package.assetNames)
                 nextBlobs.append(Blob(
                     sha256: missing.sha256,
                     size: size,
@@ -189,7 +252,20 @@ public struct PendingUpload: Codable, Equatable, Sendable {
                     file: match.package.file,
                     platform: match.package.platform,
                     targetVersion: version,
+                    resolvedAssets: subset.isEmpty ? nil : subset,
                     modified: match.package.modified
+                ))
+            } else if let asset = reservedAssets.first(where: { $0.sha256 == missing.sha256 }) {
+                let size = missing.size ?? asset.size
+                nextBlobs.append(Blob(
+                    sha256: missing.sha256,
+                    size: size,
+                    sourceSize: nil,
+                    parts: max(missing.parts, PartPlan.count(size: size, partSize: nextPartSize)),
+                    file: asset.file,
+                    platform: "assets",
+                    targetVersion: nil,
+                    modified: asset.modified
                 ))
             } else if let file = reservedFiles.first(where: { $0.sha256 == missing.sha256 }) {
                 let size = missing.size ?? file.size
@@ -209,11 +285,13 @@ public struct PendingUpload: Codable, Equatable, Sendable {
         }
         var nextTotals: [String: UInt64] = [:]
         for item in patchedPackages { nextTotals[item.package.platform, default: 0] += item.patched.size }
+        for asset in reservedAssets { nextTotals["assets", default: 0] += asset.size }
         for file in reservedFiles { nextTotals["files", default: 0] += file.size }
         return PendingUpload(
             repo: repo, build: build, tag: tag, version: version, partSize: nextPartSize,
             uploadToken: uploadToken, expiresAt: expiresAt, fingerprint: fingerprint,
-            totals: nextTotals, blobs: nextBlobs, submitted: false, packagesRegistered: true
+            totals: nextTotals, blobs: nextBlobs, submitted: false, packagesRegistered: true,
+            resolvedAssets: resolvedAssets
         )
     }
 
@@ -221,10 +299,12 @@ public struct PendingUpload: Codable, Equatable, Sendable {
     public init(opened: OpenedBuild, registered: RegisteredPackages, repo: String, scan: ProjectScan,
                 patchedPackages: [(package: ProjectPackage, patched: PatchedZip)]) throws {
         let partSize = registered.partSize > 0 ? registered.partSize : opened.partSize
+        let resolvedByName = Dictionary(uniqueKeysWithValues: opened.resolvedAssets.map { ($0.name, $0.manifestAsset) })
         var blobs: [Blob] = []
         for missing in registered.missing where !blobs.contains(where: { $0.sha256 == missing.sha256 }) {
             if let match = patchedPackages.first(where: { $0.patched.sha256 == missing.sha256 }) {
                 let size = missing.size ?? match.patched.size
+                let subset = match.package.assetNames.compactMap { resolvedByName[$0] }
                 blobs.append(Blob(
                     sha256: missing.sha256,
                     size: size,
@@ -233,7 +313,20 @@ public struct PendingUpload: Codable, Equatable, Sendable {
                     file: match.package.url.path,
                     platform: match.package.platform,
                     targetVersion: opened.version,
+                    resolvedAssets: subset.isEmpty ? nil : subset,
                     modified: match.package.modified
+                ))
+            } else if let asset = scan.assets.first(where: { $0.sha256 == missing.sha256 }) {
+                let size = missing.size ?? asset.size
+                blobs.append(Blob(
+                    sha256: missing.sha256,
+                    size: size,
+                    sourceSize: nil,
+                    parts: max(missing.parts, PartPlan.count(size: size, partSize: partSize)),
+                    file: asset.url.path,
+                    platform: "assets",
+                    targetVersion: nil,
+                    modified: asset.modified
                 ))
             } else if let file = scan.files.first(where: { $0.sha256 == missing.sha256 }) {
                 let size = missing.size ?? file.size
@@ -253,10 +346,11 @@ public struct PendingUpload: Codable, Equatable, Sendable {
         }
         var totals: [String: UInt64] = [:]
         for item in patchedPackages { totals[item.package.platform, default: 0] += item.patched.size }
+        for asset in scan.assets { totals["assets", default: 0] += asset.size }
         for file in scan.files { totals["files", default: 0] += file.size }
         self.init(repo: repo, build: opened.build, tag: opened.tag, version: opened.version, partSize: partSize,
                   uploadToken: opened.uploadToken, expiresAt: opened.expiresAt, fingerprint: scan.fingerprint,
-                  totals: totals, blobs: blobs)
+                  totals: totals, blobs: blobs, resolvedAssets: opened.resolvedAssets)
     }
 
     public var key: StoreRepo? { StoreRepo(repo) }
@@ -312,7 +406,7 @@ public enum PartPlan {
             else {
                 throw PublishProjectError.fileChanged(url.lastPathComponent)
             }
-            let zip = try patched ?? PatchedZip.open(url: url, targetVersion: targetVersion)
+            let zip = try patched ?? PatchedZip.open(url: url, targetVersion: targetVersion, resolvedAssets: blob.resolvedAssets)
             guard zip.sha256 == blob.sha256, zip.size == blob.size else {
                 throw PublishProjectError.fileChanged(url.lastPathComponent)
             }
@@ -404,7 +498,7 @@ public struct BuildUploader: Sendable {
                     else {
                         throw PublishProjectError.fileChanged(url.lastPathComponent)
                     }
-                    let opened = try PatchedZip.open(url: url, targetVersion: targetVersion)
+                    let opened = try PatchedZip.open(url: url, targetVersion: targetVersion, resolvedAssets: blob.resolvedAssets)
                     guard opened.sha256 == blob.sha256, opened.size == blob.size else {
                         throw PublishProjectError.fileChanged(url.lastPathComponent)
                     }

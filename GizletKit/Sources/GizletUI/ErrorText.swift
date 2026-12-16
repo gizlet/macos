@@ -13,6 +13,8 @@ extension Localizer {
             case .unsupported(let detail): return self(detail, "这台 Mac 无法运行它：\(detail)", "このMacでは実行できません：\(detail)", "這台 Mac 無法執行：\(detail)")
             case .running(let id): return self("\(id) is running; quit it first", "\(id) 正在运行，请先退出", "\(id)は実行中です。先に終了してください", "\(id) 正在運行，請先退出")
             case .notInstalled(let id): return self("\(id) is not installed", "\(id) 没有安装", "\(id)はインストールされていません", "\(id) 沒有安裝")
+            case .assetReuseInvalid(let name, let reason):
+                return self("Installed asset pack \(name) could not be reused: \(reason)", "已安装的资源包 \(name) 无法复用：\(reason)", "インストール済みのアセットパック \(name) を再利用できません：\(reason)", "已安裝的資源包 \(name) 無法重複使用：\(reason)")
             case .io(let detail): return self(detail, "文件操作失败：\(detail)", "ファイル操作に失敗しました：\(detail)", "檔案操作失敗：\(detail)")
             }
         case let error as RunningApps.Refusal:
@@ -31,6 +33,12 @@ extension Localizer {
             }
         case let error as StoreAPIError:
             if error == .offline { return self("The Gizlet Store cannot be reached; check the connection", "无法连接 Gizlet 商店，请检查网络", "Gizletストアに接続できません。ネットワーク接続を確認してください", "無法連接 Gizlet 商店，請檢查網路") }
+            if error.code == "launcher_upgrade_required" {
+                return self("This gizlet requires a newer version of Gizlet. Update the app and try again.",
+                            "这个作品需要更新版本的 Gizlet 才能安装，请先更新应用后再试。",
+                            "この Gizlet をインストールするには新しいバージョンの Gizlet が必要です。アプリを更新してからもう一度お試しください。",
+                            "這個作品需要更新版本的 Gizlet 才能安裝，請先更新應用後再試。")
+            }
             return self(error.message, "Gizlet 商店：\(error.message)", "Gizletストア：\(error.message)", "Gizlet 商店：\(error.message)")
         case let error as DownloadError:
             switch error {
@@ -140,6 +148,11 @@ extension Localizer {
                             "卡上已有同一 ID 的應用，來自別的地方（另一個商店儲存庫，或檔案安裝）。請先解除安裝它，再安裝這個。")
             case "invalid":
                 return self("The handheld would not install this package: \(error.message)", "掌机不会安装这个包：\(error.message)", "携帯機はこのパッケージをインストールしません：\(error.message)", "掌機不會安裝這個套件：\(error.message)")
+            case "reuse_invalid":
+                return self("The installed asset pack on the card could not be reused; re-download and try again. (\(error.message))",
+                            "卡上已安装的资源包未能通过复用校验，请重新下载后重试。（\(error.message)）",
+                            "カード上のインストール済みアセットパックを再利用できませんでした。再ダウンロードしてお試しください。（\(error.message)）",
+                            "卡上已安裝的資源包未能通過重複使用驗證，請重新下載後重試。（\(error.message)）")
             case "missing":
                 return self("This build has no gizlet-card, so it cannot open cards.", "这个版本没有带 gizlet-card，不能打开卡。", "このビルドには gizlet-card がないため、カードを開けません。", "這個版本沒有帶 gizlet-card，不能打開卡。")
             case "exited":
@@ -178,6 +191,11 @@ extension Localizer {
                             "選中的應用裝好後這張卡放不下，還差 \(bytes(missing))。沒有寫入任何內容；請少選幾個應用，或者換一張更大的卡。")
             case .imageWithoutInbox:
                 return self("This image's system does not take apps from a computer; Gizlet OS 0.5.0 or later does.", "这个镜像的系统还不能从电脑放入应用，质子 OS 0.5.0 及以后的版本可以。", "このイメージのシステムはコンピュータからアプリを受け取れません。Gizlet OS 0.5.0 以降で可能です。", "這個映像檔的系統還不能從電腦放入應用，質子 OS 0.5.0 及以後的版本可以。")
+            case .inboxUpgradeRequired:
+                return self("This card's Gizlet OS does not support split-asset packages in the inbox yet. Update Gizlet OS first, then try again.",
+                            "这张卡上的质子 OS 还不支持通过收件箱安装资源分离软件包。请先更新质子 OS，再重试。",
+                            "このカードの Gizlet OS は受信箱からの分割アセットパッケージにまだ対応していません。先に Gizlet OS を更新してからお試しください。",
+                            "這張卡上的質子 OS 還不支援透過收件匣安裝資源分離軟體套件。請先更新質子 OS，再重試。")
             }
         case CardPlanError.sourceChanged(let name):
             return self("\(name) is no longer on this Mac as it was checked, so nothing was written. Undo the change and add it again.",

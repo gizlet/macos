@@ -5,6 +5,27 @@ import Foundation
 
 /// What `POST /api/v1/hosted/inspect` reads from a `gizlet.toml`, so the Launcher parses no TOML.
 public struct HostedInspect: Decodable, Equatable, Sendable {
+    public struct Asset: Decodable, Equatable, Hashable, Sendable {
+        public var name: String
+        public var mount: String
+        public var file: String
+
+        public init(name: String, mount: String = "", file: String) {
+            self.name = name
+            self.mount = mount
+            self.file = file
+        }
+
+        enum CodingKeys: String, CodingKey { case name, mount, file }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            name = try container.decode(String.self, forKey: .name)
+            mount = try container.decodeIfPresent(String.self, forKey: .mount) ?? ""
+            file = try container.decode(String.self, forKey: .file)
+        }
+    }
+
     public struct Package: Decodable, Equatable, Hashable, Sendable {
         public var target: String
         public var tier: String
@@ -17,15 +38,18 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
         public var args: [String]?
         public var payload: String?
         public var mountNames: [String]?
+        /// Subset of `[[assets]]` names mounted by this package; nil or empty for non-split packages.
+        public var assets: [String]?
 
         enum CodingKeys: String, CodingKey {
-            case target, tier, entry, platform, rootfs, runner, runtimes, args, payload
+            case target, tier, entry, platform, rootfs, runner, runtimes, args, payload, assets
             case mountNames = "mount_names"
         }
 
         public init(target: String, tier: String, entry: String? = nil, platform: String,
                     rootfs: String? = nil, runner: String? = nil, runtimes: [String]? = nil,
-                    args: [String]? = nil, payload: String? = nil, mountNames: [String]? = nil) {
+                    args: [String]? = nil, payload: String? = nil, mountNames: [String]? = nil,
+                    assets: [String]? = nil) {
             self.target = target
             self.tier = tier
             self.entry = entry
@@ -36,6 +60,7 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
             self.args = args
             self.payload = payload
             self.mountNames = mountNames
+            self.assets = assets
         }
     }
 
@@ -48,15 +73,17 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
     public var hosted: String?
     /// Every repository path the file names (icon, cover, screenshots, about pages), each uploaded or reused with a build.
     public var files: [String]
+    /// Shared `.gzla` asset packs declared via `[[assets]]` in `gizlet.toml`.
+    public var assets: [Asset]
     public var packages: [Package]
 
     enum CodingKeys: String, CodingKey {
-        case name, version, kind, category, platform, hosted, files, packages
+        case name, version, kind, category, platform, hosted, files, assets, packages
         case appID = "id"
     }
 
     public init(appID: String, name: String, version: String? = nil, kind: String? = nil, category: String? = nil,
-                platform: String? = nil, hosted: String? = nil, files: [String] = [], packages: [Package] = []) {
+                platform: String? = nil, hosted: String? = nil, files: [String] = [], assets: [Asset] = [], packages: [Package] = []) {
         self.appID = appID
         self.name = name
         self.version = version
@@ -65,6 +92,7 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
         self.platform = platform
         self.hosted = hosted
         self.files = files
+        self.assets = assets
         self.packages = packages
     }
 
@@ -78,6 +106,7 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
         platform = try container.decodeIfPresent(String.self, forKey: .platform)
         hosted = try container.decodeIfPresent(String.self, forKey: .hosted)
         files = try container.decodeIfPresent([String].self, forKey: .files) ?? []
+        assets = try container.decodeIfPresent([Asset].self, forKey: .assets) ?? []
         packages = try container.decodeIfPresent([Package].self, forKey: .packages) ?? []
     }
 }
@@ -252,17 +281,21 @@ public struct HostedBuild: Decodable, Equatable, Identifiable, Sendable {
     public var platforms: [String]
     public var error: String?
     public var createdAt: String?
+    /// Whether this build includes shared `.gzla` asset packs (used to show single-version GC notice on promote).
+    public var hasAssets: Bool
 
     enum CodingKeys: String, CodingKey {
         case build, tag, version, channel, status, role, promotable, source, platforms, error
         case isStablePointer = "is_stable"
         case isPreviousStable = "is_previous_stable"
         case createdAt = "created_at"
+        case hasAssets = "has_assets"
     }
 
     public init(build: Int?, tag: String, version: String, channel: String, status: String, role: String,
                 isStablePointer: Bool? = nil, isPreviousStable: Bool? = nil, promotable: Bool = false,
-                source: Source? = nil, platforms: [String] = [], error: String? = nil, createdAt: String? = nil) {
+                source: Source? = nil, platforms: [String] = [], error: String? = nil, createdAt: String? = nil,
+                hasAssets: Bool = false) {
         self.build = build
         self.tag = tag
         self.version = version
@@ -276,6 +309,7 @@ public struct HostedBuild: Decodable, Equatable, Identifiable, Sendable {
         self.platforms = platforms
         self.error = error
         self.createdAt = createdAt
+        self.hasAssets = hasAssets
     }
 
     public init(from decoder: Decoder) throws {
@@ -298,6 +332,7 @@ public struct HostedBuild: Decodable, Equatable, Identifiable, Sendable {
             error = (try? container.decodeIfPresent(Detail.self, forKey: .error))?.message
         }
         createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
+        hasAssets = try container.decodeIfPresent(Bool.self, forKey: .hasAssets) ?? false
     }
 
     public var isStable: Bool { isStablePointer || role == "stable" }
@@ -321,6 +356,33 @@ public struct HostedState: Decodable, Equatable, Sendable {
             self.url = url
             self.sha256 = sha256
             self.size = size
+        }
+    }
+
+    public struct ReusableAsset: Decodable, Equatable, Hashable, Sendable {
+        public var name: String
+        public var mount: String
+        public var file: String
+        public var size: UInt64
+        public var sha256: String
+
+        public init(name: String, mount: String = "", file: String, size: UInt64, sha256: String) {
+            self.name = name
+            self.mount = mount
+            self.file = file
+            self.size = size
+            self.sha256 = sha256
+        }
+
+        enum CodingKeys: String, CodingKey { case name, mount, file, size, sha256 }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            name = try container.decode(String.self, forKey: .name)
+            mount = try container.decodeIfPresent(String.self, forKey: .mount) ?? ""
+            file = try container.decode(String.self, forKey: .file)
+            size = try container.decode(UInt64.self, forKey: .size)
+            sha256 = try container.decode(String.self, forKey: .sha256)
         }
     }
 
@@ -355,6 +417,7 @@ public struct HostedState: Decodable, Equatable, Sendable {
     public var visibility: String?
     public var visibilityReason: String?
     public var latestArt: [LatestArt]
+    public var latestReusableAssets: [ReusableAsset]
     public var builds: [HostedBuild]
 
     enum CodingKeys: String, CodingKey {
@@ -373,14 +436,15 @@ public struct HostedState: Decodable, Equatable, Sendable {
         case shareURL = "share_url"
         case visibilityReason = "visibility_reason"
         case latestArt = "latest_art"
+        case latestReusableAssets = "latest_reusable_assets"
     }
 
     public init(repo: String, appID: String, name: String, version: String = "0.1.0", nextBuild: Int, repositoryID: UInt64? = nil,
                 stable: String? = nil, stableTag: String? = nil, previousStableTag: String? = nil, dev: String? = nil,
                 github: HostedGitHub? = nil, shortLink: String? = nil, gizletID: String? = nil, shortURL: URL? = nil,
                 shareURL: URL? = nil, visibility: String? = nil,
-                visibilityReason: String? = nil, latestArt: [LatestArt] = [], builds: [HostedBuild] = [],
-                kind: String? = nil, canManage: Bool = true,
+                visibilityReason: String? = nil, latestArt: [LatestArt] = [], latestReusableAssets: [ReusableAsset] = [],
+                builds: [HostedBuild] = [], kind: String? = nil, canManage: Bool = true,
                 gizletKind: String? = nil, category: String? = nil, platform: String? = nil,
                 runner: String? = nil, runtimes: [String] = [], args: [String] = [],
                 payload: String? = nil, rootfs: String? = nil, mountNames: [String] = []) {
@@ -416,6 +480,7 @@ public struct HostedState: Decodable, Equatable, Sendable {
         self.visibility = visibility
         self.visibilityReason = visibilityReason
         self.latestArt = latestArt
+        self.latestReusableAssets = latestReusableAssets
         self.builds = builds
     }
 
@@ -457,6 +522,7 @@ public struct HostedState: Decodable, Equatable, Sendable {
         visibility = try container.decodeIfPresent(String.self, forKey: .visibility)
         visibilityReason = try container.decodeIfPresent(String.self, forKey: .visibilityReason)
         latestArt = try container.decodeIfPresent([LatestArt].self, forKey: .latestArt) ?? []
+        latestReusableAssets = try container.decodeIfPresent([ReusableAsset].self, forKey: .latestReusableAssets) ?? []
         builds = try container.decodeIfPresent([HostedBuild].self, forKey: .builds) ?? []
     }
 
@@ -547,6 +613,62 @@ public enum BuildArt: Encodable, Equatable, Sendable {
     }
 }
 
+/// A shared `.gzla` asset pack handed in when opening a build (Step 1): either fresh bytes or reused from the latest ready release.
+public enum BuildAsset: Encodable, Equatable, Sendable {
+    case file(name: String, size: UInt64, sha256: String)
+    case reuse(name: String)
+
+    enum CodingKeys: String, CodingKey { case name, size, sha256, reuse }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .file(let name, let size, let sha256):
+            try container.encode(name, forKey: .name)
+            try container.encode(size, forKey: .size)
+            try container.encode(sha256, forKey: .sha256)
+        case .reuse(let name):
+            try container.encode(name, forKey: .name)
+            try container.encode(true, forKey: .reuse)
+        }
+    }
+}
+
+/// One resolved `.gzla` asset returned by Step 1 (`POST H/builds`) in `resolved_assets`.
+public struct ResolvedBuildAsset: Codable, Equatable, Hashable, Sendable {
+    public var name: String
+    public var mount: String
+    public var file: String
+    public var size: UInt64
+    public var sha256: String
+    public var reused: Bool
+
+    public init(name: String, mount: String = "", file: String, size: UInt64, sha256: String, reused: Bool = false) {
+        self.name = name
+        self.mount = mount
+        self.file = file
+        self.size = size
+        self.sha256 = sha256
+        self.reused = reused
+    }
+
+    enum CodingKeys: String, CodingKey { case name, mount, file, size, sha256, reused }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        mount = try container.decodeIfPresent(String.self, forKey: .mount) ?? ""
+        file = try container.decodeIfPresent(String.self, forKey: .file) ?? ""
+        size = try container.decode(UInt64.self, forKey: .size)
+        sha256 = try container.decode(String.self, forKey: .sha256)
+        reused = try container.decodeIfPresent(Bool.self, forKey: .reused) ?? false
+    }
+
+    public var manifestAsset: ManifestAsset {
+        ManifestAsset(name: name, mount: mount, size: size, sha256: sha256)
+    }
+}
+
 /// A patched package registered in Step 2 (`PUT H/builds/{n}/packages`).
 public struct BuildPackage: Codable, Equatable, Sendable {
     public var target: String
@@ -562,7 +684,8 @@ public struct BuildPackage: Codable, Equatable, Sendable {
     }
 }
 
-/// What Step 1 (`POST H/builds`) answers: build number, assigned version/tag, and per-build `upload_token`.
+/// What Step 1 (`POST H/builds`) answers: build number, assigned version/tag, per-build `upload_token`,
+/// and resolved/missing `.gzla` asset packs when `[[assets]]` is declared.
 public struct OpenedBuild: Decodable, Equatable, Sendable {
     public struct Blob: Decodable, Equatable, Sendable {
         public var sha256: String
@@ -583,6 +706,8 @@ public struct OpenedBuild: Decodable, Equatable, Sendable {
     public var partSize: UInt64
     public var uploadToken: String
     public var missingArt: [Blob]
+    public var resolvedAssets: [ResolvedBuildAsset]
+    public var missingAssets: [Blob]
     public var expiresAt: String?
 
     enum CodingKeys: String, CodingKey {
@@ -590,11 +715,14 @@ public struct OpenedBuild: Decodable, Equatable, Sendable {
         case partSize = "part_size"
         case uploadToken = "upload_token"
         case missingArt = "missing_art"
+        case resolvedAssets = "resolved_assets"
+        case missingAssets = "missing_assets"
         case expiresAt = "expires_at"
     }
 
     public init(build: Int, version: String, tag: String, status: String = "reserved", partSize: UInt64,
-                uploadToken: String, missingArt: [Blob] = [], expiresAt: String? = nil) {
+                uploadToken: String, missingArt: [Blob] = [], resolvedAssets: [ResolvedBuildAsset] = [],
+                missingAssets: [Blob] = [], expiresAt: String? = nil) {
         self.build = build
         self.version = version
         self.tag = tag
@@ -602,6 +730,8 @@ public struct OpenedBuild: Decodable, Equatable, Sendable {
         self.partSize = partSize
         self.uploadToken = uploadToken
         self.missingArt = missingArt
+        self.resolvedAssets = resolvedAssets
+        self.missingAssets = missingAssets
         self.expiresAt = expiresAt
     }
 
@@ -614,6 +744,8 @@ public struct OpenedBuild: Decodable, Equatable, Sendable {
         partSize = try container.decode(UInt64.self, forKey: .partSize)
         uploadToken = try container.decode(String.self, forKey: .uploadToken)
         missingArt = try container.decodeIfPresent([Blob].self, forKey: .missingArt) ?? []
+        resolvedAssets = try container.decodeIfPresent([ResolvedBuildAsset].self, forKey: .resolvedAssets) ?? []
+        missingAssets = try container.decodeIfPresent([Blob].self, forKey: .missingAssets) ?? []
         expiresAt = try container.decodeIfPresent(String.self, forKey: .expiresAt)
     }
 }
@@ -910,10 +1042,11 @@ public struct PublishClient: Sendable {
         try await send("GET", "\(path(key))/manage")
     }
 
-    /// Step 1: Reserve build #N and receive per-build `upload_token`.
-    public func openBuild(_ key: StoreRepo, gizletToml: String, art: [BuildArt]) async throws -> OpenedBuild {
-        struct Body: Encodable { var gizlet_toml: String; var art: [BuildArt] }
-        return try await send("POST", "\(path(key))/builds", body: Body(gizlet_toml: gizletToml, art: art))
+    /// Step 1: Reserve build #N and receive per-build `upload_token` (and resolved `.gzla` assets if declared).
+    public func openBuild(_ key: StoreRepo, gizletToml: String, art: [BuildArt], assets: [BuildAsset] = []) async throws -> OpenedBuild {
+        struct Body: Encodable { var gizlet_toml: String; var art: [BuildArt]; var assets: [BuildAsset]? }
+        return try await send("POST", "\(path(key))/builds",
+                              body: Body(gizlet_toml: gizletToml, art: art, assets: assets.isEmpty ? nil : assets))
     }
 
     /// Step 2: Register final zero-copy patched package SHA-256s using `upload_token`.

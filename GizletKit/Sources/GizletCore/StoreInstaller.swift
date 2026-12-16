@@ -10,18 +10,21 @@ public struct StoreOrigin: Codable, Equatable, Sendable {
     public var tag: String
     public var sha256: String
     public var channel: StoreChannel
+    public var assets: [ManifestAsset]?
 
-    public init(repo: String, repositoryID: UInt64?, version: String, tag: String, sha256: String, channel: StoreChannel = .stable) {
+    public init(repo: String, repositoryID: UInt64?, version: String, tag: String, sha256: String,
+                channel: StoreChannel = .stable, assets: [ManifestAsset]? = nil) {
         self.repo = repo
         self.repositoryID = repositoryID
         self.version = version
         self.tag = tag
         self.sha256 = sha256
         self.channel = channel
+        self.assets = assets?.isEmpty == true ? nil : assets
     }
 
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case repo, version, tag, sha256, channel
+        case repo, version, tag, sha256, channel, assets
         case repositoryID = "repository_id"
     }
 
@@ -33,6 +36,8 @@ public struct StoreOrigin: Codable, Equatable, Sendable {
         tag = try container.decode(String.self, forKey: .tag)
         sha256 = try container.decode(String.self, forKey: .sha256)
         channel = try container.decodeIfPresent(StoreChannel.self, forKey: .channel) ?? .stable
+        let decodedAssets = try container.decodeIfPresent([ManifestAsset].self, forKey: .assets)
+        assets = decodedAssets?.isEmpty == true ? nil : decodedAssets
     }
 }
 
@@ -173,26 +178,115 @@ public final class StoreInstaller: @unchecked Sendable {
         guard isSHA256Hex(sha256), size > 0, size <= Self.packageLimit, client.site.allows(url) else {
             throw StoreInstallError.badPackage
         }
-        let file = downloads.appendingPathComponent("\(sha256).gzl")
-        do {
-            try await downloader.download(url, to: file, size: size, sha256: sha256, progress: progress)
-        } catch {
-            if Task.isCancelled || error is CancellationError {
-                try? FileManager.default.removeItem(at: file.appendingPathExtension("part"))
-                throw CancellationError()
-            }
-            throw error
+
+        struct ResolvedStoreAsset {
+            var manifest: ManifestAsset
+            var url: URL
         }
-        defer { try? FileManager.default.removeItem(at: file) }
+        var resolvedAssets: [ResolvedStoreAsset] = []
+        if !package.splitAssets.isEmpty {
+            guard package.splitAssets.count <= Manifest.maxAssets else { throw StoreInstallError.badPackage }
+            var seenNames = Set<String>()
+            for asset in package.splitAssets {
+                guard let assetRawURL = asset.url, let assetSHA = asset.sha256, let assetSize = asset.size else {
+                    throw StoreInstallError.notReady
+                }
+                let assetURL = client.site.assetURL(for: assetRawURL)
+                guard isValidAssetName(asset.name), seenNames.insert(asset.name).inserted,
+                      isValidAssetMount(asset.mount),
+                      isSHA256Hex(assetSHA), assetSize > 0, assetSize <= Manifest.maxAssetPackBytes,
+                      client.site.allows(assetURL) else {
+                    throw StoreInstallError.badPackage
+                }
+                resolvedAssets.append(ResolvedStoreAsset(
+                    manifest: ManifestAsset(name: asset.name, mount: asset.mount, size: assetSize, sha256: assetSHA),
+                    url: assetURL
+                ))
+            }
+        }
+
+        // Pre-check which installed assets can be zero-copy cloned (0 B transfer).
+        var assetSources: [String: AssetPackSource] = [:]
+        var assetsToDownload: [ResolvedStoreAsset] = []
+        for asset in resolvedAssets {
+            if library.canReuseAsset(id: id, asset: asset.manifest) {
+                assetSources[asset.manifest.name] = .reuse
+            } else {
+                assetsToDownload.append(asset)
+            }
+        }
+
+        var tempFiles: [URL] = []
+        defer {
+            for temp in tempFiles { try? FileManager.default.removeItem(at: temp) }
+        }
+
+        let totalBytes = size + assetsToDownload.reduce(UInt64(0)) { $0 + $1.manifest.size }
+        var completedBytes: UInt64 = 0
+
+        func downloadVerified(_ remoteURL: URL, to localFile: URL, expectedSize: UInt64, expectedSHA: String,
+                              base: UInt64, total: UInt64) async throws {
+            do {
+                try await downloader.download(remoteURL, to: localFile, size: expectedSize, sha256: expectedSHA) { partDone, _ in
+                    progress(base + partDone, total)
+                }
+            } catch {
+                if Task.isCancelled || error is CancellationError {
+                    try? FileManager.default.removeItem(at: localFile.appendingPathExtension("part"))
+                    throw CancellationError()
+                }
+                throw error
+            }
+        }
+
+        let file = downloads.appendingPathComponent("\(sha256).gzl")
+        tempFiles.append(file)
+        try await downloadVerified(url, to: file, expectedSize: size, expectedSHA: sha256, base: completedBytes, total: totalBytes)
+        completedBytes += size
+
+        for asset in assetsToDownload {
+            let assetFile = downloads.appendingPathComponent("\(asset.manifest.sha256).gzla")
+            if !tempFiles.contains(assetFile) { tempFiles.append(assetFile) }
+            try await downloadVerified(asset.url, to: assetFile, expectedSize: asset.manifest.size,
+                                       expectedSHA: asset.manifest.sha256, base: completedBytes, total: totalBytes)
+            completedBytes += asset.manifest.size
+            assetSources[asset.manifest.name] = .archive(assetFile)
+        }
+
         try await beginInstall()
         try Task.checkCancellation()
+        let originAssets = resolvedAssets.isEmpty ? nil : resolvedAssets.map(\.manifest)
+        let origin = StoreOrigin(repo: repo, repositoryID: repositoryID, version: version, tag: tag,
+                                 sha256: sha256, channel: channel, assets: originAssets)
+
         // What is installed may have changed while downloading: check again, and
-        // replace the package and its origin together.
-        return try commit(file, origin: StoreOrigin(repo: repo, repositoryID: repositoryID, version: version, tag: tag, sha256: sha256, channel: channel),
-                          id: id, replaces: replaces, isRunning: isRunning)
+        // replace the package and its origin together. If a pre-checked reusable
+        // asset was modified before commit, fall back seamlessly to downloading it.
+        var remainingRetries = resolvedAssets.count
+        while true {
+            do {
+                return try commit(file, assets: assetSources, origin: origin,
+                                  id: id, replaces: replaces, isRunning: isRunning)
+            } catch PackageError.assetReuseInvalid(let failedName, _) where remainingRetries > 0 {
+                remainingRetries -= 1
+                guard let asset = resolvedAssets.first(where: { $0.manifest.name == failedName }),
+                      case .reuse = assetSources[failedName] else {
+                    throw StoreInstallError.badPackage
+                }
+                try Task.checkCancellation()
+                let assetFile = downloads.appendingPathComponent("\(asset.manifest.sha256).gzla")
+                if !tempFiles.contains(assetFile) { tempFiles.append(assetFile) }
+                let fallbackTotal = completedBytes + asset.manifest.size
+                try await downloadVerified(asset.url, to: assetFile, expectedSize: asset.manifest.size,
+                                           expectedSHA: asset.manifest.sha256, base: completedBytes, total: fallbackTotal)
+                completedBytes = fallbackTotal
+                assetSources[failedName] = .archive(assetFile)
+            }
+        }
     }
 
-    private func commit(_ file: URL, origin: StoreOrigin, id: String, replaces: String?, isRunning: (String) -> Bool) throws -> InstalledApp {
+    private func commit(_ file: URL, assets: [String: AssetPackSource]?, origin: StoreOrigin, id: String, replaces: String?,
+                        isRunning: (String) -> Bool) throws -> InstalledApp {
         commitLock.lock()
         defer { commitLock.unlock() }
         try checkSource(repo: origin.repo, repositoryID: origin.repositoryID, id: id, replaces: replaces)
@@ -203,7 +297,7 @@ public final class StoreInstaller: @unchecked Sendable {
         // Replacing the same gizlet keeps the fields of its record this version does not know; a copy
         // from elsewhere is replaced with its record.
         let kept = current.flatMap { app in sameRepository(self.origin(for: app)?.repo, origin.repo) ? originFields(for: app) : nil }
-        return try library.install(file, expectedID: id, origin: origin, keeping: kept, isRunning: isRunning)
+        return try library.install(file, assets: assets, expectedID: id, origin: origin, keeping: kept, isRunning: isRunning)
     }
 
     /// Fails when an update no longer fits what is installed. An install replaces

@@ -2,6 +2,15 @@ import CryptoKit
 import Darwin
 import Foundation
 
+/// Where one declared `.gzla` asset pack comes from when installing a Schema 4 package.
+public enum AssetPackSource: Equatable, Sendable {
+    /// Unpack from a local `.gzla` archive (validated against `ManifestAsset.size` & `sha256`).
+    case archive(URL)
+    /// Reuse the already-installed copy under `device/packages/apps/<id>` via APFS `clonefile`
+    /// after verifying every file against `.gizlet/assets/<name>.CHECKSUMS`.
+    case reuse
+}
+
 /// An installed app.
 public struct InstalledApp: Identifiable, Equatable, Sendable {
     public var id: String { manifest.id }
@@ -138,23 +147,40 @@ public final class AppLibrary: @unchecked Sendable {
 
     /// Installs or updates the app in `package`, after checking its zip
     /// directory, every file against `CHECKSUMS`, its manifest and that this
-    /// Mac runs its entry. `expectedID` guards a Store install against a
-    /// package that names another app. `isRunning` refuses to replace an app
-    /// that is open.
+    /// Mac runs its entry. For Schema 4 split packages without explicit `assets`,
+    /// sibling `<id>-assets-<name>.gzla` files beside `package` (or verified
+    /// already-installed assets) are used automatically. `expectedID` guards a
+    /// Store install against a package that names another app. `isRunning`
+    /// refuses to replace an app that is open.
     @discardableResult
     public func install(_ package: URL, expectedID: String? = nil, isRunning: (String) -> Bool = { _ in false }) throws -> InstalledApp {
-        try install(package, expectedID: expectedID, origin: nil, isRunning: isRunning)
+        try install(package, assets: nil, expectedID: expectedID, origin: nil, isRunning: isRunning)
     }
 
-    func install(_ package: URL, expectedID: String?, origin: StoreOrigin?, keeping previous: [String: Any]? = nil,
-                 isRunning: (String) -> Bool) throws -> InstalledApp {
+    /// Installs or updates a package with explicit `.gzla` asset sources (archive paths or reuse).
+    @discardableResult
+    public func install(_ package: URL, assets: [String: AssetPackSource], expectedID: String? = nil,
+                        isRunning: (String) -> Bool = { _ in false }) throws -> InstalledApp {
+        try install(package, assets: assets, expectedID: expectedID, origin: nil, isRunning: isRunning)
+    }
+
+    /// Whether the currently installed copy of `id` holds a verified, intact copy
+    /// of `asset` that can be zero-copy cloned on update (0 B download).
+    public func canReuseAsset(id: String, asset: ManifestAsset) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return (try? verifyReusableAsset(id: id, declared: asset)) != nil
+    }
+
+    func install(_ package: URL, assets: [String: AssetPackSource]? = nil, expectedID: String?, origin: StoreOrigin?,
+                 keeping previous: [String: Any]? = nil, isRunning: (String) -> Bool) throws -> InstalledApp {
         lock.lock()
         defer { lock.unlock() }
         let fm = FileManager.default
         try fm.ensureDirectory(root.apps)
         let staging = root.apps.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: staging) }
-        let manifest = try unpack(package, into: staging)
+        let manifest = try unpack(package, assets: assets, into: staging)
         if let expectedID, manifest.id != expectedID {
             throw PackageError.invalid("the package is \(manifest.id), not \(expectedID)")
         }
@@ -226,21 +252,40 @@ public final class AppLibrary: @unchecked Sendable {
         }
     }
 
-    /// Extracts `package` into the new folder `destination`, checks every file
-    /// against `CHECKSUMS` and returns its manifest.
-    func unpack(_ package: URL, into destination: URL) throws -> Manifest {
+    /// Extracts `package` (and any Schema 4 `.gzla` asset packs) into the new folder
+    /// `destination`, checks every file against `CHECKSUMS` and returns its manifest.
+    func unpack(_ package: URL, assets: [String: AssetPackSource]? = nil, into destination: URL) throws -> Manifest {
         let zip = try ZipArchive(url: package)
-        let total = zip.entries.reduce(UInt64(0)) { $0 + $1.size }
-        guard total <= Self.maxUnpackedBytes else { throw PackageError.invalid("larger than 8 GiB unpacked") }
         guard let manifestEntry = zip.entry(named: "manifest.json") else { throw PackageError.invalid("no manifest.json") }
         guard manifestEntry.size <= Self.maxManifestBytes else { throw PackageError.invalid("manifest.json is larger than 64 KiB") }
         guard let checksumsEntry = zip.entry(named: "CHECKSUMS") else { throw PackageError.invalid("no CHECKSUMS") }
         guard checksumsEntry.size <= Self.maxChecksumsBytes else { throw PackageError.invalid("CHECKSUMS is larger than 4 MiB") }
 
+        let manifest = try Manifest.parse(zip.read(manifestEntry, limit: Self.maxManifestBytes))
+        let codeTotal = zip.entries.reduce(UInt64(0)) { $0 + $1.size }
+        if manifest.isSplit {
+            guard zip.entries.count <= Manifest.maxCombinedEntries else {
+                throw PackageError.invalid("combined package has more than \(Manifest.maxCombinedEntries) files")
+            }
+            guard codeTotal <= Manifest.maxSplitUnpackedBytes else {
+                throw PackageError.invalid("combined package unpacks to more than 4 GiB")
+            }
+            for entry in zip.entries where isGizletReservedPath(entry.name) {
+                throw PackageError.invalid("package writes to reserved .gizlet/ directory at \(entry.name)")
+            }
+        } else {
+            guard codeTotal <= Self.maxUnpackedBytes else { throw PackageError.invalid("larger than 8 GiB unpacked") }
+        }
+
         let fm = FileManager.default
         try fm.createDirectory(at: destination, withIntermediateDirectories: false)
         var sums: [String: String] = [:]
+        var codeRegularFiles = Set<String>()
+        var pathClaims = PackagePathClaims()
         for entry in zip.entries {
+            if manifest.isSplit {
+                try pathClaims.claim(entry.name, isDirectory: entry.isDirectory)
+            }
             let path = destination.appendingPathComponent(entry.name, isDirectory: entry.isDirectory)
             // Names are canonical and relative, but the resolved path must still stay inside.
             guard path.standardizedFileURL.path.hasPrefix(destination.standardizedFileURL.path + "/") else {
@@ -250,6 +295,7 @@ public final class AppLibrary: @unchecked Sendable {
                 try fm.createDirectory(at: path, withIntermediateDirectories: true)
                 continue
             }
+            codeRegularFiles.insert(foldPackagePath(entry.name))
             try fm.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
             guard fm.createFile(atPath: path.path, contents: nil, attributes: [.posixPermissions: entry.isExecutable ? 0o755 : 0o644]) else {
                 throw PackageError.io("cannot create \(entry.name)")
@@ -272,8 +318,62 @@ public final class AppLibrary: @unchecked Sendable {
         let listed = String(decoding: try Data(contentsOf: destination.appendingPathComponent("CHECKSUMS")), as: UTF8.self)
         try verifyChecksums(listed, actual: sums)
 
-        let manifest = try Manifest.parse(Data(contentsOf: destination.appendingPathComponent("manifest.json")))
+        var totalEntries = zip.entries.count
+        var totalUnpacked = codeTotal
+
+        if manifest.isSplit {
+            if let explicit = assets {
+                let declaredNames = Set(manifest.splitAssets.map(\.name))
+                guard Set(explicit.keys) == declaredNames else {
+                    if let missing = declaredNames.subtracting(explicit.keys).sorted().first {
+                        throw PackageError.invalid("missing asset pack \(missing)")
+                    }
+                    let extra = Set(explicit.keys).subtracting(declaredNames).sorted().first ?? ""
+                    throw PackageError.invalid("unexpected asset pack \(extra)")
+                }
+            }
+            let siblingFolder = package.deletingLastPathComponent()
+            for asset in manifest.splitAssets {
+                let source: AssetPackSource
+                if let explicit = assets {
+                    guard let provided = explicit[asset.name] else {
+                        throw PackageError.invalid("missing asset pack \(asset.name)")
+                    }
+                    source = provided
+                } else {
+                    let sibling = siblingFolder.appendingPathComponent(assetPackFileName(id: manifest.id, name: asset.name))
+                    if fm.fileExists(atPath: sibling.path) {
+                        source = .archive(sibling)
+                    } else if (try? verifyReusableAsset(id: manifest.id, declared: asset)) != nil {
+                        source = .reuse
+                    } else {
+                        throw PackageError.invalid("missing asset pack \(assetPackFileName(id: manifest.id, name: asset.name))")
+                    }
+                }
+                switch source {
+                case .archive(let gzlaURL):
+                    try unpackAssetArchive(gzlaURL, declared: asset, appID: manifest.id, into: destination,
+                                           claims: &pathClaims, totalEntries: &totalEntries, totalUnpacked: &totalUnpacked)
+                case .reuse:
+                    try reuseInstalledAsset(declared: asset, appID: manifest.id, into: destination,
+                                            claims: &pathClaims, totalEntries: &totalEntries, totalUnpacked: &totalUnpacked)
+                }
+            }
+            if let rootfs = manifest.rootfs, !codeRegularFiles.contains(foldPackagePath(rootfs)) {
+                throw PackageError.invalid("rootfs \(rootfs) must be inside the code package")
+            }
+            if let payload = manifest.payload, !codeRegularFiles.contains(foldPackagePath(payload)) {
+                throw PackageError.invalid("payload \(payload) must be inside the code package")
+            }
+        } else if let explicit = assets, !explicit.isEmpty {
+            throw PackageError.invalid("unexpected asset packs for non-split package")
+        }
+
         if let entryRel = manifest.nonEmptyEntry, manifest.kind != .runtime && manifest.payload == nil {
+            let hasRunner = !(manifest.runner?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if manifest.isSplit && !hasRunner && !codeRegularFiles.contains(foldPackagePath(entryRel)) {
+                throw PackageError.invalid("native entry \(entryRel) must be inside the code package")
+            }
             let entry = destination.appendingPathComponent(entryRel)
             var isDirectory: ObjCBool = false
             guard fm.fileExists(atPath: entry.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
@@ -285,6 +385,616 @@ public final class AppLibrary: @unchecked Sendable {
         }
         return manifest
     }
+
+    private func unpackAssetArchive(_ gzlaURL: URL, declared: ManifestAsset, appID: String, into destination: URL,
+                                    claims: inout PackagePathClaims, totalEntries: inout Int, totalUnpacked: inout UInt64) throws {
+        var st = stat()
+        guard lstat(gzlaURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw PackageError.invalid("\(gzlaURL.lastPathComponent) is not a regular file")
+        }
+        let actualSize = UInt64(st.st_size)
+        guard actualSize > 0, actualSize <= Manifest.maxAssetPackBytes, actualSize == declared.size else {
+            throw PackageError.invalid("\(gzlaURL.lastPathComponent) has the wrong size (\(actualSize) bytes, expected \(declared.size))")
+        }
+        let actualDigest = try sha256RegularNoFollow(gzlaURL)
+        guard actualDigest.sha256 == declared.sha256 else {
+            throw PackageError.invalid("\(gzlaURL.lastPathComponent) does not match its checksum")
+        }
+
+        let zip = try ZipArchive(url: gzlaURL)
+        let nextEntries = totalEntries + zip.entries.count
+        guard nextEntries <= Manifest.maxCombinedEntries else {
+            throw PackageError.invalid("combined package has more than \(Manifest.maxCombinedEntries) files")
+        }
+        let packUnpacked = zip.entries.reduce(UInt64(0)) { acc, entry in
+            acc.addingReportingOverflow(entry.size).overflow ? UInt64.max : acc + entry.size
+        }
+        let (nextUnpacked, overflow) = totalUnpacked.addingReportingOverflow(packUnpacked)
+        guard !overflow, nextUnpacked <= Manifest.maxSplitUnpackedBytes else {
+            throw PackageError.invalid("combined package unpacks to more than 4 GiB")
+        }
+
+        guard let assetMetaEntry = zip.entry(named: "asset.json") else {
+            throw PackageError.invalid("\(gzlaURL.lastPathComponent) has no asset.json")
+        }
+        guard assetMetaEntry.size <= Self.maxManifestBytes else {
+            throw PackageError.invalid("\(gzlaURL.lastPathComponent) asset.json is larger than 64 KiB")
+        }
+        guard let checksumsEntry = zip.entry(named: "CHECKSUMS") else {
+            throw PackageError.invalid("\(gzlaURL.lastPathComponent) has no CHECKSUMS")
+        }
+        guard checksumsEntry.size <= Self.maxChecksumsBytes else {
+            throw PackageError.invalid("\(gzlaURL.lastPathComponent) CHECKSUMS is larger than 4 MiB")
+        }
+
+        let assetMetaBytes = try zip.read(assetMetaEntry, limit: Self.maxManifestBytes)
+        let meta = try AssetMetadata.parse(assetMetaBytes)
+        guard meta.id == appID else {
+            throw PackageError.invalid("\(gzlaURL.lastPathComponent) asset.json has id \(meta.id), expected \(appID)")
+        }
+        guard meta.name == declared.name else {
+            throw PackageError.invalid("\(gzlaURL.lastPathComponent) asset.json has name \(meta.name), expected \(declared.name)")
+        }
+        guard meta.mount == declared.mount else {
+            throw PackageError.invalid("\(gzlaURL.lastPathComponent) asset.json has mount \(meta.mount), expected \(declared.mount)")
+        }
+
+        let checksumsBytes = try zip.read(checksumsEntry, limit: Self.maxChecksumsBytes)
+        guard let checksumsText = String(data: checksumsBytes, encoding: .utf8) else {
+            throw PackageError.invalid("\(gzlaURL.lastPathComponent) CHECKSUMS is not valid UTF-8")
+        }
+        let expectedHashes = try parseStrictAssetChecksums(checksumsText, context: gzlaURL.lastPathComponent)
+
+        var regularNames = Set<String>()
+        for entry in zip.entries {
+            if hasManifestBasename(entry.name) {
+                throw PackageError.invalid("\(gzlaURL.lastPathComponent) contains forbidden manifest.json at \(entry.name)")
+            }
+            if isGizletReservedPath(entry.name) {
+                throw PackageError.invalid("\(gzlaURL.lastPathComponent) writes to reserved .gizlet/ directory at \(entry.name)")
+            }
+            if !entry.isDirectory && entry.name != "CHECKSUMS" {
+                regularNames.insert(entry.name)
+            }
+            if entry.name == "asset.json" || entry.name == "CHECKSUMS" {
+                continue
+            }
+            let mounted = joinAssetMount(declared.mount, entry.name)
+            if isGizletReservedPath(mounted) || hasManifestBasename(mounted) {
+                throw PackageError.invalid("\(gzlaURL.lastPathComponent) mounts forbidden path \(mounted)")
+            }
+            try claims.claim(mounted, isDirectory: entry.isDirectory)
+        }
+
+        // Exact 1:1 coverage between CHECKSUMS and regular files (including asset.json, excluding CHECKSUMS).
+        guard Set(expectedHashes.keys) == regularNames else {
+            let missingInChecksums = regularNames.subtracting(expectedHashes.keys).sorted()
+            if let first = missingInChecksums.first {
+                throw PackageError.invalid("\(gzlaURL.lastPathComponent): \(first) is not listed in CHECKSUMS")
+            }
+            let missingInZip = Set(expectedHashes.keys).subtracting(regularNames).sorted()
+            throw PackageError.invalid("\(gzlaURL.lastPathComponent): \(missingInZip.first ?? "") is listed in CHECKSUMS but missing")
+        }
+        let assetMetaHash = SHA256.hash(data: assetMetaBytes).hex
+        guard expectedHashes["asset.json"] == assetMetaHash else {
+            throw PackageError.invalid("\(gzlaURL.lastPathComponent): asset.json does not match its checksum")
+        }
+
+        let fm = FileManager.default
+        let destRoot = destination.standardizedFileURL.path + "/"
+        var explicitDirs = Set<String>()
+        for entry in zip.entries {
+            if entry.name == "asset.json" || entry.name == "CHECKSUMS" { continue }
+            let mounted = joinAssetMount(declared.mount, entry.name)
+            let path = destination.appendingPathComponent(mounted, isDirectory: entry.isDirectory)
+            guard path.standardizedFileURL.path.hasPrefix(destRoot) else {
+                throw PackageError.invalid("\(mounted) is outside the package")
+            }
+            if entry.isDirectory {
+                explicitDirs.insert(entry.name)
+                try fm.createDirectory(at: path, withIntermediateDirectories: true)
+                continue
+            }
+            try fm.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard fm.createFile(atPath: path.path, contents: nil, attributes: [.posixPermissions: entry.isExecutable ? 0o755 : 0o644]) else {
+                throw PackageError.io("cannot create \(mounted)")
+            }
+            let out = try FileHandle(forWritingTo: path)
+            var hasher = SHA256()
+            do {
+                try zip.extract(entry) { piece in
+                    hasher.update(bufferPointer: piece)
+                    try out.write(contentsOf: Data(piece))
+                }
+                try out.close()
+            } catch {
+                try? out.close()
+                throw error
+            }
+            let actual = hasher.finalize().hex
+            guard expectedHashes[entry.name] == actual else {
+                throw PackageError.invalid("\(gzlaURL.lastPathComponent): \(entry.name) does not match its checksum")
+            }
+        }
+
+        let sortedDirs = explicitDirs.sorted()
+        let dirsBytes = Data((sortedDirs.isEmpty ? "" : sortedDirs.joined(separator: "\n") + "\n").utf8)
+        try writeArchivedAssetChecksums(checksumsBytes, dirs: dirsBytes, name: declared.name, into: destination)
+        totalEntries = nextEntries
+        totalUnpacked = nextUnpacked
+    }
+
+    private struct VerifiedReusableAsset {
+        struct FileEntry {
+            var mounted: String
+            var isExecutable: Bool
+        }
+        var checksumsBytes: Data
+        var dirsBytes: Data
+        var files: [FileEntry]
+        var directories: [String]
+        var entryCount: Int
+        var totalBytes: UInt64
+    }
+
+    private func verifyReusableAsset(id: String, declared: ManifestAsset) throws -> VerifiedReusableAsset {
+        func fail(_ reason: String) -> PackageError {
+            .assetReuseInvalid(name: declared.name, reason: reason)
+        }
+        let oldDir = root.apps.appendingPathComponent(id, isDirectory: true)
+        var st = stat()
+        guard lstat(oldDir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw fail("installed package folder is missing")
+        }
+        let oldManifestURL = oldDir.appendingPathComponent("manifest.json")
+        let oldManifestData: Data
+        do {
+            oldManifestData = try readRegularFileNoFollow(oldManifestURL, limit: Self.maxManifestBytes)
+        } catch {
+            throw fail("installed manifest.json cannot be read")
+        }
+        guard let oldManifest = try? Manifest.parse(oldManifestData),
+              oldManifest.id == id,
+              oldManifest.effectiveSchema == 4,
+              oldManifest.splitAssets.contains(declared) else {
+            throw fail("installed manifest does not match asset \(declared.name)")
+        }
+        if case .recorded(let oldOrigin?) = AppOriginRecord.read(from: oldDir),
+           let originAssets = oldOrigin.assets,
+           !originAssets.contains(declared) {
+            throw fail("installed origin does not match asset \(declared.name)")
+        }
+
+        let gizletDir = oldDir.appendingPathComponent(".gizlet", isDirectory: true)
+        let assetsDir = gizletDir.appendingPathComponent("assets", isDirectory: true)
+        guard isRealDirectory(gizletDir), isRealDirectory(assetsDir) else {
+            throw fail("missing .gizlet/assets directory")
+        }
+        let sumsURL = assetsDir.appendingPathComponent("\(declared.name).CHECKSUMS")
+        let checksumsBytes: Data
+        do {
+            checksumsBytes = try readRegularFileNoFollow(sumsURL, limit: Self.maxChecksumsBytes)
+        } catch {
+            throw fail("missing or unreadable .gizlet/assets/\(declared.name).CHECKSUMS")
+        }
+        guard let checksumsText = String(data: checksumsBytes, encoding: .utf8) else {
+            throw fail(".gizlet/assets/\(declared.name).CHECKSUMS is not valid UTF-8")
+        }
+        let expectedHashes: [String: String]
+        do {
+            expectedHashes = try parseStrictAssetChecksums(checksumsText, context: "\(declared.name).CHECKSUMS")
+        } catch let error as PackageError {
+            throw fail(error.localizedDescription)
+        }
+        guard expectedHashes["asset.json"] != nil else {
+            throw fail("CHECKSUMS does not list asset.json")
+        }
+
+        var files: [VerifiedReusableAsset.FileEntry] = []
+        var totalBytes = UInt64(checksumsBytes.count)
+        for (rel, expectedSum) in expectedHashes.sorted(by: { $0.key < $1.key }) {
+            if rel == "asset.json" { continue }
+            let mounted = joinAssetMount(declared.mount, rel)
+            if isGizletReservedPath(mounted) || hasManifestBasename(mounted) {
+                throw fail("forbidden mounted path \(mounted) in CHECKSUMS")
+            }
+            // Walk every path component with lstat so symlinks are never traversed.
+            let components = mounted.split(separator: "/").map(String.init)
+            var current = oldDir
+            for component in components.dropLast() {
+                current = current.appendingPathComponent(component, isDirectory: true)
+                guard isRealDirectory(current) else {
+                    throw fail("invalid or symlinked directory along \(mounted)")
+                }
+            }
+            current = current.appendingPathComponent(components.last ?? "")
+            let verified: RegularFileDigest
+            do {
+                verified = try sha256RegularNoFollow(current)
+            } catch {
+                throw fail("missing or non-regular file \(mounted)")
+            }
+            guard verified.sha256 == expectedSum else {
+                throw fail("\(mounted) failed SHA-256 verification")
+            }
+            let (nextBytes, overflow) = totalBytes.addingReportingOverflow(verified.size)
+            guard !overflow, nextBytes <= Manifest.maxSplitUnpackedBytes else {
+                throw fail("reused asset exceeds 4 GiB limit")
+            }
+            totalBytes = nextBytes
+            guard files.count < Manifest.maxCombinedEntries else {
+                throw fail("reused asset exceeds \(Manifest.maxCombinedEntries) entries")
+            }
+            files.append(.init(mounted: mounted, isExecutable: verified.isExecutable))
+        }
+
+        // Read and verify explicit directory entries persisted alongside CHECKSUMS in `.gizlet/assets/<name>.DIRS`,
+        // so empty asset directories (e.g. `cache/`) are preserved across code-only updates.
+        let dirsURL = assetsDir.appendingPathComponent("\(declared.name).DIRS")
+        let dirsBytes: Data
+        do {
+            dirsBytes = try readRegularFileNoFollow(dirsURL, limit: Self.maxChecksumsBytes)
+        } catch {
+            throw fail("missing or unreadable .gizlet/assets/\(declared.name).DIRS")
+        }
+        guard let dirsText = String(data: dirsBytes, encoding: .utf8) else {
+            throw fail(".gizlet/assets/\(declared.name).DIRS is not valid UTF-8")
+        }
+        var directories: [String] = []
+        var seenDirs = Set<String>()
+        for rawLine in dirsText.split(whereSeparator: \.isNewline) {
+            let rel = String(rawLine)
+            if rel.isEmpty { continue }
+            guard relativePathProblem(rel) == nil else {
+                throw fail("invalid directory entry \(rel) in \(declared.name).DIRS")
+            }
+            let mounted = joinAssetMount(declared.mount, rel)
+            if isGizletReservedPath(mounted) || hasManifestBasename(mounted) {
+                throw fail("forbidden mounted directory \(mounted) in \(declared.name).DIRS")
+            }
+            guard seenDirs.insert(foldPackagePath(mounted)).inserted else { continue }
+            var current = oldDir
+            for component in mounted.split(separator: "/").map(String.init) {
+                current = current.appendingPathComponent(component, isDirectory: true)
+                guard isRealDirectory(current) else {
+                    throw fail("missing or non-directory \(mounted)")
+                }
+            }
+            guard files.count + directories.count < Manifest.maxCombinedEntries else {
+                throw fail("reused asset exceeds \(Manifest.maxCombinedEntries) entries")
+            }
+            directories.append(mounted)
+        }
+
+        // When this asset owns a non-empty mount without an ancestor or equal sibling mount,
+        // reject any unexpected extra files or symlinks under `<oldDir>/<mount>` (allowing files
+        // owned by code `.gzl` CHECKSUMS and strict child mounts of other declared assets).
+        if !declared.mount.isEmpty {
+            let foldedMount = foldPackagePath(declared.mount)
+            let mountPrefix = foldedMount + "/"
+            let sharedWithAncestorOrSame = oldManifest.splitAssets.contains { other in
+                guard other.name != declared.name else { return false }
+                if other.mount.isEmpty { return true }
+                let otherFolded = foldPackagePath(other.mount)
+                return otherFolded == foldedMount || foldedMount.hasPrefix(otherFolded + "/")
+            }
+            if !sharedWithAncestorOrSame {
+                let childMounts = oldManifest.splitAssets
+                    .filter { $0.name != declared.name }
+                    .map { foldPackagePath($0.mount) }
+                    .filter { $0.hasPrefix(mountPrefix) }
+                var allowedFiles = Set(files.map { foldPackagePath($0.mounted) })
+                if let codeSumsData = try? readRegularFileNoFollow(oldDir.appendingPathComponent("CHECKSUMS"), limit: Self.maxChecksumsBytes),
+                   let codeSumsText = String(data: codeSumsData, encoding: .utf8) {
+                    for line in codeSumsText.split(whereSeparator: \.isNewline) where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                        if let sep = line.range(of: "  ") {
+                            allowedFiles.insert(foldPackagePath(String(line[sep.upperBound...])))
+                        }
+                    }
+                }
+                var mountURL = oldDir
+                var mountExists = true
+                for part in declared.mount.split(separator: "/").map(String.init) {
+                    mountURL = mountURL.appendingPathComponent(part, isDirectory: true)
+                    var partStat = stat()
+                    if lstat(mountURL.path, &partStat) == 0 {
+                        guard (partStat.st_mode & S_IFMT) == S_IFDIR else {
+                            throw fail("invalid or symlinked directory along \(declared.mount)")
+                        }
+                    } else if errno == ENOENT {
+                        mountExists = false
+                        break
+                    } else {
+                        throw fail("cannot inspect \(declared.mount)")
+                    }
+                }
+                if mountExists {
+                    try checkNoExtraUnderMount(mountURL, relativePrefix: declared.mount,
+                                               allowedFiles: allowedFiles, childMounts: childMounts,
+                                               assetName: declared.name)
+                }
+            }
+        }
+
+        return VerifiedReusableAsset(checksumsBytes: checksumsBytes, dirsBytes: dirsBytes,
+                                     files: files, directories: directories,
+                                     entryCount: files.count + directories.count + 2, totalBytes: totalBytes)
+    }
+
+    private func checkNoExtraUnderMount(_ directory: URL, relativePrefix: String, allowedFiles: Set<String>,
+                                        childMounts: [String], assetName: String) throws {
+        func fail(_ reason: String) -> PackageError {
+            .assetReuseInvalid(name: assetName, reason: reason)
+        }
+        guard isRealDirectory(directory) else {
+            throw fail("\(relativePrefix) is not a directory")
+        }
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        } catch {
+            throw fail("cannot read \(relativePrefix)")
+        }
+        for name in names {
+            let childRel = "\(relativePrefix)/\(name)"
+            let childFolded = foldPackagePath(childRel)
+            if childMounts.contains(childFolded) { continue }
+            let childURL = directory.appendingPathComponent(name)
+            var st = stat()
+            guard lstat(childURL.path, &st) == 0 else {
+                throw fail("cannot inspect \(childRel)")
+            }
+            let type = st.st_mode & S_IFMT
+            if type == S_IFLNK {
+                throw fail("unexpected symlink \(childRel) under mount")
+            } else if type == S_IFDIR {
+                try checkNoExtraUnderMount(childURL, relativePrefix: childRel,
+                                           allowedFiles: allowedFiles, childMounts: childMounts,
+                                           assetName: assetName)
+            } else if type == S_IFREG {
+                if !allowedFiles.contains(childFolded) {
+                    throw fail("unexpected extra file \(childRel) under mount")
+                }
+            } else {
+                throw fail("unexpected special entry \(childRel) under mount")
+            }
+        }
+    }
+
+    private func reuseInstalledAsset(declared: ManifestAsset, appID: String, into destination: URL,
+                                     claims: inout PackagePathClaims, totalEntries: inout Int, totalUnpacked: inout UInt64) throws {
+        let verified = try verifyReusableAsset(id: appID, declared: declared)
+        let nextEntries = totalEntries + verified.entryCount
+        guard nextEntries <= Manifest.maxCombinedEntries else {
+            throw PackageError.invalid("combined package has more than \(Manifest.maxCombinedEntries) files")
+        }
+        let (nextUnpacked, overflow) = totalUnpacked.addingReportingOverflow(verified.totalBytes)
+        guard !overflow, nextUnpacked <= Manifest.maxSplitUnpackedBytes else {
+            throw PackageError.invalid("combined package unpacks to more than 4 GiB")
+        }
+        for dir in verified.directories {
+            try claims.claim(dir, isDirectory: true)
+        }
+        for file in verified.files {
+            try claims.claim(file.mounted, isDirectory: false)
+        }
+
+        let oldDir = root.apps.appendingPathComponent(appID, isDirectory: true)
+        let fm = FileManager.default
+        let destRoot = destination.standardizedFileURL.path + "/"
+        for dir in verified.directories {
+            let dstDir = destination.appendingPathComponent(dir, isDirectory: true)
+            guard dstDir.standardizedFileURL.path.hasPrefix(destRoot) else {
+                throw PackageError.invalid("\(dir) is outside the package")
+            }
+            try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        }
+        for file in verified.files {
+            let src = oldDir.appendingPathComponent(file.mounted)
+            let dst = destination.appendingPathComponent(file.mounted)
+            guard dst.standardizedFileURL.path.hasPrefix(destRoot) else {
+                throw PackageError.invalid("\(file.mounted) is outside the package")
+            }
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try cloneOrCopyRegularFile(from: src, to: dst, isExecutable: file.isExecutable)
+        }
+        try writeArchivedAssetChecksums(verified.checksumsBytes, dirs: verified.dirsBytes, name: declared.name, into: destination)
+        totalEntries = nextEntries
+        totalUnpacked = nextUnpacked
+    }
+
+    private func writeArchivedAssetChecksums(_ data: Data, dirs: Data, name: String, into destination: URL) throws {
+        let dir = destination.appendingPathComponent(".gizlet/assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let sumsPath = dir.appendingPathComponent("\(name).CHECKSUMS")
+        try data.write(to: sumsPath, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: sumsPath.path)
+        let dirsPath = dir.appendingPathComponent("\(name).DIRS")
+        try dirs.write(to: dirsPath, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: dirsPath.path)
+    }
+}
+
+/// Tracks regular file and directory claims across code `.gzl` and all mounted `.gzla` packs
+/// (folded with `foldPackagePath`) to enforce entry-level disjointness and forbid file-vs-directory
+/// ancestor collisions while allowing nested mounts and shared directories.
+struct PackagePathClaims {
+    private var files = Set<String>()
+    private var directories = Set<String>()
+
+    mutating func claim(_ path: String, isDirectory: Bool) throws {
+        let folded = foldPackagePath(path)
+        var ancestor = Substring(folded)
+        while let slash = ancestor.lastIndex(of: "/") {
+            ancestor = ancestor[..<slash]
+            let parent = String(ancestor)
+            if files.contains(parent) {
+                throw PackageError.invalid("\(parent) is both a file and a folder")
+            }
+            directories.insert(parent)
+        }
+        if isDirectory {
+            if files.contains(folded) {
+                throw PackageError.invalid("\(path) is both a file and a folder")
+            }
+            directories.insert(folded)
+        } else {
+            if files.contains(folded) {
+                throw PackageError.invalid("\(path) appears in more than one package")
+            }
+            if directories.contains(folded) {
+                throw PackageError.invalid("\(path) is both a file and a folder")
+            }
+            files.insert(folded)
+        }
+    }
+}
+
+private struct RegularFileDigest {
+    var sha256: String
+    var size: UInt64
+    var isExecutable: Bool
+}
+
+private func isRealDirectory(_ url: URL) -> Bool {
+    var st = stat()
+    return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+}
+
+private func readRegularFileNoFollow(_ url: URL, limit: UInt64) throws -> Data {
+    let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
+    guard fd >= 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    defer { close(fd) }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        throw PackageError.invalid("\(url.lastPathComponent) is not a regular file")
+    }
+    guard UInt64(st.st_size) <= limit else {
+        throw PackageError.invalid("\(url.lastPathComponent) is too large")
+    }
+    var data = Data()
+    data.reserveCapacity(Int(st.st_size))
+    var buffer = [UInt8](repeating: 0, count: 64 << 10)
+    while true {
+        let n = read(fd, &buffer, buffer.count)
+        if n == 0 { break }
+        if n < 0 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if UInt64(data.count + n) > limit {
+            throw PackageError.invalid("\(url.lastPathComponent) is too large")
+        }
+        data.append(buffer, count: n)
+    }
+    return data
+}
+
+private func sha256RegularNoFollow(_ url: URL) throws -> RegularFileDigest {
+    let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
+    guard fd >= 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    defer { close(fd) }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        throw PackageError.invalid("\(url.lastPathComponent) is not a regular file")
+    }
+    var hasher = SHA256()
+    var buffer = [UInt8](repeating: 0, count: 64 << 10)
+    var total: UInt64 = 0
+    while true {
+        let n = read(fd, &buffer, buffer.count)
+        if n == 0 { break }
+        if n < 0 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        buffer.withUnsafeBytes { raw in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(start: raw.baseAddress, count: n))
+        }
+        total += UInt64(n)
+    }
+    return RegularFileDigest(sha256: hasher.finalize().hex, size: total, isExecutable: (st.st_mode & 0o111) != 0)
+}
+
+/// Zero-copy APFS clone via `clonefile(src, dst, CLONE_NOFOLLOW)`, falling back to a regular
+/// byte copy when cloning is unsupported (e.g. cross-device `EXDEV` or non-APFS volume).
+func cloneOrCopyRegularFile(from src: URL, to dst: URL, isExecutable: Bool) throws {
+    let mode: mode_t = isExecutable ? 0o755 : 0o644
+    if clonefile(src.path, dst.path, UInt32(CLONE_NOFOLLOW)) == 0 {
+        _ = chmod(dst.path, mode)
+        return
+    }
+    let cloneErr = errno
+    let shouldFallback = [EXDEV, ENOTSUP, EOPNOTSUPP, ENOSYS, EACCES, EPERM, EINVAL].contains(cloneErr)
+    guard shouldFallback else {
+        throw PackageError.io("cannot clone \(src.lastPathComponent): \(String(cString: strerror(cloneErr)))")
+    }
+    let srcFD = open(src.path, O_RDONLY | O_NOFOLLOW)
+    guard srcFD >= 0 else {
+        throw PackageError.io("cannot open \(src.lastPathComponent): \(String(cString: strerror(errno)))")
+    }
+    defer { close(srcFD) }
+    var st = stat()
+    guard fstat(srcFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        throw PackageError.io("\(src.lastPathComponent) is not a regular file")
+    }
+    let dstFD = open(dst.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
+    guard dstFD >= 0 else {
+        throw PackageError.io("cannot create \(dst.lastPathComponent): \(String(cString: strerror(errno)))")
+    }
+    defer { close(dstFD) }
+    var buffer = [UInt8](repeating: 0, count: 64 << 10)
+    while true {
+        let n = read(srcFD, &buffer, buffer.count)
+        if n == 0 { break }
+        if n < 0 {
+            if errno == EINTR { continue }
+            throw PackageError.io("cannot read \(src.lastPathComponent): \(String(cString: strerror(errno)))")
+        }
+        var written = 0
+        while written < n {
+            let w = buffer.withUnsafeBytes { raw in
+                write(dstFD, raw.baseAddress!.advanced(by: written), n - written)
+            }
+            if w < 0 {
+                if errno == EINTR { continue }
+                throw PackageError.io("cannot write \(dst.lastPathComponent): \(String(cString: strerror(errno)))")
+            }
+            written += w
+        }
+    }
+    _ = fchmod(dstFD, mode)
+}
+
+/// Strictly parses a `.gzla` `CHECKSUMS` file (`<64-hex-lower>  <relpath>`).
+func parseStrictAssetChecksums(_ text: String, context: String) throws -> [String: String] {
+    var result: [String: String] = [:]
+    var seenFolded = Set<String>()
+    for line in text.split(whereSeparator: \.isNewline) where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+        guard let separator = line.range(of: "  ") else {
+            throw PackageError.invalid("\(context): bad CHECKSUMS line \(line)")
+        }
+        let sum = String(line[..<separator.lowerBound])
+        let path = String(line[separator.upperBound...])
+        guard isSHA256Hex(sum) else {
+            throw PackageError.invalid("\(context): invalid sha256 digest \(sum) in CHECKSUMS")
+        }
+        if let problem = relativePathProblem(path) {
+            throw PackageError.invalid("\(context): CHECKSUMS path \(path) \(problem)")
+        }
+        if hasManifestBasename(path) || isGizletReservedPath(path) || path == "CHECKSUMS" {
+            throw PackageError.invalid("\(context): forbidden path \(path) in CHECKSUMS")
+        }
+        guard seenFolded.insert(foldPackagePath(path)).inserted else {
+            throw PackageError.invalid("\(context): \(path) is listed twice in CHECKSUMS")
+        }
+        result[path] = sum
+    }
+    return result
 }
 
 /// Checks a package's files against its `CHECKSUMS` (`<sha256>  <path>` lines):

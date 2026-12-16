@@ -412,4 +412,202 @@ final class FakeLAN: @unchecked Sendable {
         #expect(l.handheldStatus(.accessOff, lastActive: nil, searching: false) == "Wi-Fi 访问已关闭")
         #expect(l.handheldStatus(.needsUpdate, lastActive: nil, searching: false) == "需要更新质子 OS")
     }
+
+    /// Wi-Fi installs (Store, Favorites, and local sideload) upload companion `.gzla` asset packs into
+    /// the same remote job folder as the Schema 4 `.gzl` and include `origin.assets` for Store installs.
+    @Test func wifiInstallsUploadCompanionAssetsForStoreFavoritesAndLocalSideload() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("remote-split-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Build a valid Schema 4 handheld `.gzl` + companion `.gzla`.
+        let assetMetaJSON = #"{"schema": 1, "id": "io.gizlet.sky", "name": "common", "mount": "assets"}"#
+        let assetContent: [(String, Data)] = [("asset.json", Data(assetMetaJSON.utf8)), ("bg.png", Data("png-bytes".utf8))]
+        let assetSums = assetContent.map { "\(GizletCore.sha256(of: $0.1))  \($0.0)\n" }.joined()
+        let assetZip = buildStoredTestZip(assetContent + [("CHECKSUMS", Data(assetSums.utf8))])
+        let assetSHA = GizletCore.sha256(of: assetZip)
+        let assetMeta = ManifestAsset(name: "common", mount: "assets", size: UInt64(assetZip.count), sha256: assetSHA)
+
+        let manifestStr = #"{"schema": 4, "kind": "app", "id": "io.gizlet.sky", "name": "Sky", "version": "1.0.0", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/sky", "assets": [{"name": "common", "mount": "assets", "size": \#(assetMeta.size), "sha256": "\#(assetSHA)"}]}"#
+        let codeContent: [(String, Data)] = [("manifest.json", Data(manifestStr.utf8)), ("bin/sky", Data("#!/bin/sh\necho hi\n".utf8))]
+        let codeSums = codeContent.map { "\(GizletCore.sha256(of: $0.1))  \($0.0)\n" }.joined()
+        let codeZip = buildStoredTestZip(codeContent + [("CHECKSUMS", Data(codeSums.utf8))])
+        let codeSHA = GizletCore.sha256(of: codeZip)
+
+        final class Recorder: @unchecked Sendable {
+            let lock = NSLock()
+            var nextUpload = 0
+            var uploadPaths: [String: String] = [:]
+            var uploaded: [String: Data] = [:]
+            var installs: [[String: Any]] = []
+        }
+        let rec = Recorder()
+        let network = FakeLAN()
+        network["10.0.8.23"] = keyA
+        let (model, _) = try model(network) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/lan/v1/challenge"): return (200, #"{"nonce": "nonce-abcdefghijklmnop"}"#)
+            case ("POST", "/lan/v1/session"): return (200, #"{"token": "lan-token", "expires_in": 43200}"#)
+            case ("GET", "/api/info"):
+                return (200, #"{"device": "gizlet-a1b2", "places": [{"id": "device", "path": "/data/device"}], "uploads": "/data/device/remote-uploads", "system": {"gizlet_os": true, "storage": []}}"#)
+            case ("GET", "/api/apps"):
+                return (200, #"{"programs": []}"#)
+            case ("POST", "/api/uploads"):
+                let json = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any]) ?? [:]
+                let path = json["path"] as? String ?? ""
+                let uid = rec.lock.withLock {
+                    rec.nextUpload += 1
+                    let id = "u\(rec.nextUpload)"
+                    rec.uploadPaths[id] = path
+                    rec.uploaded[path] = Data()
+                    return id
+                }
+                return (201, #"{"id": "\#(uid)", "path": "\#(path)", "offset": 0}"#)
+            case ("PUT", let p) where p.hasPrefix("/api/uploads/"):
+                let uid = String(p.dropFirst("/api/uploads/".count))
+                let offset = rec.lock.withLock { () -> Int in
+                    if let path = rec.uploadPaths[uid] {
+                        rec.uploaded[path, default: Data()].append(request.body)
+                        return rec.uploaded[path]!.count
+                    }
+                    return request.body.count
+                }
+                return (200, #"{"offset": \#(offset), "done": true}"#)
+            case ("POST", "/api/install"):
+                if let json = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                    rec.lock.withLock { rec.installs.append(json) }
+                }
+                return (200, #"{"id": "io.gizlet.sky", "name": "Sky", "version": "1.0.0", "kind": "app", "updated": false, "origin_recorded": true}"#)
+            default:
+                return (404, #"{"code": "not_found", "message": "no"}"#)
+            }
+        }
+
+        let storeHost = model.site.origin.host!
+        let offerJSON = Data("""
+            {"repo": "gizlet.io/alice/sky", "repository_id": null, "id": "io.gizlet.sky", "name": "Sky", "kind": "app",
+             "version": "1.0.0", "tag": "v1.0.0",
+             "package": {"file": "sky.gzl", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": \(codeZip.count), "sha256": "\(codeSHA)", "url": "https://\(storeHost)/assets/sky.gzl",
+                         "assets": [{"name": "common", "mount": "assets", "file": "io.gizlet.sky-assets-common.gzla", "size": \(assetZip.count), "sha256": "\(assetSHA)", "url": "https://\(storeHost)/assets/common.gzla"}]}}
+            """.utf8)
+        let binarySession = BinaryStoreProtocol.serve(storeHost) { request in
+            switch request.path {
+            case "/api/v1/gizlets/gizlet.io/alice/sky/install": return (200, offerJSON)
+            case "/assets/sky.gzl": return (200, codeZip)
+            case "/assets/common.gzla": return (200, assetZip)
+            default: return (404, Data(#"{"error": {"code": "not_found", "message": "no"}}"#.utf8))
+            }
+        }
+
+        let remote = model.remoteModel!
+        remote.storeSession = binarySession
+        try await eventually(10, "the list") { remote.loaded && remote.found["sa"] != nil }
+        remote.open("sa")
+        try await eventually(10, "connected") { remote.connections["sa"] == .connected }
+
+        // 1. Store Wi-Fi install (`installStore`) uploads BOTH `.gzl` and `.gzla` into the same job folder + `origin.assets`.
+        #expect(await remote.installStore("gizlet.io/alice/sky", channel: .dev, on: "sa"))
+        let storeInstall = try #require(rec.lock.withLock { rec.installs.last })
+        let storeCodePath = try #require(storeInstall["path"] as? String)
+        let storeJobFolder = HandheldPath.parent(storeCodePath)
+        let storeCompanionPath = HandheldPath.join(storeJobFolder, "io.gizlet.sky-assets-common.gzla")
+        #expect(rec.lock.withLock { rec.uploaded[storeCodePath] } == codeZip)
+        #expect(rec.lock.withLock { rec.uploaded[storeCompanionPath] } == assetZip)
+        let storeOrigin = try #require(storeInstall["origin"] as? [String: Any])
+        let storeOriginAssets = try #require(storeOrigin["assets"] as? [[String: Any]])
+        #expect(storeOriginAssets.first?["sha256"] as? String == assetSHA)
+
+        // 2. Favorite Wi-Fi install (`installFavorite`) uploads BOTH cached `.gzl` and cached `.gzla`.
+        let favCache = model.handheldModel.cache
+        let favDir = favCache.directory.appendingPathComponent("io.gizlet.sky", isDirectory: true)
+        try FileManager.default.createDirectory(at: favDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: favCache.assetsDirectory, withIntermediateDirectories: true)
+        let favCodeURL = favDir.appendingPathComponent("io.gizlet.sky-1.0.0-aarch64-unknown-linux-gnu-lite.gzl")
+        try codeZip.write(to: favCodeURL)
+        try assetZip.write(to: favCache.assetURL(sha256: assetSHA))
+        let favRecord = CachedHandheldPackage(
+            id: "io.gizlet.sky", version: "1.0.0", kind: "app", size: UInt64(codeZip.count), sha256: codeSHA,
+            repo: "gizlet.io/alice/sky", repositoryID: nil, channel: .dev,
+            assets: [CachedHandheldAsset(name: "common", mount: "assets", file: "io.gizlet.sky-assets-common.gzla",
+                                         size: UInt64(assetZip.count), sha256: assetSHA)]
+        )
+        try writeAtomically(JSONEncoder.sorted.encode(favRecord), to: favDir.appendingPathComponent(favCodeURL.lastPathComponent + ".json"))
+        model.setFavorite("io.gizlet.sky", true)
+        model.handheldModel.refresh(force: true)
+        #expect(model.handheldModel.packages["io.gizlet.sky"]?.url != nil)
+        await remote.installFavorite("io.gizlet.sky", on: "sa")
+        let favInstall = try #require(rec.lock.withLock { rec.installs.last })
+        let favCodePath = try #require(favInstall["path"] as? String)
+        let favCompanionPath = HandheldPath.join(HandheldPath.parent(favCodePath), "io.gizlet.sky-assets-common.gzla")
+        #expect(rec.lock.withLock { rec.uploaded[favCompanionPath] } == assetZip)
+
+        // 3. Local file Wi-Fi sideload (`install(url, on:)`) discovers and uploads sibling `.gzla`.
+        let localCodeURL = dir.appendingPathComponent("sky-local.gzl")
+        let localAssetURL = dir.appendingPathComponent("io.gizlet.sky-assets-common.gzla")
+        try codeZip.write(to: localCodeURL)
+        try assetZip.write(to: localAssetURL)
+        await remote.install(localCodeURL, on: "sa")
+        let localInstall = try #require(rec.lock.withLock { rec.installs.last })
+        let localCodePath = try #require(localInstall["path"] as? String)
+        let localCompanionPath = HandheldPath.join(HandheldPath.parent(localCodePath), "io.gizlet.sky-assets-common.gzla")
+        #expect(rec.lock.withLock { rec.uploaded[localCompanionPath] } == assetZip)
+    }
+}
+
+private final class BinaryStoreProtocol: URLProtocol {
+    struct Seen: Sendable { var method: String; var path: String }
+    typealias Handler = @Sendable (Seen) -> (Int, Data)
+    nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
+    private static let lock = NSLock()
+
+    static func serve(_ host: String, _ handler: @escaping Handler) -> URLSession {
+        lock.withLock { handlers[host] = handler }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BinaryStoreProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let host = request.url?.host ?? ""
+        let seen = Seen(method: request.httpMethod ?? "GET", path: request.url?.path ?? "")
+        let handler = Self.lock.withLock { Self.handlers[host] }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        let (status, data) = handler(seen)
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: [:])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private func buildStoredTestZip(_ files: [(String, Data)]) -> Data {
+    var out = Data(), central = Data()
+    func u16(_ value: Int, _ data: inout Data) { data.append(contentsOf: [UInt8(value & 0xFF), UInt8(value >> 8 & 0xFF)]) }
+    func u32(_ value: UInt32, _ data: inout Data) { for shift in stride(from: 0, to: 32, by: 8) { data.append(UInt8(value >> UInt32(shift) & 0xFF)) } }
+    for (name, body) in files {
+        let nameData = Data(name.utf8)
+        let crc = crc32(body)
+        let offset = UInt32(out.count)
+        let mode: UInt32 = name.hasPrefix("bin/") ? 0o100755 : 0o100644
+        u32(0x0403_4B50, &out); u16(20, &out); u16(0x800, &out); u16(0, &out); u16(0, &out); u16(0, &out)
+        u32(crc, &out); u32(UInt32(body.count), &out); u32(UInt32(body.count), &out)
+        u16(nameData.count, &out); u16(0, &out); out.append(nameData); out.append(body)
+        u32(0x0201_4B50, &central); u16(0x31E, &central); u16(20, &central); u16(0x800, &central); u16(0, &central)
+        u16(0, &central); u16(0, &central); u32(crc, &central); u32(UInt32(body.count), &central); u32(UInt32(body.count), &central)
+        u16(nameData.count, &central); u16(0, &central); u16(0, &central); u16(0, &central); u16(0, &central)
+        u32(mode << 16, &central); u32(offset, &central); central.append(nameData)
+    }
+    let centralOffset = UInt32(out.count)
+    out.append(central)
+    u32(0x0605_4B50, &out); u16(0, &out); u16(0, &out); u16(files.count, &out); u16(files.count, &out)
+    u32(UInt32(central.count), &out); u32(centralOffset, &out); u16(0, &out)
+    return out
 }

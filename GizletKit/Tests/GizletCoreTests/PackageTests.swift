@@ -252,4 +252,175 @@ import Testing
         guard case .machO(let types) = format else { Issue.record("not Mach-O: \(format)"); return }
         #expect(types.contains(Platform.cpuType(of: hostTarget)!))
     }
+
+    @Test func validatesSchemaFourManifestAndAssetMetadata() throws {
+        let fakeHash = String(repeating: "a", count: 64)
+        let validAsset = ManifestAsset(name: "common", mount: "assets", size: 128, sha256: fakeHash)
+        let parsed = try Manifest.parse(Data(splitManifestJSON(assets: [validAsset]).utf8))
+        #expect(parsed.effectiveSchema == 4 && parsed.isSplit && parsed.splitAssets == [validAsset])
+
+        // Schema 4 service is allowed too.
+        let svc = try Manifest.parse(Data(splitManifestJSON(kind: "service", assets: [validAsset]).utf8))
+        #expect(svc.kind == .service && svc.isSplit)
+
+        // Schema 4 forbids runtime, empty assets, >8 assets, duplicate names, invalid names/mounts, and assets on schema < 4.
+        let badManifests = [
+            splitManifestJSON(kind: "runtime", entry: nil, assets: [validAsset], extra: #", "rootfs": "r.sqfs""#),
+            splitManifestJSON(assets: []),
+            splitManifestJSON(assets: (0..<9).map { ManifestAsset(name: "a\($0)", mount: "m\($0)", size: 10, sha256: fakeHash) }),
+            splitManifestJSON(assets: [validAsset, validAsset]),
+            splitManifestJSON(assets: [ManifestAsset(name: "BadName", mount: "assets", size: 10, sha256: fakeHash)]),
+            splitManifestJSON(assets: [ManifestAsset(name: "common", mount: ".gizlet/x", size: 10, sha256: fakeHash)]),
+            splitManifestJSON(assets: [ManifestAsset(name: "common", mount: "../escape", size: 10, sha256: fakeHash)]),
+            splitManifestJSON(assets: [ManifestAsset(name: "common", mount: String(repeating: "a", count: 201), size: 10, sha256: fakeHash)]),
+            splitManifestJSON(assets: [ManifestAsset(name: "common", mount: "assets", size: 0, sha256: fakeHash)]),
+            splitManifestJSON(assets: [ManifestAsset(name: "common", mount: "assets", size: 10, sha256: "not-a-sha")]),
+            #"{"schema": 3, "kind": "app", "id": "dev.example.hello", "name": "Hello", "version": "1.0.0", "target": "\#(hostTarget)", "tier": "lite", "entry": "bin/hello", "assets": [{"name": "common", "mount": "assets", "size": 10, "sha256": "\#(fakeHash)"}]}"#,
+        ]
+        for json in badManifests {
+            #expect(throws: PackageError.self) { try Manifest.parse(Data(json.utf8)) }
+        }
+
+        // AssetMetadata accepts optional mount (defaulting to "") and strictly forbids version/target/tier/unknown keys.
+        let withMount = try AssetMetadata.parse(Data(#"{"schema": 1, "id": "dev.example.hello", "name": "common", "mount": "assets/hd"}"#.utf8))
+        #expect(withMount == AssetMetadata(schema: 1, id: "dev.example.hello", name: "common", mount: "assets/hd"))
+        let defaultMount = try AssetMetadata.parse(Data(#"{"schema": 1, "id": "dev.example.hello", "name": "common"}"#.utf8))
+        #expect(defaultMount.mount == "")
+        for badMeta in [
+            #"{"schema": 2, "id": "dev.example.hello", "name": "common"}"#,
+            #"{"schema": 1, "id": "dev.example.hello", "name": "common", "version": "1.0.0"}"#,
+            #"{"schema": 1, "id": "dev.example.hello", "name": "common", "target": "aarch64-apple-darwin"}"#,
+            #"{"schema": 1, "id": "dev.example.hello", "name": "common", "tier": "lite"}"#,
+            #"{"schema": 1, "id": "dev.example.hello", "name": "common", "extra": true}"#,
+            #"{"schema": 1, "id": "dev.example.hello", "name": "common", "mount": ".gizlet/sub"}"#,
+        ] {
+            #expect(throws: PackageError.self) { try AssetMetadata.parse(Data(badMeta.utf8)) }
+        }
+    }
+
+    @Test func installsReusesAndValidatesSchemaFourSplitPackages() throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let library = AppLibrary(root: root)
+
+        let commonData = makeAssetPack(id: "dev.example.split", name: "common", mount: "assets",
+                                       files: [ZipFile(name: "bg.png", data: Data("v1-bg".utf8)),
+                                               ZipFile(name: "sub/sfx.wav", data: Data("wav".utf8)),
+                                               ZipFile(name: "cache/", data: Data(), mode: 0o040755)])
+        let hdData = makeAssetPack(id: "dev.example.split", name: "hd", mount: "assets/hd",
+                                   files: [ZipFile(name: "hi.png", data: Data("hd-bytes".utf8))])
+        let commonAsset = manifestAsset(for: commonData, name: "common", mount: "assets")
+        let hdAsset = manifestAsset(for: hdData, name: "hd", mount: "assets/hd")
+
+        // 1. Fresh sideload automatically discovers sibling `<id>-assets-<name>.gzla` (including nested mounts!).
+        let sideloadDir = dir.appendingPathComponent("sideload", isDirectory: true)
+        try FileManager.default.createDirectory(at: sideloadDir, withIntermediateDirectories: true)
+        _ = try write(commonData, to: sideloadDir, name: "dev.example.split-assets-common.gzla")
+        _ = try write(hdData, to: sideloadDir, name: "dev.example.split-assets-hd.gzla")
+        let v1Code = makePackage(manifest: splitManifestJSON(id: "dev.example.split", version: "1.0.0", assets: [commonAsset, hdAsset]))
+        let v1URL = try write(v1Code, to: sideloadDir, name: "split-1.0.0.gzl")
+
+        let installedV1 = try library.install(v1URL)
+        #expect(installedV1.manifest.effectiveSchema == 4)
+        #expect(try Data(contentsOf: installedV1.directory.appendingPathComponent("assets/bg.png")) == Data("v1-bg".utf8))
+        #expect(try Data(contentsOf: installedV1.directory.appendingPathComponent("assets/hd/hi.png")) == Data("hd-bytes".utf8))
+        // Archived CHECKSUMS live under `.gizlet/assets/`, never inside `<mount>`.
+        #expect(FileManager.default.fileExists(atPath: installedV1.directory.appendingPathComponent(".gizlet/assets/common.CHECKSUMS").path))
+        #expect(FileManager.default.fileExists(atPath: installedV1.directory.appendingPathComponent(".gizlet/assets/hd.CHECKSUMS").path))
+        #expect(!FileManager.default.fileExists(atPath: installedV1.directory.appendingPathComponent("assets/asset.json").path))
+        #expect(!FileManager.default.fileExists(atPath: installedV1.directory.appendingPathComponent("assets/CHECKSUMS").path))
+        #expect(library.canReuseAsset(id: "dev.example.split", asset: commonAsset))
+        #expect(library.canReuseAsset(id: "dev.example.split", asset: hdAsset))
+
+        // 2. Code-only update via `.reuse` clones unchanged assets cleanly without needing `.gzla` files.
+        let v2Dir = dir.appendingPathComponent("v2", isDirectory: true)
+        try FileManager.default.createDirectory(at: v2Dir, withIntermediateDirectories: true)
+        let v2Code = makePackage(manifest: splitManifestJSON(id: "dev.example.split", version: "1.1.0", assets: [commonAsset, hdAsset]),
+                                 files: [ZipFile(name: "bin/hello", data: Data("#!/bin/sh\necho v2\n".utf8), mode: 0o100755)])
+        let v2URL = try write(v2Code, to: v2Dir, name: "split-1.1.0.gzl")
+        let installedV2 = try library.install(v2URL, assets: ["common": .reuse, "hd": .reuse])
+        #expect(installedV2.manifest.version == "1.1.0")
+        #expect(try Data(contentsOf: installedV2.directory.appendingPathComponent("assets/bg.png")) == Data("v1-bg".utf8))
+        #expect(try Data(contentsOf: installedV2.directory.appendingPathComponent("assets/hd/hi.png")) == Data("hd-bytes".utf8))
+        // Explicit empty directory (`cache/`) is preserved across code-only reuse updates, and deleting it invalidates reuse.
+        var isCacheDir: ObjCBool = false
+        let cacheDir = installedV2.directory.appendingPathComponent("assets/cache")
+        #expect(FileManager.default.fileExists(atPath: cacheDir.path, isDirectory: &isCacheDir) && isCacheDir.boolValue)
+        try FileManager.default.removeItem(at: cacheDir)
+        #expect(!library.canReuseAsset(id: "dev.example.split", asset: commonAsset))
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        #expect(library.canReuseAsset(id: "dev.example.split", asset: commonAsset))
+
+        // 3. Tampering (extra file, modified file, or symlink under mount) invalidates reuse.
+        let extraFile = installedV2.directory.appendingPathComponent("assets/intruder.txt")
+        try Data("bad".utf8).write(to: extraFile)
+        #expect(!library.canReuseAsset(id: "dev.example.split", asset: commonAsset))
+        #expect(throws: PackageError.self) {
+            try library.install(v2URL, assets: ["common": .reuse, "hd": .reuse])
+        }
+        try FileManager.default.removeItem(at: extraFile)
+        #expect(library.canReuseAsset(id: "dev.example.split", asset: commonAsset))
+
+        try Data("corrupted".utf8).write(to: installedV2.directory.appendingPathComponent("assets/bg.png"))
+        #expect(!library.canReuseAsset(id: "dev.example.split", asset: commonAsset))
+        do {
+            _ = try library.install(v2URL, assets: ["common": .reuse, "hd": .reuse])
+            Issue.record("expected assetReuseInvalid")
+        } catch PackageError.assetReuseInvalid(let name, _) {
+            #expect(name == "common")
+        }
+
+        // 4. Rejects entry-level collisions (including case-folded), file-vs-dir ancestor collision,
+        //    manifest.json / .gizlet/ inside .gzla, and native entry living inside .gzla.
+        let collidingAsset = makeAssetPack(id: "dev.example.col", name: "a", mount: "bin",
+                                           files: [ZipFile(name: "HELLO", data: Data("dup".utf8))])
+        let colURL = try write(collidingAsset, to: dir, name: "col.gzla")
+        let colCode = makePackage(manifest: splitManifestJSON(id: "dev.example.col", assets: [manifestAsset(for: collidingAsset, name: "a", mount: "bin")]))
+        #expect(throws: PackageError.self) {
+            try library.install(try write(colCode, to: dir, name: "col.gzl"), assets: ["a": .archive(colURL)])
+        }
+
+        let dirConflictAsset = makeAssetPack(id: "dev.example.dircol", name: "a", mount: "",
+                                             files: [ZipFile(name: "bin/hello/child.txt", data: Data("x".utf8))])
+        let dirColURL = try write(dirConflictAsset, to: dir, name: "dircol.gzla")
+        let dirColCode = makePackage(manifest: splitManifestJSON(id: "dev.example.dircol", assets: [manifestAsset(for: dirConflictAsset, name: "a", mount: "")]))
+        #expect(throws: PackageError.self) {
+            try library.install(try write(dirColCode, to: dir, name: "dircol.gzl"), assets: ["a": .archive(dirColURL)])
+        }
+
+        let badManifestInGzla = makeAssetPack(id: "dev.example.bm", name: "a", mount: "assets",
+                                              files: [ZipFile(name: "manifest.json", data: Data("{}".utf8))])
+        let bmURL = try write(badManifestInGzla, to: dir, name: "bm.gzla")
+        let bmCode = makePackage(manifest: splitManifestJSON(id: "dev.example.bm", assets: [manifestAsset(for: badManifestInGzla, name: "a", mount: "assets")]))
+        #expect(throws: PackageError.self) {
+            try library.install(try write(bmCode, to: dir, name: "bm.gzl"), assets: ["a": .archive(bmURL)])
+        }
+
+        let gizletInGzla = makeAssetPack(id: "dev.example.gz", name: "a", mount: "",
+                                         files: [ZipFile(name: ".gizlet/evil", data: Data("x".utf8))])
+        let gzURL = try write(gizletInGzla, to: dir, name: "gz.gzla")
+        let gzCode = makePackage(manifest: splitManifestJSON(id: "dev.example.gz", assets: [manifestAsset(for: gizletInGzla, name: "a", mount: "")]))
+        #expect(throws: PackageError.self) {
+            try library.install(try write(gzCode, to: dir, name: "gz.gzl"), assets: ["a": .archive(gzURL)])
+        }
+
+        // Native entry cannot live inside `.gzla`, whereas a runner `entry` CAN live inside `.gzla` during unpack.
+        let entryInAsset = makeAssetPack(id: "dev.example.ent", name: "a", mount: "assets",
+                                         files: [ZipFile(name: "main.lua", data: Data("print(1)\n".utf8))])
+        let entURL = try write(entryInAsset, to: dir, name: "ent.gzla")
+        let nativeEntCode = makePackage(manifest: splitManifestJSON(id: "dev.example.ent", entry: "assets/main.lua",
+                                                                    assets: [manifestAsset(for: entryInAsset, name: "a", mount: "assets")]),
+                                        files: [])
+        #expect(throws: PackageError.self) {
+            try library.unpack(try write(nativeEntCode, to: dir, name: "native-ent.gzl"), assets: ["a": .archive(entURL)],
+                               into: dir.appendingPathComponent("unpack-native", isDirectory: true))
+        }
+        let runnerEntCode = makePackage(manifest: splitManifestJSON(id: "dev.example.ent", entry: "assets/main.lua",
+                                                                    assets: [manifestAsset(for: entryInAsset, name: "a", mount: "assets")],
+                                                                    extra: #", "runner": "github.com/gizlet/love2d""#),
+                                        files: [])
+        let unpackedRunner = try library.unpack(try write(runnerEntCode, to: dir, name: "runner-ent.gzl"), assets: ["a": .archive(entURL)],
+                                                into: dir.appendingPathComponent("unpack-runner", isDirectory: true))
+        #expect(unpackedRunner.runner == "github.com/gizlet/love2d")
+    }
 }

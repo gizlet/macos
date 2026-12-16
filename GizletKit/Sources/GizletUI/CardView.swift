@@ -725,7 +725,7 @@ struct CardFavoritesForErase: View {
             if let breakdown = model.cardModel.writeSizeBreakdown(forFavorite: id, onCard: nil), breakdown.runtimeCount > 0 {
                 return l.writeBreakdown(breakdown)
             }
-            return l.bytes(cached.size)
+            return l.bytes(cached.totalSize)
         }()
         if cached.packageKind == .service {
             return l("Service · \(cached.version) · \(sizeText) · confirm when ticked", "服务 · \(cached.version) · \(sizeText) · 勾选时确认", "サービス · \(cached.version) · \(sizeText) · チェック時に確認", "服務 · \(cached.version) · \(sizeText) · 勾選時確認")
@@ -1224,7 +1224,7 @@ struct CardPendingInstallRow: View {
         } else {
             parts.append(l("from a file", "文件安装", "ファイルから", "檔案安裝"))
         }
-        parts.append(l.bytes(package.size))
+        parts.append(l.bytes(package.totalTransferSize))
         return parts.joined(separator: " · ")
     }
 }
@@ -1253,14 +1253,10 @@ struct CardFavoriteRow: View {
                 CardChangeControls(change: pending, disabled: !card.appsEditable)
             } else if problem != nil {
                 CardTag(text: l("This handheld cannot run it", "这台掌机装不了", "この携帯機では動きません", "這台掌機裝不了"))
-            } else if cached == nil {
-                if handheld.downloading[id] != nil {
-                    ProgressView().controlSize(.small)
-                } else {
-                    CardTag(text: l("Downloads when online", "联网后下载", "オンライン時にダウンロード", "連網後下載"))
-                }
-            } else if card.awaitingDependencies.contains(id) {
+            } else if handheld.downloading[id] != nil || card.awaitingDependencies.contains(id) {
                 ProgressView().controlSize(.small)
+            } else if cached == nil {
+                CardTag(text: l("Downloads when online", "联网后下载", "オンライン時にダウンロード", "連網後下載"))
             } else {
                 Button(l("Install", "安装", "インストール", "安裝")) { card.install(favorite: id) }
                     .disabled(!card.appsEditable || card.isBusy || cached.map { handheld.inspected[$0.sha256] == nil } ?? true)
@@ -1285,7 +1281,7 @@ struct CardFavoriteRow: View {
             if let breakdown = model.cardModel.writeSizeBreakdown(forFavorite: id, onCard: model.cardModel.session?.contents), breakdown.runtimeCount > 0 {
                 return l.writeBreakdown(breakdown)
             }
-            return l.bytes(cached.size)
+            return l.bytes(cached.totalSize)
         }()
         return "\(cached.version) · \(kind) · \(sizeText)"
     }

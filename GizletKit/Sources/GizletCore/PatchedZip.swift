@@ -61,9 +61,9 @@ public struct PatchedZip: Sendable {
         var offset: UInt32
     }
 
-    /// Opens `url`, stamps `targetVersion` into `manifest.json` + `CHECKSUMS` when needed,
-    /// and computes the final SHA-256 by streaming segments without copying the archive.
-    public static func open(url: URL, targetVersion: String) throws -> PatchedZip {
+    /// Reads and validates root `asset.json` from a `.gzla` asset pack (Schema 1) without
+    /// unpacking or scanning the whole file — reads only EOCD, Central Directory, and `asset.json`.
+    public static func readAssetMeta(url: URL) throws -> AssetMetadata {
         let handle: FileHandle
         do {
             handle = try FileHandle(forReadingFrom: url)
@@ -72,13 +72,33 @@ public struct PatchedZip: Sendable {
         }
         defer { try? handle.close() }
 
+        let parsed = try readDirectory(handle: handle, fileName: url.lastPathComponent)
+        let metaIndices = parsed.entries.indices.filter { parsed.entries[$0].name == "asset.json" }
+        guard metaIndices.count == 1 else {
+            throw ZipPatchError.invalid("\(url.lastPathComponent): \(metaIndices.isEmpty ? "has no asset.json at its root" : "has asset.json twice")")
+        }
+        let raw = try readMetaEntry(handle: handle, entry: parsed.entries[metaIndices[0]], fileName: url.lastPathComponent)
+        do {
+            return try AssetMetadata.parse(raw)
+        } catch let error as PackageError {
+            throw ZipPatchError.invalid("\(url.lastPathComponent): \(error.detail)")
+        }
+    }
+
+    private struct ParsedDirectory {
+        var fileSize: UInt64
+        var dirOffset: UInt64
+        var entries: [RawEntry]
+    }
+
+    private static func readDirectory(handle: FileHandle, fileName: String) throws -> ParsedDirectory {
         let fileSize = try handle.seekToEnd()
-        guard fileSize >= 22 else { throw ZipPatchError.invalid("\(url.lastPathComponent): not a ZIP archive") }
+        guard fileSize >= 22 else { throw ZipPatchError.invalid("\(fileName): not a ZIP archive") }
 
         let tailLen = Int(min(fileSize, 65_557))
         try handle.seek(toOffset: fileSize - UInt64(tailLen))
         let tailSlice = try handle.read(upToCount: tailLen) ?? Data()
-        guard tailSlice.count == tailLen else { throw ZipPatchError.invalid("\(url.lastPathComponent): not a ZIP archive") }
+        guard tailSlice.count == tailLen else { throw ZipPatchError.invalid("\(fileName): not a ZIP archive") }
 
         var eocdPos = -1
         for i in stride(from: tailSlice.count - 22, through: 0, by: -1) {
@@ -87,7 +107,7 @@ public struct PatchedZip: Sendable {
                 break
             }
         }
-        guard eocdPos >= 0 else { throw ZipPatchError.invalid("\(url.lastPathComponent): not a ZIP archive") }
+        guard eocdPos >= 0 else { throw ZipPatchError.invalid("\(fileName): not a ZIP archive") }
 
         let disk = tailSlice.u16(eocdPos + 4)
         let cdDisk = tailSlice.u16(eocdPos + 6)
@@ -97,23 +117,23 @@ public struct PatchedZip: Sendable {
         let dirOffset = UInt64(tailSlice.u32(eocdPos + 16))
 
         guard disk == 0, cdDisk == 0, countDisk == count else {
-            throw ZipPatchError.invalid("\(url.lastPathComponent): spans several disks")
+            throw ZipPatchError.invalid("\(fileName): spans several disks")
         }
         guard count != 0xFFFF, dirSize != 0xFFFF_FFFF, dirOffset != 0xFFFF_FFFF else {
-            throw ZipPatchError.invalid("\(url.lastPathComponent): uses ZIP64, which is not supported")
+            throw ZipPatchError.invalid("\(fileName): uses ZIP64, which is not supported")
         }
         let eocdAbs = fileSize - UInt64(tailLen) + UInt64(eocdPos)
         guard Int(count) <= maxEntries else {
-            throw ZipPatchError.invalid("\(url.lastPathComponent): has more than \(maxEntries) files")
+            throw ZipPatchError.invalid("\(fileName): has more than \(maxEntries) files")
         }
         guard dirSize <= maxCDBytes, dirOffset + dirSize <= eocdAbs else {
-            throw ZipPatchError.invalid("\(url.lastPathComponent): has a damaged central directory")
+            throw ZipPatchError.invalid("\(fileName): has a damaged central directory")
         }
 
         try handle.seek(toOffset: dirOffset)
         let cd = try handle.read(upToCount: Int(dirSize)) ?? Data()
         guard cd.count == Int(dirSize) else {
-            throw ZipPatchError.invalid("\(url.lastPathComponent): has a damaged central directory")
+            throw ZipPatchError.invalid("\(fileName): has a damaged central directory")
         }
 
         var entries: [RawEntry] = []
@@ -121,23 +141,23 @@ public struct PatchedZip: Sendable {
         var pos = 0
         for _ in 0..<Int(count) {
             guard pos + 46 <= cd.count, cd.u32(pos) == centralSig else {
-                throw ZipPatchError.invalid("\(url.lastPathComponent): has a damaged central directory")
+                throw ZipPatchError.invalid("\(fileName): has a damaged central directory")
             }
             let nameLen = Int(cd.u16(pos + 28))
             let extraLen = Int(cd.u16(pos + 30))
             let commentLen = Int(cd.u16(pos + 32))
             let end = pos + 46 + nameLen + extraLen + commentLen
             guard end <= cd.count else {
-                throw ZipPatchError.invalid("\(url.lastPathComponent): has a damaged central directory")
+                throw ZipPatchError.invalid("\(fileName): has a damaged central directory")
             }
             let compressed = cd.u32(pos + 20)
             let uncompressed = cd.u32(pos + 24)
             let offset = cd.u32(pos + 42)
             guard compressed != 0xFFFF_FFFF, uncompressed != 0xFFFF_FFFF, offset != 0xFFFF_FFFF else {
-                throw ZipPatchError.invalid("\(url.lastPathComponent): uses ZIP64, which is not supported")
+                throw ZipPatchError.invalid("\(fileName): uses ZIP64, which is not supported")
             }
             guard UInt64(offset) < dirOffset else {
-                throw ZipPatchError.invalid("\(url.lastPathComponent): has a damaged central directory")
+                throw ZipPatchError.invalid("\(fileName): has a damaged central directory")
             }
             let nameBytes = cd.subdata(in: (pos + 46)..<(pos + 46 + nameLen))
             let name = String(decoding: nameBytes, as: UTF8.self)
@@ -157,6 +177,39 @@ public struct PatchedZip: Sendable {
             ))
             pos = end
         }
+        return ParsedDirectory(fileSize: fileSize, dirOffset: dirOffset, entries: entries)
+    }
+
+    private static func matchesResolvedAssets(_ raw: Any?, expected: [ManifestAsset]) -> Bool {
+        guard let list = raw as? [[String: Any]], list.count == expected.count else { return false }
+        for (dict, asset) in zip(list, expected) {
+            guard (dict["name"] as? String) == asset.name,
+                  ((dict["mount"] as? String) ?? "") == asset.mount,
+                  let num = dict["size"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID(),
+                  num.uint64Value == asset.size,
+                  (dict["sha256"] as? String) == asset.sha256 else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Opens `url`, stamps `targetVersion` (and Schema 4 `assets` when `resolvedAssets` is non-empty)
+    /// into `manifest.json` + `CHECKSUMS` in one zero-copy pass when needed, and computes the final
+    /// SHA-256 by streaming segments without copying the archive.
+    public static func open(url: URL, targetVersion: String, resolvedAssets: [ManifestAsset]? = nil) throws -> PatchedZip {
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: url)
+        } catch {
+            throw ZipPatchError.io("\(url.lastPathComponent): \(error.localizedDescription)")
+        }
+        defer { try? handle.close() }
+
+        let parsed = try readDirectory(handle: handle, fileName: url.lastPathComponent)
+        let fileSize = parsed.fileSize
+        let dirOffset = parsed.dirOffset
+        let entries = parsed.entries
 
         let manifestIndices = entries.indices.filter { entries[$0].name == "manifest.json" }
         let checksumsIndices = entries.indices.filter { entries[$0].name == "CHECKSUMS" }
@@ -174,18 +227,38 @@ public struct PatchedZip: Sendable {
             throw ZipPatchError.invalid("\(url.lastPathComponent): has a manifest.json that is not a JSON object")
         }
 
+        let desiredAssets = resolvedAssets ?? []
+        let versionMatches = (manifestObj["version"] as? String) == targetVersion
+        let schemaMatches: Bool = {
+            guard !desiredAssets.isEmpty else { return true }
+            let schemaOK = (manifestObj["schema"] as? NSNumber).map {
+                CFGetTypeID($0) != CFBooleanGetTypeID() && $0.intValue == 4
+            } ?? false
+            let kindOK = (manifestObj["kind"] as? String).map { !$0.isEmpty } ?? false
+            return schemaOK && kindOK && matchesResolvedAssets(manifestObj["assets"], expected: desiredAssets)
+        }()
+
         let segments: [Segment]
         let tailBuf: Data
         let totalSize: UInt64
         let patched: Bool
 
-        if (manifestObj["version"] as? String) == targetVersion {
+        if versionMatches && schemaMatches {
             segments = [.file(offset: 0, length: fileSize)]
             tailBuf = Data()
             totalSize = fileSize
             patched = false
         } else {
             manifestObj["version"] = targetVersion
+            if !desiredAssets.isEmpty {
+                manifestObj["schema"] = 4
+                if (manifestObj["kind"] as? String)?.isEmpty ?? true {
+                    manifestObj["kind"] = "app"
+                }
+                manifestObj["assets"] = desiredAssets.map { asset -> [String: Any] in
+                    ["name": asset.name, "mount": asset.mount, "size": asset.size, "sha256": asset.sha256]
+                }
+            }
             let jsonBytes = try JSONSerialization.data(withJSONObject: manifestObj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
             var manifestBytes = jsonBytes
             manifestBytes.append(0x0A) // '\n'

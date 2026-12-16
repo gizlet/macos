@@ -394,4 +394,132 @@ import Testing
         #expect(items[4].effectiveGamePlatform == nil)
         #expect(items[5].isRuntime && items[5].effectiveGamePlatform == nil)
     }
+
+    @Test func sendsSplitCapabilityAndRewritesSplitAssetURLs() async throws {
+        let mirrors = try #require(SiteMirrorTable.parse("cn: gizlet.cc"))
+        let site = GizletSite.resolve(mirrors: mirrors, preferences: SitePreferences(region: "cn"), location: nil, environment: [:])
+        let sha = String(repeating: "a", count: 64)
+        let assetSha = String(repeating: "b", count: 64)
+        let session = StubProtocol.session([
+            "https://gizlet.cc/api/v1/featured": .init(status: 200, body: Data(#"{"hero": [], "sections": []}"#.utf8)),
+            "https://gizlet.cc/api/v1/gizlets": .init(status: 200, body: Data(#"{"gizlets": []}"#.utf8)),
+            "https://gizlet.cc/api/v1/gizlets/gizlet.io/idy/sky/install": .init(status: 200, body: Data("""
+                {"repo":"gizlet.io/idy/sky","repository_id":null,"id":"io.gizlet.sky","name":"Sky","kind":"app",
+                 "version":"1.0.0","tag":"v1.0.0",
+                 "package":{"file":"sky.gzl","target":"\(hostTarget)","tier":"lite","size":100,"sha256":"\(sha)","url":"https://gizlet.io/assets/sky.gzl",
+                            "assets":[{"name":"common","mount":"assets","file":"io.gizlet.sky-assets-common.gzla","size":500,"sha256":"\(assetSha)","url":"https://gizlet.io/assets/common.gzla"}]}}
+                """.utf8)),
+            "https://gizlet.cc/api/v1/updates": .init(status: 200, body: Data("""
+                {"gizlets":[
+                  {"repo":"gizlet.io/idy/sky","repository_id":null,"id":"io.gizlet.sky","installed":"0.9.0",
+                   "status":"update","version":"1.0.0","tag":"v1.0.0",
+                   "package":{"file":"sky.gzl","target":"\(hostTarget)","tier":"lite","size":100,"sha256":"\(sha)","url":"https://gizlet.io/assets/sky.gzl",
+                              "assets":[{"name":"common","mount":"assets","file":"io.gizlet.sky-assets-common.gzla","size":500,"sha256":"\(assetSha)","url":"https://gizlet.io/assets/common.gzla"}]}},
+                  {"repo":"gizlet.io/idy/newer","repository_id":null,"id":"io.gizlet.newer","installed":"0.1.0",
+                   "status":"launcher_upgrade_required"}
+                ]}
+                """.utf8)),
+        ])
+        let client = StoreClient(site: site, platform: Platform(targets: [hostTarget]), session: session)
+        _ = try await client.featured()
+        _ = try await client.browse()
+        let offer = try await client.offer("gizlet.io/idy/sky")
+        #expect(offer.package.splitAssets.count == 1)
+        #expect(offer.package.splitAssets[0].url?.absoluteString == "https://gizlet.cc/assets/common.gzla")
+        #expect(offer.package.totalSize == 600)
+
+        let statuses = try await client.updates([
+            StoreClient.InstalledItem(repo: "gizlet.io/idy/sky", repositoryID: nil, id: "io.gizlet.sky", version: "0.9.0"),
+            StoreClient.InstalledItem(repo: "gizlet.io/idy/newer", repositoryID: nil, id: "io.gizlet.newer", version: "0.1.0"),
+        ])
+        #expect(statuses[0].hasUpdate)
+        #expect(statuses[0].package?.splitAssets.first?.url?.absoluteString == "https://gizlet.cc/assets/common.gzla")
+        #expect(!statuses[1].hasUpdate && statuses[1].status == "launcher_upgrade_required")
+
+        for path in ["/api/v1/featured", "/api/v1/gizlets", "/api/v1/gizlets/gizlet.io/idy/sky/install"] {
+            let req = try #require(StubProtocol.requests.last { $0.url?.path == path })
+            let items = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            #expect(items.contains(URLQueryItem(name: "split", value: "1")), "missing split=1 on \(path)")
+        }
+        let updateReq = try #require(StubProtocol.requests.last { $0.url?.path == "/api/v1/updates" })
+        var bodyData = updateReq.httpBody ?? Data()
+        if bodyData.isEmpty, let stream = updateReq.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let n = stream.read(&buf, maxLength: buf.count)
+                if n <= 0 { break }
+                bodyData.append(buf, count: n)
+            }
+        }
+        let body = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        #expect(body["split"] as? Bool == true)
+    }
+
+    @Test func storeInstallerInstallsSplitAppReusesAssetsAndFallsBackOnTamper() async throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let library = AppLibrary(root: root)
+
+        let assetBytes = makeAssetPack(id: "io.gizlet.sky", name: "common", mount: "assets",
+                                       files: [ZipFile(name: "map.bin", data: Data("map-data-v1".utf8))])
+        let assetMeta = manifestAsset(for: assetBytes, name: "common", mount: "assets")
+        let v1Code = makePackage(manifest: splitManifestJSON(id: "io.gizlet.sky", name: "Sky", version: "1.0.0", assets: [assetMeta]))
+        let v2Code = makePackage(manifest: splitManifestJSON(id: "io.gizlet.sky", name: "Sky", version: "1.1.0", assets: [assetMeta]),
+                                 files: [ZipFile(name: "bin/hello", data: Data("#!/bin/sh\necho v2\n".utf8), mode: 0o100755)])
+        let v3Code = makePackage(manifest: splitManifestJSON(id: "io.gizlet.sky", name: "Sky", version: "1.2.0", assets: [assetMeta]),
+                                 files: [ZipFile(name: "bin/hello", data: Data("#!/bin/sh\necho v3\n".utf8), mode: 0o100755)])
+
+        let assetURL = "https://dl.store.test/sky-assets-common.gzla"
+        let v1URL = "https://dl.store.test/sky-1.0.0.gzl"
+        let v2URL = "https://dl.store.test/sky-1.1.0.gzl"
+        let v3URL = "https://dl.store.test/sky-1.2.0.gzl"
+        func offerJSON(repo: String, version: String, code: Data, codeURL: String) -> Data {
+            Data("""
+                {"repo":"\(repo)","repository_id":null,"id":"io.gizlet.sky","name":"Sky","kind":"app",
+                 "version":"\(version)","tag":"v\(version)",
+                 "package":{"file":"sky.gzl","target":"\(hostTarget)","tier":"lite","size":\(code.count),"sha256":"\(sha256(of: code))","url":"\(codeURL)",
+                            "assets":[{"name":"common","mount":"assets","file":"io.gizlet.sky-assets-common.gzla","size":\(assetMeta.size),"sha256":"\(assetMeta.sha256)","url":"\(assetURL)"}]}}
+                """.utf8)
+        }
+
+        let site = GizletSite(origin: URL(string: "https://store.test")!, isOverride: true, mirrors: .empty, preferences: SitePreferences(), location: nil)
+        let session = StubProtocol.session([
+            "https://store.test/api/v1/gizlets/gizlet.io/alice/sky/install": .init(status: 200, body: offerJSON(repo: "gizlet.io/alice/sky", version: "1.0.0", code: v1Code, codeURL: v1URL)),
+            "https://store.test/api/v1/gizlets/gizlet.io/bob/sky-fork/install": .init(status: 200, body: offerJSON(repo: "gizlet.io/bob/sky-fork", version: "1.1.0", code: v2Code, codeURL: v2URL)),
+            v1URL: .init(status: 200, body: v1Code),
+            v2URL: .init(status: 200, body: v2Code),
+            v3URL: .init(status: 200, body: v3Code),
+            assetURL: .init(status: 200, body: assetBytes),
+        ])
+        let client = StoreClient(site: site, platform: Platform(targets: [hostTarget]), session: session)
+        let installer = StoreInstaller(library: library, client: client, downloader: Downloader(session: session))
+
+        // 1. Fresh install downloads code + .gzla and records StoreOrigin.assets in xattr.
+        let beforeAssetReqs = StubProtocol.requests.filter { $0.url?.absoluteString == assetURL }.count
+        let app1 = try await installer.install(repo: "gizlet.io/alice/sky", isRunning: { _ in false }, progress: { _, _ in })
+        #expect(app1.manifest.version == "1.0.0")
+        #expect(installer.origin(for: "io.gizlet.sky")?.assets == [assetMeta])
+        #expect(StubProtocol.requests.filter { $0.url?.absoluteString == assetURL }.count == beforeAssetReqs + 1)
+
+        // 2. Cross-repo same-ID replace (同 ID 替换) with identical asset reuses locally (0 B .gzla download!).
+        let app2 = try await installer.install(repo: "gizlet.io/bob/sky-fork", isRunning: { _ in false }, progress: { _, _ in })
+        #expect(app2.manifest.version == "1.1.0")
+        #expect(installer.origin(for: "io.gizlet.sky")?.repo == "gizlet.io/bob/sky-fork")
+        #expect(installer.origin(for: "io.gizlet.sky")?.assets == [assetMeta])
+        #expect(StubProtocol.requests.filter { $0.url?.absoluteString == assetURL }.count == beforeAssetReqs + 1)
+
+        // 3. If the installed asset is tampered BETWEEN pre-check and commit (beginInstall hook), StoreInstaller catches
+        //    PackageError.assetReuseInvalid, downloads the .gzla automatically, and succeeds seamlessly!
+        StubProtocol.responses["https://store.test/api/v1/gizlets/gizlet.io/bob/sky-fork/install"] =
+            .init(status: 200, body: offerJSON(repo: "gizlet.io/bob/sky-fork", version: "1.2.0", code: v3Code, codeURL: v3URL))
+        let mapFile = app2.directory.appendingPathComponent("assets/map.bin")
+        let app3 = try await installer.install(repo: "gizlet.io/bob/sky-fork", isRunning: { _ in false }, beginInstall: {
+            try Data("corrupted-mid-download".utf8).write(to: mapFile)
+        }, progress: { _, _ in })
+        #expect(app3.manifest.version == "1.2.0")
+        #expect(try Data(contentsOf: app3.directory.appendingPathComponent("assets/map.bin")) == Data("map-data-v1".utf8))
+        #expect(StubProtocol.requests.filter { $0.url?.absoluteString == assetURL }.count == beforeAssetReqs + 2)
+    }
 }

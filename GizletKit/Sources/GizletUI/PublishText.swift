@@ -4,13 +4,14 @@ import Foundation
 /// The publish console's words: each error the publish API names, platforms,
 /// sources and roles. An error says only what happened and what to do.
 extension Localizer {
-    /// A platform of a build: `gizlet-os`, `windows`, `macos`, `web`, or `files` for store files.
+    /// A platform of a build: `gizlet-os`, `windows`, `macos`, `web`, `assets` for `.gzla` packs, or `files` for store files.
     func platform(_ key: String) -> String {
         switch key {
         case "gizlet-os": self("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")
         case "windows": "Windows"
         case "macos": "macOS"
         case "web": self("Web", "网页", "Web", "網頁")
+        case "assets": self("Shared assets", "共享资源包", "共有アセット", "共享資源包")
         case "files": self("Store files", "商店文件", "ストア用ファイル", "商店檔案")
         default: key
         }
@@ -180,6 +181,10 @@ extension Localizer {
                 return self(detail, "读不了项目文件：\(detail)", "プロジェクトのファイルを読み込めません：\(detail)", "讀不了專案檔案：\(detail)")
             }
         }
+        if let error = error as? ZipPatchError {
+            return self("Package check failed: \(error.localizedDescription)", "包校验失败：\(error.localizedDescription)",
+                        "パッケージの確認に失敗しました：\(error.localizedDescription)", "套件驗證失敗：\(error.localizedDescription)")
+        }
         guard let error = error as? PublishAPIError else { return describe(error) }
         let message = error.message
         let n = build.map { "#\($0)" } ?? ""
@@ -226,7 +231,7 @@ extension Localizer {
             let key = key ?? "gizlet.io/…"
             return self("This folder's gizlet.toml has another hosted than \(key). Change that line or choose another folder.", "这个文件夹的 gizlet.toml 写的 hosted 不是 \(key)。改掉这一行，或者换文件夹。",
                         "このフォルダの gizlet.toml の hosted は \(key) ではありません。この行を直すか、別のフォルダを選んでください。", "這個資料夾的 gizlet.toml 寫的 hosted 不是 \(key)。改掉這一行，或者換資料夾。")
-        case "missing_package", "extra_package", "missing_file", "extra_file", "bad_file":
+        case "missing_package", "extra_package", "missing_file", "extra_file", "missing_asset", "extra_asset", "bad_file":
             return self("What was handed in does not match gizlet.toml (\(message)). Scan again and upload.", "交上去的文件和 gizlet.toml 对不上（\(message)）。重新扫描后再上传。",
                         "提出したファイルが gizlet.toml と一致しません（\(message)）。再スキャンしてからアップロードしてください。", "交上去的檔案和 gizlet.toml 對不上（\(message)）。重新掃描後再上傳。")
         case "too_many_builds":
@@ -313,5 +318,36 @@ extension Localizer {
         default:
             return self("gizlet.io: \(message)", "gizlet.io：\(message)", "gizlet.io：\(message)", "gizlet.io：\(message)")
         }
+    }
+
+    /// Confirmation dialog body when promoting a build (or rolling back) to the stable channel.
+    func promoteMessage(for build: HostedBuild, in state: HostedState) -> String {
+        let tag = build.tag
+        var text = build.isPreviousStable
+            ? self("Point the stable channel back to \(tag) immediately:", "立即将稳定版通道切回 \(tag)：",
+                   "安定版チャンネルをすぐに \(tag) へ戻します：", "立即將穩定版通道切回 \(tag)：")
+            : self("Point the stable channel to \(tag) immediately:", "立即将稳定版通道指向 \(tag)：",
+                   "安定版チャンネルをすぐに \(tag) へ向けます：", "立即將穩定版通道指向 \(tag)：")
+        text += "\n\n• " + self("Takes effect instantly with no repackaging; every byte stays identical.",
+                                "无需重新打包，秒级生效；包内容逐字节不变。",
+                                "再パッケージなしで即時反映され、パッケージ内容は 1 バイトも変わりません。",
+                                "無需重新打包，秒級生效；套件內容逐位元組不變。")
+        text += "\n• " + self("Handhelds, Macs and Windows PCs on the stable channel receive \(tag).",
+                              "stable 通道的掌机、Mac 和 Windows 会收到 \(tag)。",
+                              "安定版チャンネルの携帯機、Mac、Windows に \(tag) が届きます。",
+                              "stable 通道的掌機、Mac 和 Windows 會收到 \(tag)。")
+        if let current = state.stableTag, current != tag {
+            text += "\n• " + self("\(current) is kept as the previous stable release for one-click rollback.",
+                                  "\(current) 会保留为上一稳定版，随时可一键回滚。",
+                                  "\(current) は前の安定版として保持され、いつでもロールバックできます。",
+                                  "\(current) 會保留為上一穩定版，隨時可一鍵回滾。")
+            if build.hasAssets || !state.latestReusableAssets.isEmpty {
+                text += "\n• " + self("If shared .gzla asset packs changed, the old stable's replaced .gzla files are reclaimed immediately (code-only updates keep rollback intact).",
+                                      "若共享 .gzla 资源包发生变化，旧正式版被替换的 .gzla 会立即回收（仅改代码时仍可一键回滚）。",
+                                      "共有 .gzla アセットパックが変更されている場合、旧安定版の古い .gzla は即座に回収されます（コードのみの変更時はロールバックを維持します）。",
+                                      "若共享 .gzla 資源包有所變動，舊正式版被取代的 .gzla 會立即回收（僅改程式碼時仍可一鍵回滾）。")
+            }
+        }
+        return text
     }
 }

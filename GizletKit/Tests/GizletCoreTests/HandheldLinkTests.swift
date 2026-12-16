@@ -112,6 +112,8 @@ final class FakeLANHandheld: @unchecked Sendable {
     private var nonces: Set<String> = []
     private var sessions: Set<String> = []
     private var counter = 0
+    private var uploadCounter = 0
+    private var uploadPaths: [String: String] = [:]
     var uploads: [String: Data] = [:]
     var offsets: [String: UInt64] = [:]
     /// Moves the next part's offset back once, as when an answer was lost.
@@ -159,11 +161,15 @@ final class FakeLANHandheld: @unchecked Sendable {
                 return .json(200, ##"{"programs": [{"id": "io.gizlet.lights-on", "name": "Lights On", "version": "0.3.2", "kind": "game", "color": "#3b82f6", "size": 10, "source": "github.com/gizlet/lights-on"}]}"##)
             case ("POST", "/api/uploads"):
                 let path = request.json["path"] as? String ?? ""
+                uploadCounter += 1
+                let uid = "u\(uploadCounter)"
+                uploadPaths[uid] = path
                 uploads[path] = Data()
                 offsets[path] = 0
-                return .json(201, #"{"id": "u1", "path": "\#(path)", "offset": 0}"#)
-            case ("PUT", "/api/uploads/u1"):
-                guard let path = uploads.keys.first, let range = request.headers["Content-Range"] else { return .json(400, #"{"code": "invalid", "message": "no range"}"#) }
+                return .json(201, #"{"id": "\#(uid)", "path": "\#(path)", "offset": 0}"#)
+            case ("PUT", let reqPath) where reqPath.hasPrefix("/api/uploads/"):
+                let uid = String(reqPath.dropFirst("/api/uploads/".count))
+                guard let path = uploadPaths[uid], let range = request.headers["Content-Range"] else { return .json(400, #"{"code": "invalid", "message": "no range"}"#) }
                 let numbers = range.dropFirst("bytes ".count).split(whereSeparator: { $0 == "-" || $0 == "/" }).compactMap { UInt64($0) }
                 let (start, total) = (numbers[0], numbers[2])
                 if conflictOnce {
@@ -174,6 +180,8 @@ final class FakeLANHandheld: @unchecked Sendable {
                 uploads[path]!.append(request.body)
                 offsets[path]! += UInt64(request.body.count)
                 return offsets[path] == total ? .json(200, #"{"offset": \#(total), "done": true}"#) : .json(200, #"{"offset": \#(offsets[path]!)}"#)
+            case ("POST", "/api/delete"):
+                return .json(200, #"{"deleted": 1}"#)
             case ("POST", "/api/install"):
                 let asked = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
                 installs.append(asked)
@@ -316,6 +324,61 @@ final class FakeLANHandheld: @unchecked Sendable {
         #expect(origin["tag"] as? String == "v0.3.3")
         #expect(origin["sha256"] as? String == String(repeating: "c", count: 64))
         #expect(origin["channel"] as? String == "dev")
+    }
+
+    @Test func uploadsCompanionAssetsIntoSameJobFolderAndSendsOriginAssets() async throws {
+        let handheld = FakeLANHandheld()
+        let (link, _) = link(handheld)
+        let folder = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let codeFile = folder.appendingPathComponent("sky.gzl")
+        let assetFile = folder.appendingPathComponent("io.gizlet.sky-assets-common.gzla")
+        let codeBytes = Data("code-bytes".utf8)
+        let assetBytes = Data("companion-asset-bytes".utf8)
+        try codeBytes.write(to: codeFile)
+        try assetBytes.write(to: assetFile)
+
+        let assetRecord = CachedHandheldAsset(name: "common", mount: "assets", file: "io.gizlet.sky-assets-common.gzla",
+                                              size: UInt64(assetBytes.count), sha256: sha256(of: assetBytes))
+        let package = CachedHandheldPackage(id: "io.gizlet.sky", version: "1.0.0", kind: "app",
+                                            size: UInt64(codeBytes.count), sha256: sha256(of: codeBytes),
+                                            repo: "gizlet.io/alice/sky", repositoryID: nil, channel: .dev,
+                                            assets: [assetRecord])
+        let seen = Tickets()
+        let installed = try await link.install(
+            codeFile, uploads: "/data/device/remote-uploads", origin: HandheldOrigin(package),
+            assets: [HandheldAssetUpload(fileName: "io.gizlet.sky-assets-common.gzla", url: assetFile)],
+            progress: { done, total in seen.add("\(done)/\(total)") }
+        )
+        #expect(installed.originRecorded)
+        #expect(handheld.uploads.count == 2)
+        let codeRemote = try #require(handheld.uploads.first { $0.key.hasSuffix("/sky.gzl") })
+        let assetRemote = try #require(handheld.uploads.first { $0.key.hasSuffix("/io.gizlet.sky-assets-common.gzla") })
+        // Both files land in the exact same job folder under `/data/device/remote-uploads/<job>/`.
+        #expect(HandheldPath.parent(codeRemote.key) == HandheldPath.parent(assetRemote.key))
+        #expect(codeRemote.value == codeBytes && assetRemote.value == assetBytes)
+        let expectedTotal = codeBytes.count + assetBytes.count
+        #expect(seen.all.last == "\(expectedTotal)/\(expectedTotal)")
+
+        let origin = try #require(handheld.installs.last?["origin"] as? [String: Any])
+        let originAssets = try #require(origin["assets"] as? [[String: Any]])
+        #expect(originAssets.count == 1)
+        #expect(originAssets[0]["name"] as? String == "common")
+        #expect(originAssets[0]["mount"] as? String == "assets")
+        #expect(originAssets[0]["sha256"] as? String == sha256(of: assetBytes))
+        #expect((originAssets[0]["size"] as? NSNumber)?.uint64Value == UInt64(assetBytes.count))
+
+        // If `check` fails after uploading, the entire job folder is cleaned up.
+        struct Aborted: Error {}
+        await #expect(throws: Aborted.self) {
+            _ = try await link.install(
+                codeFile, uploads: "/data/device/remote-uploads", origin: HandheldOrigin(package),
+                assets: [HandheldAssetUpload(fileName: "io.gizlet.sky-assets-common.gzla", url: assetFile)],
+                check: { throw Aborted() }
+            )
+        }
+        #expect(handheld.log.contains("POST /api/delete"))
     }
 
     /// A small file read into memory; one past the limit is refused, not kept.
