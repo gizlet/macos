@@ -83,7 +83,7 @@ open Gizlet.xcodeproj         # run the Gizlet scheme
 xcodegen generate             # after changing project.yml
 ```
 
-The app bundles [gizlet-lan](https://github.com/gizlet/lan) for the [Virtual LAN](#virtual-lan): `scripts/fetch-lan.sh` downloads the universal release it pins by URL and SHA-256 (now v0.2.0) into `build/lan/`, and every build embeds it beside the app's executable, signed with the app, with `Contents/Library/LaunchDaemons/io.gizlet.lan.plist`; `GIZLET_LAN_BIN=/path/to/gizlet-lan` uses a local build instead, for development only.
+The app bundles [gizlet-lan](https://github.com/gizlet/lan) for the [Virtual LAN](#virtual-lan): `scripts/fetch-lan.sh` downloads the universal release it pins by URL and SHA-256 (now v0.2.0) into `build/lan/`, and every build embeds it beside the app's executable, signed with the app, with `Contents/Library/LaunchDaemons/io.gizlet.lan.plist`; `GIZLET_LAN_BIN=/path/to/gizlet-lan` uses a local build instead, for development only. Either way the script fails unless the binary is at least `LanControl.minimumDaemonVersion`, the hosting protocol the Launcher speaks.
 
 The app also bundles `gizlet-card`, the helper that reads and writes a card's data partition: `scripts/fetch-card-tool.sh` downloads the release it pins by URL and SHA-256 (now [v0.3.1](https://github.com/gizlet/card-tool/releases/tag/v0.3.1), universal) into `build/card-tool/`, and every build embeds it beside the app's executable and signs it with the app. `GIZLET_CARD_TOOL=/path/to/gizlet-card` makes that script use a local build instead, for development only; `ci.sh` and `release.sh` always use the pinned release.
 
