@@ -195,7 +195,8 @@ func waitUntil(_ timeout: Double = 5, _ condition: @MainActor () -> Bool) async 
 
 /// An app signed in to a fake gizlet.io, whose LAN page talks to `daemon`.
 @MainActor
-func makeApp(_ dir: URL, daemon: FakeLanDaemon, site: @escaping PublishSiteProtocol.Handler = { _ in (404, #"{"error":{"code":"not_found","message":"no"}}"#) }) -> (AppModel, String) {
+func makeApp(_ dir: URL, daemon: FakeLanDaemon, gateways: @escaping @Sendable () -> String = { gatewaysJSON },
+             site: @escaping PublishSiteProtocol.Handler = { _ in (404, #"{"error":{"code":"not_found","message":"no"}}"#) }) -> (AppModel, String) {
     let host = "lan\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(10)).test"
     setenv("GIZLET_MIRROR", "https://\(host)", 1)
     let app = AppModel(root: DataRoot(url: dir), tokens: MemoryTokenStore("tok-1"))
@@ -203,7 +204,7 @@ func makeApp(_ dir: URL, daemon: FakeLanDaemon, site: @escaping PublishSiteProto
     app.publishModel.session = PublishSiteProtocol.serve(host) { request in
         switch (request.method, request.path) {
         case ("GET", "/api/v1/me"): return (200, #"{"user":{"id":"u_1","name":"Idy","handle":"idy"}}"#)
-        case ("GET", "/api/v1/me/gateways"): return (200, gatewaysJSON)
+        case ("GET", "/api/v1/me/gateways"): return (200, gateways())
         case ("GET", "/api/v1/gateways/gw_a/members"):
             return (200, #"{"gateway_id":"gw_a","rev":1,"members":[{"user_id":"u_1","handle":"idy","name":"Idy","role":"admin","status":"active"},{"user_id":"u_9","handle":"eve","name":"Eve","role":"member","status":"pending_admin"}]}"#)
         default: return site(request)
@@ -384,6 +385,88 @@ struct LanModelTests {
         #expect(lan.takeover == nil)
         #expect(lan.problem("gw_a")?.text == app.l.lanEndedTakenOver)
         #expect(lan.problem("gw_a")?.ended == true)
+    }
+
+    @MainActor
+    @Test("taking over goes ahead though the alert cleared the LAN before its button acted")
+    func takeoverConfirmedFromTheAlert() async throws {
+        let dir = try tempDir("alert")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let daemon = try FakeLanDaemon()
+        defer { daemon.stop() }
+        let (app, _) = makeApp(dir, daemon: daemon)
+        let lan = app.lanModel!
+        await lan.reloadList()
+        await lan.refreshDaemon()
+
+        let arcade = try #require(lan.gateway("gw_b"))
+        lan.setHosting(arcade, on: true)
+        let shown = try #require(lan.takeover)
+        // What SwiftUI does: the binding goes false first, then the button runs with the alert's LAN.
+        lan.takeover = nil
+        lan.confirmTakeover(shown)
+        try await waitUntil { lan.switching.isEmpty }
+        let start = try #require(daemon.requests("host_start").first)
+        #expect(start["gateway_id"] as? String == "gw_b")
+        #expect(start["takeover"] as? Bool == true)
+    }
+
+    @MainActor
+    @Test("LANs switched on at the same moment get subnets of their own")
+    func concurrentStartsGetTheirOwnSubnets() async throws {
+        let dir = try tempDir("together")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let daemon = try FakeLanDaemon()
+        defer { daemon.stop() }
+        let (app, _) = makeApp(dir, daemon: daemon)
+        let lan = app.lanModel!
+        // A slow look at the computer, so both starts probe before either keeps its number.
+        lan.interfaceAddresses = {
+            Thread.sleep(forTimeInterval: 0.3)
+            return ["127.0.0.1"]
+        }
+        await lan.reloadList()
+        await lan.refreshDaemon()
+
+        lan.setHosting(try #require(lan.gateway("gw_a")), on: true)
+        lan.confirmTakeover(try #require(lan.gateway("gw_b")))
+        try await waitUntil { lan.switching.isEmpty }
+        let nets = daemon.requests("host_start").compactMap { $0["net"] as? Int }
+        #expect(nets.count == 2)
+        #expect(Set(nets).count == 2)
+        #expect(Set(LanNetStore(device: app.root.device).load().values) == Set(nets))
+    }
+
+    @MainActor
+    @Test("a change waits out a list read already on its way and shows what it did")
+    func aChangeIsNotUndoneByAnOlderRead() async throws {
+        let dir = try tempDir("reread")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let daemon = try FakeLanDaemon()
+        defer { daemon.stop() }
+        let reads = Counter()
+        let hold = DispatchSemaphore(value: 0)
+        let (app, _) = makeApp(dir, daemon: daemon, gateways: {
+            // The first read is slow and from before the reset; later ones see the new code.
+            if reads.next() == 1 {
+                _ = hold.wait(timeout: .now() + 10)
+                return gatewaysJSON
+            }
+            return gatewaysJSON.replacingOccurrences(of: "GW-AAAA-AAAA", with: "GW-NEWW-CODE")
+        }) { request in
+            request.method == "PATCH" ? (200, #"{"id":"gw_a","name":"Club","role":"admin","join_code":"GW-NEWW-CODE"}"#) : (404, #"{"error":{"code":"not_found","message":"no"}}"#)
+        }
+        let lan = app.lanModel!
+
+        let poll = Task { await lan.reloadList() }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let reset = Task { await lan.resetJoinCode("gw_a") }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        hold.signal()
+        await poll.value
+        await reset.value
+        #expect(lan.gateway("gw_a")?.joinCode == "GW-NEWW-CODE")
+        #expect(reads.value >= 2)
     }
 
     @MainActor
@@ -693,4 +776,11 @@ private final class Calls: @unchecked Sendable {
     private var list: [String] = []
     func add(_ call: String) { lock.withLock { list.append(call) } }
     var all: [String] { lock.withLock { list } }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func next() -> Int { lock.withLock { count += 1; return count } }
+    var value: Int { lock.withLock { count } }
 }

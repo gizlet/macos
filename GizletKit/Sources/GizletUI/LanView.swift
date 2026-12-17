@@ -132,11 +132,14 @@ private struct LanList: View {
         } message: { _ in
             Text(l.lanLeaveBody)
         }
+        // The alert clears `takeover` as it closes, before its button acts: the button gets the
+        // LAN the alert was presenting.
         .alert(lan.takeover.map { l.lanTakeoverTitle($0.name) } ?? "",
-               isPresented: Binding(get: { lan.takeover != nil }, set: { if !$0 { lan.takeover = nil } })) {
-            Button(l.lanTakeoverConfirm) { lan.confirmTakeover() }
-            Button(l.lanCancel, role: .cancel) { lan.takeover = nil }
-        } message: {
+               isPresented: Binding(get: { lan.takeover != nil }, set: { if !$0 { lan.takeover = nil } }),
+               presenting: lan.takeover) { gateway in
+            Button(l.lanTakeoverConfirm) { lan.confirmTakeover(gateway) }
+            Button(l.lanCancel, role: .cancel) {}
+        } message: { _ in
             Text(l.lanTakeoverBody)
         }
     }

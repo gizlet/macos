@@ -86,7 +86,8 @@ public final class LanModel {
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var wakeRequested = false
     @ObservationIgnored private var nextListLoad = Date.distantPast
-    @ObservationIgnored private var listLoading = false
+    @ObservationIgnored private var listRun: Task<Void, Never>?
+    @ObservationIgnored private var listAgain = false
     @ObservationIgnored private var netsLoaded = false
     @ObservationIgnored private var accountKey: String?
     @ObservationIgnored private var restartTried = false
@@ -331,10 +332,28 @@ public final class LanModel {
     }
 
     /// Reads the account's LANs, invites and requests, and who asks to join the LANs it owns.
+    /// Asked while a read is on its way, it waits for that one and then for a read of its own,
+    /// so what a change just did is never overwritten by an answer from before it.
     public func reloadList() async {
-        guard isSignedIn, !listLoading else { return }
-        listLoading = true
-        defer { listLoading = false }
+        guard isSignedIn else { return }
+        if let running = listRun {
+            listAgain = true
+            await running.value
+            return
+        }
+        let run = Task { @MainActor [weak self] in
+            guard let self else { return }
+            repeat {
+                listAgain = false
+                await loadListOnce()
+            } while listAgain && isSignedIn
+        }
+        listRun = run
+        await run.value
+        listRun = nil
+    }
+
+    private func loadListOnce() async {
         nextListLoad = Date().addingTimeInterval(15)
         guard let client = publish?.client else { return }
         let token = publish?.sessionToken
@@ -435,8 +454,10 @@ public final class LanModel {
         }
     }
 
-    public func confirmTakeover() {
-        guard let gateway = takeover else { return }
+    /// Takes hosting over from the other computer. The alert passes the LAN it showed: it has
+    /// already cleared `takeover` by the time its button acts.
+    public func confirmTakeover(_ gateway: LanGateway? = nil) {
+        guard let gateway = gateway ?? takeover else { return }
         takeover = nil
         startHosting(gateway, takeover: true)
     }
@@ -593,23 +614,35 @@ public final class LanModel {
     /// The LAN's n: the one it got before if that can still be used, else the smallest free one, kept for next time.
     func allocateNet(for id: String, avoiding: Set<Int> = []) async throws -> Int {
         loadNetsIfNeeded()
+        let addresses = interfaceAddresses, portFree = portFree
+        // Several LANs may start at once: what another one reserved while this one probed the
+        // computer counts, so the pick is checked again, and kept, once the probe is back.
+        for _ in 0..<8 {
+            let taken = takenNets(except: id, avoiding: avoiding)
+            let stored = nets[id]
+            let picked: Int? = await Task.detached(priority: .userInitiated) {
+                let interfaces = addresses()
+                let usable = { (n: Int) in LanNets.isFree(n, interfaceAddresses: interfaces, portFree: portFree) }
+                if let stored, !taken.contains(stored), usable(stored) { return stored }
+                return LanNets.pick(taken: taken, usable: usable)
+            }.value
+            guard let picked else { throw LanAllocationError.noFreeSubnet }
+            guard !takenNets(except: id, avoiding: avoiding).contains(picked) else { continue }
+            if nets[id] != picked {
+                nets[id] = picked
+                try? netStore.save(nets)
+            }
+            return picked
+        }
+        throw LanAllocationError.noFreeSubnet
+    }
+
+    /// The numbers other LANs keep here or host on now, and the ones to avoid.
+    private func takenNets(except id: String, avoiding: Set<Int>) -> Set<Int> {
         var taken = Set(nets.filter { $0.key != id }.map(\.value))
         taken.formUnion(hosts.values.filter { $0.gatewayID != id && $0.isLive }.map(\.net))
         taken.formUnion(avoiding)
-        let stored = nets[id]
-        let addresses = interfaceAddresses, portFree = portFree
-        let picked: Int? = await Task.detached(priority: .userInitiated) {
-            let interfaces = addresses()
-            let usable = { (n: Int) in LanNets.isFree(n, interfaceAddresses: interfaces, portFree: portFree) }
-            if let stored, !taken.contains(stored), usable(stored) { return stored }
-            return LanNets.pick(taken: taken, usable: usable)
-        }.value
-        guard let picked else { throw LanAllocationError.noFreeSubnet }
-        if nets[id] != picked {
-            nets[id] = picked
-            try? netStore.save(nets)
-        }
-        return picked
+        return taken
     }
 
     private func forgetNet(_ id: String) {
