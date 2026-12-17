@@ -1298,3 +1298,314 @@ public func parseServerDate(_ text: String) -> Date? {
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     return formatter.date(from: text)
 }
+
+// MARK: Virtual LAN (gizlet.io Gateways)
+
+/// A Virtual LAN the account owns (`role` `admin`) or joined (`member`), from `GET /api/v1/me/gateways`.
+/// gizlet.io calls a LAN a Gateway.
+public struct LanGateway: Decodable, Equatable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var ownerUserID: String
+    public var ownerHandle: String?
+    public var ownerName: String
+    /// `admin` (the owner) or `member`.
+    public var role: String
+    /// Set for the owner only.
+    public var joinCode: String?
+    public var acceptApplies: Bool
+    public var maxDevices: Int
+    public var memberCount: Int
+    /// People waiting for the owner's approval; 0 for members.
+    public var pendingCount: Int
+    /// Some computer sent a host heartbeat within the last 2 minutes.
+    public var online: Bool
+
+    public var isOwner: Bool { role == "admin" }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, role, online
+        case ownerUserID = "owner_user_id"
+        case ownerHandle = "owner_handle"
+        case ownerName = "owner_name"
+        case joinCode = "join_code"
+        case acceptApplies = "accept_applies"
+        case maxDevices = "max_devices"
+        case memberCount = "member_count"
+        case pendingCount = "pending_count"
+    }
+
+    public init(id: String, name: String, ownerUserID: String = "", ownerHandle: String? = nil, ownerName: String = "", role: String = "admin",
+                joinCode: String? = nil, acceptApplies: Bool = true, maxDevices: Int = 8, memberCount: Int = 1, pendingCount: Int = 0, online: Bool = false) {
+        self.id = id
+        self.name = name
+        self.ownerUserID = ownerUserID
+        self.ownerHandle = ownerHandle
+        self.ownerName = ownerName
+        self.role = role
+        self.joinCode = joinCode
+        self.acceptApplies = acceptApplies
+        self.maxDevices = maxDevices
+        self.memberCount = memberCount
+        self.pendingCount = pendingCount
+        self.online = online
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        ownerUserID = try c.decodeIfPresent(String.self, forKey: .ownerUserID) ?? ""
+        ownerHandle = try c.decodeIfPresent(String.self, forKey: .ownerHandle)
+        ownerName = try c.decodeIfPresent(String.self, forKey: .ownerName) ?? ""
+        role = try c.decodeIfPresent(String.self, forKey: .role) ?? "member"
+        joinCode = try c.decodeIfPresent(String.self, forKey: .joinCode)
+        acceptApplies = try c.decodeIfPresent(Bool.self, forKey: .acceptApplies) ?? false
+        maxDevices = try c.decodeIfPresent(Int.self, forKey: .maxDevices) ?? 0
+        memberCount = try c.decodeIfPresent(Int.self, forKey: .memberCount) ?? 0
+        pendingCount = try c.decodeIfPresent(Int.self, forKey: .pendingCount) ?? 0
+        online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
+    }
+}
+
+/// Someone invited the account into their LAN.
+public struct LanInvite: Decodable, Equatable, Sendable, Identifiable {
+    public var gatewayID: String
+    public var gatewayName: String
+    public var ownerUserID: String
+    public var ownerHandle: String?
+    public var ownerName: String
+    public var invitedByHandle: String?
+    public var online: Bool
+
+    public var id: String { gatewayID }
+
+    enum CodingKeys: String, CodingKey {
+        case online
+        case gatewayID = "gateway_id"
+        case gatewayName = "gateway_name"
+        case ownerUserID = "owner_user_id"
+        case ownerHandle = "owner_handle"
+        case ownerName = "owner_name"
+        case invitedByHandle = "invited_by_handle"
+    }
+
+    public init(gatewayID: String, gatewayName: String, ownerUserID: String = "", ownerHandle: String? = nil, ownerName: String = "", invitedByHandle: String? = nil, online: Bool = false) {
+        self.gatewayID = gatewayID
+        self.gatewayName = gatewayName
+        self.ownerUserID = ownerUserID
+        self.ownerHandle = ownerHandle
+        self.ownerName = ownerName
+        self.invitedByHandle = invitedByHandle
+        self.online = online
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        gatewayID = try c.decode(String.self, forKey: .gatewayID)
+        gatewayName = try c.decodeIfPresent(String.self, forKey: .gatewayName) ?? gatewayID
+        ownerUserID = try c.decodeIfPresent(String.self, forKey: .ownerUserID) ?? ""
+        ownerHandle = try c.decodeIfPresent(String.self, forKey: .ownerHandle)
+        ownerName = try c.decodeIfPresent(String.self, forKey: .ownerName) ?? ""
+        invitedByHandle = try c.decodeIfPresent(String.self, forKey: .invitedByHandle)
+        online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
+    }
+}
+
+/// The account asked to join someone's LAN and waits for the owner's approval.
+public struct LanApplication: Decodable, Equatable, Sendable, Identifiable {
+    public var gatewayID: String
+    public var gatewayName: String
+    public var ownerUserID: String
+    public var ownerHandle: String?
+    public var ownerName: String
+
+    public var id: String { gatewayID }
+
+    enum CodingKeys: String, CodingKey {
+        case gatewayID = "gateway_id"
+        case gatewayName = "gateway_name"
+        case ownerUserID = "owner_user_id"
+        case ownerHandle = "owner_handle"
+        case ownerName = "owner_name"
+    }
+
+    public init(gatewayID: String, gatewayName: String, ownerUserID: String = "", ownerHandle: String? = nil, ownerName: String = "") {
+        self.gatewayID = gatewayID
+        self.gatewayName = gatewayName
+        self.ownerUserID = ownerUserID
+        self.ownerHandle = ownerHandle
+        self.ownerName = ownerName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        gatewayID = try c.decode(String.self, forKey: .gatewayID)
+        gatewayName = try c.decodeIfPresent(String.self, forKey: .gatewayName) ?? gatewayID
+        ownerUserID = try c.decodeIfPresent(String.self, forKey: .ownerUserID) ?? ""
+        ownerHandle = try c.decodeIfPresent(String.self, forKey: .ownerHandle)
+        ownerName = try c.decodeIfPresent(String.self, forKey: .ownerName) ?? ""
+    }
+}
+
+/// The account's LANs, the invites waiting for it and the requests it sent.
+public struct LanGatewayList: Decodable, Equatable, Sendable {
+    public var gateways: [LanGateway]
+    public var invites: [LanInvite]
+    public var applications: [LanApplication]
+
+    enum CodingKeys: String, CodingKey { case gateways, invites, applications }
+
+    public init(gateways: [LanGateway] = [], invites: [LanInvite] = [], applications: [LanApplication] = []) {
+        self.gateways = gateways
+        self.invites = invites
+        self.applications = applications
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        gateways = try c.decodeIfPresent([LanGateway].self, forKey: .gateways) ?? []
+        invites = try c.decodeIfPresent([LanInvite].self, forKey: .invites) ?? []
+        applications = try c.decodeIfPresent([LanApplication].self, forKey: .applications) ?? []
+    }
+}
+
+/// One person in a LAN the account owns.
+public struct LanMember: Decodable, Equatable, Sendable, Identifiable {
+    public var userID: String
+    public var handle: String?
+    public var name: String
+    /// `admin` (the owner) or `member`.
+    public var role: String
+    /// `pending_admin` (asked to join), `pending_user` (invited, not accepted yet), `active` or `kicked`.
+    public var status: String
+
+    public var id: String { userID }
+
+    enum CodingKeys: String, CodingKey {
+        case handle, name, role, status
+        case userID = "user_id"
+    }
+
+    public init(userID: String, handle: String? = nil, name: String = "", role: String = "member", status: String = "active") {
+        self.userID = userID
+        self.handle = handle
+        self.name = name
+        self.role = role
+        self.status = status
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        userID = try c.decode(String.self, forKey: .userID)
+        handle = try c.decodeIfPresent(String.self, forKey: .handle)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        role = try c.decodeIfPresent(String.self, forKey: .role) ?? "member"
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "active"
+    }
+}
+
+/// What asking to join with a join code did: joined right away (`active`) or waits for the owner (`pending_admin`).
+public struct LanApplyResult: Decodable, Equatable, Sendable {
+    public var gatewayID: String
+    public var gatewayName: String
+    public var status: String
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case gatewayID = "gateway_id"
+        case gatewayName = "gateway_name"
+    }
+
+    public init(gatewayID: String, gatewayName: String, status: String) {
+        self.gatewayID = gatewayID
+        self.gatewayName = gatewayName
+        self.status = status
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        gatewayID = try c.decodeIfPresent(String.self, forKey: .gatewayID) ?? ""
+        gatewayName = try c.decodeIfPresent(String.self, forKey: .gatewayName) ?? ""
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "pending_admin"
+    }
+}
+
+/// A change to a LAN's settings (`PATCH /api/v1/gateways/{id}`); nil fields stay as they are.
+public struct LanGatewayChange: Encodable, Equatable, Sendable {
+    public var name: String?
+    public var acceptApplies: Bool?
+    public var maxDevices: Int?
+    public var resetJoinCode: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case acceptApplies = "accept_applies"
+        case maxDevices = "max_devices"
+        case resetJoinCode = "reset_join_code"
+    }
+
+    public init(name: String? = nil, acceptApplies: Bool? = nil, maxDevices: Int? = nil, resetJoinCode: Bool? = nil) {
+        self.name = name
+        self.acceptApplies = acceptApplies
+        self.maxDevices = maxDevices
+        self.resetJoinCode = resetJoinCode
+    }
+}
+
+/// The account's Virtual LANs, managed the same way the website's account page does.
+extension PublishClient {
+    public func lanGateways() async throws -> LanGatewayList {
+        try await send("GET", "/v1/me/gateways")
+    }
+
+    public func createLanGateway(name: String) async throws -> LanGateway {
+        try await send("POST", "/v1/gateways", body: ["name": name])
+    }
+
+    /// Asks to join someone's LAN with its join code.
+    public func applyToLanGateway(joinCode: String) async throws -> LanApplyResult {
+        try await send("POST", "/v1/gateways/apply", body: ["join_code": joinCode.trimmingCharacters(in: .whitespacesAndNewlines)])
+    }
+
+    public func updateLanGateway(_ id: String, _ change: LanGatewayChange) async throws -> LanGateway {
+        try await send("PATCH", try lanPath(id), body: change)
+    }
+
+    public func deleteLanGateway(_ id: String) async throws {
+        let _: Empty = try await send("DELETE", try lanPath(id))
+    }
+
+    public func lanGatewayMembers(_ id: String) async throws -> [LanMember] {
+        struct Answer: Decodable { var members: [LanMember] }
+        let answer: Answer = try await send("GET", "\(try lanPath(id))/members")
+        return answer.members
+    }
+
+    public func inviteToLanGateway(_ id: String, handle: String) async throws {
+        let bare = handle.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+        let _: Empty = try await send("POST", "\(try lanPath(id))/invite", body: ["handle": bare])
+    }
+
+    /// The owner approves someone who asked to join; the account accepts an invite to it with its own user id.
+    public func approveLanMember(_ id: String, userID: String) async throws {
+        let _: Empty = try await send("POST", "\(try lanPath(id))/members/\(try lanSegment(userID))/approve", body: [String: String]())
+    }
+
+    /// The owner removes a member, rejects a request or cancels an invite; with its own user id the
+    /// account leaves, declines an invite or withdraws its request.
+    public func removeLanMember(_ id: String, userID: String) async throws {
+        let _: Empty = try await send("DELETE", "\(try lanPath(id))/members/\(try lanSegment(userID))")
+    }
+
+    private func lanPath(_ id: String) throws -> String {
+        "/v1/gateways/\(try lanSegment(id))"
+    }
+
+    private func lanSegment(_ id: String) throws -> String {
+        guard id.range(of: #"^[A-Za-z0-9_-]{1,128}$"#, options: .regularExpression) != nil else {
+            throw PublishAPIError(status: 400, code: "bad_id", message: "\(id) is not an id")
+        }
+        return id
+    }
+}

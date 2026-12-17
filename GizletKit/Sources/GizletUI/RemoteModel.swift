@@ -357,10 +357,10 @@ public final class RemoteModel {
         probeTask = Task { [weak self] in await self?.search(generation: generation) }
     }
 
-    /// Handhelds discovered via the active Virtual LAN (`lan_key` -> `10.199.0.x`), pushed by `LanModel`.
+    /// The owner's handhelds online in a LAN this computer hosts (`lan_key` -> `10.199.n.x`), pushed by `LanModel`.
     private var virtualLanAddresses: [String: String] = [:]
 
-    /// Updates Virtual LAN peer `(lan_key -> 10.199.0.x)` addresses and triggers a re-probe when changed.
+    /// Updates Virtual LAN peer `(lan_key -> 10.199.n.x)` addresses and triggers a re-probe when changed.
     func updateVirtualLanPeers(_ peers: [String: String]) {
         guard peers != virtualLanAddresses else { return }
         virtualLanAddresses = peers

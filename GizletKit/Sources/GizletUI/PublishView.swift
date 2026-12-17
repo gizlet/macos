@@ -85,7 +85,8 @@ private struct SignInPanel: View {
     }
 }
 
-private struct CodePanel: View {
+/// The device-flow code to confirm in the browser, while signing in.
+struct CodePanel: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
     let code: DeviceCode
