@@ -1593,9 +1593,13 @@ extension PublishClient {
     }
 
     /// The owner removes a member, rejects a request or cancels an invite; with its own user id the
-    /// account leaves, declines an invite or withdraws its request.
-    public func removeLanMember(_ id: String, userID: String) async throws {
-        let _: Empty = try await send("DELETE", "\(try lanPath(id))/members/\(try lanSegment(userID))")
+    /// account leaves, declines an invite or withdraws its request. With `status`, only while the
+    /// membership still has it, which gizlet.io checks with the removal itself: otherwise it removes
+    /// nobody and answers `status_changed`, so an invite accepted or a request approved meanwhile is
+    /// not turned into removing a member.
+    public func removeLanMember(_ id: String, userID: String, status: String? = nil) async throws {
+        let query = status.map { [URLQueryItem(name: "status", value: $0)] } ?? []
+        let _: Empty = try await send("DELETE", "\(try lanPath(id))/members/\(try lanSegment(userID))", query: query)
     }
 
     private func lanPath(_ id: String) throws -> String {
