@@ -763,11 +763,47 @@ struct LanModelTests {
         #expect(seen.contains("POST /api/v1/gateways"))
         #expect(seen.contains("DELETE /api/v1/gateways/gw_c/members/u_1"))
         #expect(seen.contains("DELETE /api/v1/gateways/gw_b"))
+        // Leaving names the status the page showed, for gizlet.io to check with the removal.
+        let left = try #require(PublishSiteProtocol.requests(to: host).first { $0.method == "DELETE" && $0.path == "/api/v1/gateways/gw_c/members/u_1" })
+        #expect(left.url?.query == "status=active")
         let invite = try #require(PublishSiteProtocol.requests(to: host).first { $0.path == "/api/v1/gateways/gw_a/invite" })
         #expect((try JSONSerialization.jsonObject(with: invite.body) as? [String: String]) == ["handle": "bo"])
         let patch = try #require(PublishSiteProtocol.requests(to: host).first { $0.method == "PATCH" })
         let change = try #require(try JSONSerialization.jsonObject(with: patch.body) as? [String: Any])
         #expect(change.count == 2 && change["name"] as? String == "Club 2" && change["max_devices"] as? Int == 12)
+    }
+
+    @MainActor
+    @Test("a removal that changed meanwhile removes nobody and shows it as it is now")
+    func removalThatChangedMeanwhile() async throws {
+        let dir = try tempDir("changed")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let daemon = try FakeLanDaemon()
+        defer { daemon.stop() }
+        // Eve was approved on the website after the sheet read her request: gizlet.io, given the status
+        // the row shows, rejects nobody.
+        let (app, host) = makeApp(dir, daemon: daemon) { request in
+            switch (request.method, request.path) {
+            case ("DELETE", "/api/v1/gateways/gw_a/members/u_9"):
+                return (409, #"{"error":{"code":"status_changed","message":"this membership is active now; nothing was removed","status":"active"}}"#)
+            default: return (404, #"{"error":{"code":"not_found","message":"no"}}"#)
+            }
+        }
+        let lan = app.lanModel!
+        try await waitUntil { app.publishModel.accountInfo?.id == "u_1" }
+        await lan.reloadList()
+        lan.openMembers(try #require(lan.gateway("gw_a")))
+        try await waitUntil { lan.membersLoaded }
+        let eve = try #require(lan.members.first { $0.userID == "u_9" })
+        let readsBefore = PublishSiteProtocol.requests(to: host).filter { $0.path == "/api/v1/gateways/gw_a/members" }.count
+
+        await lan.remove(eve, from: "gw_a")
+
+        #expect(lan.note?.text == app.l.lanErrChanged)
+        let removal = try #require(PublishSiteProtocol.requests(to: host).first { $0.method == "DELETE" })
+        #expect(removal.url?.query == "status=pending_admin")
+        // The list and the sheet read the members again, to show her as she is now.
+        #expect(PublishSiteProtocol.requests(to: host).filter { $0.path == "/api/v1/gateways/gw_a/members" }.count > readsBefore)
     }
 }
 

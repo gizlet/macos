@@ -180,6 +180,10 @@ extension Localizer {
     var lanErrAlreadyPending: String { self("Your request is waiting for approval", "你的申请还在等批准", "申請は承認待ちです", "你的申請還在等批准") }
     var lanErrBadJoinCode: String { self("Check the join code", "申请码格式不对", "参加コードを確認してください", "申請碼格式不對") }
     var lanErrUserNotFound: String { self("No account has that handle", "没有这个用户名的账号", "そのハンドルのアカウントはありません", "沒有這個使用者名稱的帳號") }
+    var lanErrChanged: String {
+        self("This just changed, so nothing was done. Check it again.", "刚刚有了变化，这次没有改动。请再确认一下。",
+             "ちょうど状態が変わったため、何も変更していません。もう一度確認してください。", "剛剛有了變化，這次沒有變更。請再確認一下。")
+    }
     var lanErrAlreadyInvited: String { self("Already invited; waiting for them", "已经邀请过了，等对方接受", "招待済みです。承諾を待っています", "已經邀請過了，等對方接受") }
     var lanErrSelfInvite: String { self("You can't invite yourself", "不能邀请自己", "自分は招待できません", "不能邀請自己") }
     var lanErrBadHandle: String { self("Check the handle", "用户名格式不对", "ハンドルを確認してください", "使用者名稱格式不對") }

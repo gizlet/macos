@@ -677,6 +677,11 @@ public final class LanModel {
             return .failed(l.lanFailAuth)
         } catch {
             guard token == publish?.sessionToken else { return .stale }
+            if (error as? PublishAPIError)?.code == "status_changed" {
+                // It changed in the meantime and gizlet.io did nothing: show it as it is now.
+                await reloadList()
+                if reloadMembers { await loadMembers() }
+            }
             return .failed(errorText?(error) ?? lanError(error))
         }
         guard token == publish?.sessionToken else { return .stale }
@@ -700,6 +705,7 @@ public final class LanModel {
         case "bad_handle": return l.lanErrBadHandle
         case "bad_name": return l.lanBadName
         case "too_many_gateways": return l.lanTooMany
+        case "status_changed": return l.lanErrChanged
         default: return l.publishError(error)
         }
     }
@@ -770,26 +776,29 @@ public final class LanModel {
 
     public func declineInvite(_ invite: LanInvite) async {
         guard let me = myUserID else { return report(.failed(l.lanFailAuth)) }
-        report(await manage { try await $0.removeLanMember(invite.gatewayID, userID: me) })
+        report(await manage { try await $0.removeLanMember(invite.gatewayID, userID: me, status: "pending_user") })
     }
 
     public func leave(_ gateway: LanGateway) async {
         guard let me = myUserID else { return report(.failed(l.lanFailAuth)) }
-        report(await manage { try await $0.removeLanMember(gateway.id, userID: me) })
+        report(await manage { try await $0.removeLanMember(gateway.id, userID: me, status: "active") })
     }
 
     public func withdraw(_ application: LanApplication) async {
         guard let me = myUserID else { return report(.failed(l.lanFailAuth)) }
-        report(await manage { try await $0.removeLanMember(application.gatewayID, userID: me) })
+        report(await manage { try await $0.removeLanMember(application.gatewayID, userID: me, status: "pending_admin") })
     }
 
     public func approve(_ member: LanMember, in gatewayID: String) async {
         report(await manage(reloadMembers: membersOf == gatewayID) { try await $0.approveLanMember(gatewayID, userID: member.userID) })
     }
 
-    /// Removes a member, rejects a request or cancels an invite.
+    /// Removes a member, rejects a request or cancels an invite, only while they are still as their row
+    /// shows them: one who accepted an invite or was approved meanwhile is not removed unconfirmed.
     public func remove(_ member: LanMember, from gatewayID: String) async {
-        report(await manage(reloadMembers: membersOf == gatewayID) { try await $0.removeLanMember(gatewayID, userID: member.userID) })
+        report(await manage(reloadMembers: membersOf == gatewayID) {
+            try await $0.removeLanMember(gatewayID, userID: member.userID, status: member.status)
+        })
     }
 
     // MARK: The members sheet
