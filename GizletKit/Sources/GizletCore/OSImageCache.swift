@@ -37,10 +37,14 @@ public struct OSImageCache: Sendable {
             for model in (try? files.contentsOfDirectory(atPath: folder.path)) ?? [] {
                 let boardFolder = folder.appendingPathComponent(model)
                 guard let board = OSBoard(vendor: vendor, model: model),
-                      let image = receipt(in: boardFolder)?.image(in: boardFolder),
+                      var image = receipt(in: boardFolder)?.image(in: boardFolder),
                       let attributes = try? files.attributesOfItem(atPath: image.url.path),
                       attributes[.type] as? FileAttributeType == .typeRegular,
                       attributes[.size] as? UInt64 == image.size else { continue }
+                // Receipts cached by older versions before multi-SoC support marked non-RK3326 images false.
+                if !image.isGizletR36S, ImagePreparer.looksLikeGizletOS(image.url) {
+                    image.isGizletR36S = true
+                }
                 installed[board] = image
             }
         }
@@ -49,7 +53,12 @@ public struct OSImageCache: Sendable {
 
     public func discard(_ board: OSBoard, ifMatching image: PreparedImage) throws {
         let folder = root.appendingPathComponent(board.id, isDirectory: true)
-        guard receipt(in: folder)?.image(in: folder) == image else { return }
+        // Compare stable image identity rather than `isGizletR36S`, which `installed()` may heal in memory for legacy receipts.
+        guard let current = receipt(in: folder)?.image(in: folder),
+              current.url == image.url,
+              current.size == image.size,
+              current.sha256 == image.sha256,
+              current.releaseTag == image.releaseTag else { return }
         try FileManager.default.removeItem(at: folder.appendingPathComponent("current.json"))
         try? FileManager.default.removeItem(at: image.url)
     }

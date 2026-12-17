@@ -238,6 +238,8 @@ public final class CardModel {
     public private(set) var onCard: [CardChange] = []
     /// The image written with a new system update.
     private var systemImage: PreparedImage?
+    /// The board selection captured when staging a system update (`nil` preserves the card's setting).
+    private(set) var systemBoardSelection: BoardSelection?
     public private(set) var preparingSystem = false
     /// Store updates of the card's apps, asked for its target and each app's channel.
     public private(set) var cardUpdates: [String: StoreUpdateStatus] = [:]
@@ -263,6 +265,11 @@ public final class CardModel {
     public private(set) var eraseImageFeatures: Set<String>?
     public private(set) var eraseBoardCatalog: BoardCatalog?
     public var eraseBoardSelection: BoardSelection = .auto
+    /// Optional explicit Start board override for Update System (`nil` preserves the card's
+    /// existing `dtbs/selection.txt` / migrates legacy `force-*` on same-SoC updates, and keeps
+    /// the target image's default on cross-SoC updates).
+    public var updateBoardSelection: BoardSelection?
+    private var lastUpdateBoardDisk: DiskIdentity?
 
     // Files
     public private(set) var profileID: String?
@@ -361,6 +368,13 @@ public final class CardModel {
             choices.append(BoardChoice(selection: .dtb(selected.lowercased()), name: selected.lowercased(), hint: nil, isMissing: true))
         }
         return choices
+    }
+
+    func resetUpdateBoardIfDiskChanged(_ disk: DiskInfo) {
+        if lastUpdateBoardDisk != disk.identity {
+            lastUpdateBoardDisk = disk.identity
+            updateBoardSelection = nil
+        }
     }
 
     func loadPreview(_ disk: DiskInfo) async {
@@ -483,6 +497,7 @@ public final class CardModel {
     /// "Open This Card…": one administrator password, then the card's apps, system and files.
     public func open(_ disk: DiskInfo) async {
         guard session == nil, !isBusy, let tool else { return }
+        resetUpdateBoardIfDiskChanged(disk)
         phase = .opening
         defer { finishRun() }
         do {
@@ -551,6 +566,7 @@ public final class CardModel {
         onCard = []
         handheld.collectGarbage()
         systemImage = nil
+        systemBoardSelection = nil
         cardUpdates = [:]
         awaitingUpdate = []
         awaitingFavorite = []
@@ -872,7 +888,10 @@ public final class CardModel {
                 changes.removeAll { $0.key == runtimeID }
             }
         }
-        if key == CardChange.systemKey { systemImage = nil }
+        if key == CardChange.systemKey {
+            systemImage = nil
+            systemBoardSelection = nil
+        }
         handheld.collectGarbage()
     }
 
@@ -1490,10 +1509,83 @@ public final class CardModel {
 
     // MARK: System
 
+    /// The user-selected release/cache board used for system updates.
+    public var systemBoard: OSBoard? { flash.cardBoard }
+
+    /// The user-selected release/cache board used to update `disk`.
+    public func systemBoard(for disk: DiskInfo? = nil) -> OSBoard? { flash.cardBoard }
+
+    /// The downloaded image a system update writes, with its release.
+    public func systemSource(for disk: DiskInfo? = nil) -> (image: PreparedImage, tag: String)? {
+        guard let board = flash.cardBoard,
+              let image = flash.installedImage(for: board),
+              let tag = image.releaseTag,
+              image.isGizletR36S else { return nil }
+        return (image, tag)
+    }
+
     /// The downloaded image a system update writes, with its release.
     public var systemSource: (image: PreparedImage, tag: String)? {
-        guard let image = flash.cachedImage, let tag = image.releaseTag, image.isGizletR36S else { return nil }
-        return (image, tag)
+        systemSource(for: nil)
+    }
+
+    /// Resolves `eraseBoardSelection` against `catalog`, guaranteeing `.auto` is never sent
+    /// to an image with `supportsAuto == false` and unknown DTBs fall back to `catalog.defaultSelection`.
+    public func resolvedBoardSelection(for catalog: BoardCatalog?) -> BoardSelection? {
+        guard let catalog else { return nil }
+        switch eraseBoardSelection {
+        case .auto:
+            return catalog.supportsAuto ? .auto : catalog.defaultSelection
+        case .dtb(let selected):
+            let valid = catalog.boards.contains { $0.dtb.caseInsensitiveCompare(selected) == .orderedSame }
+            return valid ? .dtb(selected.lowercased()) : catalog.defaultSelection
+        }
+    }
+
+    /// Resolves `updateBoardSelection` against `catalog`: `nil` preserves the card's existing
+    /// `dtbs/selection.txt` (or migrates legacy `force-*`) on same-SoC updates and uses the
+    /// target image's default on cross-SoC updates.
+    public func resolvedUpdateBoardSelection(for catalog: BoardCatalog?) -> BoardSelection? {
+        guard let catalog, let updateBoardSelection else { return nil }
+        switch updateBoardSelection {
+        case .auto:
+            return catalog.supportsAuto ? .auto : nil
+        case .dtb(let selected):
+            let valid = catalog.boards.contains { $0.dtb.caseInsensitiveCompare(selected) == .orderedSame }
+            return valid ? .dtb(selected.lowercased()) : nil
+        }
+    }
+
+    /// Display name for a catalog's default board selection (e.g. "Auto-detect" or "Anbernic RG35XX Plus").
+    public func defaultBoardDisplayName(for catalog: BoardCatalog, _ l: Localizer) -> String {
+        switch catalog.defaultSelection {
+        case .auto:
+            return l("Auto-detect", "自动识别", "自動判定", "自動偵測")
+        case .dtb(let dtb):
+            return catalog.boards.first(where: { $0.dtb.caseInsensitiveCompare(dtb) == .orderedSame })?.name ?? dtb
+        }
+    }
+
+    /// Human-readable label for the selected Start board of the active image, or `nil` when the image has no catalog.
+    public func selectedBoardDisplayName(_ l: Localizer) -> String? {
+        guard let catalog = eraseBoardCatalog, let resolved = resolvedBoardSelection(for: catalog) else { return nil }
+        switch resolved {
+        case .auto:
+            return l("Auto-detect", "自动识别", "自動判定", "自動偵測")
+        case .dtb(let dtb):
+            return catalog.boards.first(where: { $0.dtb.caseInsensitiveCompare(dtb) == .orderedSame })?.name ?? dtb
+        }
+    }
+
+    /// Human-readable label for an explicit Update System Start board override, or `nil` when preserving the card's setting.
+    public func selectedUpdateBoardDisplayName(_ l: Localizer) -> String? {
+        guard let catalog = eraseBoardCatalog, let resolved = resolvedUpdateBoardSelection(for: catalog) else { return nil }
+        switch resolved {
+        case .auto:
+            return l("Auto-detect", "自动识别", "自動判定", "自動偵測")
+        case .dtb(let dtb):
+            return catalog.boards.first(where: { $0.dtb.caseInsensitiveCompare(dtb) == .orderedSame })?.name ?? dtb
+        }
     }
 
     /// The card's system release, when the handheld recorded it.
@@ -1508,17 +1600,16 @@ public final class CardModel {
         return systemSource?.tag
     }
 
-    /// Whether an opened card shows its System section: an older card always
-    /// does; another when a newer system is downloaded, downloading or a
-    /// change, or when the newest could not be downloaded, to try again.
+    /// Whether an opened card shows its System section: always shown when an image,
+    /// release board, download status, or pending system change exists.
     public var showsSystemRow: Bool {
         guard session != nil else { return false }
-        if case .failed = flash.cardImageStatus { return true }
         return !supportsInbox || change(for: CardChange.systemKey) != nil || offersSystemUpdate
+            || flash.cardImageStatus != nil || !flash.eraseBoards.isEmpty
     }
 
-    /// Whether the System row offers a system: one newer than the card's, or any for an older card.
-    public var offersSystemUpdate: Bool { isNewer(offeredSystem) }
+    /// Whether the System row offers a system update (including cross-SoC / same-version updates).
+    public var offersSystemUpdate: Bool { offeredSystem != nil }
 
     private func isNewer(_ tag: String?) -> Bool {
         guard let tag, let new = ReleaseVersion(tag) else { return false }
@@ -1537,9 +1628,10 @@ public final class CardModel {
             app.log.record("Card: the system update change was undone.")
             return false
         }
+        let board = systemBoard()
         if let refusal = SystemUpdateRefusal.check(busy: false, preparing: preparingSystem, diskProblem: nil, isGizletCard: true,
-                                                   imageWork: flash.cardImageWork, hasImage: systemSource != nil, readOnly: readOnly) {
-            refuse(refusal, disk: session?.disk.bsdName ?? "the card")
+                                                   imageWork: flash.cardImageWork(for: board), hasImage: systemSource != nil, readOnly: readOnly) {
+            refuse(refusal, disk: session?.disk.bsdName ?? "the card", board: board)
             return false
         }
         guard let source = systemSource else { return false }
@@ -1551,9 +1643,11 @@ public final class CardModel {
         app.log.record("Card: preparing the Gizlet OS \(source.tag) system update (Runtime and Launcher).")
         do {
             let bundle = try await flash.systemBundle(source.tag)
+            let catalog = await flash.boardCatalog(of: source.image)
             systemImage = source.image
+            systemBoardSelection = resolvedUpdateBoardSelection(for: catalog)
             set(.system(SystemStage(tag: source.tag, source: bundle.folder, bytes: bundle.bytes)))
-            app.log.record("Card: the Gizlet OS \(source.tag) system update is ready (\(bundle.bytes) bytes).")
+            app.log.record("Card: the Gizlet OS \(source.tag) system update is ready (\(bundle.bytes) bytes, board=\(systemBoardSelection?.rawValue ?? "keep")).")
             return true
         } catch {
             app.log.record("Card: the Gizlet OS \(source.tag) system update could not be prepared", error: error)
@@ -1803,11 +1897,12 @@ public final class CardModel {
             if newSystem {
                 guard let image = systemImage else { throw FlashError.image("The system image is not ready") }
                 try await flash.checkUnchanged(image)
-                try await checkModels(image, fd: descriptor, boot: session.boot)
                 try stop.checkpoint()
-                try await writeImage(image, keepData: true, step: 0, verifyStep: nil)
-                let fd = descriptor, layout = session.layout
-                let boot = try await Task.detached { try BootInfo.read(layout: layout) { try readBytes(fd, at: $0, count: $1) } }.value
+                try await writeImage(image, keepData: true, boardSelection: systemBoardSelection, step: 0, verifyStep: nil)
+                let fd = descriptor
+                let updatedLayout = (try? await Task.detached { try CardLayout.read { try readBytes(fd, at: $0, count: $1) } }.value) ?? session.layout
+                self.session?.layout = updatedLayout
+                let boot = try await Task.detached { try BootInfo.read(layout: updatedLayout) { try readBytes(fd, at: $0, count: $1) } }.value
                 self.session?.boot.features = boot.features
                 // A preview read before the write would make the card look older when it is opened again.
                 previews[session.identity] = self.session?.boot
@@ -2219,7 +2314,7 @@ public final class CardModel {
     }
 
     /// Writes an image to the opened card, keeping the data partition when asked.
-    private func writeImage(_ image: PreparedImage, keepData: Bool, step: Int, verifyStep: Int?) async throws {
+    private func writeImage(_ image: PreparedImage, keepData: Bool, boardSelection: BoardSelection? = nil, step: Int, verifyStep: Int?) async throws {
         guard let session else { throw FlashError.cardChanged }
         let writer = CardWriter()
         self.writer = writer
@@ -2233,7 +2328,7 @@ public final class CardModel {
             }
         }
         try await Task.detached(priority: .userInitiated) {
-            try writer.write(image, to: fd, blockSize: blockSize, capacity: capacity, keepData: keepData) { phase, done, total in
+            try writer.write(image, to: fd, blockSize: blockSize, capacity: capacity, keepData: keepData, boardSelection: boardSelection) { phase, done, total in
                 reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
             }
         }.value
@@ -2327,14 +2422,16 @@ public final class CardModel {
     public func requestSystemUpdate(_ disk: DiskInfo) {
         app.log.record("Card: Update System requested for \(disk.bsdName).")
         let opened = session?.disk.bsdName == disk.bsdName
+        let board = systemBoard(for: disk)
+        let source = systemSource(for: disk)
         if let refusal = SystemUpdateRefusal.check(busy: isBusy, preparing: preparingSystem, diskProblem: problem(disk),
-                                                   isGizletCard: opened || isGizletCard(disk), imageWork: flash.cardImageWork,
-                                                   hasImage: systemSource != nil, readOnly: opened ? readOnly : nil) {
-            refuse(refusal, disk: disk.bsdName)
+                                                   isGizletCard: opened || isGizletCard(disk), imageWork: flash.cardImageWork(for: board),
+                                                   hasImage: source != nil, readOnly: opened ? readOnly : nil) {
+            refuse(refusal, disk: disk.bsdName, board: board)
             return
         }
         confirming = .updateSystem(disk)
-        app.log.record("Card: asking to confirm the update of \(disk.bsdName) to Gizlet OS \(systemSource?.tag ?? "?")\(opened ? " (opened)" : "").")
+        app.log.record("Card: asking to confirm the update of \(disk.bsdName) to Gizlet OS \(source?.tag ?? "?")\(opened ? " (opened)" : "").")
     }
 
     /// Why Erase and Write waits for its image; nothing was written.
@@ -2359,14 +2456,14 @@ public final class CardModel {
     }
 
     /// Shows why an update cannot start, and logs it in English.
-    private func refuse(_ refusal: SystemUpdateRefusal, disk: String) {
-        app.log.record("Card: Update System for \(disk) refused: \(systemUpdateRefusalText(refusal, Localizer(language: .english)))")
+    private func refuse(_ refusal: SystemUpdateRefusal, disk: String, board: OSBoard? = nil) {
+        app.log.record("Card: Update System for \(disk) refused: \(systemUpdateRefusalText(refusal, Localizer(language: .english), board: board))")
         notice = Notice(title: l("The system cannot be updated now", "现在还不能更新系统", "今はシステムを更新できません", "現在還不能更新系統"),
-                        message: systemUpdateRefusalText(refusal, app.l))
+                        message: systemUpdateRefusalText(refusal, app.l, board: board))
     }
 
     /// Says why an update cannot start, in `l`'s language.
-    func systemUpdateRefusalText(_ refusal: SystemUpdateRefusal, _ l: Localizer) -> String {
+    func systemUpdateRefusalText(_ refusal: SystemUpdateRefusal, _ l: Localizer, board: OSBoard? = nil) -> String {
         switch refusal {
         case .busy:
             return l("Something is being written to or read from the card. Wait for it to finish, then try again.",
@@ -2393,11 +2490,24 @@ public final class CardModel {
                      "最新の Gizlet OS \(tag) をダウンロード中です。進み具合はこのページに表示されます。ダウンロードが終わると「システムを更新…」できます。",
                      "最新的質子 OS \(tag) 正在下載，進度顯示在這個頁面上。下載完成後就能「更新系統…」。")
         case .noImage:
-            if let reason = imageProblem {
+            let model = board?.displayName
+            if let reason = imageProblem(for: board) {
+                if let model {
+                    return l("No Gizlet OS image is on this Mac, and the newest could not be downloaded (\(model): \(reason)). Connect to the internet, then try again.",
+                             "这台 Mac 上还没有 \(model) 的质子 OS 镜像，也没能下载最新的：\(reason)。请连上网络后再试。",
+                             "この Mac に \(model) 用の Gizlet OS イメージがなく、最新のものもダウンロードできませんでした：\(reason)。インターネットに接続してから、もう一度お試しください。",
+                             "這台 Mac 上還沒有 \(model) 的質子 OS 映像檔，也沒能下載最新的：\(reason)。請連上網路後再試。")
+                }
                 return l("No Gizlet OS image is on this Mac, and the newest could not be downloaded: \(reason). Connect to the internet, then try again.",
                          "这台 Mac 上没有质子 OS 镜像，也没能下载最新的：\(reason)。请连上网络后再试。",
                          "この Mac に Gizlet OS イメージがなく、最新のものもダウンロードできませんでした：\(reason)。インターネットに接続してから、もう一度お試しください。",
                          "這台 Mac 上沒有質子 OS 映像檔，也沒能下載最新的：\(reason)。請連上網路後再試。")
+            }
+            if let model {
+                return l("No Gizlet OS image is on this Mac yet (\(model)). This page downloads the newest one by itself while this Mac is online; try again then.",
+                         "这台 Mac 上还没有 \(model) 的质子 OS 镜像。联网时，这个页面会自动下载最新的镜像，之后再试。",
+                         "この Mac にはまだ \(model) 用の Gizlet OS イメージがありません。オンラインのとき、このページが最新のイメージを自動でダウンロードします。その後もう一度お試しください。",
+                         "這台 Mac 上還沒有 \(model) 的質子 OS 映像檔。連網時，這個頁面會自動下載最新的映像檔，之後再試。")
             }
             return l("No Gizlet OS image is on this Mac yet. This page downloads the newest one by itself while this Mac is online; try again then.",
                      "这台 Mac 上还没有质子 OS 镜像。联网时，这个页面会自动下载最新的镜像，之后再试。",
@@ -2410,9 +2520,9 @@ public final class CardModel {
 
     func problem(_ disk: DiskInfo) -> String? { flash.problem(disk) }
 
-    /// Why the newest image could not be had, when the page's image is offline or failed.
-    private var imageProblem: String? {
-        switch flash.cardImageStatus {
+    /// Why the newest image could not be had, when the board's image is offline or failed.
+    private func imageProblem(for board: OSBoard?) -> String? {
+        switch flash.cardImageStatus(for: board ?? flash.cardBoard) {
         case .offline(_, let reason), .failed(_, _, let reason): reason
         default: nil
         }
@@ -2430,12 +2540,13 @@ public final class CardModel {
         }
         // The same for a system update, whichever way it writes the image.
         if case .updateSystem(let disk) = confirmation {
-            if let work = flash.cardImageWork {
-                refuse(.imageComing(work), disk: disk.bsdName)
+            let board = systemBoard(for: disk)
+            if let work = flash.cardImageWork(for: board) {
+                refuse(.imageComing(work), disk: disk.bsdName, board: board)
                 return
             }
-            if systemSource == nil {
-                refuse(.noImage, disk: disk.bsdName)
+            if systemSource(for: disk) == nil {
+                refuse(.noImage, disk: disk.bsdName, board: board)
                 return
             }
         }
@@ -2521,32 +2632,39 @@ public final class CardModel {
         return runtimePackages + userPackages
     }
 
-    /// Key identifying the currently selected Erase and Write image for loading metadata.
+    /// Key identifying the currently selected image (for Erase & Write or Update System) to load metadata.
     var eraseImageTaskKey: String {
-        switch flash.source {
-        case .cached(let board):
-            return "cached:\(board.id):\(flash.installed[board]?.sha256 ?? "none")"
-        case .file(let url):
-            return "file:\(url.path):\(flash.prepared?.sha256 ?? "raw")"
+        if mode == .erase {
+            switch flash.source {
+            case .cached(let board):
+                return "erase:cached:\(board.id):\(flash.installedImage(for: board)?.sha256 ?? "none")"
+            case .file(let url):
+                return "erase:file:\(url.path):\(flash.prepared?.sha256 ?? "raw")"
+            }
         }
+        let boardID = flash.cardBoard?.id ?? "none"
+        return "system:\(boardID):\(systemSource?.image.sha256 ?? "none")"
     }
 
-    /// The image's features and board catalog, read once the page shows it.
+    /// The active image's features and board catalog, read once the page shows it.
     func loadEraseImageFeatures() async {
-        let image = flash.cachedImage ?? flash.prepared
+        let image: PreparedImage? = (mode == .erase) ? (flash.cachedImage ?? flash.prepared) : systemSource?.image
         if let image {
             eraseImageFeatures = await flash.features(of: image)
             eraseBoardCatalog = await flash.boardCatalog(of: image)
-        } else if case .file(let url) = flash.source {
+        } else if mode == .erase, case .file(let url) = flash.source {
             eraseImageFeatures = nil
             eraseBoardCatalog = await flash.boardCatalog(ofFile: url)
         } else {
             eraseImageFeatures = nil
             eraseBoardCatalog = nil
         }
-        if case .dtb(let selected) = eraseBoardSelection {
-            let valid = eraseBoardCatalog?.boards.contains(where: { $0.dtb.caseInsensitiveCompare(selected) == .orderedSame }) == true
-            if !valid { eraseBoardSelection = .auto }
+        if let catalog = eraseBoardCatalog {
+            eraseBoardSelection = resolvedBoardSelection(for: catalog) ?? catalog.defaultSelection
+            updateBoardSelection = resolvedUpdateBoardSelection(for: catalog)
+        } else {
+            eraseBoardSelection = .auto
+            updateBoardSelection = nil
         }
     }
 
@@ -2566,7 +2684,6 @@ public final class CardModel {
         var packages = includeFavorites && eraseCanIncludeApps ? erasePackages : []
         previews[chosen.identity] = nil
         boardConfigs[chosen.identity] = nil
-        let selectedBoard: BoardSelection? = eraseBoardCatalog != nil ? eraseBoardSelection : nil
         let name = chosen.displayName
         // The image's features decide how the apps go on; until it is read again, as the page read them.
         var direct = Self.newCardAppsDirect(features: eraseImageFeatures ?? [BootInfo.cardInstall])
@@ -2593,6 +2710,8 @@ public final class CardModel {
                 Task { @MainActor in self?.setFraction(fraction) }
             }
             try await flash.checkUnchanged(image)
+            let imageCatalog = await flash.boardCatalog(of: image)
+            let selectedBoard = resolvedBoardSelection(for: imageCatalog)
             let tool = self.tool
             let grows = image.isGizletR36S && tool != nil
             if !packages.isEmpty {
@@ -2792,23 +2911,6 @@ public final class CardModel {
         }
     }
 
-    /// Refuses a system update the image's update models do not list the card's board for.
-    private func checkModels(_ image: PreparedImage, fd: Int32, boot: BootInfo?) async throws {
-        let url = image.url
-        try await Task.detached(priority: .userInitiated) {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            try handle.seek(toOffset: 512)
-            let imageSector = try handle.read(upToCount: 512) ?? Data()
-            let cardSector = try readBytes(fd, at: 512, count: 512)
-            var model = boot?.machineModel
-            if model == nil, let layout = try? CardLayout.read({ try readBytes(fd, at: $0, count: $1) }) {
-                model = (try? BootInfo.read(layout: layout) { try readBytes(fd, at: $0, count: $1) })?.machineModel
-            }
-            try UpdateModels.check(image: imageSector, card: cardSector, model: model)
-        }.value
-    }
-
     /// Replaces the running steps, once what the run does is known.
     private func setSteps(_ steps: [String]) {
         guard case .running(var run) = phase else { return }
@@ -2822,7 +2924,7 @@ public final class CardModel {
     func updateSystem(_ chosen: DiskInfo) async {
         defer { finishRun() }
         let fromList = session == nil
-        if session == nil, let tool, systemSource != nil {
+        if session == nil, let tool, systemSource(for: chosen) != nil {
             app.log.record("Card: opening \(chosen.bsdName) to update its system.")
             phase = .opening
             do {
@@ -2836,7 +2938,7 @@ public final class CardModel {
             }
         }
         // A card holding a newer Launcher's plan keeps it: only its boot and system areas are written.
-        if session != nil, readOnly == nil, systemSource != nil, session?.contents.planUnreadable != true {
+        if session != nil, readOnly == nil, systemSource(for: chosen) != nil, session?.contents.planUnreadable != true {
             if change(for: CardChange.systemKey) == nil { await toggleSystem() }
             guard change(for: CardChange.systemKey) != nil else {
                 // The bundle could not be prepared: the notice says why; one is set here if nothing did.
@@ -2881,12 +2983,25 @@ public final class CardModel {
             }
             return
         }
-        app.log.record("Card: updating only the boot and system areas of \(chosen.bsdName) (\(tool == nil ? "no gizlet-card" : systemSource == nil ? "no release image" : readOnly != nil ? "read-only data partition" : "a newer Launcher's plan is waiting")).")
-        await updateImageOnly(chosen)
+        guard let source = systemSource(for: chosen) else {
+            let board = systemBoard(for: chosen)
+            if fromList, session != nil { _ = try? await endSession(eject: false) }
+            if let work = flash.cardImageWork(for: board) {
+                refuse(.imageComing(work), disk: chosen.bsdName, board: board)
+            } else {
+                refuse(.noImage, disk: chosen.bsdName, board: board)
+                Task { await flash.refreshCardImage(reason: "\(chosen.bsdName) board detected") }
+            }
+            return
+        }
+        let catalog = await flash.boardCatalog(of: source.image)
+        let selectedBoard = resolvedUpdateBoardSelection(for: catalog)
+        app.log.record("Card: updating only the boot and system areas of \(chosen.bsdName) (board=\(selectedBoard?.rawValue ?? "keep"), \(tool == nil ? "no gizlet-card" : readOnly != nil ? "read-only data partition" : "a newer Launcher's plan is waiting")).")
+        await updateImageOnly(chosen, image: source.image, boardSelection: selectedBoard)
     }
 
     /// Writes the boot and system areas only, as "Update Card" did, keeping the data partition.
-    private func updateImageOnly(_ chosen: DiskInfo) async {
+    private func updateImageOnly(_ chosen: DiskInfo, image: PreparedImage, boardSelection: BoardSelection? = nil) async {
         let name = chosen.displayName
         previews[chosen.identity] = nil
         boardConfigs[chosen.identity] = nil
@@ -2904,12 +3019,8 @@ public final class CardModel {
             }
         }
         do {
-            let image = try await flash.prepare { [weak self] _, fraction in
-                Task { @MainActor in self?.setFraction(fraction) }
-            }
             try await flash.checkUnchanged(image)
             fd = opened ? descriptor : try await flash.authorize(chosen.identity).descriptor
-            try await checkModels(image, fd: fd, boot: session?.boot ?? previews[chosen.identity])
             try stop.checkpoint()
             advance(to: 1)
             let writer = CardWriter()
@@ -2923,7 +3034,7 @@ public final class CardModel {
                 }
             }
             try await Task.detached(priority: .userInitiated) {
-                try writer.write(image, to: descriptorCopy, blockSize: chosen.blockSize, capacity: chosen.size, keepData: true) { phase, done, total in
+                try writer.write(image, to: descriptorCopy, blockSize: chosen.blockSize, capacity: chosen.size, keepData: true, boardSelection: boardSelection) { phase, done, total in
                     reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
                 }
             }.value

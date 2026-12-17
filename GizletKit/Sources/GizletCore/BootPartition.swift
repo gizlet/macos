@@ -4,23 +4,61 @@ import Foundation
 /// `GIZLETBOOT`, partition 2 the system, partition 3 the ext4 data partition.
 public struct CardLayout: Equatable, Sendable {
     public static let sectorSize: UInt64 = 512
+    /// RK3326 (R36S / R36MAX2 / K36) MBR disk signature.
     public static let diskSignature: UInt32 = 0x3633_5030
+    /// Allwinner H700 MBR disk signature.
+    public static let h700DiskSignature: UInt32 = 0x4837_3030
+    /// Allwinner A133 / A133P MBR disk signature.
+    public static let a133DiskSignature: UInt32 = 0x4131_3333
 
+    /// Every supported Gizlet OS SoC MBR disk signature mapped to its canonical `OSBoard`.
+    public static let knownDiskSignatures: [UInt32: OSBoard] = [
+        diskSignature: .rk3326,
+        h700DiskSignature: .h700,
+        a133DiskSignature: .a133,
+    ]
+
+    public static func board(forDiskSignature signature: UInt32) -> OSBoard? {
+        knownDiskSignatures[signature]
+    }
+
+    public static func isKnownDiskSignature(_ signature: UInt32) -> Bool {
+        knownDiskSignatures[signature] != nil
+    }
+
+    public var diskSignature: UInt32
+    /// The canonical SoC board matching this card's MBR disk signature.
+    public var board: OSBoard? { Self.board(forDiskSignature: diskSignature) }
     public var bootStart: UInt64
     public var bootBytes: UInt64
     /// Partition 3's first byte: the `--offset` given to `gizlet-card`.
     public var dataStart: UInt64
     public var dataBytes: UInt64
 
+    public init(bootStart: UInt64, bootBytes: UInt64, dataStart: UInt64, dataBytes: UInt64,
+                diskSignature: UInt32 = CardLayout.diskSignature) {
+        self.diskSignature = diskSignature
+        self.bootStart = bootStart
+        self.bootBytes = bootBytes
+        self.dataStart = dataStart
+        self.dataBytes = dataBytes
+    }
+
     /// Reads the first sector; fails unless it is laid out as a Gizlet OS card.
     public static func parse(mbr: Data) throws -> CardLayout {
-        guard mbr.count >= 512, mbr.u16(510) == 0xAA55, mbr.u32(440) == diskSignature,
-              mbr[mbr.startIndex + 450] == 0x0E, mbr[mbr.startIndex + 466] == 0x83, mbr[mbr.startIndex + 482] == 0x83 else {
+        guard mbr.count >= 512 else {
+            throw FlashError.disk("This card is not laid out as a Gizlet OS card")
+        }
+        let signature = mbr.u32(440)
+        guard mbr.u16(510) == 0xAA55, signature != 0,
+              mbr[mbr.startIndex + 450] == 0x0E, mbr[mbr.startIndex + 466] == 0x83, mbr[mbr.startIndex + 482] == 0x83,
+              mbr[(mbr.startIndex + 494)..<(mbr.startIndex + 510)].allSatisfy({ $0 == 0 }) else {
             throw FlashError.disk("This card is not laid out as a Gizlet OS card")
         }
         func start(_ entry: Int) -> UInt64 { UInt64(mbr.u32(entry + 8)) * sectorSize }
         func bytes(_ entry: Int) -> UInt64 { UInt64(mbr.u32(entry + 12)) * sectorSize }
-        let layout = CardLayout(bootStart: start(446), bootBytes: bytes(446), dataStart: start(478), dataBytes: bytes(478))
+        let layout = CardLayout(bootStart: start(446), bootBytes: bytes(446), dataStart: start(478), dataBytes: bytes(478),
+                                diskSignature: signature)
         guard layout.bootStart > 0, layout.bootBytes > 0, layout.dataStart > layout.bootStart, layout.dataBytes > 0 else {
             throw FlashError.disk("This card's partition table is damaged")
         }
@@ -58,19 +96,40 @@ public struct BoardOption: Equatable, Hashable, Sendable, Codable, Identifiable 
 /// Board catalog parsed from `GIZLETBOOT/dtbs/boards.json`.
 public struct BoardCatalog: Equatable, Sendable, Codable {
     public var schemaVersion: Int
+    /// Whether this SoC's U-Boot supports hardware auto-detection (`auto` in `dtbs/selection.txt`).
+    /// Older RK3326 catalogs that omit `supports_auto` default to `true`.
+    public var supportsAuto: Bool
     public var defaultDTB: String
     public var boards: [BoardOption]
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
+        case supportsAuto = "supports_auto"
         case defaultDTB = "default_dtb"
         case boards
     }
 
-    public init(schemaVersion: Int = 1, defaultDTB: String, boards: [BoardOption]) {
+    public init(schemaVersion: Int = 1, supportsAuto: Bool = true, defaultDTB: String, boards: [BoardOption]) {
         self.schemaVersion = schemaVersion
+        self.supportsAuto = supportsAuto
         self.defaultDTB = defaultDTB
         self.boards = boards
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        supportsAuto = try container.decodeIfPresent(Bool.self, forKey: .supportsAuto) ?? true
+        defaultDTB = try container.decode(String.self, forKey: .defaultDTB)
+        boards = try container.decode([BoardOption].self, forKey: .boards)
+    }
+
+    /// The default selection for this image: `.auto` when supported, else `defaultDTB` (or the first board).
+    public var defaultSelection: BoardSelection {
+        if supportsAuto { return .auto }
+        if !defaultDTB.isEmpty { return .dtb(defaultDTB.lowercased()) }
+        if let first = boards.first { return .dtb(first.dtb.lowercased()) }
+        return .auto
     }
 }
 
@@ -478,7 +537,8 @@ public struct BootInfo: Equatable, Sendable {
     public var lastBoot: Date?
     public var features: Set<String>
 
-    public init(model: String? = nil, machineModel: String? = nil, lastBoot: Date? = nil, features: Set<String> = []) {
+    public init(model: String? = nil, machineModel: String? = nil, lastBoot: Date? = nil,
+                features: Set<String> = []) {
         self.model = model
         self.machineModel = machineModel
         self.lastBoot = lastBoot
@@ -501,7 +561,8 @@ public struct BootInfo: Equatable, Sendable {
     public static func read(layout: CardLayout, _ read: (UInt64, Int) throws -> Data) throws -> BootInfo {
         let log = try FATRootReader.file("gizlet.log", partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, limit: 1 << 20, read: read)
         let features = try FATRootReader.file("features", partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, limit: 64 << 10, read: read)
-        return BootInfo(model: model(fromLog: log), machineModel: machineModel(fromLog: log), features: self.features(features))
+        return BootInfo(model: model(fromLog: log), machineModel: machineModel(fromLog: log),
+                        features: self.features(features))
     }
 
     /// The device tree's model, from the kernel's `Machine model:` line, without a

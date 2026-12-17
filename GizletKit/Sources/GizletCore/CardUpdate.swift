@@ -29,13 +29,20 @@ struct CardUpdate {
         let bootLength = Self.sectors(cardMBR, entry: 446) * UInt64(Self.sectorSize)
         try Self.checkBootFiles(offset: bootOffset, length: bootLength, readCard: readCard)
 
-        // Preserve existing dtbs/selection.txt across keep-data updates unless overridden.
-        // If upgrading an older card without dtbs/selection.txt, migrate any legacy force-* root flag once.
-        let effectiveSelection: BoardSelection = {
+        // Apply the caller's chosen board selection when given. Otherwise, on same-SoC updates,
+        // preserve existing dtbs/selection.txt (or migrate legacy RK3326 force-* root flags once);
+        // on cross-SoC updates without an explicit selection, leave the target image's default intact.
+        let sameSoC = Self.u32(imageMBR, 440) == Self.u32(cardMBR, 440)
+        let effectiveSelection: BoardSelection? = {
             if let boardSelection { return boardSelection }
+            guard sameSoC else { return nil }
             if let existing = try? FATRootReader.file("dtbs/selection.txt", partitionStart: bootOffset,
                                                       partitionBytes: bootLength, limit: 4096, read: readCard) {
-                return BoardSelection.parseOrAuto(existing)
+                let text = String(decoding: existing.prefix(512), as: UTF8.self)
+                if let parsed = BoardSelection.parse(text), parsed != .auto {
+                    return parsed
+                }
+                return nil
             }
             let legacyFlags: [(String, String)] = [
                 ("force-r36s", "r36s-v30.dtb"),
@@ -49,13 +56,15 @@ struct CardUpdate {
                     return .dtb(dtb)
                 }
             }
-            return .auto
+            return nil
         }()
         let readImage: (UInt64, Int) throws -> Data = { offset, count in
             try image.seek(toOffset: offset)
             return try image.read(upToCount: count) ?? Data()
         }
-        selectionPatch = try FAT16SelectionPatch.locate(inImage: readImage, selection: effectiveSelection)
+        selectionPatch = try effectiveSelection.flatMap { selection in
+            try FAT16SelectionPatch.locate(inImage: readImage, selection: selection)
+        }
 
         var updatedMBR = imageMBR
         let dataRange = Self.dataEntry..<(Self.dataEntry + 16)
@@ -65,7 +74,7 @@ struct CardUpdate {
     }
 
     private static func dataStart(_ mbr: Data, capacity: UInt64) throws -> UInt64 {
-        guard mbr.count == sectorSize, u16(mbr, 510) == 0xaa55, u32(mbr, 440) == 0x36335030,
+        guard mbr.count == sectorSize, u16(mbr, 510) == 0xaa55, u32(mbr, 440) != 0,
               mbr[450] == 0x0e, mbr[466] == 0x83, mbr[482] == 0x83,
               mbr[494..<510].allSatisfy({ $0 == 0 }) else { throw FlashError.updateIncompatible }
         var end: UInt64 = 1

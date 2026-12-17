@@ -1045,8 +1045,11 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
 
     @Test func refusesOtherCards() {
         var disk = Self.card()
-        disk[440] = 0
+        disk.replaceSubrange(440..<444, with: [0, 0, 0, 0])
         #expect(throws: FlashError.self) { try CardLayout.parse(mbr: disk.prefix(512)) }
+        var badType = Self.card()
+        badType[450] = 0x0b
+        #expect(throws: FlashError.self) { try CardLayout.parse(mbr: badType.prefix(512)) }
         #expect(throws: FlashError.self) { try CardLayout.parse(mbr: Data(count: 512)) }
     }
 
@@ -1066,6 +1069,29 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         #expect(BootInfo.machineModel(fromLog: Data("[    0.000000] Machine model: Game Console R36S V30\n".utf8)) == "Game Console R36S V30")
         #expect(BootInfo.model(fromLog: Data("Machine model: no timestamp\n".utf8)) == nil)
         #expect(BootInfo.features(Data("card-inbox\r\n# comment\n\n  x  \n".utf8)) == ["card-inbox", "x"])
+    }
+
+    @Test func parsesMultiSoCAndFutureCardLayouts() throws {
+        for signature in [CardLayout.diskSignature, CardLayout.h700DiskSignature, CardLayout.a133DiskSignature, 0x5256_3634] {
+            var disk = Self.card()
+            for i in 0..<4 {
+                disk[440 + i] = UInt8((signature >> (8 * UInt32(i))) & 0xFF)
+            }
+            let layout = try CardLayout.parse(mbr: disk.prefix(512))
+            #expect(layout.diskSignature == signature)
+        }
+    }
+
+    @Test func decodesBoardCatalogSupportsAutoFlag() throws {
+        let legacyJSON = #"{"schema_version":1,"default_dtb":"r36s-v30.dtb","boards":[{"id":"r36s-v30","dtb":"r36s-v30.dtb","name":"R36S V30","hint":{},"root":"PARTUUID=36335030-02"}]}"#
+        let legacy = try JSONDecoder().decode(BoardCatalog.self, from: Data(legacyJSON.utf8))
+        #expect(legacy.supportsAuto == true)
+        #expect(legacy.defaultSelection == .auto)
+
+        let manualJSON = #"{"schema_version":1,"supports_auto":false,"default_dtb":"sun50i-h700-anbernic-rg35xx-plus.dtb","boards":[{"id":"rg35xx-plus","dtb":"sun50i-h700-anbernic-rg35xx-plus.dtb","name":"Anbernic RG35XX Plus","hint":{},"root":"PARTUUID=48373030-02"}]}"#
+        let manual = try JSONDecoder().decode(BoardCatalog.self, from: Data(manualJSON.utf8))
+        #expect(manual.supportsAuto == false)
+        #expect(manual.defaultSelection == .dtb("sun50i-h700-anbernic-rg35xx-plus.dtb"))
     }
 }
 

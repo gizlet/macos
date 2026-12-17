@@ -907,7 +907,8 @@ public enum CardBootLogs {
 
         let selectionPath = "\(dtbsDirName)/\(selectionFileName)"
         let hasSelectionFile = fs.locateRegularFile(relativePath: selectionPath) != nil
-        var selection: BoardSelection = .auto
+        let defaultSelection = catalog?.defaultSelection ?? .auto
+        var selection: BoardSelection = defaultSelection
         var invalidToken: String? = nil
         if hasSelectionFile,
            let data = try? fs.readRegularFile(relativePath: selectionPath, limit: 4096, truncate: true) {
@@ -915,7 +916,7 @@ public enum CardBootLogs {
             if let parsed = BoardSelection.parse(text) {
                 selection = parsed
             } else {
-                selection = .auto
+                selection = defaultSelection
                 invalidToken = BoardSelection.firstActiveToken(text) ?? "bad"
             }
         }

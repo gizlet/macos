@@ -128,6 +128,40 @@ import Testing
         #expect(StubProtocol.requests.last(where: { $0.url == url })?.value(forHTTPHeaderField: "Range") == "bytes=1024-")
         #expect(try Data(contentsOf: installed.url) == raw)
     }
+
+    @Test func recognizesMultiSoCImagesAndHealsLegacyReceipts() async throws {
+        let directory = try temporaryDirectory()
+        for (board, signature) in [(OSBoard.rk3326, CardLayout.diskSignature), (.h700, CardLayout.h700DiskSignature), (.a133, CardLayout.a133DiskSignature)] {
+            var raw = image(4096, r36s: false)
+            for i in 0..<4 { raw[440 + i] = UInt8((signature >> (8 * UInt32(i))) & 0xFF) }
+            raw[510] = 0x55
+            raw[511] = 0xAA
+            let file = try write(raw, to: directory, name: "\(board.model).img")
+            let prepared = try await ImagePreparer(cache: directory.appendingPathComponent("cache")).prepare(.file(file)) { _, _, _ in }
+            #expect(prepared.isGizletR36S)
+            #expect(prepared.isGizletOS)
+
+            // Simulate a receipt written by an earlier Launcher that recorded isGizletR36S: false for non-RK3326 images.
+            let boardFolder = directory.appendingPathComponent("os-images/\(board.id)", isDirectory: true)
+            try FileManager.default.createDirectory(at: boardFolder, withIntermediateDirectories: true)
+            let id = UUID()
+            try raw.write(to: boardFolder.appendingPathComponent("\(id.uuidString).img"))
+            let legacyReceipt = #"{"file":"\#(id.uuidString)","tag":"v0.17.1","size":\#(raw.count),"sha256":"\#(sha256(of: raw))","isGizletR36S":false}"#
+            try Data(legacyReceipt.utf8).write(to: boardFolder.appendingPathComponent("current.json"))
+        }
+        let cache = OSImageCache(root: directory.appendingPathComponent("os-images"))
+        let installed = cache.installed()
+        #expect(installed[.rk3326]?.isGizletR36S == true)
+        #expect(installed[.h700]?.isGizletR36S == true)
+        #expect(installed[.a133]?.isGizletR36S == true)
+
+        // Discarding a healed legacy image must remove both the receipt and image file.
+        let healedA133 = try #require(installed[.a133])
+        try cache.discard(.a133, ifMatching: healedA133)
+        #expect(!FileManager.default.fileExists(atPath: healedA133.url.path))
+        #expect(cache.installed()[.a133] == nil)
+        #expect(cache.installed()[.h700] != nil)
+    }
 }
 
 @Suite struct DiskTests {

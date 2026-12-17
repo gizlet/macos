@@ -7,9 +7,13 @@ public struct PreparedImage: Equatable, Sendable {
     public var url: URL
     public var size: UInt64
     public var sha256: String
-    /// `GIZLETBOOT` partition 1 and the R36S disk signature: an image of Gizlet OS for the R36S.
+    /// Recognized Gizlet OS card image (valid MBR boot record and a known SoC disk signature:
+    /// RK3326 `36335030`, H700 `48373030`, A133 `41313333`).
     public var isGizletR36S: Bool
     public var releaseTag: String?
+
+    /// Alias for `isGizletR36S` reflecting multi-SoC Gizlet OS images.
+    public var isGizletOS: Bool { isGizletR36S }
 }
 
 /// Where the image comes from.
@@ -111,11 +115,28 @@ public struct ImagePreparer: Sendable {
         }.value
     }
 
-    /// The R36S image's MBR disk signature `36335030` and a valid boot record.
-    static func looksLikeR36S(_ url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url), let mbr = try? handle.read(upToCount: 512), mbr.count == 512 else { return false }
+    /// The known Gizlet OS MBR disk signature of `url` (RK3326, H700, A133), or `nil`.
+    public static func diskSignature(_ url: URL) -> UInt32? {
+        guard let handle = try? FileHandle(forReadingFrom: url), let mbr = try? handle.read(upToCount: 512), mbr.count == 512 else { return nil }
         try? handle.close()
-        return mbr[510] == 0x55 && mbr[511] == 0xAA && mbr.u32(440) == 0x3633_5030
+        guard mbr[510] == 0x55 && mbr[511] == 0xAA else { return nil }
+        let signature = mbr.u32(440)
+        return CardLayout.isKnownDiskSignature(signature) ? signature : nil
+    }
+
+    /// Whether `url` has a valid Gizlet OS MBR (a known SoC disk signature or the standard 3-partition layout).
+    public static func looksLikeGizletOS(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url),
+              let mbr = try? handle.read(upToCount: 512), mbr.count == 512 else { return false }
+        try? handle.close()
+        guard mbr[510] == 0x55 && mbr[511] == 0xAA else { return false }
+        if CardLayout.isKnownDiskSignature(mbr.u32(440)) { return true }
+        return (try? CardLayout.parse(mbr: mbr)) != nil
+    }
+
+    /// Recognizes any supported Gizlet OS card image (RK3326, H700, A133).
+    static func looksLikeR36S(_ url: URL) -> Bool {
+        looksLikeGizletOS(url)
     }
 }
 

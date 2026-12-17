@@ -96,7 +96,8 @@ import Testing
         #expect(result[movedDataOffset...] == card[movedDataOffset...])
     }
 
-    private func update(_ image: Data, card: Data, in directory: URL, progress: (WritePhase, URL) -> Void = { _, _ in }) throws -> Data {
+    private func update(_ image: Data, card: Data, in directory: URL, boardSelection: BoardSelection? = nil,
+                        progress: (WritePhase, URL) -> Void = { _, _ in }) throws -> Data {
         let imageURL = try write(image, to: directory, name: "image")
         let cardURL = try write(card, to: directory, name: "card")
         let prepared = PreparedImage(url: imageURL, size: UInt64(image.count), sha256: sha256(of: image),
@@ -104,7 +105,8 @@ import Testing
         let descriptor = open(cardURL.path, O_RDWR)
         #expect(descriptor >= 0)
         defer { close(descriptor) }
-        try CardWriter().write(prepared, to: descriptor, blockSize: 512, capacity: UInt64(card.count), keepData: true) { phase, _, _ in
+        try CardWriter().write(prepared, to: descriptor, blockSize: 512, capacity: UInt64(card.count), keepData: true,
+                               boardSelection: boardSelection) { phase, _, _ in
             progress(phase, imageURL)
         }
         return try Data(contentsOf: cardURL)
@@ -261,5 +263,55 @@ import Testing
         let read3: (UInt64, Int) throws -> Data = { off, cnt in Data(updated3[Int(off)..<min(updated3.count, Int(off) + cnt)]) }
         let layout3 = try CardLayout.read(read3)
         #expect(try FATRootReader.file("dtbs/selection.txt", partitionStart: layout3.bootStart, partitionBytes: layout3.bootBytes, read: read3) == nil)
+    }
+
+    @Test func updatesMultiSoCAndCrossSoCCardsPreservingDataAndSelection() throws {
+        let directory = try temporaryDirectory()
+        func withSignature(_ data: Data, _ sig: UInt32) -> Data {
+            var copy = data
+            for i in 0..<4 { copy[440 + i] = UInt8((sig >> (8 * UInt32(i))) & 0xFF) }
+            return copy
+        }
+
+        // Same-SoC updates succeed on A133 and H700 while preserving the data partition.
+        for sig in [CardLayout.a133DiskSignature, CardLayout.h700DiskSignature] {
+            var newImage = withSignature(image(), sig)
+            var card = newImage
+            card.append(Data(repeating: 0xda, count: 1 << 20))
+            setInteger(4096, at: 490, in: &card, bytes: 4)
+            card[dataOffset + 2048] = 0x99
+            newImage[bootOffset + 4096] = 0x77
+            let result = try update(newImage, card: card, in: directory)
+            #expect(result[bootOffset + 4096] == 0x77)
+            #expect(result[dataOffset...] == card[dataOffset...])
+        }
+
+        // Cross-SoC keep-data update (A133 card -> RK3326 image) preserves GIZLETDATA,
+        // writes the target SoC disk signature, and leaves RK3326's default dtbs/selection.txt
+        // intact when no explicit boardSelection is given (never copying A133's DTB over).
+        var a133Card = withSignature(imageWithDtbs(selection: "sun50i-a133-trimui-brick-pro.dtb\n"), CardLayout.a133DiskSignature)
+        a133Card.append(Data(repeating: 0x5c, count: 1 << 20))
+        setInteger(4096, at: 490, in: &a133Card, bytes: 4)
+        a133Card[dataOffset + 2048] = 0xab
+        let rk3326Image = imageWithDtbs(selection: "auto\n")
+        let crossResult1 = try update(rk3326Image, card: a133Card, in: directory)
+        #expect(crossResult1[440..<444] == rk3326Image[440..<444])
+        #expect(crossResult1[478..<494] == a133Card[478..<494])
+        #expect(crossResult1[dataOffset...] == a133Card[dataOffset...])
+        let readCross1: (UInt64, Int) throws -> Data = { off, cnt in Data(crossResult1[Int(off)..<min(crossResult1.count, Int(off) + cnt)]) }
+        let layoutCross1 = try CardLayout.read(readCross1)
+        let selCross1 = try #require(try FATRootReader.file("dtbs/selection.txt", partitionStart: layoutCross1.bootStart, partitionBytes: layoutCross1.bootBytes, read: readCross1))
+        #expect(String(decoding: selCross1, as: UTF8.self) == "auto\n")
+
+        // Cross-SoC keep-data update with explicit boardSelection (RK3326 card -> H700 image + RG40XX H DTB).
+        let h700Image = withSignature(imageWithDtbs(selection: "sun50i-h700-anbernic-rg35xx-plus.dtb\n"), CardLayout.h700DiskSignature)
+        let crossResult2 = try update(h700Image, card: a133Card, in: directory,
+                                      boardSelection: .dtb("sun50i-h700-anbernic-rg40xx-h.dtb"))
+        #expect(crossResult2[440..<444] == h700Image[440..<444])
+        #expect(crossResult2[dataOffset...] == a133Card[dataOffset...])
+        let readCross2: (UInt64, Int) throws -> Data = { off, cnt in Data(crossResult2[Int(off)..<min(crossResult2.count, Int(off) + cnt)]) }
+        let layoutCross2 = try CardLayout.read(readCross2)
+        let selCross2 = try #require(try FATRootReader.file("dtbs/selection.txt", partitionStart: layoutCross2.bootStart, partitionBytes: layoutCross2.bootBytes, read: readCross2))
+        #expect(String(decoding: selCross2, as: UTF8.self) == "sun50i-h700-anbernic-rg40xx-h.dtb\n")
     }
 }

@@ -323,3 +323,489 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
         #expect(model.cardModel.systemSource?.tag == "v0.5.1")
     }
 }
+
+/// A multi-SoC Gizlet OS release (RK3326, H700, A133) served from a fake origin.
+private struct MultiSoCFakeRelease {
+    let origin: String
+    let tag: String
+    let key: String
+    let responses: [String: Data]
+
+    init(origin: String, tag: String) throws {
+        let specs: [(OSBoard, UInt32)] = [
+            (.rk3326, CardLayout.diskSignature),
+            (.h700, CardLayout.h700DiskSignature),
+            (.a133, CardLayout.a133DiskSignature),
+        ]
+        var boardJSONByVendor: [String: [String: String]] = [:]
+        var responses: [String: Data] = [:]
+        let base = "\(origin)/assets/releases/\(tag)"
+        for (index, (board, signature)) in specs.enumerated() {
+            var raw = Data((0..<65_536).map { UInt8(truncatingIfNeeded: ($0 &+ index * 17) &* 2_654_435_761 >> 13) })
+            for i in 0..<4 { raw[440 + i] = UInt8((signature >> (8 * UInt32(i))) & 0xFF) }
+            raw[510] = 0x55
+            raw[511] = 0xAA
+            raw.replaceSubrange(1024..<1024 + tag.utf8.count, with: Data(tag.utf8))
+            let gz = try run("/usr/bin/gzip", ["-c"], input: raw)
+            let path = "soc/\(board.vendor)/\(board.model)/gizlet-os-\(board.model).img.gz"
+            responses["\(base)/\(path)"] = gz
+            boardJSONByVendor[board.vendor, default: [:]][board.model] =
+                #"{"image": {"path": "\#(path)", "sha256": "\#(sha256(of: gz))", "bytes": \#(gz.count)}}"#
+        }
+        let vendorsJSON = boardJSONByVendor.keys.sorted().map { vendor in
+            let models = boardJSONByVendor[vendor]!.keys.sorted().map { model in
+                #""\#(model)": \#(boardJSONByVendor[vendor]![model]!)"#
+            }.joined(separator: ", ")
+            return #""\#(vendor)": {\#(models)}"#
+        }.joined(separator: ", ")
+        let runtime = Data(repeating: 1, count: 3000), launcher = Data(repeating: 2, count: 2000)
+        let manifest = Data("""
+            {"schema_version": 1, "tag": "\(tag)",
+             "boards": {\(vendorsJSON)},
+             "ota": {"protocol": 2, "arch": "aarch64", "runtime_abi": 1,
+                     "runtime": {"path": "runtime/gizlet-runtime-1.sqfs", "sha256": "\(sha256(of: runtime))", "bytes": \(runtime.count)},
+                     "launcher": {"path": "launcher/gizlet-launcher.gizlet", "sha256": "\(sha256(of: launcher))", "bytes": \(launcher.count)}}}
+            """.utf8)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-ui-multisoc-sign-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let keyFile = directory.appendingPathComponent("key"), message = directory.appendingPathComponent("manifest.json")
+        try run("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", keyFile.path])
+        try manifest.write(to: message)
+        try run("/usr/bin/ssh-keygen", ["-q", "-Y", "sign", "-f", keyFile.path, "-n", TrustedKeys.osReleaseNamespace, message.path])
+        self.origin = origin
+        self.tag = tag
+        key = try String(contentsOf: keyFile.appendingPathExtension("pub"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        responses["\(origin)/api/v1/os/releases/latest"] = Data(#"{"tag": "\#(tag)", "manifest_url": "\#(base)/manifest.json", "signature_url": "\#(base)/manifest.json.sig"}"#.utf8)
+        responses["\(base)/manifest.json"] = manifest
+        responses["\(base)/manifest.json.sig"] = try Data(contentsOf: message.appendingPathExtension("sig"))
+        responses["\(base)/runtime/gizlet-runtime-1.sqfs"] = runtime
+        responses["\(base)/launcher/gizlet-launcher.gizlet"] = launcher
+        self.responses = responses
+    }
+}
+
+@Suite(.serialized) @MainActor struct MultiSoCCardImageTests {
+    private func multiSoCModel(_ root: DataRoot, release tag: String?, online: Bool = true) throws -> (AppModel, MultiSoCFakeRelease?) {
+        let origin = "https://m\(UUID().uuidString.lowercased().filter(\.isHexDigit)).test"
+        setenv("GIZLET_MIRROR", origin, 1)
+        defer { unsetenv("GIZLET_MIRROR") }
+        let model = englishModel(root)
+        let release = try tag.map { try MultiSoCFakeRelease(origin: origin, tag: $0) }
+        if let release, online { FakeSiteProtocol.serve(release.responses) }
+        let session = FakeSiteProtocol.session()
+        let key = release?.key ?? TrustedKeys.osRelease
+        model.flashModel.session = session
+        model.flashModel.makeFeed = { site in try OSReleaseFeed(site: site, key: key, session: session) }
+        return (model, release)
+    }
+
+    private func makeCard(_ bsdName: String, bootVolume: URL) -> DiskInfo {
+        DiskInfo(bsdName: bsdName, mediaName: "SD Card", vendor: "SanDisk", model: nil, size: 32_000_000_000, blockSize: 512,
+                 isRemovable: true, isEjectable: true, isInternal: false, isWritable: true, protocolName: "Secure Digital",
+                 isVirtual: false, isSynthesized: false, appearanceTime: 1,
+                 volumes: [VolumeInfo(bsdName: "\(bsdName)s1", name: "GIZLETBOOT", kind: "msdos", mountPoint: bootVolume)])
+    }
+
+    private func cacheSoCImage(in root: DataRoot, board: OSBoard, signature: UInt32, tag: String, receiptFlag: Bool = true) throws {
+        let folder = root.launcher.appendingPathComponent("os-images/\(board.id)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = UUID()
+        var raw = Data(count: 4096)
+        for i in 0..<4 { raw[440 + i] = UInt8((signature >> (8 * UInt32(i))) & 0xFF) }
+        raw[510] = 0x55
+        raw[511] = 0xAA
+        try raw.write(to: folder.appendingPathComponent("\(file.uuidString).img"))
+        let receipt = #"{"file": "\#(file.uuidString)", "tag": "\#(tag)", "size": 4096, "sha256": "\#(GizletCore.sha256(of: raw))", "isGizletR36S": \#(receiptFlag)}"#
+        try Data(receipt.utf8).write(to: folder.appendingPathComponent("current.json"))
+    }
+
+    /// Regression test: with allwinner/a133 (even with a legacy isGizletR36S: false receipt),
+    /// gameconsole/r36, and rockchip/rk3326 all cached, the page prefers RK3326 over
+    /// alphabetical allwinner/a133, never overrides the user's selected image by sniffing the
+    /// inserted card, and lets the user pick any image for Update System (including cross-SoC).
+    @Test func usesUserSelectedImageRegardlessOfInsertedCardAndHealsLegacyReceipt() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .a133, signature: CardLayout.a133DiskSignature, tag: "v0.17.1", receiptFlag: false)
+        try cacheSoCImage(in: root, board: .r36, signature: CardLayout.diskSignature, tag: "v0.7.3", receiptFlag: true)
+        try cacheSoCImage(in: root, board: .rk3326, signature: CardLayout.diskSignature, tag: "v0.17.1", receiptFlag: true)
+        try cacheBundle(in: root, tag: "v0.17.1")
+
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        // Startup prefers RK3326 rather than alphabetical allwinner/a133.
+        #expect(flash.source == .cached(.rk3326))
+        // Legacy A133 receipt is self-healed on load.
+        #expect(flash.installed[.a133]?.isGizletR36S == true)
+
+        let a133Boot = root.url.appendingPathComponent("boot-a133", isDirectory: true)
+        try FileManager.default.createDirectory(at: a133Boot, withIntermediateDirectories: true)
+        try Data("setenv gizlet_root PARTUUID=41313333-02\n".utf8).write(to: a133Boot.appendingPathComponent("boot.scr"))
+        let a133Disk = makeCard("disk7", bootVolume: a133Boot)
+        flash.disksChanged([a133Disk])
+        flash.selection = a133Disk.bsdName
+
+        // With an A133 card inserted and RK3326 chosen by the user, RK3326 stays selected (cross-SoC allowed).
+        await model.cardModel.loadPreview(a133Disk)
+        await flash.refreshCardImage(reason: "disk7 selected")
+        #expect(flash.cardBoard == .rk3326)
+        #expect(flash.cardImageStatus == .current("v0.17.1"))
+        #expect(model.cardModel.systemSource(for: a133Disk)?.image == flash.installed[.rk3326])
+        model.cardModel.requestSystemUpdate(a133Disk)
+        #expect(model.cardModel.notice == nil)
+        #expect(model.cardModel.confirming == .updateSystem(a133Disk))
+
+        // User explicitly switches the image picker to A133.
+        model.cardModel.confirming = nil
+        flash.source = .cached(.a133)
+        await flash.refreshCardImage(reason: "allwinner/a133 selected")
+        #expect(flash.cardBoard == .a133)
+        #expect(flash.cardImageStatus == .current("v0.17.1"))
+        #expect(model.cardModel.systemSource(for: a133Disk)?.image == flash.installed[.a133])
+        model.cardModel.requestSystemUpdate(a133Disk)
+        #expect(model.cardModel.notice == nil)
+        #expect(model.cardModel.confirming == .updateSystem(a133Disk))
+
+        // Erase and Write lists all three current release boards without duplicating legacy gameconsole/r36.
+        #expect(flash.eraseBoards == [.rk3326, .a133, .h700])
+    }
+
+    /// Selecting H700 or A133 when only RK3326 is cached downloads that image automatically.
+    @Test func downloadsSelectedSoCImageOnDemand() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .rk3326, signature: CardLayout.diskSignature, tag: "v0.17.1")
+        try cacheBundle(in: root, tag: "v0.17.1")
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        await flash.loadRelease()
+
+        flash.source = .cached(.a133)
+        #expect(flash.installed[.a133] == nil)
+        await flash.refreshCardImage(reason: "allwinner/a133 selected")
+        #expect(flash.cardBoard == .a133)
+        #expect(flash.installed[.a133]?.releaseTag == "v0.17.1")
+        #expect(flash.installed[.a133]?.isGizletR36S == true)
+        #expect(flash.cardImageStatus == .current("v0.17.1"))
+        #expect(model.cardModel.systemSource?.image == flash.installed[.a133])
+    }
+
+    /// Offline with only RK3326 cached: selecting a card still uses RK3326 rather than
+    /// refusing based on card metadata.
+    @Test func offlineCardUsesAvailableCachedImageWithoutCardSniffing() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .rk3326, signature: CardLayout.diskSignature, tag: "v0.17.1")
+        try cacheBundle(in: root, tag: "v0.17.1")
+        let (model, _) = try multiSoCModel(root, release: nil)
+        let flash = model.flashModel!
+
+        let a133Boot = root.url.appendingPathComponent("boot-a133", isDirectory: true)
+        try FileManager.default.createDirectory(at: a133Boot, withIntermediateDirectories: true)
+        try Data([0]).write(to: a133Boot.appendingPathComponent("sun50i-a133-trimui-brick-pro.dtb"))
+        let a133Disk = makeCard("disk7", bootVolume: a133Boot)
+        flash.disksChanged([a133Disk])
+        flash.selection = a133Disk.bsdName
+
+        await model.cardModel.loadPreview(a133Disk)
+        await flash.refreshCardImage(reason: "disk7 selected")
+        #expect(flash.cardBoard == .rk3326)
+        guard case .offline("v0.17.1", _) = flash.cardImageStatus else {
+            Issue.record("expected offline with cached RK3326, got \(String(describing: flash.cardImageStatus))")
+            return
+        }
+        #expect(model.cardModel.systemSource?.image == flash.installed[.rk3326])
+        model.cardModel.requestSystemUpdate(a133Disk)
+        #expect(model.cardModel.confirming == .updateSystem(a133Disk))
+    }
+
+    /// Board selection resolution enforces `supportsAuto == false` (H700/A133) by defaulting to
+    /// `defaultDTB` instead of `.auto`, while keeping `.auto` for `supportsAuto == true` (RK3326).
+    @Test func boardSelectionRespectsSupportsAuto() throws {
+        let root = try scratchRoot()
+        let model = englishModel(root)
+        let card = model.cardModel!
+
+        let rkCatalog = BoardCatalog(
+            supportsAuto: true,
+            defaultDTB: "r36s-v30.dtb",
+            boards: [
+                BoardOption(id: "r36s-v30", dtb: "r36s-v30.dtb", name: "R36S V30"),
+                BoardOption(id: "g80c", dtb: "g80c.dtb", name: "G80C"),
+            ]
+        )
+        let h700Catalog = BoardCatalog(
+            supportsAuto: false,
+            defaultDTB: "sun50i-h700-anbernic-rg35xx-plus.dtb",
+            boards: [
+                BoardOption(id: "rg35xx-plus", dtb: "sun50i-h700-anbernic-rg35xx-plus.dtb", name: "Anbernic RG35XX Plus"),
+                BoardOption(id: "rg40xx-h", dtb: "sun50i-h700-anbernic-rg40xx-h.dtb", name: "Anbernic RG40XX H"),
+            ]
+        )
+
+        card.eraseBoardSelection = .auto
+        #expect(card.resolvedBoardSelection(for: rkCatalog) == .auto)
+        #expect(card.resolvedBoardSelection(for: h700Catalog) == .dtb("sun50i-h700-anbernic-rg35xx-plus.dtb"))
+
+        card.eraseBoardSelection = .dtb("sun50i-h700-anbernic-rg40xx-h.dtb")
+        #expect(card.resolvedBoardSelection(for: h700Catalog) == .dtb("sun50i-h700-anbernic-rg40xx-h.dtb"))
+        // Switching back to RK3326 resets the H700 DTB to RK3326's default (.auto).
+        #expect(card.resolvedBoardSelection(for: rkCatalog) == .auto)
+        #expect(card.resolvedBoardSelection(for: nil) == nil)
+    }
+
+    /// Regression test (board rename + failed download): if this Mac has a legacy
+    /// `gameconsole/r36` image cached and the release now lists `rockchip/rk3326`
+    /// whose download fails, status, Update System, and Erase & Write fall back
+    /// to the compatible legacy RK3326 image instead of claiming no image exists.
+    @Test func boardRenameDownloadFailureFallsBackToLegacyCachedImage() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .r36, signature: CardLayout.diskSignature, tag: "v0.7.3")
+        try cacheBundle(in: root, tag: "v0.7.3")
+        let (model, release) = try multiSoCModel(root, release: "v0.17.1")
+        let origin = try #require(release).origin
+        // Drop the RK3326 image asset so downloading the renamed board fails after the manifest succeeds.
+        FakeSiteProtocol.drop(["\(origin)/assets/releases/v0.17.1/soc/rockchip/rk3326/gizlet-os-rk3326.img.gz"])
+
+        let flash = model.flashModel!
+        let rkBoot = root.url.appendingPathComponent("boot-rk3326", isDirectory: true)
+        try FileManager.default.createDirectory(at: rkBoot, withIntermediateDirectories: true)
+        let rkDisk = makeCard("disk8", bootVolume: rkBoot)
+        flash.disksChanged([rkDisk])
+        flash.selection = rkDisk.bsdName
+
+        await flash.refreshCardImage(reason: "disk8 selected")
+        #expect(flash.cardBoard == .rk3326)
+        guard case .failed(let tag, let cached, let reason) = flash.cardImageStatus else {
+            Issue.record("expected failed with legacy fallback, got \(String(describing: flash.cardImageStatus))")
+            return
+        }
+        #expect(tag == "v0.17.1")
+        #expect(cached == "v0.7.3")
+        #expect(!reason.isEmpty)
+        #expect(model.cardModel.systemSource(for: rkDisk)?.tag == "v0.7.3")
+        #expect(model.cardModel.systemSource(for: rkDisk)?.image == flash.installed[.r36])
+        model.cardModel.requestSystemUpdate(rkDisk)
+        #expect(model.cardModel.notice == nil)
+        #expect(model.cardModel.confirming == .updateSystem(rkDisk))
+
+        // Erase and Write pointing at the renamed board also falls back to the compatible legacy cache.
+        flash.source = .cached(.rk3326)
+        #expect(flash.sourceReady)
+        #expect(flash.cachedImage == flash.installed[.r36])
+    }
+
+    /// Regression test: switching Erase and Write from a local file back to a downloaded
+    /// Gizlet OS image changes `eraseRefreshTaskKey` even when `cardBoard` resolved to
+    /// RK3326 while the local file was selected, so SwiftUI restarts the refresh task.
+    @Test func switchingBackFromLocalFileChangesEraseRefreshTaskKey() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .a133, signature: CardLayout.a133DiskSignature, tag: "v0.17.1")
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        await flash.loadRelease()
+        #expect(flash.releases[.rk3326]?.tag == "v0.17.1")
+
+        model.cardModel.mode = .erase
+        flash.source = .cached(.a133)
+        let a133Key = flash.eraseRefreshTaskKey
+        #expect(a133Key == "cached:allwinner/a133")
+
+        // Choosing a local file makes cardBoard fall back to RK3326, but the task key reflects `.file`.
+        let localURL = root.url.appendingPathComponent("custom.img")
+        flash.source = .file(localURL)
+        #expect(flash.cardBoard == .rk3326)
+        let fileKey = flash.eraseRefreshTaskKey
+        #expect(fileKey == "file")
+
+        // Switching back to Downloaded selects RK3326; the key must differ from `fileKey` so refresh runs.
+        flash.source = .cached(.rk3326)
+        #expect(flash.cardBoard == .rk3326)
+        #expect(flash.eraseRefreshTaskKey == "cached:rockchip/rk3326")
+        #expect(flash.eraseRefreshTaskKey != fileKey)
+    }
+
+    /// Regression test: if RK3326 is actively downloading and the user switches the image picker
+    /// to A133 (with an older cached A133 image), the queued A133 refresh must keep
+    /// `cardImageStatus` and `cardImageWork` in `.checking` so Update System cannot confirm or
+    /// write the older A133 image before its own refresh runs.
+    @Test func queuedSoCRefreshBlocksOutdatedUpdateWhileAnotherSoCDownloads() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .a133, signature: CardLayout.a133DiskSignature, tag: "v0.16.0")
+        try cacheBundle(in: root, tag: "v0.16.0")
+        let (model, release) = try multiSoCModel(root, release: "v0.17.1")
+        let origin = try #require(release).origin
+        let rkImageURL = "\(origin)/assets/releases/v0.17.1/soc/rockchip/rk3326/gizlet-os-rk3326.img.gz"
+        FakeSiteProtocol.hold(rkImageURL)
+        defer { FakeSiteProtocol.release(rkImageURL) }
+
+        let flash = model.flashModel!
+        let a133Boot = root.url.appendingPathComponent("boot-a133", isDirectory: true)
+        try FileManager.default.createDirectory(at: a133Boot, withIntermediateDirectories: true)
+        let a133Disk = makeCard("disk11", bootVolume: a133Boot)
+        flash.disksChanged([a133Disk])
+        flash.selection = a133Disk.bsdName
+
+        // Start refreshing RK3326 (the default chosen board).
+        flash.source = .cached(.rk3326)
+        let rkRefresh = Task { await flash.refreshCardImage(reason: "rockchip/rk3326 selected") }
+        for _ in 0..<400 {
+            if case .downloading("v0.17.1", false, _) = flash.cardImageStatus(for: .rk3326) { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        guard case .downloading("v0.17.1", false, _) = flash.cardImageStatus(for: .rk3326) else {
+            Issue.record("expected RK3326 downloading, got \(String(describing: flash.cardImageStatus(for: .rk3326)))")
+            return
+        }
+
+        // User switches the image picker to A133 while RK3326 is still downloading.
+        flash.source = .cached(.a133)
+        let a133Refresh = Task { await flash.refreshCardImage(reason: "allwinner/a133 selected") }
+        for _ in 0..<400 where flash.cardImageStatus(for: .a133) != .checking {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(flash.cardImageStatus(for: .a133) == .checking)
+        #expect(flash.cardImageWork(for: .a133) == .checking)
+
+        // Update System must stay blocked rather than confirming the stale v0.16.0 A133 image.
+        model.cardModel.requestSystemUpdate(a133Disk)
+        #expect(model.cardModel.confirming == nil)
+        #expect(model.cardModel.notice != nil)
+
+        // Once RK3326 finishes, the queued A133 refresh downloads v0.17.1 and unblocks cleanly.
+        FakeSiteProtocol.release(rkImageURL)
+        await rkRefresh.value
+        await a133Refresh.value
+        #expect(flash.installed[.rk3326]?.releaseTag == "v0.17.1")
+        #expect(flash.installed[.a133]?.releaseTag == "v0.17.1")
+        #expect(flash.cardImageWork(for: .a133) == nil)
+    }
+
+    /// Regression test (Codex P1): Update System defaults `updateBoardSelection` to `nil` so
+    /// same-SoC updates preserve the card's existing `dtbs/selection.txt` (or migrate legacy
+    /// `force-*` flags) unless the user explicitly selects a Start board override.
+    @Test func updateBoardSelectionPreservesCardSettingUnlessExplicitlyOverridden() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .rk3326, signature: CardLayout.diskSignature, tag: "v0.17.1")
+        try cacheBundle(in: root, tag: "v0.17.1")
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        let card = model.cardModel!
+
+        let rkCatalog = BoardCatalog(
+            supportsAuto: true,
+            defaultDTB: "r36s-v30.dtb",
+            boards: [
+                BoardOption(id: "r36s-v30", dtb: "r36s-v30.dtb", name: "R36S V30"),
+                BoardOption(id: "r36s-v20", dtb: "r36s-v20.dtb", name: "R36S V20"),
+                BoardOption(id: "g80c", dtb: "g80c.dtb", name: "G80C"),
+            ]
+        )
+        let h700Catalog = BoardCatalog(
+            supportsAuto: false,
+            defaultDTB: "sun50i-h700-anbernic-rg35xx-plus.dtb",
+            boards: [
+                BoardOption(id: "rg35xx-plus", dtb: "sun50i-h700-anbernic-rg35xx-plus.dtb", name: "Anbernic RG35XX Plus"),
+                BoardOption(id: "rg40xx-h", dtb: "sun50i-h700-anbernic-rg40xx-h.dtb", name: "Anbernic RG40XX H"),
+            ]
+        )
+
+        // Default updateBoardSelection is nil regardless of eraseBoardSelection, so CardUpdate preserves existing card DTB.
+        card.eraseBoardSelection = .auto
+        #expect(card.updateBoardSelection == nil)
+        #expect(card.resolvedUpdateBoardSelection(for: rkCatalog) == nil)
+        #expect(card.resolvedUpdateBoardSelection(for: h700Catalog) == nil)
+        #expect(card.resolvedBoardSelection(for: rkCatalog) == .auto)
+        #expect(card.resolvedBoardSelection(for: h700Catalog) == .dtb("sun50i-h700-anbernic-rg35xx-plus.dtb"))
+
+        // Explicit override applies only when valid for the chosen image's catalog.
+        card.updateBoardSelection = .dtb("g80c.dtb")
+        #expect(card.resolvedUpdateBoardSelection(for: rkCatalog) == .dtb("g80c.dtb"))
+        #expect(card.resolvedUpdateBoardSelection(for: h700Catalog) == nil)
+
+        card.updateBoardSelection = .auto
+        #expect(card.resolvedUpdateBoardSelection(for: rkCatalog) == .auto)
+        #expect(card.resolvedUpdateBoardSelection(for: h700Catalog) == nil)
+
+        // Switching selected card resets any explicit updateBoardSelection override.
+        let diskA = makeCard("disk12", bootVolume: root.url)
+        let diskB = makeCard("disk13", bootVolume: root.url)
+        card.updateBoardSelection = .dtb("g80c.dtb")
+        card.resetUpdateBoardIfDiskChanged(diskA)
+        #expect(card.updateBoardSelection == nil)
+        card.updateBoardSelection = .dtb("r36s-v20.dtb")
+        card.resetUpdateBoardIfDiskChanged(diskA)
+        #expect(card.updateBoardSelection == .dtb("r36s-v20.dtb"))
+        card.resetUpdateBoardIfDiskChanged(diskB)
+        #expect(card.updateBoardSelection == nil)
+
+        // Staging a system update via toggleSystem() captures nil when not overridden.
+        flash.source = .cached(.rk3326)
+        let stagedDefault = await card.toggleSystem()
+        #expect(stagedDefault)
+        #expect(card.systemBoardSelection == nil)
+        _ = await card.toggleSystem() // undo
+        #expect(card.change(for: CardChange.systemKey) == nil)
+    }
+
+    /// Regression test (Codex P2): with an initially empty cache, starting the automatic
+    /// RK3326 download and switching the picker to A133 while it runs must NOT let RK3326's
+    /// completion overwrite `flash.source` back to RK3326; the queued refresh must download A133.
+    @Test func emptyCacheDownloadPreservesBoardSelectedWhileDownloading() async throws {
+        let root = try scratchRoot()
+        let (model, release) = try multiSoCModel(root, release: "v0.17.1")
+        let origin = try #require(release).origin
+        let rkImageURL = "\(origin)/assets/releases/v0.17.1/soc/rockchip/rk3326/gizlet-os-rk3326.img.gz"
+        FakeSiteProtocol.hold(rkImageURL)
+        defer { FakeSiteProtocol.release(rkImageURL) }
+
+        let flash = model.flashModel!
+        #expect(flash.installed.isEmpty)
+        flash.source = .cached(.rk3326)
+        let rkRefresh = Task { await flash.refreshCardImage(reason: "initial empty cache") }
+        for _ in 0..<400 {
+            if case .downloading("v0.17.1", false, _) = flash.cardImageStatus(for: .rk3326) { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        guard case .downloading("v0.17.1", false, _) = flash.cardImageStatus(for: .rk3326) else {
+            Issue.record("expected RK3326 downloading, got \(String(describing: flash.cardImageStatus(for: .rk3326)))")
+            return
+        }
+
+        // User selects A133 while RK3326 is still downloading.
+        flash.source = .cached(.a133)
+        let a133Refresh = Task { await flash.refreshCardImage(reason: "allwinner/a133 selected") }
+        for _ in 0..<400 where flash.cardImageStatus(for: .a133) != .checking {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        FakeSiteProtocol.release(rkImageURL)
+        await rkRefresh.value
+        await a133Refresh.value
+
+        #expect(flash.source == .cached(.a133))
+        #expect(flash.cardBoard == .a133)
+        #expect(flash.installed[.rk3326]?.releaseTag == "v0.17.1")
+        #expect(flash.installed[.a133]?.releaseTag == "v0.17.1")
+    }
+
+    /// Regression test (Codex P1): starting with only a cached legacy `gameconsole/r36` image,
+    /// downloading its renamed `rockchip/rk3326` replacement must switch `flash.source` to
+    /// `.cached(.rk3326)` so Erase and Write writes the newly downloaded image rather than the
+    /// stale legacy cache.
+    @Test func legacyBoardRenameSwitchesSourceAfterDownload() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .r36, signature: CardLayout.diskSignature, tag: "v0.7.3")
+        try cacheBundle(in: root, tag: "v0.7.3")
+
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        #expect(flash.source == .cached(.r36))
+        #expect(flash.cachedImage?.releaseTag == "v0.7.3")
+
+        await flash.refreshCardImage(reason: "board rename")
+
+        #expect(flash.installed[.rk3326]?.releaseTag == "v0.17.1")
+        #expect(flash.source == .cached(.rk3326))
+        #expect(flash.cardBoard == .rk3326)
+        #expect(flash.cachedImage?.releaseTag == "v0.17.1")
+    }
+}
