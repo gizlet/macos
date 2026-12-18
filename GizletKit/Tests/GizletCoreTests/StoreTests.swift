@@ -364,10 +364,12 @@ import Testing
     }
 
     @Test func filtersGamesAndAppsByPlatformAndDefaultsNullAppPlatformToNative() async throws {
+        #expect(StoreGamePlatform.allCases == [.native, .port, .portmaster, .nes, .snes, .gb, .gba, .pce, .wswan, .psp, .dc, .naomi, .atomiswave])
         let session = StubProtocol.session([
             "https://store.test/v1/gizlets": .init(status: 200, body: Data("""
                 {"gizlets":[
                   {"repo":"github.com/dev/legacy-game","id":"dev.example.legacy","name":"Legacy","kind":"app","category":"game","platform":null},
+                  {"repo":"github.com/dev/port-game","id":"dev.example.port","name":"Port","kind":"app","category":"game","platform":"port"},
                   {"repo":"github.com/dev/pm-game","id":"dev.example.pm","name":"PM","kind":"app","category":"game","platform":"portmaster"},
                   {"repo":"github.com/dev/plain-app","id":"dev.example.app","name":"App","kind":"app","category":"app","platform":null},
                   {"repo":"github.com/dev/nes-app","id":"dev.example.nesapp","name":"NES Tracker","kind":"app","category":"app","platform":"nes"},
@@ -385,14 +387,16 @@ import Testing
 
         #expect(items[0].effectiveGamePlatform == "native")
         #expect(items[0].gamePlatform == .native)
-        #expect(items[1].effectiveGamePlatform == "portmaster")
-        #expect(items[1].gamePlatform == .portmaster)
-        #expect(items[2].effectiveGamePlatform == "native")
-        #expect(items[2].gamePlatform == .native)
-        #expect(items[3].effectiveGamePlatform == "nes")
-        #expect(items[3].gamePlatform == .nes)
-        #expect(items[4].effectiveGamePlatform == nil)
-        #expect(items[5].isRuntime && items[5].effectiveGamePlatform == nil)
+        #expect(items[1].effectiveGamePlatform == "port")
+        #expect(items[1].gamePlatform == .port)
+        #expect(items[2].effectiveGamePlatform == "portmaster")
+        #expect(items[2].gamePlatform == .portmaster)
+        #expect(items[3].effectiveGamePlatform == "native")
+        #expect(items[3].gamePlatform == .native)
+        #expect(items[4].effectiveGamePlatform == "nes")
+        #expect(items[4].gamePlatform == .nes)
+        #expect(items[5].effectiveGamePlatform == nil)
+        #expect(items[6].isRuntime && items[6].effectiveGamePlatform == nil)
     }
 
     @Test func sendsSplitCapabilityAndRewritesSplitAssetURLs() async throws {

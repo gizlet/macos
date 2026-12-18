@@ -1157,6 +1157,13 @@ let snailKey = "gizlet.io/idy/rocket-snail"
                         ]}
                         """)
                 }
+                if platform == "port" {
+                    return (200, """
+                        {"gizlets":[
+                          {"repo":"github.com/gizlet/port-game","id":"io.gizlet.port","name":"Port","kind":"app","category":"game","platform":"port"}
+                        ]}
+                        """)
+                }
                 if platform == "portmaster" {
                     return (200, """
                         {"gizlets":[
@@ -1167,6 +1174,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
                 return (200, """
                     {"gizlets":[
                       {"repo":"github.com/gizlet/legacy-game","id":"io.gizlet.legacy","name":"Legacy","kind":"app","category":"game","platform":null},
+                      {"repo":"github.com/gizlet/port-game","id":"io.gizlet.port","name":"Port","kind":"app","category":"game","platform":"port"},
                       {"repo":"github.com/gizlet/pm-game","id":"io.gizlet.pm","name":"PM","kind":"app","category":"game","platform":"portmaster"},
                       {"repo":"github.com/gizlet/rt","id":"io.gizlet.rt","name":"RT","kind":"runtime","category":"app"}
                     ]}
@@ -1187,13 +1195,14 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         })
         #expect(model.storeModel.featured?.hero.map(\.repo) == ["github.com/gizlet/hero-game"])
         #expect(model.storeModel.featured?.sections.map(\.id) == ["games", "apps"])
-        #expect(model.storeModel.featured?.sections.first?.gizlets.map(\.repo) == ["github.com/gizlet/legacy-game", "github.com/gizlet/pm-game"])
+        #expect(model.storeModel.featured?.sections.first?.gizlets.map(\.repo) == ["github.com/gizlet/legacy-game", "github.com/gizlet/port-game", "github.com/gizlet/pm-game"])
         #expect(model.storeModel.featured?.sections.last?.gizlets.map(\.repo) == ["github.com/gizlet/plain-app", "github.com/gizlet/nes-app"])
-        #expect(model.storeModel.shelves[.games]?.map(\.repo) == ["github.com/gizlet/legacy-game", "github.com/gizlet/pm-game"])
+        #expect(model.storeModel.shelves[.games]?.map(\.repo) == ["github.com/gizlet/legacy-game", "github.com/gizlet/port-game", "github.com/gizlet/pm-game"])
         #expect(model.storeModel.shelves[.apps]?.map(\.repo) == ["github.com/gizlet/plain-app", "github.com/gizlet/nes-app"])
 
         // Local fallback maps platform == nil games and apps to "native" independently per shelf.
         #expect(model.storeModel.games(for: .native).map(\.repo) == ["github.com/gizlet/legacy-game"])
+        #expect(model.storeModel.games(for: .port).map(\.repo) == ["github.com/gizlet/port-game"])
         #expect(model.storeModel.games(for: .portmaster).map(\.repo) == ["github.com/gizlet/pm-game"])
         #expect(model.storeModel.games(for: .psp).isEmpty)
         #expect(model.storeModel.games(for: .dc).isEmpty)
@@ -1201,31 +1210,46 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(model.storeModel.games(for: .atomiswave).isEmpty)
         #expect(model.storeModel.apps(for: .native).map(\.repo) == ["github.com/gizlet/plain-app"])
         #expect(model.storeModel.apps(for: .nes).map(\.repo) == ["github.com/gizlet/nes-app"])
+        #expect(model.storeModel.apps(for: .port).isEmpty)
         #expect(model.storeModel.apps(for: .portmaster).isEmpty)
 
         // Independent per-shelf platform selections do not overwrite each other.
-        model.storeModel.selectPlatform(.portmaster, on: .games)
+        model.storeModel.selectPlatform(.port, on: .games)
         model.storeModel.selectPlatform(.nes, on: .apps)
-        #expect(model.storeModel.selectedPlatform(on: .games) == .portmaster)
+        #expect(model.storeModel.selectedPlatform(on: .games) == .port)
         #expect(model.storeModel.selectedPlatform(on: .apps) == .nes)
         try await eventually(5, "platform slices loaded") {
             model.storeModel.loadingPlatform(on: .games) == nil
                 && model.storeModel.loadingPlatform(on: .apps) == nil
-                && model.storeModel.platformItems[.games]?[.portmaster] != nil
+                && model.storeModel.platformItems[.games]?[.port] != nil
                 && model.storeModel.platformItems[.apps]?[.nes] != nil
         }
-        #expect(model.storeModel.items(on: .games, for: .portmaster).map(\.repo) == ["github.com/gizlet/pm-game"])
+        #expect(model.storeModel.items(on: .games, for: .port).map(\.repo) == ["github.com/gizlet/port-game"])
         #expect(model.storeModel.items(on: .apps, for: .nes).map(\.repo) == ["github.com/gizlet/nes-app"])
+
+        model.storeModel.selectPlatform(.portmaster, on: .games)
+        #expect(model.storeModel.selectedPlatform(on: .games) == .portmaster)
+        try await eventually(5, "portmaster slice loaded") {
+            model.storeModel.loadingPlatform(on: .games) == nil
+                && model.storeModel.platformItems[.games]?[.portmaster] != nil
+        }
+        #expect(model.storeModel.items(on: .games, for: .portmaster).map(\.repo) == ["github.com/gizlet/pm-game"])
 
         // Type badge shows App for native app, platform name for non-native app, Native Game for native game.
         let l = Localizer(language: .english)
         #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: nil) == "App")
         #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: "native") == "App")
+        #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: "port") == "Port")
         #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: "nes") == "NES")
         #expect(l.gizletTypeBadge(kind: "app", category: "game", platform: nil) == "Native Game")
+        #expect(l.gizletTypeBadge(kind: "app", category: "game", platform: "port") == "Port")
         #expect(l.gizletTypeBadge(kind: "app", category: "game", platform: "portmaster") == "PortMaster")
         #expect(l.gizletTypeBadge(kind: "service", category: nil, platform: nil) == "Service")
         #expect(l.gizletTypeBadge(kind: "runtime", category: nil, platform: nil) == "Runtime")
+        #expect(Localizer(language: .english).gamePlatform(.port) == "Port")
+        #expect(Localizer(language: .chinese).gamePlatform(.port) == "移植")
+        #expect(Localizer(language: .japanese).gamePlatform(.port) == "移植")
+        #expect(Localizer(language: .traditionalChinese).gamePlatform(.port) == "移植")
     }
 
     @Test func makeDiscoverUsesTopThreeAndOmitsStaffPicks() throws {

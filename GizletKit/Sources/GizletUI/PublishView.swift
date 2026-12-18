@@ -638,7 +638,7 @@ private struct ProjectDetails: View {
     }
 }
 
-/// Type-adapted configuration summary card (Native App / Emulator·PortMaster Game / Runtime / Service).
+/// Type-adapted configuration summary card (Native App / Emulator·Port Game / Runtime / Service).
 private struct TypeConfigurationCard: View {
     @Environment(\.l) private var l
     let state: HostedState
@@ -696,8 +696,8 @@ private struct TypeConfigurationCard: View {
         if isService { return l("Background Service", "后台服务", "バックグラウンドサービス", "背景服務") }
         if isRunnerBackedGame {
             return state.category == "game"
-                ? l("Runner / Emulator Game", "模拟器 / PortMaster 游戏", "エミュレータ / PortMaster ゲーム", "模擬器 / PortMaster 遊戲")
-                : l("Runner / Emulator App", "模拟器 / PortMaster 应用", "エミュレータ / PortMaster アプリ", "模擬器 / PortMaster 應用")
+                ? l("Emulator / Port Game", "模拟器 / 移植游戏", "エミュレータ / 移植ゲーム", "模擬器 / 移植遊戲")
+                : l("Emulator / Port App", "模拟器 / 移植应用", "エミュレータ / 移植アプリ", "模擬器 / 移植應用")
         }
         return state.category == "game"
             ? l("Native Game", "原生游戏", "ネイティブゲーム", "原生遊戲")

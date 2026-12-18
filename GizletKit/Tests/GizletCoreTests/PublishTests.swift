@@ -876,6 +876,10 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
             {"repo": "gizlet.io/idy/plain-app", "id": "io.gizlet.plain", "name": "Plain", "kind": "app", "category": "app", "platform": null}
             """.utf8))
         #expect(nativeAppSummary.effectiveGamePlatform == "native")
+        let portGameSummary = try JSONDecoder().decode(HostedGizlet.self, from: Data("""
+            {"repo": "gizlet.io/idy/port-game", "id": "io.gizlet.port", "name": "Port", "kind": "app", "category": "game", "platform": "port"}
+            """.utf8))
+        #expect(portGameSummary.effectiveGamePlatform == "port")
         let serviceSummary = try JSONDecoder().decode(HostedGizlet.self, from: Data("""
             {"repo": "gizlet.io/idy/bg-svc", "id": "io.gizlet.svc", "name": "Svc", "kind": "service", "category": null, "platform": null}
             """.utf8))
