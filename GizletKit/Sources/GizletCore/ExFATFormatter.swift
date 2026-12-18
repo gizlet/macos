@@ -235,6 +235,30 @@ public enum ExFATFormatter {
         volumeSerial: UInt32? = nil,
         date: Date = Date()
     ) throws -> FormatResult {
+        try format(
+            descriptor: descriptor,
+            partitionStartSector: partitionStartSector,
+            volumeLengthSectors: volumeLengthSectors,
+            blockSize: blockSize,
+            volumeLabel: volumeLabel,
+            directories: directories,
+            volumeSerial: volumeSerial,
+            date: date,
+            beforeVerify: nil
+        )
+    }
+
+    static func format(
+        descriptor: Int32,
+        partitionStartSector: UInt64,
+        volumeLengthSectors: UInt64,
+        blockSize: Int = 512,
+        volumeLabel: String = defaultVolumeLabel,
+        directories: [String] = defaultDirectories,
+        volumeSerial: UInt32? = nil,
+        date: Date = Date(),
+        beforeVerify: ((Geometry) throws -> Void)?
+    ) throws -> FormatResult {
         guard blockSize > 0, (4096 % blockSize) == 0 else {
             throw FlashError.write("Unsupported sector size (\(blockSize)) for exFAT formatting")
         }
@@ -273,10 +297,11 @@ public enum ExFATFormatter {
         // 2. FAT Region: write active entries and zero-fill the rest of the FAT so no stale sectors remain.
         let fatByteOffset = partitionByteOffset + UInt64(geom.fatOffset) * sectorSize
         let fatTotalBytes = UInt64(geom.fatLength) * sectorSize
+        let fatTailOffset = fatByteOffset + UInt64(fatHead.count)
+        let fatTailLength = fatTotalBytes > UInt64(fatHead.count) ? (fatTotalBytes - UInt64(fatHead.count)) : 0
         try writeAligned(descriptor, at: fatByteOffset, data: fatHead, blockSize: blockSize)
-        if fatTotalBytes > UInt64(fatHead.count) {
-            try zeroRange(descriptor, at: fatByteOffset + UInt64(fatHead.count),
-                          length: fatTotalBytes - UInt64(fatHead.count), blockSize: blockSize)
+        if fatTailLength > 0 {
+            try zeroRange(descriptor, at: fatTailOffset, length: fatTailLength, blockSize: blockSize)
         }
 
         // 3. Allocation Bitmap clusters (starting at cluster 2).
@@ -297,11 +322,21 @@ public enum ExFATFormatter {
             try writeAligned(descriptor, at: dirOffset, data: emptyCluster, blockSize: blockSize)
         }
 
-        // Flush to media and read back critical metadata regions to verify.
+        // Flush to media and read back EVERY written metadata region before committing the MBR entry.
         try syncDescriptor(descriptor)
+        try beforeVerify?(geom)
         try verifyAligned(descriptor, at: partitionByteOffset, expected: bothBootRegions, blockSize: blockSize, label: "exFAT boot region")
         try verifyAligned(descriptor, at: fatByteOffset, expected: fatHead, blockSize: blockSize, label: "exFAT FAT")
+        if fatTailLength > 0 {
+            try verifyZeroRange(descriptor, at: fatTailOffset, length: fatTailLength, blockSize: blockSize, label: "exFAT FAT tail")
+        }
+        try verifyAligned(descriptor, at: bitmapOffset, expected: bitmap, blockSize: blockSize, label: "exFAT allocation bitmap")
+        try verifyAligned(descriptor, at: upcaseOffset, expected: upcase, blockSize: blockSize, label: "exFAT up-case table")
         try verifyAligned(descriptor, at: rootOffset, expected: rootDir, blockSize: blockSize, label: "exFAT root directory")
+        for (index, cluster) in geom.directoryClusters.enumerated() {
+            let dirOffset = partitionByteOffset + geom.clusterOffset(cluster)
+            try verifyZeroRange(descriptor, at: dirOffset, length: geom.clusterBytes, blockSize: blockSize, label: "exFAT directory \(directories[index])")
+        }
 
         return FormatResult(geometry: geom, volumeSerial: serial, volumeLabel: volumeLabel)
     }
@@ -574,9 +609,54 @@ public enum ExFATFormatter {
 
     fileprivate static func verifyAligned(_ descriptor: Int32, at offset: UInt64, expected: Data,
                                           blockSize: Int, label: String) throws {
-        let readBack = try readBytes(descriptor, at: offset, count: expected.count, sector: blockSize)
-        guard readBack == expected else {
-            throw FlashError.verify("The card did not keep the \(label) written at byte \(offset); it may be failing or have fake capacity.")
+        let chunkSize = 4 << 20
+        var done = 0
+        while done < expected.count {
+            let count = min(chunkSize, expected.count - done)
+            let readBack = try readBytes(descriptor, at: offset + UInt64(done), count: count, sector: blockSize)
+            let slice = expected[(expected.startIndex + done)..<(expected.startIndex + done + count)]
+            guard readBack.count == count, readBack.elementsEqual(slice) else {
+                throw FlashError.verify("The card did not keep the \(label) written at byte \(offset + UInt64(done)); it may be failing or have fake capacity.")
+            }
+            done += count
+        }
+    }
+
+    fileprivate static func verifyZeroRange(_ descriptor: Int32, at offset: UInt64, length: UInt64,
+                                            blockSize: Int, label: String) throws {
+        guard length > 0 else { return }
+        let maxChunk = 4 << 20
+        let firstRaw = Int(min(UInt64(maxChunk), length))
+        let allocSize = min(maxChunk, ((firstRaw + blockSize - 1) / blockSize) * blockSize)
+        let zeroBuffer = UnsafeMutableRawPointer.allocate(byteCount: allocSize, alignment: 4096)
+        let readBuffer = UnsafeMutableRawPointer.allocate(byteCount: allocSize, alignment: 4096)
+        defer {
+            zeroBuffer.deallocate()
+            readBuffer.deallocate()
+        }
+        zeroBuffer.initializeMemory(as: UInt8.self, repeating: 0, count: allocSize)
+
+        var done: UInt64 = 0
+        while done < length {
+            let raw = Int(min(UInt64(allocSize), length - done))
+            let rounded = ((raw + blockSize - 1) / blockSize) * blockSize
+            var movedTotal = 0
+            while movedTotal < rounded {
+                let moved = pread(descriptor, readBuffer.advanced(by: movedTotal), rounded - movedTotal,
+                                  off_t(offset + done) + off_t(movedTotal))
+                if moved < 0 {
+                    if errno == EINTR { continue }
+                    throw FlashError.disk("The card cannot be read (\(String(cString: strerror(errno))))")
+                }
+                guard moved > 0 else {
+                    throw FlashError.verify("The card ended early while verifying the \(label) at byte \(offset + done + UInt64(movedTotal)); it may be failing or have fake capacity.")
+                }
+                movedTotal += moved
+            }
+            guard memcmp(readBuffer, zeroBuffer, raw) == 0 else {
+                throw FlashError.verify("The card did not keep the \(label) written at byte \(offset + done); it may be failing or have fake capacity.")
+            }
+            done += UInt64(raw)
         }
     }
 
@@ -659,6 +739,31 @@ public enum CardPartitioning {
         volumeSerial: UInt32? = nil,
         date: Date = Date()
     ) throws -> UserDataPartition? {
+        try createAndFormatUserDataPartition(
+            descriptor: descriptor,
+            capacity: capacity,
+            blockSize: blockSize,
+            minimumBytes: minimumBytes,
+            volumeLabel: volumeLabel,
+            directories: directories,
+            volumeSerial: volumeSerial,
+            date: date,
+            beforeVerify: nil
+        )
+    }
+
+    @discardableResult
+    static func createAndFormatUserDataPartition(
+        descriptor: Int32,
+        capacity: UInt64,
+        blockSize: Int = 512,
+        minimumBytes: UInt64 = CardGrowth.minimumUserDataBytes,
+        volumeLabel: String = ExFATFormatter.defaultVolumeLabel,
+        directories: [String] = ExFATFormatter.defaultDirectories,
+        volumeSerial: UInt32? = nil,
+        date: Date = Date(),
+        beforeVerify: ((ExFATFormatter.Geometry) throws -> Void)?
+    ) throws -> UserDataPartition? {
         let mbrReadSize = max(512, blockSize)
         var sector0 = try readBytes(descriptor, at: 0, count: mbrReadSize, sector: blockSize)
         guard sector0.count == mbrReadSize else {
@@ -680,7 +785,7 @@ public enum CardPartitioning {
             return nil
         }
 
-        // Step 1: Write and verify exFAT metadata before touching the MBR.
+        // Step 1: Write and verify ALL exFAT metadata before touching the MBR.
         let formatted = try ExFATFormatter.format(
             descriptor: descriptor,
             partitionStartSector: p4StartSector,
@@ -689,7 +794,8 @@ public enum CardPartitioning {
             volumeLabel: volumeLabel,
             directories: directories,
             volumeSerial: volumeSerial,
-            date: date
+            date: date,
+            beforeVerify: beforeVerify
         )
 
         // Step 2: Populate MBR partition 4 entry (bytes 494..<510), flush, and verify.

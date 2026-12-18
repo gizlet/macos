@@ -1641,8 +1641,17 @@ public final class CardModel {
             return false
         }
         guard let source = systemSource else { return false }
-        if session?.isFourPartition == true {
+        let generation = sessionGeneration
+        let hadSession = session != nil
+        let isFourPartitionCard = session?.isFourPartition == true
+        preparingSystem = true
+        defer {
+            preparingSystem = false
+            finishRun()
+        }
+        if isFourPartitionCard {
             let imageFeatures = await flash.features(of: source.image)
+            guard sessionGeneration == generation, (!hadSession || session != nil) else { return false }
             if !imageFeatures.contains(BootInfo.storageV2) {
                 app.log.record("Card: refused system update to \(source.tag): target image lacks storage-v2 for a 4-partition card.")
                 notice = Notice(title: l("The system cannot be updated now", "现在还不能更新系统", "今はシステムを更新できません", "現在還不能更新系統"),
@@ -1650,21 +1659,18 @@ public final class CardModel {
                 return false
             }
         }
-        preparingSystem = true
-        defer {
-            preparingSystem = false
-            finishRun()
-        }
         app.log.record("Card: preparing the Gizlet OS \(source.tag) system update (Runtime and Launcher).")
         do {
             let bundle = try await flash.systemBundle(source.tag)
             let catalog = await flash.boardCatalog(of: source.image)
+            guard sessionGeneration == generation, (!hadSession || session != nil) else { return false }
             systemImage = source.image
             systemBoardSelection = resolvedUpdateBoardSelection(for: catalog)
             set(.system(SystemStage(tag: source.tag, source: bundle.folder, bytes: bundle.bytes)))
             app.log.record("Card: the Gizlet OS \(source.tag) system update is ready (\(bundle.bytes) bytes, board=\(systemBoardSelection?.rawValue ?? "keep")).")
             return true
         } catch {
+            guard sessionGeneration == generation, (!hadSession || session != nil) else { return false }
             app.log.record("Card: the Gizlet OS \(source.tag) system update could not be prepared", error: error)
             notice = Notice(title: l("The system update cannot be prepared", "系统更新还不能用", "システム更新を準備できません", "系統更新還不能用"),
                             message: l("\(source.tag)'s Runtime and Launcher are not on this Mac and could not be downloaded: \(app.l.describe(error))",

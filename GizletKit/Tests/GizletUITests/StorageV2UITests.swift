@@ -122,4 +122,155 @@ import Testing
         #expect(card.change(for: CardChange.systemKey) == nil)
         #expect(card.notice?.message == Localizer(language: .english).describe(FlashError.updateImageTooOldForFourPartition))
     }
+
+    private func makeFourPartitionFixture(in root: DataRoot, tag: String, features: String,
+                                          includeBundle: Bool = false) throws -> (AppModel, DiskInfo, CardLayout) {
+        let imagesRoot = root.launcher.appendingPathComponent("os-images/rockchip/rk3326", isDirectory: true)
+        try FileManager.default.createDirectory(at: imagesRoot, withIntermediateDirectories: true)
+        var img = Data(count: 3 << 20)
+        for (i, b) in [UInt8(0x30), 0x50, 0x33, 0x36].enumerated() { img[440 + i] = b }
+        func putLE(_ v: UInt32, at off: Int) { for i in 0..<4 { img[off + i] = UInt8(truncatingIfNeeded: v >> UInt32(i * 8)) } }
+        func put16(_ v: UInt16, at off: Int) { img[off] = UInt8(v & 0xFF); img[off + 1] = UInt8(v >> 8) }
+        img[446 + 4] = 0x0e; putLE(64, at: 446 + 8); putLE(128, at: 446 + 12)
+        img[462 + 4] = 0x83; putLE(192, at: 462 + 8); putLE(3904, at: 462 + 12)
+        img[478 + 4] = 0x83; putLE(4096, at: 478 + 8); putLE(2048, at: 478 + 12)
+        img[510] = 0x55; img[511] = 0xAA
+        let bootOff = 64 * 512
+        put16(512, at: bootOff + 11); img[bootOff + 13] = 1; put16(1, at: bootOff + 14)
+        img[bootOff + 16] = 2; put16(16, at: bootOff + 17); put16(1, at: bootOff + 22)
+        put16(0xFFF8, at: bootOff + 512); put16(0xFFFF, at: bootOff + 514); put16(0xFFFF, at: bootOff + 516)
+        let rootOff = bootOff + 1536
+        let featData = Data(features.utf8)
+        img.replaceSubrange(rootOff..<(rootOff + 11), with: Array("FEATURES   ".utf8))
+        img[rootOff + 11] = 0x20; put16(2, at: rootOff + 26); putLE(UInt32(featData.count), at: rootOff + 28)
+        img.replaceSubrange((bootOff + 2048)..<(bootOff + 2048 + featData.count), with: featData)
+
+        let fileUUID = UUID()
+        let imageURL = imagesRoot.appendingPathComponent("\(fileUUID.uuidString).img")
+        try img.write(to: imageURL)
+        let imageSHA = sha256(of: img)
+        let meta = """
+        {"file":"\(fileUUID.uuidString)","tag":"\(tag)","size":\(img.count),"sha256":"\(imageSHA)","isGizletR36S":true}
+        """
+        try Data(meta.utf8).write(to: imagesRoot.appendingPathComponent("current.json"))
+
+        if includeBundle {
+            let bundleDir = root.launcher.appendingPathComponent("os-bundles/\(tag)", isDirectory: true)
+            try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+            let runtime = Data("runtime".utf8)
+            let launcher = Data("launcher".utf8)
+            try runtime.write(to: bundleDir.appendingPathComponent("runtime.sqfs"))
+            try launcher.write(to: bundleDir.appendingPathComponent("launcher.gizlet"))
+            try Data("{}".utf8).write(to: bundleDir.appendingPathComponent("manifest.json"))
+            try Data("sig".utf8).write(to: bundleDir.appendingPathComponent("manifest.json.sig"))
+            let receipt = """
+            {"tag":"\(tag)","bytes":\(runtime.count + launcher.count),"files":[{"path":"runtime.sqfs","sha256":"\(sha256(of: runtime))","bytes":\(runtime.count)},{"path":"launcher.gizlet","sha256":"\(sha256(of: launcher))","bytes":\(launcher.count)}]}
+            """
+            try Data(receipt.utf8).write(to: bundleDir.appendingPathComponent("receipt.json"))
+        }
+
+        let app = AppModel(root: root)
+        app.update { $0.language = .english }
+        let disk = DiskInfo(
+            bsdName: "disk9",
+            mediaName: "SD Card",
+            size: 64 << 30,
+            blockSize: 512,
+            isRemovable: true,
+            isEjectable: true,
+            isInternal: false,
+            isWritable: true,
+            protocolName: "Secure Digital",
+            isVirtual: false,
+            isSynthesized: false,
+            appearanceTime: 1,
+            volumes: [
+                VolumeInfo(bsdName: "disk9s1", name: "GIZLETBOOT", mountPoint: nil),
+                VolumeInfo(bsdName: "disk9s4", name: "GIZLETDATA", mountPoint: nil),
+            ]
+        )
+        let layout4 = CardLayout(bootStart: 16 << 20, bootBytes: 64 << 20,
+                                 dataStart: 336 << 20, dataBytes: 4096 << 20,
+                                 diskSignature: CardLayout.diskSignature,
+                                 userDataStart: (336 + 4096) << 20,
+                                 userDataBytes: (65536 - 336 - 4096) << 20)
+        return (app, disk, layout4)
+    }
+
+    @Test func toggleSystemMarksPreparingSystemBusyWhileAwaitingFeatures() async throws {
+        let root = try scratchRoot()
+        let (app, disk, layout4) = try makeFourPartitionFixture(in: root, tag: "v0.22.4", features: "card-inbox\n")
+        let card = app.cardModel!
+        app.section = .card
+        try await card.attach(disk: disk, layout: layout4,
+                              boot: BootInfo(model: "R36S V30", features: [BootInfo.cardInbox, BootInfo.storageV2]),
+                              client: CardToolClient(transport: FakeCard()))
+
+        var featureContinuation: CheckedContinuation<Set<String>, Never>?
+        app.flashModel.readImageFeatures = { _ in
+            await withCheckedContinuation { continuation in
+                featureContinuation = continuation
+            }
+        }
+
+        let task = Task { await card.toggleSystem() }
+        while featureContinuation == nil { await Task.yield() }
+
+        // While suspended reading image features, preparingSystem and isBusy MUST be true.
+        #expect(card.preparingSystem)
+        #expect(card.isBusy)
+
+        // A concurrent toggleSystem() call is refused as already preparing.
+        let concurrent = await card.toggleSystem()
+        #expect(!concurrent)
+        #expect(card.notice?.message == "The system update is being prepared already.")
+
+        // Leaving the page defers closing instead of tearing down the session mid-preparation.
+        card.pageChanged(to: .discover)
+        #expect(card.session != nil)
+
+        // Complete the feature read as a legacy image; toggleSystem returns false and clears preparingSystem.
+        featureContinuation?.resume(returning: [BootInfo.cardInbox])
+        let staged = await task.value
+        #expect(!staged)
+        #expect(!card.preparingSystem)
+        #expect(card.change(for: CardChange.systemKey) == nil)
+    }
+
+    @Test func toggleSystemDiscardsStaleResultWhenSessionTornDownDuringFeatureCheck() async throws {
+        let root = try scratchRoot()
+        let (app, disk, layout4) = try makeFourPartitionFixture(in: root, tag: "v0.24.0",
+                                                                features: "card-inbox\nstorage-v2\n",
+                                                                includeBundle: true)
+        let card = app.cardModel!
+        app.section = .card
+        try await card.attach(disk: disk, layout: layout4,
+                              boot: BootInfo(model: "R36S V30", features: [BootInfo.cardInbox, BootInfo.storageV2]),
+                              client: CardToolClient(transport: FakeCard()))
+
+        var featureContinuation: CheckedContinuation<Set<String>, Never>?
+        app.flashModel.readImageFeatures = { _ in
+            await withCheckedContinuation { continuation in
+                featureContinuation = continuation
+            }
+        }
+
+        let task = Task { await card.toggleSystem() }
+        while featureContinuation == nil { await Task.yield() }
+        #expect(card.preparingSystem)
+
+        // Card is physically removed while suspended awaiting features -> lost() tears down the session.
+        card.diskDisappeared(disk.bsdName)
+        #expect(card.session == nil)
+        #expect(card.notice?.title == "The card was removed")
+
+        // Resuming with valid storage-v2 features MUST NOT stage a system change or overwrite notice.
+        featureContinuation?.resume(returning: [BootInfo.cardInbox, BootInfo.storageV2])
+        let staged = await task.value
+        #expect(!staged)
+        #expect(!card.preparingSystem)
+        #expect(card.change(for: CardChange.systemKey) == nil)
+        #expect(card.pendingSystemImage == nil)
+        #expect(card.notice?.title == "The card was removed")
+    }
 }

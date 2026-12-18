@@ -54,6 +54,8 @@ public final class FlashModel {
     }
     /// The boot partition `features` of each image read, by SHA-256.
     private var cachedFeatures: [String: Set<String>] = [:]
+    /// Optional hook for tests to observe or suspend while reading image `features`.
+    @ObservationIgnored var readImageFeatures: ((PreparedImage) async -> Set<String>)?
     /// The boot partition `dtbs/boards.json` catalog of each image read, by SHA-256.
     private var cachedBoardCatalogs: [String: BoardCatalog?] = [:]
     public var selection: String?
@@ -622,17 +624,22 @@ public final class FlashModel {
     /// The boot partition `features` of an image, read from the file.
     func features(of image: PreparedImage) async -> Set<String> {
         if let known = cachedFeatures[image.sha256] { return known }
-        let url = image.url
-        let features = await Task.detached(priority: .userInitiated) { () -> Set<String> in
-            guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
-            defer { try? handle.close() }
-            let read: (UInt64, Int) throws -> Data = { offset, count in
-                try handle.seek(toOffset: offset)
-                return try handle.read(upToCount: count) ?? Data()
-            }
-            guard let layout = try? CardLayout.read(read), let boot = try? BootInfo.read(layout: layout, read) else { return [] }
-            return boot.features
-        }.value
+        let features: Set<String>
+        if let readImageFeatures {
+            features = await readImageFeatures(image)
+        } else {
+            let url = image.url
+            features = await Task.detached(priority: .userInitiated) { () -> Set<String> in
+                guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+                defer { try? handle.close() }
+                let read: (UInt64, Int) throws -> Data = { offset, count in
+                    try handle.seek(toOffset: offset)
+                    return try handle.read(upToCount: count) ?? Data()
+                }
+                guard let layout = try? CardLayout.read(read), let boot = try? BootInfo.read(layout: layout, read) else { return [] }
+                return boot.features
+            }.value
+        }
         cachedFeatures[image.sha256] = features
         return features
     }

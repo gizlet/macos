@@ -542,6 +542,88 @@ import Testing
         #expect(layout.isFourPartition)
     }
 
+    @Test func rejectsCorruptedExFATMetadataAcrossEveryRegionBeforeCommittingMBR() throws {
+        let dir = try temporaryDirectory()
+        // 16 MiB disk -> 13 MiB p4 (4 KiB clusters, > 2048 clusters -> FAT > 8 KiB, so FAT tail > 0).
+        let diskBytes = 16 << 20
+        let baseImage = makeImage(totalBytes: diskBytes, features: "card-inbox\nstorage-v2\n", p3Sectors: 2048, p4: nil)
+
+        struct CorruptionCase {
+            let name: String
+            let expectedLabelFragment: String
+            let byteOffset: (ExFATFormatter.Geometry) -> UInt64
+        }
+
+        let cases: [CorruptionCase] = [
+            CorruptionCase(name: "backup-boot", expectedLabelFragment: "boot region") { geom in
+                geom.partitionOffset * 512 + 12 * 512 + 10
+            },
+            CorruptionCase(name: "fat-head", expectedLabelFragment: "exFAT FAT") { geom in
+                geom.partitionOffset * 512 + UInt64(geom.fatOffset) * 512 + 8
+            },
+            CorruptionCase(name: "fat-tail", expectedLabelFragment: "FAT tail") { geom in
+                let fatStart = geom.partitionOffset * 512 + UInt64(geom.fatOffset) * 512
+                let fatEnd = fatStart + UInt64(geom.fatLength) * 512
+                return fatEnd - 1
+            },
+            CorruptionCase(name: "bitmap", expectedLabelFragment: "allocation bitmap") { geom in
+                geom.partitionOffset * 512 + geom.clusterOffset(2) + 1
+            },
+            CorruptionCase(name: "upcase", expectedLabelFragment: "up-case table") { geom in
+                geom.partitionOffset * 512 + geom.clusterOffset(geom.upcaseStartCluster) + 16
+            },
+            CorruptionCase(name: "root-dir", expectedLabelFragment: "root directory") { geom in
+                geom.partitionOffset * 512 + geom.clusterOffset(geom.rootCluster) + 4
+            },
+            CorruptionCase(name: "dir-apps", expectedLabelFragment: "directory apps") { geom in
+                geom.partitionOffset * 512 + geom.clusterOffset(geom.directoryClusters[0]) + 128
+            },
+            CorruptionCase(name: "dir-shared", expectedLabelFragment: "directory shared") { geom in
+                geom.partitionOffset * 512 + geom.clusterOffset(geom.directoryClusters[1]) + 256
+            },
+        ]
+
+        for testCase in cases {
+            let url = try write(baseImage, to: dir, name: "corrupt-\(testCase.name).img")
+            let fd = open(url.path, O_RDWR)
+            #expect(fd >= 0)
+            defer { close(fd) }
+
+            var caughtVerifyError: String?
+            do {
+                _ = try CardPartitioning.createAndFormatUserDataPartition(
+                    descriptor: fd,
+                    capacity: UInt64(diskBytes),
+                    blockSize: 512,
+                    minimumBytes: 4 << 20,
+                    volumeSerial: 0x1122_3344,
+                    beforeVerify: { geom in
+                        // Ensure the test disk really exercises a non-empty FAT tail.
+                        #expect(UInt64(geom.fatLength) * 512 > 4096)
+                        let pos = testCase.byteOffset(geom)
+                        var byte: UInt8 = 0
+                        #expect(pread(fd, &byte, 1, off_t(pos)) == 1)
+                        byte ^= 0xFF
+                        #expect(pwrite(fd, &byte, 1, off_t(pos)) == 1)
+                    }
+                )
+            } catch let error as FlashError {
+                if case .verify(let message) = error {
+                    caughtVerifyError = message
+                }
+            }
+
+            let message = try #require(caughtVerifyError, "Expected FlashError.verify for \(testCase.name)")
+            #expect(message.contains(testCase.expectedLabelFragment), "Unexpected error for \(testCase.name): \(message)")
+
+            // Partition 4 MUST NOT have been committed to the MBR.
+            let mbr = try readBytes(fd, at: 0, count: 512, sector: 512)
+            let layout = try CardLayout.parse(mbr: mbr, capacity: UInt64(diskBytes))
+            #expect(!layout.isFourPartition, "MBR was unexpectedly committed on \(testCase.name) corruption")
+            #expect(mbr[494..<510].allSatisfy { $0 == 0 })
+        }
+    }
+
     // MARK: 5. Wi-Fi Remote Multi-Volume Storage Model
 
     @Test func handheldInfoDecodesSeparateSystemAndTF1Volumes() throws {
