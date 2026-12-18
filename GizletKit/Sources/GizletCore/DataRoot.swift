@@ -32,6 +32,7 @@ public struct DataRoot: Sendable, Equatable {
     public var device: URL { url.appendingPathComponent("device", isDirectory: true) }
     public var settings: URL { device.appendingPathComponent("settings", isDirectory: true) }
     public var apps: URL { device.appendingPathComponent("packages/apps", isDirectory: true) }
+    public var services: URL { device.appendingPathComponent("packages/services", isDirectory: true) }
     public var store: URL { device.appendingPathComponent("store", isDirectory: true) }
     public var userAssets: URL { device.appendingPathComponent("user-assets", isDirectory: true) }
     public var appCaches: URL { device.appendingPathComponent("cache/apps", isDirectory: true) }
@@ -43,7 +44,6 @@ public struct DataRoot: Sendable, Equatable {
     public var assetBindingsFile: URL { store.appendingPathComponent("asset-bindings.json") }
     public var assetRootsFile: URL { store.appendingPathComponent("asset-roots.json") }
     public var assetRulesFile: URL { store.appendingPathComponent("asset-rules.json") }
-    public var assetRulesETagFile: URL { store.appendingPathComponent("asset-rules.etag") }
 
     public func romCacheDirectory(for appID: String) -> URL {
         appCaches.appendingPathComponent(appID, isDirectory: true).appendingPathComponent("rom-cache", isDirectory: true)

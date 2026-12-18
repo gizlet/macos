@@ -75,6 +75,36 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
     /// Each channel's newest release; nil from a Store that does not know channels.
     public var channels: StoreChannels?
 
+    public init(repo: String, appID: String, name: String, names: [String: String]? = nil,
+                description: String? = nil, descriptions: [String: String]? = nil,
+                kind: String? = nil, category: String? = nil, platform: String? = nil,
+                tags: [String]? = nil, color: String? = nil, iconURL: URL? = nil, coverURL: URL? = nil,
+                version: String? = nil, tag: String? = nil, targets: [String]? = nil, tiers: [String]? = nil,
+                downloads: Int? = nil, visibility: String? = nil, shareURL: URL? = nil,
+                channels: StoreChannels? = nil) {
+        self.repo = repo
+        self.appID = appID
+        self.name = name
+        self.names = names
+        self.description = description
+        self.descriptions = descriptions
+        self.kind = kind
+        self.category = category
+        self.platform = platform
+        self.tags = tags
+        self.color = color
+        self.iconURL = iconURL
+        self.coverURL = coverURL
+        self.version = version
+        self.tag = tag
+        self.targets = targets
+        self.tiers = tiers
+        self.downloads = downloads
+        self.visibility = visibility
+        self.shareURL = shareURL
+        self.channels = channels
+    }
+
     enum CodingKeys: String, CodingKey {
         case repo, name, names, description, descriptions, kind, category, platform, tags, color, version, tag, targets, tiers, downloads, visibility, channels
         case appID = "id"
@@ -178,78 +208,6 @@ public struct StoreAsset: Codable, Hashable, Sendable {
                       title: title, titles: titles, detect: detect,
                       size: download ? size : nil, sha256: download ? sha256 : nil)
     }
-}
-
-/// One aggregated detection entry returned by `GET /api/v1/asset-rules.json`.
-public struct StoreAssetRuleEntry: Codable, Equatable, Hashable, Sendable {
-    public var repo: String
-    public var id: String
-    public var name: String
-    public var names: [String: String]?
-    public var asset: String
-    public var kind: AssetKind
-    public var mount: String
-    public var required: Bool
-    public var download: Bool
-    public var detect: [DetectRule]
-
-    public init(repo: String, id: String, name: String, names: [String: String]? = nil,
-                asset: String, kind: AssetKind = .dir, mount: String = "",
-                required: Bool = true, download: Bool = false, detect: [DetectRule]) {
-        self.repo = repo
-        self.id = id
-        self.name = name
-        self.names = names?.isEmpty == true ? nil : names
-        self.asset = asset
-        self.kind = kind
-        self.mount = mount
-        self.required = required
-        self.download = download
-        self.detect = detect
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case repo, id, name, names, asset, kind, mount, required, download, detect
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        repo = try c.decode(String.self, forKey: .repo)
-        id = try c.decode(String.self, forKey: .id)
-        name = try c.decode(String.self, forKey: .name)
-        let decodedNames = try c.decodeIfPresent([String: String].self, forKey: .names)
-        names = decodedNames?.isEmpty == true ? nil : decodedNames
-        asset = try c.decode(String.self, forKey: .asset)
-        kind = try c.decodeIfPresent(AssetKind.self, forKey: .kind) ?? .dir
-        mount = try c.decodeIfPresent(String.self, forKey: .mount) ?? ""
-        required = try c.decodeIfPresent(Bool.self, forKey: .required) ?? true
-        download = try c.decodeIfPresent(Bool.self, forKey: .download) ?? false
-        detect = try c.decodeIfPresent([DetectRule].self, forKey: .detect) ?? []
-    }
-}
-
-/// Response of `GET /api/v1/asset-rules.json`.
-public struct StoreAssetRules: Codable, Equatable, Sendable {
-    public var schema: Int
-    public var generatedAt: String?
-    public var entries: [StoreAssetRuleEntry]
-
-    public init(schema: Int = 1, generatedAt: String? = nil, entries: [StoreAssetRuleEntry] = []) {
-        self.schema = schema
-        self.generatedAt = generatedAt
-        self.entries = entries
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case schema, entries
-        case generatedAt = "generated_at"
-    }
-}
-
-/// Result of conditional `GET /api/v1/asset-rules.json` with `If-None-Match`.
-public enum StoreAssetRulesFetch: Equatable, Sendable {
-    case notModified(etag: String?)
-    case updated(StoreAssetRules, etag: String?)
 }
 
 public struct StorePackage: Codable, Hashable, Sendable {
@@ -712,47 +670,6 @@ public struct StoreClient: Sendable {
             ask.removeAll { item in !answered.contains { $0.status == "no_package" && $0.appID == item.id } }
         }
         return statuses
-    }
-
-    /// Fetches `GET /api/v1/asset-rules.json` with conditional `If-None-Match` support (`304 Not Modified`).
-    public func assetRules(ifNoneMatch etag: String? = nil) async throws -> StoreAssetRulesFetch {
-        let url = api.appendingPathComponent("/v1/asset-rules.json")
-        guard site.allows(url) else {
-            throw StoreAPIError(status: 0, code: "bad_url", message: "The Gizlet Store URL is not allowed")
-        }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 30
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let etag, !etag.isEmpty {
-            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
-        }
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch let error as URLError where error.code == .cancelled {
-            throw CancellationError()
-        } catch let error as URLError where [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .timedOut, .dnsLookupFailed].contains(error.code) {
-            throw StoreAPIError.offline
-        }
-        let http = response as? HTTPURLResponse
-        let status = http?.statusCode ?? 0
-        let responseETag = http?.value(forHTTPHeaderField: "ETag")
-        if status == 304 {
-            return .notModified(etag: responseETag ?? etag)
-        }
-        guard (200..<300).contains(status) else {
-            if let failure = try? JSONDecoder().decode(APIFailure.self, from: data) {
-                throw StoreAPIError(status: status, code: failure.error.code, message: failure.error.message)
-            }
-            throw StoreAPIError(status: status, code: "http_\(status)", message: "The Gizlet Store answered \(status)")
-        }
-        do {
-            let rules = try JSONDecoder().decode(StoreAssetRules.self, from: data)
-            return .updated(rules, etag: responseETag)
-        } catch {
-            throw StoreAPIError(status: status, code: "bad_answer", message: "The Gizlet Store sent an answer this version cannot read")
-        }
     }
 
     private func rewrite(_ summary: StoreSummary) -> StoreSummary {

@@ -241,6 +241,7 @@ public final class AppLibrary: @unchecked Sendable {
         }
         try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.appendingPathComponent("manifest.json").path)
         guard let installed = load(manifest.id) else { throw PackageError.io("\(manifest.id) did not install") }
+        reconcileAssetRulesAfterInstall(installed)
         return installed
     }
 
@@ -265,6 +266,28 @@ public final class AppLibrary: @unchecked Sendable {
         let doomed = root.apps.appendingPathComponent(".removing-\(UUID().uuidString)", isDirectory: true)
         try fm.moveItem(at: app.directory, to: doomed)
         try? fm.removeItem(at: doomed)
+        reconcileAssetRulesAfterUninstall(id)
+    }
+
+    private func reconcileAssetRulesAfterInstall(_ installed: InstalledApp) {
+        guard let result = try? AssetRulesCache(root: root).upsertInstalledRules(for: installed) else { return }
+        if result.migratedFromLegacy {
+            var keepIDs = AssetRulesCache.installedPackageIDs(in: root)
+            keepIDs.insert(installed.id)
+            for entry in result.rules.entries { keepIDs.insert(entry.id) }
+            _ = try? LocalAssetStore(root: root).pruneIndex(keepingAppIDs: keepIDs)
+        }
+    }
+
+    private func reconcileAssetRulesAfterUninstall(_ id: String) {
+        guard let result = try? AssetRulesCache(root: root).removeInstalledRules(for: id) else { return }
+        if result.migratedFromLegacy {
+            var keepIDs = AssetRulesCache.installedPackageIDs(in: root)
+            for entry in result.rules.entries { keepIDs.insert(entry.id) }
+            _ = try? LocalAssetStore(root: root).pruneIndex(keepingAppIDs: keepIDs)
+        } else if !result.rules.entries.contains(where: { $0.id == id }) {
+            _ = try? LocalAssetStore(root: root).pruneIndex(removingAppID: id)
+        }
     }
 
     /// Installs or replaces a single hosted (`download = true`) `.gzla` DLC pack into an already-installed app.
