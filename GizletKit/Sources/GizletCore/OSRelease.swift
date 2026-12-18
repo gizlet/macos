@@ -267,6 +267,8 @@ public enum FlashError: Error, LocalizedError, Equatable {
     case updateBootFiles
     /// The image's update models do not list the card's board and display.
     case updateModel
+    /// The card uses the 4-partition storage-v2 layout, but the target image does not support it.
+    case updateImageTooOldForFourPartition
 
     public var errorDescription: String? {
         switch self {
@@ -281,6 +283,7 @@ public enum FlashError: Error, LocalizedError, Equatable {
         case .updateIncompatible: "The card and image need matching Gizlet OS partitions and the local profiles layout. Nothing was written."
         case .updateBootFiles: "Use the Gizlet OS update script to keep setup.ini and authorized_keys on the boot partition. Nothing was written."
         case .updateModel: "Cannot verify that this image supports this card's board and display. Nothing was written."
+        case .updateImageTooOldForFourPartition: "This image is too old for a 4-partition Gizlet OS card. Use a newer Gizlet OS image or Erase and Write. Nothing was written."
         }
     }
 }

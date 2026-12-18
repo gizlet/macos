@@ -1,9 +1,18 @@
 import Foundation
 
 /// Where a Gizlet OS card's partitions are, from its MBR: partition 1 the FAT16
-/// `GIZLETBOOT`, partition 2 the system, partition 3 the ext4 data partition.
+/// `GIZLETBOOT`, partition 2 the system, partition 3 the ext4 data/system-state
+/// partition (`GIZLETVAR` / legacy `GIZLETDATA`), and optionally partition 4 the
+/// exFAT user data partition (`GIZLETDATA`, `storage-v2`).
 public struct CardLayout: Equatable, Sendable {
     public static let sectorSize: UInt64 = 512
+    /// MBR partition entry offsets (16 bytes each).
+    public static let bootEntryOffset = 446
+    public static let systemEntryOffset = 462
+    public static let dataEntryOffset = 478
+    public static let userDataEntryOffset = 494
+    /// MBR partition type for exFAT user data partition 4 (`GIZLETDATA`).
+    public static let userDataPartitionType: UInt8 = 0x07
     /// RK3326 (R36S / R36MAX2 / K36) MBR disk signature.
     public static let diskSignature: UInt32 = 0x3633_5030
     /// Allwinner H700 MBR disk signature.
@@ -34,40 +43,88 @@ public struct CardLayout: Equatable, Sendable {
     /// Partition 3's first byte: the `--offset` given to `gizlet-card`.
     public var dataStart: UInt64
     public var dataBytes: UInt64
+    /// Partition 4's first byte on a 4-partition (`storage-v2`) card (exFAT `GIZLETDATA`);
+    /// `nil` on a legacy 3-partition card.
+    public var userDataStart: UInt64?
+    /// Partition 4's size in bytes on a 4-partition (`storage-v2`) card; `nil` on a legacy 3-partition card.
+    public var userDataBytes: UInt64?
+
+    /// `true` when MBR partition 4 (exFAT `GIZLETDATA`) is present.
+    public var isFourPartition: Bool { userDataStart != nil && userDataBytes != nil }
 
     public init(bootStart: UInt64, bootBytes: UInt64, dataStart: UInt64, dataBytes: UInt64,
-                diskSignature: UInt32 = CardLayout.diskSignature) {
+                diskSignature: UInt32 = CardLayout.diskSignature,
+                userDataStart: UInt64? = nil, userDataBytes: UInt64? = nil) {
         self.diskSignature = diskSignature
         self.bootStart = bootStart
         self.bootBytes = bootBytes
         self.dataStart = dataStart
         self.dataBytes = dataBytes
+        self.userDataStart = userDataStart
+        self.userDataBytes = userDataBytes
     }
 
-    /// Reads the first sector; fails unless it is laid out as a Gizlet OS card.
-    public static func parse(mbr: Data) throws -> CardLayout {
+    /// Reads the first sector; accepts both legacy 3-partition MBRs (entry 4 all zero)
+    /// and `storage-v2` 4-partition MBRs (entry 4 type `0x07`, non-overlapping after p3).
+    /// When `capacity` (disk size in bytes) is given, verifies every partition fits within it.
+    public static func parse(mbr: Data, capacity: UInt64? = nil) throws -> CardLayout {
         guard mbr.count >= 512 else {
             throw FlashError.disk("This card is not laid out as a Gizlet OS card")
         }
         let signature = mbr.u32(440)
         guard mbr.u16(510) == 0xAA55, signature != 0,
-              mbr[mbr.startIndex + 450] == 0x0E, mbr[mbr.startIndex + 466] == 0x83, mbr[mbr.startIndex + 482] == 0x83,
-              mbr[(mbr.startIndex + 494)..<(mbr.startIndex + 510)].allSatisfy({ $0 == 0 }) else {
+              mbr[mbr.startIndex + 450] == 0x0E,
+              mbr[mbr.startIndex + 466] == 0x83,
+              mbr[mbr.startIndex + 482] == 0x83 else {
             throw FlashError.disk("This card is not laid out as a Gizlet OS card")
         }
-        func start(_ entry: Int) -> UInt64 { UInt64(mbr.u32(entry + 8)) * sectorSize }
-        func bytes(_ entry: Int) -> UInt64 { UInt64(mbr.u32(entry + 12)) * sectorSize }
-        let layout = CardLayout(bootStart: start(446), bootBytes: bytes(446), dataStart: start(478), dataBytes: bytes(478),
-                                diskSignature: signature)
-        guard layout.bootStart > 0, layout.bootBytes > 0, layout.dataStart > layout.bootStart, layout.dataBytes > 0 else {
+        func startSector(_ entry: Int) -> UInt64 { UInt64(mbr.u32(entry + 8)) }
+        func sectorCount(_ entry: Int) -> UInt64 { UInt64(mbr.u32(entry + 12)) }
+        let p1Start = startSector(bootEntryOffset)
+        let p1Sectors = sectorCount(bootEntryOffset)
+        let p2Start = startSector(systemEntryOffset)
+        let p2Sectors = sectorCount(systemEntryOffset)
+        let p3Start = startSector(dataEntryOffset)
+        let p3Sectors = sectorCount(dataEntryOffset)
+        guard p1Start > 0, p1Sectors > 0,
+              p2Sectors > 0, p2Start >= p1Start + p1Sectors,
+              p3Sectors > 0, p3Start >= p2Start + p2Sectors else {
             throw FlashError.disk("This card's partition table is damaged")
         }
-        return layout
+        let p3End = p3Start + p3Sectors
+        let diskSectors = capacity.map { $0 / sectorSize }
+        if let diskSectors, p3End > diskSectors {
+            throw FlashError.disk("This card's partition table is damaged")
+        }
+
+        let entry4 = mbr[(mbr.startIndex + userDataEntryOffset)..<(mbr.startIndex + 510)]
+        var userDataStart: UInt64?
+        var userDataBytes: UInt64?
+        if !entry4.allSatisfy({ $0 == 0 }) {
+            guard mbr[mbr.startIndex + userDataEntryOffset + 4] == userDataPartitionType else {
+                throw FlashError.disk("This card is not laid out as a Gizlet OS card")
+            }
+            let p4Start = startSector(userDataEntryOffset)
+            let p4Sectors = sectorCount(userDataEntryOffset)
+            guard p4Sectors > 0, p4Start >= p3End else {
+                throw FlashError.disk("This card's partition table is damaged")
+            }
+            if let diskSectors, p4Start + p4Sectors > diskSectors {
+                throw FlashError.disk("This card's partition table is damaged")
+            }
+            userDataStart = p4Start * sectorSize
+            userDataBytes = p4Sectors * sectorSize
+        }
+
+        return CardLayout(bootStart: p1Start * sectorSize, bootBytes: p1Sectors * sectorSize,
+                          dataStart: p3Start * sectorSize, dataBytes: p3Sectors * sectorSize,
+                          diskSignature: signature,
+                          userDataStart: userDataStart, userDataBytes: userDataBytes)
     }
 
     /// Reads the layout through `read(offset, count)`.
-    public static func read(_ read: (UInt64, Int) throws -> Data) throws -> CardLayout {
-        try parse(mbr: read(0, 512))
+    public static func read(capacity: UInt64? = nil, _ read: (UInt64, Int) throws -> Data) throws -> CardLayout {
+        try parse(mbr: read(0, 512), capacity: capacity)
     }
 }
 
@@ -530,6 +587,9 @@ public struct BootInfo: Equatable, Sendable {
     /// Gizlet OS 0.5.2 and later also take stars a computer left for a card
     /// with no profile yet (`device/inbox-stars`), as on a new card.
     public static let cardInstall = "card-install"
+    /// Gizlet OS 4-partition TF1 storage layout: fixed ext4 p3 (`/var/lib/gizlet`) +
+    /// exFAT p4 (`GIZLETDATA` at `/media/tf1`).
+    public static let storageV2 = "storage-v2"
 
     public var model: String?
     /// The kernel's `Machine model:` exactly, as an image's update models list it.
@@ -547,6 +607,9 @@ public struct BootInfo: Equatable, Sendable {
 
     /// Whether the system applies changes left in `device/inbox/` (Gizlet OS 0.5.0 and later).
     public var supportsInbox: Bool { features.contains(Self.cardInbox) }
+
+    /// Whether the system uses the 4-partition TF1 storage layout (`storage-v2`).
+    public var supportsStorageV2: Bool { features.contains(Self.storageV2) }
 
     /// Reads the boot partition mounted at `volume`.
     public static func read(volume: URL) -> BootInfo {

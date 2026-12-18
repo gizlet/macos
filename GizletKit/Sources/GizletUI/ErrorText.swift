@@ -94,6 +94,11 @@ extension Localizer {
                             "无法确认这个镜像支持这张卡的主板和屏幕，没有写入任何内容。请保留这张卡，用另一张卡全新安装。",
                             "このイメージがこのカードのボードとディスプレイに対応しているか確認できないため、書き込みは行われませんでした。このカードはそのままにし、別のカードに新規インストールしてください。",
                             "無法確認這個映像檔支援這張卡的主機板和螢幕，沒有寫入任何內容。請保留這張卡，用另一張卡全新安裝。")
+            case .updateImageTooOldForFourPartition:
+                return self("This image is too old for a 4-partition Gizlet OS card. Use a newer Gizlet OS image or Erase and Write. Nothing was written.",
+                            "这个镜像版本过旧，不支持 4 分区质子 OS 卡。请改用新版质子 OS 镜像，或选择「清空并写入」。没有写入任何内容。",
+                            "このイメージは 4 パーティションの Gizlet OS カードには古すぎます。新しい Gizlet OS イメージを使うか、「消去して書き込む」を選んでください。書き込みは行われませんでした。",
+                            "這個映像檔版本過舊，不支援 4 分割區質子 OS 卡。請改用新版質子 OS 映像檔，或選擇「清空並寫入」。沒有寫入任何內容。")
             case .release(let detail): return self("Cannot use the Gizlet OS release: \(detail)", "无法使用这个质子 OS 版本：\(detail)", "このGizlet OSリリースを使用できません：\(detail)", "無法使用這個質子 OS 版本：\(detail)")
             case .cardChanged:
                 return self("The card changed since it was confirmed; nothing was written. Choose the card and confirm again.",

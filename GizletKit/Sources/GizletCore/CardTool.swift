@@ -644,8 +644,9 @@ public final class CardToolProcess: CardToolTransport, @unchecked Sendable {
         Bundle.main.url(forAuxiliaryExecutable: "gizlet-card").flatMap { FileManager.default.isExecutableFile(atPath: $0.path) ? $0 : nil }
     }
 
-    /// Starts `tool [--fd 3 | --device PATH] [--offset N] [--any-uuid] ARGUMENTS…`.
-    public init(tool: URL, device: Device, offset: UInt64?, anyUUID: Bool = false, arguments: [String] = ["serve"]) throws {
+    /// Starts `tool [--fd 3 | --device PATH] [--offset N] [--any-uuid] [--target-bytes N] ARGUMENTS…`.
+    public init(tool: URL, device: Device, offset: UInt64?, anyUUID: Bool = false,
+                targetBytes: UInt64? = nil, arguments: [String] = ["serve"]) throws {
         var options: [String] = []
         switch device {
         case .descriptor: options += ["--fd", "3"]
@@ -653,6 +654,7 @@ public final class CardToolProcess: CardToolTransport, @unchecked Sendable {
         }
         if let offset { options += ["--offset", String(offset)] }
         if anyUUID { options.append("--any-uuid") }
+        if let targetBytes { options += ["--target-bytes", String(targetBytes)] }
         let argv = [tool.path] + options + arguments
 
         var stdinPipe: [Int32] = [-1, -1], stdoutPipe: [Int32] = [-1, -1], stderrPipe: [Int32] = [-1, -1]
@@ -827,9 +829,29 @@ public final class CardToolProcess: CardToolTransport, @unchecked Sendable {
         exitStatus = status
     }
 
+    /// Builds the CLI arguments for `gizlet-card grow`, optionally capping partition 3 at
+    /// `targetBytes` (`gizlet-card` v0.7.0+ `--target-bytes` flag).
+    public static func growArguments(device: Device, targetBytes: UInt64? = nil) -> [String] {
+        var args: [String] = []
+        switch device {
+        case .descriptor: args += ["--fd", "3"]
+        case .path(let path): args += ["--device", path]
+        }
+        if let targetBytes { args += ["--target-bytes", String(targetBytes)] }
+        args.append("grow")
+        return args
+    }
+
+    /// Runs one-shot `gizlet-card grow` on `device`, optionally capping partition 3 to `targetBytes`.
+    public static func grow(tool: URL, device: Device, targetBytes: UInt64? = nil) throws -> CardGrowResult {
+        try run(tool: tool, device: device, offset: nil, targetBytes: targetBytes, command: ["grow"], as: CardGrowResult.self)
+    }
+
     /// Runs a one-shot command (`grow`) to its end and returns its result.
-    public static func run<T: Decodable>(tool: URL, device: Device, offset: UInt64? = nil, command: [String], as type: T.Type) throws -> T {
-        let process = try CardToolProcess(tool: tool, device: device, offset: offset, arguments: command)
+    public static func run<T: Decodable>(tool: URL, device: Device, offset: UInt64? = nil,
+                                         targetBytes: UInt64? = nil, command: [String], as type: T.Type) throws -> T {
+        let process = try CardToolProcess(tool: tool, device: device, offset: offset,
+                                          targetBytes: targetBytes, arguments: command)
         Darwin.close(process.input)
         var last: [String: Any]?
         while let line = try process.receiveLine() {

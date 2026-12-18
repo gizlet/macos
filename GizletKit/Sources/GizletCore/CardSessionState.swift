@@ -199,27 +199,159 @@ public struct CardHealth: Equatable, Sendable {
 }
 
 /// What a new card holds after `gizlet-card grow`, worked out from the image
-/// before the card is erased, as Ext4Grow lays it out: partition 3 to the last
-/// whole MiB of the card, and the image's one-group data filesystem grown by
-/// whole block groups, without moving a block.
+/// before the card is erased:
+/// - Legacy images (without `storage-v2`): partition 3 grows to the last whole
+///   MiB of the card (3-partition layout).
+/// - `storage-v2` images: partition 3 grows only to `targetP3MiB(diskBytes:)`
+///   (1.5 / 2 / 4 GiB), and partition 4 (exFAT `GIZLETDATA`) fills the remainder
+///   of the card when at least 512 MiB remain.
 public enum CardGrowth {
-    /// The free bytes a card of `diskBytes` has for apps once `image` is written
-    /// to it and grown: what Erase and Write checks the chosen apps against before
-    /// erasing. Nil unless the image is laid out as a Gizlet OS card.
+    /// Minimum size of partition 4 (`GIZLETDATA` exFAT) on a `storage-v2` card: 512 MiB.
+    public static let minimumUserDataBytes: UInt64 = 512 << 20
+
+    /// Planned partition 3 and partition 4 geometry for a `storage-v2` fresh flash.
+    public struct StorageV2Plan: Equatable, Sendable {
+        public var p3StartSector: UInt64
+        public var p3Sectors: UInt64
+        public var p4StartSector: UInt64?
+        public var p4Sectors: UInt64?
+
+        public var p3Bytes: UInt64 { p3Sectors * CardLayout.sectorSize }
+        public var p4StartBytes: UInt64? { p4StartSector.map { $0 * CardLayout.sectorSize } }
+        public var p4Bytes: UInt64? { p4Sectors.map { $0 * CardLayout.sectorSize } }
+        public var createsUserDataPartition: Bool { p4StartSector != nil && p4Sectors != nil }
+    }
+
+    /// Target size (in MiB) of ext4 partition 3 (`/var/lib/gizlet`) on a fresh `storage-v2` card:
+    /// - `< 10 GiB` -> 1536 MiB (1.5 GiB)
+    /// - `< 24 GiB` -> 2048 MiB (2.0 GiB)
+    /// - `>= 24 GiB` -> 4096 MiB (4.0 GiB)
+    public static func targetP3MiB(diskBytes: UInt64) -> UInt64 {
+        if diskBytes < (10 << 30) { return 1536 }
+        if diskBytes < (24 << 30) { return 2048 }
+        return 4096
+    }
+
+    /// Target size (in bytes) of ext4 partition 3 on a fresh `storage-v2` card.
+    public static func targetP3Bytes(diskBytes: UInt64) -> UInt64 {
+        targetP3MiB(diskBytes: diskBytes) << 20
+    }
+
+    /// Computes capped partition 3 and 1 MiB-aligned partition 4 sectors for a `storage-v2` card.
+    /// Falls back to full-disk partition 3 (without partition 4) if fewer than 512 MiB remain.
+    public static func storageV2Plan(p3StartSector: UInt64, p3Sectors: UInt64, diskBytes: UInt64) -> StorageV2Plan {
+        let diskSectors = diskBytes / CardLayout.sectorSize
+        let alignedDiskEnd = min((diskSectors / 2048) * 2048, 0xFFFF_FFFF)
+        let targetSectors = targetP3Bytes(diskBytes: diskBytes) / CardLayout.sectorSize
+        let candidateP3 = max(p3Sectors, targetSectors)
+        let p4Start = ((p3StartSector + candidateP3 + 2047) / 2048) * 2048
+        if alignedDiskEnd > p4Start {
+            let p4Sectors = alignedDiskEnd - p4Start
+            if p4Sectors * CardLayout.sectorSize >= minimumUserDataBytes {
+                return StorageV2Plan(
+                    p3StartSector: p3StartSector,
+                    p3Sectors: candidateP3,
+                    p4StartSector: p4Start,
+                    p4Sectors: p4Sectors
+                )
+            }
+        }
+        let fallbackP3 = grownSectors(start: p3StartSector, sectors: p3Sectors, diskBytes: diskBytes)
+        return StorageV2Plan(p3StartSector: p3StartSector, p3Sectors: fallbackP3, p4StartSector: nil, p4Sectors: nil)
+    }
+
+    /// Computes the `storage-v2` partition plan from an image file and target disk size,
+    /// returning `nil` if the image is not a Gizlet OS image or lacks `storage-v2` in `p1/features`.
+    public static func storageV2Plan(image: URL, diskBytes: UInt64) throws -> StorageV2Plan? {
+        let handle = try FileHandle(forReadingFrom: image)
+        defer { try? handle.close() }
+        let read: (UInt64, Int) throws -> Data = { offset, count in
+            try handle.seek(toOffset: offset)
+            return try handle.read(upToCount: count) ?? Data()
+        }
+        guard let layout = try? CardLayout.read(read) else { return nil }
+        let featuresData = try? FATRootReader.file("features", partitionStart: layout.bootStart,
+                                                   partitionBytes: layout.bootBytes, limit: 64 << 10, read: read)
+        guard BootInfo.features(featuresData).contains(BootInfo.storageV2) else { return nil }
+        return storageV2Plan(p3StartSector: layout.dataStart / CardLayout.sectorSize,
+                             p3Sectors: layout.dataBytes / CardLayout.sectorSize,
+                             diskBytes: diskBytes)
+    }
+
+    /// The user-accessible free bytes a card of `diskBytes` has once `image` is written
+    /// to it and partitioned:
+    /// - For `storage-v2` images (when p4 fits >= 512 MiB): exFAT `GIZLETDATA` p4 free bytes.
+    /// - For legacy images (or tiny disks without p4): grown ext4 p3 free bytes.
+    /// Nil unless the image is laid out as a Gizlet OS card.
     public static func freeBytes(image: URL, diskBytes: UInt64) throws -> UInt64? {
         let handle = try FileHandle(forReadingFrom: image)
         defer { try? handle.close() }
-        guard let mbr = try handle.read(upToCount: 512), let layout = try? CardLayout.parse(mbr: mbr) else { return nil }
-        try handle.seek(toOffset: layout.dataStart + 1024)
-        guard let superblock = try handle.read(upToCount: 1024) else { return nil }
-        let sectors = grownSectors(start: layout.dataStart / 512, sectors: layout.dataBytes / 512, diskBytes: diskBytes)
+        let read: (UInt64, Int) throws -> Data = { offset, count in
+            try handle.seek(toOffset: offset)
+            return try handle.read(upToCount: count) ?? Data()
+        }
+        guard let layout = try? CardLayout.read(read) else { return nil }
+        let featuresData = try? FATRootReader.file("features", partitionStart: layout.bootStart,
+                                                   partitionBytes: layout.bootBytes, limit: 64 << 10, read: read)
+        let isStorageV2 = BootInfo.features(featuresData).contains(BootInfo.storageV2)
+        if isStorageV2 {
+            let plan = storageV2Plan(p3StartSector: layout.dataStart / CardLayout.sectorSize,
+                                     p3Sectors: layout.dataBytes / CardLayout.sectorSize,
+                                     diskBytes: diskBytes)
+            if let p4Sectors = plan.p4Sectors {
+                return ExFATFormatter.freeBytes(sectors: p4Sectors)
+            }
+            let superblock = try read(layout.dataStart + 1024, 1024)
+            return freeBytesAfterGrowing(superblock: superblock, sectors: plan.p3Sectors)
+        }
+        let superblock = try read(layout.dataStart + 1024, 1024)
+        let sectors = grownSectors(start: layout.dataStart / CardLayout.sectorSize,
+                                   sectors: layout.dataBytes / CardLayout.sectorSize,
+                                   diskBytes: diskBytes)
         return freeBytesAfterGrowing(superblock: superblock, sectors: sectors)
     }
 
+    /// The free bytes in ext4 partition 3 (`/var/lib/gizlet`) after growing on a card of
+    /// `diskBytes` (capped to `targetP3MiB` for `storage-v2` images when p4 fits, or full-disk
+    /// for legacy images). Nil unless the image is laid out as a Gizlet OS card.
+    public static func systemFreeBytes(image: URL, diskBytes: UInt64) throws -> UInt64? {
+        let handle = try FileHandle(forReadingFrom: image)
+        defer { try? handle.close() }
+        let read: (UInt64, Int) throws -> Data = { offset, count in
+            try handle.seek(toOffset: offset)
+            return try handle.read(upToCount: count) ?? Data()
+        }
+        guard let layout = try? CardLayout.read(read) else { return nil }
+        let featuresData = try? FATRootReader.file("features", partitionStart: layout.bootStart,
+                                                   partitionBytes: layout.bootBytes, limit: 64 << 10, read: read)
+        let isStorageV2 = BootInfo.features(featuresData).contains(BootInfo.storageV2)
+        let p3Sectors: UInt64
+        if isStorageV2 {
+            p3Sectors = storageV2Plan(p3StartSector: layout.dataStart / CardLayout.sectorSize,
+                                      p3Sectors: layout.dataBytes / CardLayout.sectorSize,
+                                      diskBytes: diskBytes).p3Sectors
+        } else {
+            p3Sectors = grownSectors(start: layout.dataStart / CardLayout.sectorSize,
+                                     sectors: layout.dataBytes / CardLayout.sectorSize,
+                                     diskBytes: diskBytes)
+        }
+        let superblock = try read(layout.dataStart + 1024, 1024)
+        return freeBytesAfterGrowing(superblock: superblock, sectors: p3Sectors)
+    }
+
     /// Partition 3's sectors after growing, on a card of `diskBytes`.
-    public static func grownSectors(start: UInt64, sectors: UInt64, diskBytes: UInt64) -> UInt64 {
+    /// When `targetBytes` is given, caps growth to the 1 MiB-aligned sector count of `targetBytes`.
+    public static func grownSectors(start: UInt64, sectors: UInt64, diskBytes: UInt64,
+                                    targetBytes: UInt64? = nil) -> UInt64 {
         let disk = diskBytes / 512
         let aligned = disk / 2048 * 2048
+        if let targetBytes {
+            let maxEnd = min(aligned, 0xFFFF_FFFF)
+            guard maxEnd > start else { return sectors }
+            let targetSectors = (targetBytes / 512) / 2048 * 2048
+            let capped = min(maxEnd - start, targetSectors)
+            return max(capped, sectors)
+        }
         guard aligned > start, disk > start + sectors + 2048 else { return sectors }
         let grown = min(aligned - start, 0xFFFF_FFFF - start)
         return max(grown, sectors)
