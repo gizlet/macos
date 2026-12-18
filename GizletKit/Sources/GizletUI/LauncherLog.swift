@@ -103,6 +103,21 @@ final class LauncherLog {
             }
             return "\(prefix)\(apiError.code): \(detail)"
         }
+        if let toolError = error as? CardToolError {
+            let detail = singleLine(toolError.message)
+            var extras: [String] = []
+            if let needed = toolError.needed, let free = toolError.free {
+                extras.append("needed=\(needed) free=\(free)")
+            }
+            if let offset = toolError.offset {
+                extras.append("offset=\(offset)")
+            }
+            let suffix = extras.isEmpty ? "" : " (\(extras.joined(separator: ", ")))"
+            if detail.isEmpty || detail == toolError.code {
+                return "CardToolError \(toolError.code)\(suffix)"
+            }
+            return "CardToolError \(toolError.code): \(detail)\(suffix)"
+        }
         if error is LocalizedError {
             let described = singleLine(Localizer(language: .english).describe(error))
             if !described.isEmpty { return described }
