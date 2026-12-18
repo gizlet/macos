@@ -784,12 +784,12 @@ public final class CompiledRuleTree: Sendable {
         public let anchorMap: [String: [AnchorTarget]]
     }
 
-    public let entries: [StoreAssetRuleEntry]
+    public let entries: [AssetRuleEntry]
     public let fileBuckets: [String: FileBucket]
     public let fileExtensions: Set<String>
     public let dirIndex: DirIndex
 
-    public init(entries: [StoreAssetRuleEntry]) {
+    public init(entries: [AssetRuleEntry]) {
         self.entries = entries
 
         // Partition rules into file buckets and dir index.

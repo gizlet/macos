@@ -386,6 +386,40 @@ struct LocalAssetsSettingsSection: View {
                     .foregroundStyle(.red)
             }
 
+            let discovered = assets.discoveredUninstalledApps
+            if !discovered.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(l("Available in Store", "可在商店安装", "ストアで入手可能", "可在商店安裝"))
+                        .font(.callout.weight(.medium))
+                    Text(l("Local files on disk matched rules for these uninstalled gizlets.",
+                           "本地文件匹配了以下未安装应用的规则，可前往商店安装。",
+                           "ディスク上のローカルファイルが次の未インストールアプリのルールに一致しました。",
+                           "本地檔案符合以下未安裝應用的規則，可前往商店安裝。"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(discovered) { item in
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.down.app")
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(item.displayName(for: l.tag))
+                                    .font(.callout)
+                                Text(item.repo)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+                            Button(l("View in Store", "前往商店", "ストアで見る", "前往商店")) {
+                                assets.openInStore(item)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+
             if !assets.steamRoots.isEmpty {
                 LabeledContent(l("Steam libraries", "Steam 游戏库", "Steam ライブラリ", "Steam 遊戲庫")) {
                     VStack(alignment: .trailing, spacing: 2) {

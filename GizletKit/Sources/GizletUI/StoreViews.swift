@@ -550,21 +550,21 @@ struct StoreDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
                 ZStack(alignment: .bottomLeading) {
-                    CoverArt(url: summary.coverURL, color: summary.color, name: summary.name, icon: summary.coverURL == nil ? summary.iconURL : nil, iconSize: 140)
+                    CoverArt(url: info.coverURL, color: info.color, name: info.name, icon: info.coverURL == nil ? info.iconURL : nil, iconSize: 140)
                     LinearGradient(stops: [.init(color: .clear, location: 0.25), .init(color: .black.opacity(0.82), location: 1)], startPoint: .top, endPoint: .bottom)
                     HStack(alignment: .bottom, spacing: 18) {
-                        AppIcon(remote: summary.iconURL, name: summary.name, color: summary.color, size: 104)
+                        AppIcon(remote: info.iconURL, name: info.name, color: info.color, size: 104)
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 8) {
-                                Text(summary.kindLabel(l).uppercased()).font(.caption.weight(.bold)).tracking(0.8).foregroundStyle(.white.opacity(0.75))
+                                Text(info.kindLabel(l).uppercased()).font(.caption.weight(.bold)).tracking(0.8).foregroundStyle(.white.opacity(0.75))
                                 if let p = info.gamePlatform { GamePlatformPill(text: l.gamePlatform(p), onDark: true) }
                                 if info.isDevOnly { DevOnlyLabel(onDark: true) }
                             }
-                            Text(summary.name(for: l.tag)).font(.system(size: 38, weight: .bold)).foregroundStyle(.white)
+                            Text(info.name(for: l.tag)).font(.system(size: 38, weight: .bold)).foregroundStyle(.white)
                             if let owner = ownerName(detail) { Text(owner).font(.title3).foregroundStyle(.white.opacity(0.8)) }
                         }
                         Spacer()
-                        StoreActionButton(item: summary, large: true, channel: newChannel)
+                        StoreActionButton(item: info, large: true, channel: newChannel)
                         FavoriteButton(item: info)
                     }
                     .padding(30)
@@ -618,7 +618,7 @@ struct StoreDetailView: View {
                     }
                 }
 
-                if let description = summary.description(for: l.tag) {
+                if let description = info.description(for: l.tag) {
                     Text(description).font(.title3).textSelection(.enabled).frame(maxWidth: 760, alignment: .leading)
                 }
 
@@ -657,7 +657,7 @@ struct StoreDetailView: View {
                                 "暂无 Mac 版。它运行在质子 OS 掌机上，可以在「TF 卡」页把质子 OS 写入 R36S 或 R36MAX2 的卡。", "Mac版はまだありません。Gizlet OS搭載の携帯ゲーム機で動作します。「TF カード」ページからR36S・R36MAX2にGizlet OSを書き込めます。", "暫無 Mac 版。它運行在質子 OS 掌機上，可以在「TF 卡」頁把質子 OS 寫入 R36S 或 R36MAX2 的卡。"), systemImage: "gamecontroller")
                             .foregroundStyle(.secondary)
                     }
-                    if let share = summary.shareURL {
+                    if let share = info.shareURL {
                         Link(l("View on gizlet.io", "在 gizlet.io 上查看", "gizlet.ioで見る", "在 gizlet.io 上查看"), destination: share)
                     }
                 } else if let error = model.storeModel.detailErrors[summary.repo] {
@@ -674,7 +674,7 @@ struct StoreDetailView: View {
             .frame(maxWidth: 1240, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
-        .navigationTitle(summary.name(for: l.tag))
+        .navigationTitle(info.name(for: l.tag))
         .modifier(UninstallConfirmation(uninstalling: $uninstalling))
         .task(id: model.storeModel.siteGeneration) {
             let store = model.storeModel!

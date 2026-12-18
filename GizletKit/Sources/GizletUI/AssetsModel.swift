@@ -18,11 +18,36 @@ public final class AssetsModel {
         public var progress: Double?
     }
 
+    /// An uninstalled gizlet matched by local files on disk via a rule entry with a non-empty Store `repo`.
+    public struct DiscoveredApp: Equatable, Identifiable, Sendable {
+        public var id: String
+        public var repo: String
+        public var name: String
+        public var names: [String: String]?
+        public var matchedSlots: Int
+
+        public init(id: String, repo: String, name: String, names: [String: String]? = nil, matchedSlots: Int) {
+            self.id = id
+            self.repo = repo
+            self.name = name
+            self.names = names
+            self.matchedSlots = matchedSlots
+        }
+
+        public func displayName(for language: String) -> String {
+            if let local = localized(names ?? [:], language), !local.isEmpty { return local }
+            if !name.isEmpty { return name }
+            return id
+        }
+    }
+
     unowned let app: AppModel
     public let store: LocalAssetStore
 
     public private(set) var index: AssetIndex
     public private(set) var bindings: AssetBindings
+    public private(set) var rules: AssetRules
+    private var lastScanCardRules: [AssetRuleEntry] = []
     public private(set) var customRoots: [URL]
     public private(set) var steamRoots: [URL] = []
     public private(set) var detectedCardVolumes: [URL] = []
@@ -35,24 +60,53 @@ public final class AssetsModel {
     public private(set) var revision = 0
     /// Optional test hook invoked while `importArchive` holds the app reservation (for concurrency tests).
     @ObservationIgnored var onImportArchiveReserved: (@Sendable () async -> Void)?
+    /// Injectable scan-root discovery hooks (overridden in unit tests to keep scans deterministic and isolated).
+    @ObservationIgnored var discoverSteamApps: @Sendable () -> [UInt64: SteamInstalledApp] = { SteamLibraryReader.installedApps() }
+    @ObservationIgnored var discoverSteamLibraries: @Sendable () -> [URL] = { SteamLibraryReader.libraryCommonDirectories() }
+    @ObservationIgnored var discoverCardVolumes: @Sendable () -> [URL] = { AssetScanner.detectedCardReaderVolumes() }
 
     init(app: AppModel) {
         self.app = app
         self.store = LocalAssetStore(root: app.root)
         self.index = store.loadIndex()
         self.bindings = store.loadBindings()
+        self.rules = store.rulesCache.loadCached()
         self.customRoots = store.customScanRoots()
     }
 
-    /// Refreshes lightweight read-only metadata (cached index, bindings, custom roots, Steam VDF paths,
+    /// Refreshes lightweight read-only metadata (cached index, bindings, local rules, custom roots, Steam VDF paths,
     /// and known `/Volumes/EASYROMS` / `/Volumes/EEROMS` mount points). Performs ZERO directory traversal!
     public func reload() {
+        reload(inMemoryRules: nil)
+    }
+
+    private func reload(inMemoryRules: AssetRules?) {
         index = store.loadIndex()
         bindings = store.loadBindings()
+        rules = inMemoryRules ?? store.rulesCache.loadCached()
         customRoots = store.customScanRoots()
-        steamRoots = SteamLibraryReader.libraryCommonDirectories()
-        detectedCardVolumes = AssetScanner.detectedCardReaderVolumes()
+        steamRoots = discoverSteamLibraries()
+        detectedCardVolumes = discoverCardVolumes()
         revision += 1
+    }
+
+    /// Reconciles `installed` entries in local `asset-rules.json` (schema 2) against currently installed apps,
+    /// removing legacy `asset-rules.etag` and pruning stale `asset-index.json` entries when migrating from
+    /// `schema != 2` or removing stale installed rules. 100% offline and performs zero user-directory traversal.
+    public func reconcileRules() {
+        let installedApps = app.apps
+        let origins = Dictionary(uniqueKeysWithValues: app.storeOrigins.map { ($0.key, $0.value.repo) })
+        let result = store.rulesCache.syncOrReconcileInMemory(
+            installedApps: installedApps,
+            origins: origins,
+            createIfEmpty: false
+        )
+        if result.migratedFromLegacy || result.didRemoveInstalled {
+            var keepIDs = Set(installedApps.map(\.id))
+            for entry in result.rules.entries { keepIDs.insert(entry.id) }
+            _ = try? store.pruneIndex(keepingAppIDs: keepIDs)
+        }
+        reload(inMemoryRules: result.usedInMemoryFallback ? result.rules : nil)
     }
 
     public func slotKey(appID: String, slot: String) -> String {
@@ -111,35 +165,117 @@ public final class AssetsModel {
         }
     }
 
-    /// Manual-only scan action: refreshes `asset-rules.json` (falling back to cached/bundled offline rules),
-    /// scans Steam libraries + custom roots + mounted TF card reader volumes, updates `asset-index.json`,
-    /// and refreshes `auto` bindings without EVER touching `manual` or `unpacked` bindings.
+    /// Uninstalled gizlets with at least one online cached match in `asset-index.json` whose rule entry
+    /// specifies a non-empty Store `repo`.
+    public var discoveredUninstalledApps: [DiscoveredApp] {
+        _ = revision
+        let installedIDs = Set(app.apps.map(\.id))
+        let allEntries = rules.entries + lastScanCardRules
+        var repoEntryByApp: [String: AssetRuleEntry] = [:]
+        var kindByPair: [String: AssetKind] = [:]
+        for entry in allEntries {
+            let pairKey = "\(entry.id)\0\(entry.asset)"
+            if kindByPair[pairKey] == nil {
+                kindByPair[pairKey] = entry.kind
+            }
+            let repo = entry.repo.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !repo.isEmpty else { continue }
+            if repoEntryByApp[entry.id] == nil {
+                repoEntryByApp[entry.id] = entry
+            }
+        }
+        var matchedSlotsByApp: [String: Set<String>] = [:]
+        for (volKey, volume) in index.volumes {
+            for (appID, bySlot) in volume.matches {
+                guard !installedIDs.contains(appID), repoEntryByApp[appID] != nil else { continue }
+                for (slotName, matches) in bySlot where !matches.isEmpty {
+                    let kind = kindByPair["\(appID)\0\(slotName)"]
+                    let hasOnline = matches.contains { match in
+                        if let kind {
+                            return LocalAssetStore.isBindingOnline(AssetBinding(
+                                mode: .auto, kind: kind, volume: volKey,
+                                path: match.path, root: match.root, zipEntry: match.zipEntry
+                            ))
+                        }
+                        return LocalAssetStore.isBindingOnline(AssetBinding(
+                            mode: .auto, kind: .file, volume: volKey,
+                            path: match.path, root: match.root, zipEntry: match.zipEntry
+                        )) || LocalAssetStore.isBindingOnline(AssetBinding(
+                            mode: .auto, kind: .dir, volume: volKey,
+                            path: match.path, root: match.root, zipEntry: match.zipEntry
+                        ))
+                    }
+                    if hasOnline {
+                        matchedSlotsByApp[appID, default: []].insert(slotName)
+                    }
+                }
+            }
+        }
+        return matchedSlotsByApp.compactMap { appID, slots -> DiscoveredApp? in
+            guard let entry = repoEntryByApp[appID] else { return nil }
+            return DiscoveredApp(
+                id: appID,
+                repo: entry.repo.trimmingCharacters(in: .whitespacesAndNewlines),
+                name: entry.name,
+                names: entry.names,
+                matchedSlots: slots.count
+            )
+        }.sorted { $0.id.utf8.lexicographicallyPrecedes($1.id.utf8) }
+    }
+
+    /// Opens the Store detail page for a discovered uninstalled gizlet so the user can install it.
+    public func openInStore(_ discovered: DiscoveredApp) {
+        let repo = discovered.repo.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !repo.isEmpty else { return }
+        let existing = app.storeModel.details[repo]?.summary
+            ?? app.storeModel.featured?.hero.first(where: { $0.repo == repo })
+            ?? app.storeModel.featured?.sections.flatMap(\.gizlets).first(where: { $0.repo == repo })
+            ?? app.storeModel.shelves.values.flatMap { $0 }.first(where: { $0.repo == repo })
+        let summary = existing ?? StoreSummary(
+            repo: repo,
+            appID: discovered.id,
+            name: discovered.name.isEmpty ? discovered.id : discovered.name,
+            names: discovered.names
+        )
+        app.storeModel.query = ""
+        app.section = .discover
+        app.storeModel.path = [summary]
+    }
+
+    /// Manual-only scan action (100% offline, zero network requests): reconciles local `asset-rules.json`
+    /// (schema 2) installed entries first (preserving `external` entries and removing legacy `asset-rules.etag`),
+    /// scans Steam libraries + custom roots + mounted TF card reader volumes (reconciling any mounted Gizlet
+    /// card prefix's `asset-rules.json` strictly in memory), updates `asset-index.json`, and refreshes `auto`
+    /// bindings without EVER touching `manual` or `unpacked` bindings.
     public func scanNow() async {
         guard !isScanning else { return }
         isScanning = true
         scanError = nil
         defer { isScanning = false }
 
-        await app.ensureSiteReady()
-        let client = StoreClient(site: app.site, platform: app.platform)
-        let remoteRules: StoreAssetRules
-        do {
-            remoteRules = try await store.rulesCache.refresh(using: client)
-        } catch {
-            app.log.record("Assets: using cached/bundled asset rules (online refresh failed)", error: error)
-            remoteRules = store.rulesCache.loadCached()
-        }
-
         let installedApps = app.apps
-        let entries = store.rulesCache.mergedRuleEntries(installedApps: installedApps, remoteRules: remoteRules)
+        let origins = Dictionary(uniqueKeysWithValues: app.storeOrigins.map { ($0.key, $0.value.repo) })
         let custom = store.customScanRoots()
         let storeRef = store
+        let getSteamApps = discoverSteamApps
+        let getSteamLibraries = discoverSteamLibraries
+        let getCardVolumes = discoverCardVolumes
 
         do {
-            let report = try await Task.detached(priority: .userInitiated) { () throws -> AssetScanReport in
-                let steamApps = SteamLibraryReader.installedApps()
-                let steamLibraries = SteamLibraryReader.libraryCommonDirectories()
-                let cardVolumes = AssetScanner.detectedCardReaderVolumes()
+            let outcome = try await Task.detached(priority: .userInitiated) { () throws -> (report: AssetScanReport, sync: AssetRulesSyncResult, cardRules: [AssetRuleEntry]) in
+                let syncResult = storeRef.rulesCache.syncOrReconcileInMemory(
+                    installedApps: installedApps,
+                    origins: origins
+                )
+                if syncResult.migratedFromLegacy || syncResult.didRemoveInstalled {
+                    var keepIDs = Set(installedApps.map(\.id))
+                    for entry in syncResult.rules.entries { keepIDs.insert(entry.id) }
+                    _ = try? storeRef.pruneIndex(keepingAppIDs: keepIDs)
+                }
+
+                let steamApps = getSteamApps()
+                let steamLibraries = getSteamLibraries()
+                let cardVolumes = getCardVolumes()
                 var roots: [URL] = []
                 var seen = Set<String>()
                 for url in steamLibraries + custom + cardVolumes {
@@ -148,17 +284,32 @@ public final class AssetsModel {
                         roots.append(url)
                     }
                 }
-                return try storeRef.scanManually(
+
+                var cardRuleEntries: [AssetRuleEntry] = []
+                for rootURL in roots where AssetRulesCache.looksLikeCardPrefix(rootURL)
+                    && rootURL.standardizedFileURL != storeRef.root.url.standardizedFileURL {
+                    let cardRules = AssetRulesCache(root: DataRoot(url: rootURL))
+                        .reconcileInMemory(includeCardLayoutApps: true)
+                    cardRuleEntries.append(contentsOf: cardRules.entries)
+                }
+
+                let entries = AssetRulesCache.effectiveEntries(
+                    from: syncResult.rules.entries,
+                    supplementing: cardRuleEntries
+                )
+                let report = try storeRef.scanManually(
                     roots: roots,
                     entries: entries,
                     installedApps: installedApps,
                     steamApps: steamApps
                 )
+                return (report, syncResult, cardRuleEntries)
             }.value
-            lastScanReport = report
-            reload()
-            let ms = Int((report.durationSeconds * 1000).rounded())
-            app.log.record("Assets: manual scan finished: \(report.scannedVolumes) volumes, \(report.directoriesVisited) dirs, \(report.filesInspected) files, \(report.matchedSlots) matched slots in \(ms) ms.")
+            lastScanReport = outcome.report
+            lastScanCardRules = outcome.cardRules
+            reload(inMemoryRules: outcome.sync.usedInMemoryFallback ? outcome.sync.rules : nil)
+            let ms = Int((outcome.report.durationSeconds * 1000).rounded())
+            app.log.record("Assets: manual scan finished: \(outcome.report.scannedVolumes) volumes, \(outcome.report.directoriesVisited) dirs, \(outcome.report.filesInspected) files, \(outcome.report.matchedSlots) matched slots in \(ms) ms.")
         } catch {
             scanError = app.l.describe(error)
             app.log.record("Assets: manual scan failed", error: error)

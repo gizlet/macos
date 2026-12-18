@@ -56,8 +56,8 @@ import Testing
         let latePspURL = roms.appendingPathComponent("TooLate.iso")
         try latePspBytes.write(to: latePspURL)
 
-        let entries: [StoreAssetRuleEntry] = [
-            StoreAssetRuleEntry(
+        let entries: [AssetRuleEntry] = [
+            AssetRuleEntry(
                 repo: "gizlet.io/test/gba", id: "io.gizlet.gba", name: "Aria", asset: "rom",
                 kind: .file, mount: "rom/game.gba", required: true, download: false,
                 detect: [DetectRule(
@@ -68,7 +68,7 @@ import Testing
                     ]
                 )]
             ),
-            StoreAssetRuleEntry(
+            AssetRuleEntry(
                 repo: "gizlet.io/test/nes", id: "io.gizlet.nes", name: "Contra", asset: "rom",
                 kind: .file, mount: "rom/contra.nes", required: true, download: false,
                 detect: [DetectRule(
@@ -77,7 +77,7 @@ import Testing
                     checks: [DetectCheck(minBytes: UInt64(nesBytes.count), maxBytes: UInt64(nesBytes.count))]
                 )]
             ),
-            StoreAssetRuleEntry(
+            AssetRuleEntry(
                 repo: "gizlet.io/test/psp", id: "io.gizlet.psp", name: "MHP", asset: "rom",
                 kind: .file, mount: "rom/mhp.iso", required: true, download: false,
                 detect: [DetectRule(
@@ -174,8 +174,8 @@ import Testing
         #expect(steamApps[2_379_780]?.installDirectory.standardizedFileURL == gameDir.standardizedFileURL)
         #expect(steamApps[2_379_780]?.name == "Balatro")
 
-        let entries: [StoreAssetRuleEntry] = [
-            StoreAssetRuleEntry(
+        let entries: [AssetRuleEntry] = [
+            AssetRuleEntry(
                 repo: "gizlet.io/test/balatro", id: "io.gizlet.balatro", name: "Balatro", asset: "gamedata",
                 kind: .dir, mount: "", required: true, download: false,
                 detect: [DetectRule(
@@ -185,7 +185,7 @@ import Testing
                     checks: [DetectCheck(file: "Balatro.exe", zipEntries: ["main.lua", "game.lua"])]
                 )]
             ),
-            StoreAssetRuleEntry(
+            AssetRuleEntry(
                 repo: "gizlet.io/test/rpg", id: "io.gizlet.rpg", name: "RPG", asset: "data",
                 kind: .dir, mount: "data", required: true, download: false,
                 detect: [DetectRule(
@@ -268,8 +268,8 @@ import Testing
         }
         try bombZip.write(to: roms.appendingPathComponent("Bomb.zip"))
 
-        let entries: [StoreAssetRuleEntry] = [
-            StoreAssetRuleEntry(
+        let entries: [AssetRuleEntry] = [
+            AssetRuleEntry(
                 repo: "gizlet.io/test/gba", id: "io.gizlet.gba", name: "Aria", asset: "rom",
                 kind: .file, mount: "rom/game.gba", required: true, download: false,
                 detect: [DetectRule(
@@ -330,8 +330,8 @@ import Testing
         try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link.nes"), withDestinationURL: outside.appendingPathComponent("linked.nes"))
         try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("loop"), withDestinationURL: root)
 
-        let entries: [StoreAssetRuleEntry] = [
-            StoreAssetRuleEntry(
+        let entries: [AssetRuleEntry] = [
+            AssetRuleEntry(
                 repo: "gizlet.io/test/nes", id: "io.gizlet.nes", name: "NES", asset: "rom",
                 kind: .file, mount: "rom/game.nes", required: true, download: false,
                 detect: [DetectRule(extensions: [".nes"], sha256: [nesSHA],

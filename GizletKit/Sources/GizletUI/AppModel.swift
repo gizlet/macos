@@ -595,6 +595,7 @@ public final class AppModel {
         guard !hasStarted else { return }
         hasStarted = true
         refreshRunning()
+        assetsModel.reconcileRules()
         // Apps started by an earlier run have no process object to say when they end.
         runningWatch = RepeatingMainTimer(interval: 2) { [weak self] in self?.refreshRunning() }
         handheldModel.start()

@@ -223,42 +223,282 @@ import Testing
         }
     }
 
-    @Test func assetRulesCacheRefreshesWithETag304AndFallsBackOffline() async throws {
+    @Test func assetRulesSchema2DecodingValidationAndNoHardcodedFallback() throws {
         let dir = try temporaryDirectory()
         let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
         let cache = AssetRulesCache(root: root)
 
-        // Offline before any network fetch -> returns bundled fallback rules!
-        let fallback = cache.loadCached()
-        #expect(fallback.schema == 1)
-        #expect(!fallback.entries.isEmpty)
+        // 1. Missing file returns empty schema-2 rules (NO hardcoded offline fallback rules!).
+        let missing = cache.loadCached()
+        #expect(missing.schema == 2)
+        #expect(missing.entries.isEmpty)
 
-        let site = GizletSite(origin: URL(string: "https://rules.test")!, isOverride: true, mirrors: .empty, preferences: SitePreferences(), location: nil)
-        let rulesURL = "https://rules.test/api/v1/asset-rules.json"
-        let body = Data("""
-            {"schema":1,"generated_at":"2026-12-17T00:00:00Z","entries":[
-              {"repo":"gizlet.io/a/b","id":"io.gizlet.b","name":"B","asset":"rom","kind":"file","mount":"rom/b.gba","required":true,"download":false,
+        // 2. Decoding JSON without `schema` yields schema == 0 (NOT 2).
+        let noSchema = try JSONDecoder().decode(AssetRules.self, from: Data(#"{"entries":[]}"#.utf8))
+        #expect(noSchema.schema == 0)
+
+        // 3. `generated_at` decode alias and `updated_at` encode key; missing `source` defaults to `.external` and encodes explicitly.
+        let aliasJSON = Data("""
+            {"schema":2,"generated_at":"2026-12-19T01:02:03Z","entries":[
+              {"repo":"gizlet.io/a/b","id":"io.gizlet.b","name":"B","names":{"zh-CN":"乙"},"asset":"rom","kind":"file","mount":"rom/b.gba","required":true,"download":false,
                "detect":[{"extensions":[".gba"],"checks":[{"offset":160,"equals":"TESTROM"}]}]}
             ]}
             """.utf8)
-        let session = StubProtocol.session([
-            rulesURL: .init(status: 200, body: body, headers: ["ETag": "\"v1-etag\""]),
+        let decoded = try JSONDecoder().decode(AssetRules.self, from: aliasJSON)
+        #expect(decoded.schema == 2)
+        #expect(decoded.updatedAt == "2026-12-19T01:02:03Z")
+        #expect(decoded.entries.count == 1)
+        #expect(decoded.entries[0].source == .external)
+        #expect(decoded.entries[0].displayName(for: "zh-CN") == "乙")
+
+        let encoded = try JSONEncoder.sorted.encode(decoded)
+        let encodedObj = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(encodedObj["schema"] as? Int == 2)
+        #expect(encodedObj["updated_at"] as? String == "2026-12-19T01:02:03Z")
+        #expect(encodedObj["generated_at"] == nil)
+        let encodedEntries = try #require(encodedObj["entries"] as? [[String: Any]])
+        #expect(encodedEntries[0]["source"] as? String == "external")
+
+        // 4. Rejects schema != 2, missing schema, and corrupt JSON (never returning hardcoded rules).
+        try FileManager.default.createDirectory(at: root.store, withIntermediateDirectories: true)
+        let invalidPayloads = [
+            #"{"entries":[{"id":"io.gizlet.x","asset":"rom"}]}"#,
+            #"{"schema":0,"entries":[{"id":"io.gizlet.x","asset":"rom"}]}"#,
+            #"{"schema":1,"entries":[{"id":"io.gizlet.x","asset":"rom"}]}"#,
+            #"{"schema":3,"entries":[{"id":"io.gizlet.x","asset":"rom"}]}"#,
+            #"{not valid json"#,
+            #"{"schema":"2","entries":[]}"#,
+        ]
+        for payload in invalidPayloads {
+            try Data(payload.utf8).write(to: root.assetRulesFile)
+            let loaded = cache.loadCached()
+            #expect(loaded.schema == 2)
+            #expect(loaded.entries.isEmpty)
+        }
+    }
+
+    @Test func assetRulesSyncMigratesPreservesExternalSortsDeletesETagAndSkipsNoOpWrite() throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let library = AppLibrary(root: root)
+        let cache = AssetRulesCache(root: root)
+        let fm = FileManager.default
+        let legacyETag = root.store.appendingPathComponent("asset-rules.etag")
+
+        try fm.createDirectory(at: root.store, withIntermediateDirectories: true)
+        // Seed legacy schema: 1 file + legacy asset-rules.etag.
+        let legacyV1 = Data("""
+            {"schema":1,"generated_at":"2026-12-17T00:00:00Z","entries":[
+              {"repo":"gizlet.io/old/game","id":"io.gizlet.old","name":"Old","asset":"rom","kind":"file","mount":"rom/old.gba","detect":[{"extensions":[".gba"]}]}
+            ]}
+            """.utf8)
+        try legacyV1.write(to: root.assetRulesFile)
+        try Data("\"v1-etag\"".utf8).write(to: legacyETag)
+
+        // Install a Schema 4 app (must be excluded), a Schema 5 app without detect (excluded), and a Schema 5 app with detect (included).
+        let s4Pack = makeAssetPack(id: "io.gizlet.s4", name: "base", mount: "base", files: [ZipFile(name: "a.bin", data: Data("a".utf8))])
+        let s4URL = try write(s4Pack, to: dir, name: "s4.gzla")
+        let s4Pkg = try write(makePackage(manifest: splitManifestJSON(id: "io.gizlet.s4", version: "1.0.0", assets: [manifestAsset(for: s4Pack, name: "base", mount: "base")])), to: dir, name: "s4.gzl")
+        let s5NoDetectSlot = ManifestAsset(name: "data", mount: "data", kind: .dir, download: false, required: true)
+        let s5NoDetectPkg = try write(makePackage(manifest: splitManifestJSON(id: "io.gizlet.nodetect", version: "1.0.0", assets: [s5NoDetectSlot])), to: dir, name: "nodetect.gzl")
+        let s5DetectSlot = ManifestAsset(name: "rom", mount: "rom/g.gba", kind: .file, download: false, required: true,
+                                         detect: [DetectRule(extensions: [".gba"], checks: [DetectCheck(offset: 0xA0, equals: .single("NEWGAME"))])])
+        let s5DetectPkg = try write(makePackage(manifest: splitManifestJSON(id: "io.gizlet.s5z", name: "Z Game", version: "1.0.0", assets: [s5DetectSlot])), to: dir, name: "s5z.gzl")
+
+        // Pre-seed asset-index.json with a stale app and an installed app before migration.
+        let store = LocalAssetStore(root: root)
+        try store.saveIndex(AssetIndex(volumes: [
+            "path:/Volumes/OLD": AssetIndex.Volume(root: "/Volumes/OLD", scannedAt: 1, matches: [
+                "io.gizlet.old": ["rom": [AssetMatch(path: "/Volumes/OLD/old.gba", ruleIndex: 0)]],
+                "io.gizlet.s4": ["base": [AssetMatch(path: "/Volumes/OLD/s4", ruleIndex: 0)]],
+            ])
+        ]))
+
+        // Installing s4 migrates schema 1 -> 2, removes legacy .etag, discards old v1 entries, and prunes io.gizlet.old from asset-index.json while keeping installed io.gizlet.s4.
+        let appS4 = try library.install(s4Pkg, assets: ["base": .archive(s4URL)])
+        #expect(!fm.fileExists(atPath: legacyETag.path))
+        let afterS4 = cache.loadCached()
+        #expect(afterS4.schema == 2)
+        #expect(afterS4.entries.isEmpty)
+        let idxAfterMigrate = store.loadIndex()
+        #expect(idxAfterMigrate.volumes["path:/Volumes/OLD"]?.matches["io.gizlet.old"] == nil)
+        #expect(idxAfterMigrate.volumes["path:/Volumes/OLD"]?.matches["io.gizlet.s4"] != nil)
+
+        let appNoDetect = try library.install(s5NoDetectPkg)
+        let appDetect = try library.install(s5DetectPkg)
+        #expect(cache.loadCached().entries.map(\.id) == ["io.gizlet.s5z"])
+
+        // Add external rules (including one overlapping (io.gizlet.s5z, rom) and one without explicit `source`).
+        let extJSON = Data("""
+            {"schema":2,"updated_at":"2026-12-19T00:00:00Z","entries":[
+              {"repo":"gizlet.io/ext/override","id":"io.gizlet.s5z","name":"Ext Override","asset":"rom","kind":"file","mount":"rom/ext.gba","detect":[{"extensions":[".gba"],"checks":[{"offset":160,"equals":"EXTOLD"}]}]},
+              {"source":"external","repo":"gizlet.io/ext/alpha","id":"io.gizlet.alpha","name":"Alpha","asset":"rom","kind":"file","mount":"rom/a.gba","detect":[{"extensions":[".gba"]}]}
+            ]}
+            """.utf8)
+        try extJSON.write(to: root.assetRulesFile)
+        try Data("\"stale-etag\"".utf8).write(to: legacyETag)
+
+        let t1 = Date(timeIntervalSince1970: 1_797_638_400)
+        let r1 = try cache.syncLocalRules(installedApps: [appS4, appNoDetect, appDetect], now: t1)
+        #expect(r1.didWrite)
+        #expect(r1.didRemoveLegacyETag)
+        #expect(!fm.fileExists(atPath: legacyETag.path))
+        // Deterministic ordering: (id, asset, source) with `.installed` before `.external`.
+        #expect(r1.rules.entries.map { "\($0.id)|\($0.asset)|\($0.source.rawValue)" } == [
+            "io.gizlet.alpha|rom|external",
+            "io.gizlet.s5z|rom|installed",
+            "io.gizlet.s5z|rom|external",
         ])
-        let client = StoreClient(site: site, platform: Platform(targets: [hostTarget]), session: session)
 
-        // 1. Initial fetch caches rules + ETag
-        let fetched = try await cache.refresh(using: client)
-        #expect(fetched.entries.count == 1)
-        #expect(fetched.entries[0].id == "io.gizlet.b")
-        #expect(cache.cachedETag() == "\"v1-etag\"")
+        // Effective scan entries: `.installed` overrides `.external` for the same (id, asset).
+        let effective = AssetRulesCache.effectiveEntries(from: r1.rules.entries)
+        #expect(effective.map { "\($0.id)|\($0.source.rawValue)" } == [
+            "io.gizlet.alpha|external",
+            "io.gizlet.s5z|installed",
+        ])
+        #expect(effective[1].detect == s5DetectSlot.detect)
 
-        // 2. Conditional refresh sends `If-None-Match` and handles `304 Not Modified`
-        StubProtocol.responses[rulesURL] = .init(status: 304, body: Data(), headers: ["ETag": "\"v1-etag\""])
-        let cachedAfter304 = try await cache.refresh(using: client)
-        #expect(cachedAfter304.entries.count == 1)
-        #expect(cachedAfter304.entries[0].id == "io.gizlet.b")
-        let lastReq = try #require(StubProtocol.requests.last { $0.url?.absoluteString == rulesURL })
-        #expect(lastReq.value(forHTTPHeaderField: "If-None-Match") == "\"v1-etag\"")
+        // Calling sync again with identical state does NOT rewrite disk or bump `updated_at`.
+        let beforeBytes = try Data(contentsOf: root.assetRulesFile)
+        let t2 = Date(timeIntervalSince1970: 1_797_642_000)
+        let r2 = try cache.syncLocalRules(installedApps: [appS4, appNoDetect, appDetect], now: t2)
+        #expect(!r2.didWrite)
+        #expect(!r2.didRemoveLegacyETag)
+        #expect(r2.rules.updatedAt == r1.rules.updatedAt)
+        #expect(try Data(contentsOf: root.assetRulesFile) == beforeBytes)
+
+        // If a leftover `.etag` appears on an unchanged schema 2 file, it is removed without rewriting `asset-rules.json`.
+        try Data("\"leftover\"".utf8).write(to: legacyETag)
+        let r3 = try cache.syncLocalRules(installedApps: [appS4, appNoDetect, appDetect], now: t2)
+        #expect(r3.didRemoveLegacyETag)
+        #expect(!fm.fileExists(atPath: legacyETag.path))
+        #expect(!r3.didWrite)
+    }
+
+    @Test func assetRulesIncludesServicesAndAppLibraryLifecycleUpdatesAndPrunesIndex() throws {
+        let dir = try temporaryDirectory()
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let library = AppLibrary(root: root)
+        let store = LocalAssetStore(root: root)
+        let cache = store.rulesCache
+        let fm = FileManager.default
+
+        // 1. Place a Schema 5 service on disk + origins.json and verify `syncLocalRules()` includes it.
+        let svcDir = root.services.appendingPathComponent("io.gizlet.svc", isDirectory: true)
+        try fm.createDirectory(at: svcDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: root.store, withIntermediateDirectories: true)
+        let svcSlot = ManifestAsset(name: "data", mount: "data", kind: .dir, download: false, required: true,
+                                    detect: [DetectRule(dirs: ["SvcData"], files: ["svc.bin"])])
+        let svcManifest = splitManifestJSON(id: "io.gizlet.svc", name: "Svc", kind: "service", version: "1.0.0", assets: [svcSlot])
+        try Data(svcManifest.utf8).write(to: svcDir.appendingPathComponent("manifest.json"))
+        try Data(#"{"io.gizlet.svc":{"repo":"gizlet.io/alice/svc"}}"#.utf8).write(to: root.store.appendingPathComponent("origins.json"))
+
+        try cache.syncLocalRules()
+        let synced = cache.loadCached()
+        #expect(synced.entries.count == 1)
+        #expect(synced.entries[0].id == "io.gizlet.svc")
+        #expect(synced.entries[0].source == .installed)
+        #expect(synced.entries[0].repo == "gizlet.io/alice/svc")
+
+        // 2. Install two Schema 5 apps: `io.gizlet.keepext` (also gets an external rule) and `io.gizlet.dropme` (installed only).
+        let slotA = ManifestAsset(name: "rom", mount: "rom/a.gba", kind: .file, download: false, required: true,
+                                  detect: [DetectRule(extensions: [".gba"])])
+        let pkgA1 = try write(makePackage(manifest: splitManifestJSON(id: "io.gizlet.keepext", version: "1.0.0", assets: [slotA])), to: dir, name: "a1.gzl")
+        let pkgB1 = try write(makePackage(manifest: splitManifestJSON(id: "io.gizlet.dropme", version: "1.0.0", assets: [slotA])), to: dir, name: "b1.gzl")
+        let originA = StoreOrigin(repo: "gizlet.io/alice/keepext", repositoryID: nil, version: "1.0.0", tag: "v1.0.0", sha256: sha256(of: Data("x".utf8)))
+        _ = try library.install(pkgA1, assets: nil, expectedID: "io.gizlet.keepext", origin: originA, isRunning: { _ in false })
+        _ = try library.install(pkgB1, isRunning: { _ in false })
+
+        // Verify installed entries carry repo for Store installs and "" for local .gzl installs.
+        let installedEntries = cache.loadCached().entries
+        #expect(installedEntries.first(where: { $0.id == "io.gizlet.keepext" })?.repo == "gizlet.io/alice/keepext")
+        #expect(installedEntries.first(where: { $0.id == "io.gizlet.dropme" })?.repo == "")
+
+        // Add an external rule for `io.gizlet.keepext`.
+        var current = cache.loadCached()
+        current.entries.append(AssetRuleEntry(source: .external, repo: "gizlet.io/ext/keepext", id: "io.gizlet.keepext", name: "KeepExt", asset: "rom", kind: .file, mount: "rom/a.gba", detect: [DetectRule(extensions: [".gba"])]))
+        try cache.save(current)
+
+        // Seed asset-index.json for both apps.
+        try store.saveIndex(AssetIndex(volumes: [
+            "path:/Volumes/ROM": AssetIndex.Volume(root: "/Volumes/ROM", scannedAt: 1, matches: [
+                "io.gizlet.keepext": ["rom": [AssetMatch(path: "/Volumes/ROM/a.gba", ruleIndex: 0)]],
+                "io.gizlet.dropme": ["rom": [AssetMatch(path: "/Volumes/ROM/b.gba", ruleIndex: 0)]],
+            ])
+        ]))
+
+        // 3. Updating `io.gizlet.keepext` to remove `detect` drops its `.installed` entry while keeping `.external`.
+        let slotANoDetect = ManifestAsset(name: "rom", mount: "rom/a.gba", kind: .file, download: false, required: true)
+        let pkgA2 = try write(makePackage(manifest: splitManifestJSON(id: "io.gizlet.keepext", version: "2.0.0", assets: [slotANoDetect])), to: dir, name: "a2.gzl")
+        _ = try library.install(pkgA2, isRunning: { _ in false })
+        let keepExtEntries = cache.loadCached().entries.filter { $0.id == "io.gizlet.keepext" }
+        #expect(keepExtEntries.count == 1)
+        #expect(keepExtEntries[0].source == .external)
+
+        // 4. Uninstall both apps: `keepext` retains its external rule and asset-index match; `dropme` is pruned from both!
+        try library.uninstall("io.gizlet.keepext")
+        try library.uninstall("io.gizlet.dropme")
+        let afterUninstall = cache.loadCached().entries
+        #expect(afterUninstall.contains { $0.id == "io.gizlet.keepext" && $0.source == .external })
+        #expect(!afterUninstall.contains { $0.id == "io.gizlet.dropme" })
+        let idxAfterUninstall = store.loadIndex()
+        #expect(idxAfterUninstall.volumes["path:/Volumes/ROM"]?.matches["io.gizlet.keepext"] != nil)
+        #expect(idxAfterUninstall.volumes["path:/Volumes/ROM"]?.matches["io.gizlet.dropme"] == nil)
+    }
+
+    @Test func readOnlyFourPartitionCardReconcilesInMemoryWithoutWriting() throws {
+        let dir = try temporaryDirectory()
+        let cardURL = dir.appendingPathComponent("GIZLETDATA", isDirectory: true)
+        let cardRoot = DataRoot(url: cardURL)
+        let fm = FileManager.default
+
+        // 4-partition card: `device/store/asset-rules.json` with an external rule and a stale installed rule,
+        // plus a Schema 5 app installed directly under `apps/<id>/manifest.json`.
+        try fm.createDirectory(at: cardRoot.store, withIntermediateDirectories: true)
+        let rulesJSON = Data("""
+            {"schema":2,"updated_at":"2026-12-19T00:00:00Z","entries":[
+              {"source":"installed","repo":"","id":"io.gizlet.stale","name":"Stale","asset":"rom","kind":"file","mount":"rom/s.gba","detect":[{"extensions":[".gba"]}]},
+              {"source":"external","repo":"gizlet.io/ext/only","id":"io.gizlet.extonly","name":"Ext","asset":"rom","kind":"file","mount":"rom/e.gba","detect":[{"extensions":[".gba"]}]}
+            ]}
+            """.utf8)
+        try rulesJSON.write(to: cardRoot.assetRulesFile)
+
+        let cardAppDir = cardURL.appendingPathComponent("apps/io.gizlet.oncard", isDirectory: true)
+        try fm.createDirectory(at: cardAppDir, withIntermediateDirectories: true)
+        let slot = ManifestAsset(name: "rom", mount: "rom/c.gba", kind: .file, download: false, required: true,
+                                 detect: [DetectRule(extensions: [".gba"], checks: [DetectCheck(offset: 0xA0, equals: .single("CARDGAME"))])])
+        let manifest = splitManifestJSON(id: "io.gizlet.oncard", name: "On Card", version: "1.0.0",
+                                         target: "aarch64-unknown-linux-gnu", assets: [slot])
+        try Data(manifest.utf8).write(to: cardAppDir.appendingPathComponent("manifest.json"))
+        try Data(#"{"io.gizlet.oncard":{"repo":"gizlet.io/alice/oncard"}}"#.utf8).write(to: cardRoot.store.appendingPathComponent("origins.json"))
+
+        // Lock down permissions so any attempted write or lockfile creation fails.
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: cardRoot.store.path)
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: cardRoot.device.path)
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: cardURL.path)
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cardURL.path)
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cardRoot.device.path)
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cardRoot.store.path)
+        }
+
+        let cache = AssetRulesCache(root: cardRoot)
+        let reconciled = cache.reconcileInMemory(includeCardLayoutApps: true)
+        #expect(reconciled.schema == 2)
+        #expect(reconciled.entries.map { "\($0.id)|\($0.source.rawValue)|\($0.repo)" } == [
+            "io.gizlet.extonly|external|gizlet.io/ext/only",
+            "io.gizlet.oncard|installed|gizlet.io/alice/oncard",
+        ])
+        #expect(!fm.fileExists(atPath: cardRoot.store.appendingPathComponent("asset-rules.lock").path))
+
+        // `syncOrReconcileInMemory` falls back cleanly to in-memory reconciliation without crashing on read-only paths.
+        if geteuid() != 0 {
+            let fallback = cache.syncOrReconcileInMemory(installedApps: [])
+            #expect(fallback.usedInMemoryFallback)
+            #expect(!fallback.didWrite)
+            #expect(fallback.rules.entries.map(\.id) == ["io.gizlet.extonly"])
+            #expect(!fm.fileExists(atPath: cardRoot.store.appendingPathComponent("asset-rules.lock").path))
+        }
     }
 
     @Test("Regression P1 #1: DLC install and removal never follow local asset symlinks or unmanaged ancestor symlinks")

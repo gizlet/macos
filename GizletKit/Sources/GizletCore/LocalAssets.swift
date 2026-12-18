@@ -170,162 +170,744 @@ public enum LocalAssetError: Error, Equatable, LocalizedError {
     }
 }
 
-// MARK: - Asset Rules Cache (with ETag & Offline Fallback)
+// MARK: - Local Asset Rules (Schema 2, Offline)
 
-/// Caches `GET /api/v1/asset-rules.json` locally under `device/store/` with `ETag` conditional refresh,
-/// bundled offline fallback rules, and merging with all locally installed apps' `manifest.json` rules.
+/// Provenance of one entry in `device/store/asset-rules.json` (Schema 2).
+public enum AssetRuleSource: String, Codable, Equatable, Hashable, Sendable {
+    /// Automatically maintained from installed Schema 5 apps/services with non-empty `detect`.
+    case installed
+    /// Written manually or by external tools; never overwritten or deleted by automatic sync.
+    case external
+
+    /// Deterministic ordering rank: `"installed"` sorts before `"external"`.
+    var sortRank: Int {
+        switch self {
+        case .installed: 0
+        case .external: 1
+        }
+    }
+}
+
+/// One asset-slot detection entry in `device/store/asset-rules.json` (Schema 2).
+public struct AssetRuleEntry: Codable, Equatable, Hashable, Sendable {
+    public var source: AssetRuleSource
+    public var repo: String
+    public var id: String
+    public var name: String
+    public var names: [String: String]?
+    public var asset: String
+    public var kind: AssetKind
+    public var mount: String
+    public var required: Bool
+    public var download: Bool
+    public var detect: [DetectRule]
+
+    public init(source: AssetRuleSource = .external, repo: String = "", id: String, name: String = "",
+                names: [String: String]? = nil, asset: String, kind: AssetKind = .dir, mount: String = "",
+                required: Bool = true, download: Bool = false, detect: [DetectRule] = []) {
+        self.source = source
+        self.repo = repo
+        self.id = id
+        self.name = name
+        self.names = names?.isEmpty == true ? nil : names
+        self.asset = asset
+        self.kind = kind
+        self.mount = mount
+        self.required = required
+        self.download = download
+        self.detect = detect
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case source, repo, id, name, names, asset, kind, mount, required, download, detect
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        source = try c.decodeIfPresent(AssetRuleSource.self, forKey: .source) ?? .external
+        repo = try c.decodeIfPresent(String.self, forKey: .repo) ?? ""
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        let decodedNames = try c.decodeIfPresent([String: String].self, forKey: .names)
+        names = decodedNames?.isEmpty == true ? nil : decodedNames
+        asset = try c.decode(String.self, forKey: .asset)
+        kind = try c.decodeIfPresent(AssetKind.self, forKey: .kind) ?? .dir
+        mount = try c.decodeIfPresent(String.self, forKey: .mount) ?? ""
+        required = try c.decodeIfPresent(Bool.self, forKey: .required) ?? true
+        download = try c.decodeIfPresent(Bool.self, forKey: .download) ?? false
+        detect = try c.decodeIfPresent([DetectRule].self, forKey: .detect) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(source, forKey: .source)
+        try c.encode(repo, forKey: .repo)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        if let names, !names.isEmpty {
+            try c.encode(names, forKey: .names)
+        }
+        try c.encode(asset, forKey: .asset)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(mount, forKey: .mount)
+        try c.encode(required, forKey: .required)
+        try c.encode(download, forKey: .download)
+        try c.encode(detect, forKey: .detect)
+    }
+
+    /// Localized app name for UI, falling back to `name` and then `id`.
+    public func displayName(for language: String) -> String {
+        if let local = localized(names ?? [:], language), !local.isEmpty { return local }
+        if !name.isEmpty { return name }
+        return id
+    }
+}
+
+/// Local `device/store/asset-rules.json` document (Schema 2), shared with `gizlet/os` and `gizlet/windows`.
+/// Missing `schema` decodes as `0` (never `2`) so schema-less files are rejected as invalid.
+public struct AssetRules: Codable, Equatable, Sendable {
+    public static let currentSchema = 2
+
+    public var schema: Int
+    public var updatedAt: String
+    public var entries: [AssetRuleEntry]
+
+    public init(schema: Int = AssetRules.currentSchema, updatedAt: String = "", entries: [AssetRuleEntry] = []) {
+        self.schema = schema
+        self.updatedAt = updatedAt
+        self.entries = entries
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schema
+        case updatedAt = "updated_at"
+        case entries
+    }
+
+    private enum DecodeKeys: String, CodingKey {
+        case schema
+        case updatedAt = "updated_at"
+        case generatedAt = "generated_at"
+        case entries
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DecodeKeys.self)
+        schema = try c.decodeIfPresent(Int.self, forKey: .schema) ?? 0
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
+            ?? c.decodeIfPresent(String.self, forKey: .generatedAt)
+            ?? ""
+        entries = try c.decodeIfPresent([AssetRuleEntry].self, forKey: .entries) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schema, forKey: .schema)
+        try c.encode(updatedAt, forKey: .updatedAt)
+        try c.encode(entries, forKey: .entries)
+    }
+}
+
+/// Outcome of reconciling or updating `device/store/asset-rules.json`.
+public struct AssetRulesSyncResult: Equatable, Sendable {
+    public var rules: AssetRules
+    public var didWrite: Bool
+    public var migratedFromLegacy: Bool
+    public var didRemoveInstalled: Bool
+    public var didRemoveLegacyETag: Bool
+    public var usedInMemoryFallback: Bool
+
+    public init(rules: AssetRules, didWrite: Bool, migratedFromLegacy: Bool,
+                didRemoveInstalled: Bool, didRemoveLegacyETag: Bool, usedInMemoryFallback: Bool = false) {
+        self.rules = rules
+        self.didWrite = didWrite
+        self.migratedFromLegacy = migratedFromLegacy
+        self.didRemoveInstalled = didRemoveInstalled
+        self.didRemoveLegacyETag = didRemoveLegacyETag
+        self.usedInMemoryFallback = usedInMemoryFallback
+    }
+}
+
+private func readRegularFileNoFollow(_ url: URL, maxBytes: Int) -> Data? {
+    let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+    guard st.st_size >= 0, st.st_size <= off_t(maxBytes) else { return nil }
+    let count = Int(st.st_size)
+    if count == 0 { return Data() }
+    var data = Data(count: count)
+    var offset = 0
+    while offset < count {
+        let n = data.withUnsafeMutableBytes { raw -> Int in
+            Darwin.read(fd, raw.baseAddress!.advanced(by: offset), count - offset)
+        }
+        if n < 0 {
+            if errno == EINTR { continue }
+            return nil
+        }
+        if n == 0 { break }
+        offset += n
+    }
+    return offset == count ? data : Data(data.prefix(offset))
+}
+
+/// Writes `data` to a unique sibling temporary file, calls `fsync`, and atomically renames it into place.
+private func writeAtomicallySynced(_ data: Data, to url: URL) throws {
+    let dir = url.deletingLastPathComponent()
+    try FileManager.default.ensureDirectory(dir)
+    guard AssetPathPolicy.isDirectoryNoFollow(dir) else {
+        throw POSIXError(.ELOOP)
+    }
+    let tmpURL = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+    let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+    guard fd >= 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    var closed = false
+    var renamed = false
+    defer {
+        if !closed { _ = close(fd) }
+        if !renamed { _ = unlink(tmpURL.path) }
+    }
+    try data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var written = 0
+        while written < raw.count {
+            let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            written += n
+        }
+    }
+    if fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    let closeRC = close(fd)
+    closed = true
+    if closeRC != 0 {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    if rename(tmpURL.path, url.path) != 0 {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    renamed = true
+}
+
+/// Serializes read-modify-write transactions via an exclusive `flock` on `lockURL` (never following symlinks).
+private func withExclusiveFileLock<T>(at lockURL: URL, body: () throws -> T) throws -> T {
+    let dir = lockURL.deletingLastPathComponent()
+    try FileManager.default.ensureDirectory(dir)
+    guard AssetPathPolicy.isDirectoryNoFollow(dir) else {
+        throw POSIXError(.ELOOP)
+    }
+    let fd = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o644)
+    guard fd >= 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    defer { _ = close(fd) }
+    while flock(fd, LOCK_EX) != 0 {
+        if errno == EINTR { continue }
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    defer { _ = flock(fd, LOCK_UN) }
+    return try body()
+}
+
+/// Manages local `device/store/asset-rules.json` (Schema 2) completely offline.
+/// Never performs network requests and never returns hardcoded fallback rules.
+/// Write transactions acquire `asset-rules.lock` and must never be nested with `asset-index.lock`.
 public final class AssetRulesCache: @unchecked Sendable {
+    public static let maxRulesBytes = 8 << 20
     public let root: DataRoot
     private let lock = NSLock()
 
-    /// Offline bundled fallback rules so stock-card / Steam scanning works even before first network contact.
-    public static let bundledFallback = StoreAssetRules(
-        schema: 1,
-        generatedAt: "2026-12-17T00:00:00Z",
-        entries: [
-            StoreAssetRuleEntry(
-                repo: "github.com/gizlet/pm-gta-sa",
-                id: "io.gizlet.pm-gta-sa",
-                name: "Grand Theft Auto: San Andreas",
-                names: ["zh-CN": "侠盗猎车手：圣安地列斯"],
-                asset: "gamedata",
-                kind: .dir,
-                mount: "",
-                required: true,
-                download: false,
-                detect: [
-                    DetectRule(
-                        dirs: ["gtasa", "gtasa_zh", "GTA San Andreas"],
-                        files: ["libGTASA.so", "CINFO.BIN", "assets/Fonts/GTALICENSE-REGULAR.TTF"]
-                    )
-                ]
-            ),
-            StoreAssetRuleEntry(
-                repo: "gizlet.io/gizlet/castlevania-aria-of-sorrow",
-                id: "io.gizlet.s.castlevania-aria-of-sorrow",
-                name: "Castlevania: Aria of Sorrow",
-                names: ["zh-CN": "恶魔城：晓月圆舞曲"],
-                asset: "rom",
-                kind: .file,
-                mount: "rom/castlevania-aria-of-sorrow.gba",
-                required: true,
-                download: false,
-                detect: [
-                    DetectRule(
-                        extensions: [".gba"],
-                        checks: [
-                            DetectCheck(offset: 160, equals: .single("CASTLEVANIA2")),
-                            DetectCheck(offset: 172, equals: .multiple(["A2CE", "A2CJ", "A2CP"])),
-                        ]
-                    )
-                ]
-            ),
-            StoreAssetRuleEntry(
-                repo: "gizlet.io/gizlet/monster-hunter-portable",
-                id: "io.gizlet.s.monster-hunter-portable",
-                name: "Monster Hunter Portable",
-                names: ["zh-CN": "怪物猎人携带版"],
-                asset: "rom",
-                kind: .file,
-                mount: "rom/game.iso",
-                required: true,
-                download: false,
-                detect: [
-                    DetectRule(
-                        extensions: [".iso", ".cso", ".chd"],
-                        checks: [
-                            DetectCheck(contains: "ULJM-05066", headBytes: 65_536)
-                        ]
-                    )
-                ]
-            ),
-        ]
-    )
+    private var lockFile: URL { root.store.appendingPathComponent("asset-rules.lock") }
+    private var legacyETagFile: URL { root.store.appendingPathComponent("asset-rules.etag") }
+
+    private enum DiskState: Equatable {
+        case missing
+        case invalidOrLegacy
+        case valid(AssetRules)
+    }
 
     public init(root: DataRoot) {
         self.root = root
     }
 
-    public func cachedETag() -> String? {
+    /// Loads `device/store/asset-rules.json` strictly read-only (no lockfile or directory creation).
+    /// Returns empty `schema: 2` rules when the file is missing, corrupt, a symlink, or has `schema != 2`.
+    public func loadCached() -> AssetRules {
         lock.withLock {
-            guard let text = try? String(contentsOf: root.assetRulesETagFile, encoding: .utf8) else { return nil }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        }
-    }
-
-    /// Loads cached `asset-rules.json` from disk, falling back to the bundled offline snapshot.
-    public func loadCached() -> StoreAssetRules {
-        lock.withLock {
-            if let data = try? Data(contentsOf: root.assetRulesFile),
-               let decoded = try? JSONDecoder().decode(StoreAssetRules.self, from: data),
-               decoded.schema == 1 {
-                return decoded
+            switch inspectDiskUnlocked() {
+            case .valid(let rules): rules
+            case .missing, .invalidOrLegacy: AssetRules()
             }
-            return Self.bundledFallback
         }
     }
 
-    public func save(_ rules: StoreAssetRules, etag: String?) throws {
+    /// Atomically persists a `schema: 2` `AssetRules` document and deletes any legacy `asset-rules.etag`.
+    public func save(_ rules: AssetRules, now: Date = Date()) throws {
+        guard rules.schema == AssetRules.currentSchema else {
+            throw PackageError.invalid("unsupported asset-rules schema \(rules.schema)")
+        }
+        var toWrite = rules
+        if toWrite.updatedAt.isEmpty {
+            toWrite.updatedAt = Self.formatTimestamp(now)
+        }
+        toWrite.entries = Self.sortEntries(toWrite.entries)
         try lock.withLock {
-            try writeAtomically(JSONEncoder.sorted.encode(rules), to: root.assetRulesFile)
-            if let etag, !etag.isEmpty {
-                try writeAtomically(Data(etag.utf8), to: root.assetRulesETagFile)
+            try withRulesFileLockUnlocked {
+                try writeAtomicallySynced(JSONEncoder.sorted.encode(toWrite), to: root.assetRulesFile)
+                _ = removeLegacyETagUnlocked()
             }
         }
     }
 
-    /// Refreshes cached rules from the Store using `If-None-Match` -> `304`, returning the active rules.
-    /// On network failure, throws so caller can fall back to `loadCached()` if desired.
+    /// Reconciles `source == .installed` entries against `installedApps`, preserving all `source == .external` entries.
+    /// Deletes any legacy `asset-rules.etag`. Writes atomically only when content changes or the file is not `schema: 2`.
     @discardableResult
-    public func refresh(using client: StoreClient) async throws -> StoreAssetRules {
-        let currentETag = cachedETag()
-        let result = try await client.assetRules(ifNoneMatch: currentETag)
-        switch result {
-        case .notModified(let etag):
-            if let etag, etag != currentETag {
-                try? lock.withLock { try writeAtomically(Data(etag.utf8), to: root.assetRulesETagFile) }
+    public func syncLocalRules(
+        installedApps: [InstalledApp],
+        origins: [String: String]? = nil,
+        now: Date = Date(),
+        createIfEmpty: Bool = true
+    ) throws -> AssetRulesSyncResult {
+        let installedEntries = buildInstalledEntries(from: installedApps, origins: origins)
+        return try syncEntries(installedEntries, now: now, createIfEmpty: createIfEmpty)
+    }
+
+    /// Reconciles `source == .installed` entries against explicit `(manifest, repo)` pairs (apps and/or services).
+    @discardableResult
+    public func syncLocalRules(
+        installedPackages: [(manifest: Manifest, repo: String)],
+        now: Date = Date(),
+        createIfEmpty: Bool = true
+    ) throws -> AssetRulesSyncResult {
+        let installedEntries = installedPackages.flatMap { Self.installedEntries(from: $0.manifest, repo: $0.repo) }
+        return try syncEntries(installedEntries, now: now, createIfEmpty: createIfEmpty)
+    }
+
+    /// Reconciles `source == .installed` entries by reading installed Schema 5 apps and services from `root`.
+    @discardableResult
+    public func syncLocalRules(now: Date = Date(), createIfEmpty: Bool = true) throws -> AssetRulesSyncResult {
+        let packages = Self.readInstalledPackages(in: root, includeCardLayoutApps: false)
+        return try syncLocalRules(installedPackages: packages, now: now, createIfEmpty: createIfEmpty)
+    }
+
+    /// Replaces `source == .installed` entries for `app.id` while preserving all `source == .external` entries
+    /// and all other apps' `.installed` entries. When migrating from `schema != 2` or corrupt JSON, rebuilds
+    /// `.installed` entries for all currently installed Schema 5 apps/services on disk and deletes `asset-rules.etag`.
+    @discardableResult
+    public func upsertInstalledRules(for app: InstalledApp, repo: String? = nil, now: Date = Date()) throws -> AssetRulesSyncResult {
+        let resolved = repo ?? Self.resolvedRepo(for: app, in: root)
+        return try upsertInstalledRules(for: app.manifest, repo: resolved, now: now)
+    }
+
+    /// Replaces `source == .installed` entries for `manifest.id` (removing them if `manifest.schema < 5`
+    /// or no slot declares non-empty `detect`), preserving all `source == .external` entries.
+    @discardableResult
+    public func upsertInstalledRules(for manifest: Manifest, repo: String = "", now: Date = Date()) throws -> AssetRulesSyncResult {
+        let appEntries = Self.installedEntries(from: manifest, repo: repo)
+        return try lock.withLock {
+            if appEntries.isEmpty && !etagExistsUnlocked() && inspectDiskUnlocked() == .missing {
+                let diskEntries = Self.readInstalledPackages(in: root, includeCardLayoutApps: false)
+                    .filter { $0.manifest.id != manifest.id }
+                    .flatMap { Self.installedEntries(from: $0.manifest, repo: $0.repo) }
+                if diskEntries.isEmpty {
+                    return AssetRulesSyncResult(rules: AssetRules(), didWrite: false, migratedFromLegacy: false,
+                                                didRemoveInstalled: false, didRemoveLegacyETag: false)
+                }
             }
-            return loadCached()
-        case .updated(let rules, let etag):
-            try save(rules, etag: etag)
-            return rules
+            return try withRulesFileLockUnlocked {
+                let state = inspectDiskUnlocked()
+                let nextEntries: [AssetRuleEntry]
+                switch state {
+                case .valid(let existing):
+                    let kept = existing.entries.filter { $0.source == .external || $0.id != manifest.id }
+                    nextEntries = Self.sortEntries(kept + appEntries)
+                case .missing, .invalidOrLegacy:
+                    let diskEntries = Self.readInstalledPackages(in: root, includeCardLayoutApps: false)
+                        .filter { $0.manifest.id != manifest.id }
+                        .flatMap { Self.installedEntries(from: $0.manifest, repo: $0.repo) }
+                    nextEntries = Self.sortEntries(diskEntries + appEntries)
+                }
+                return try commitUnlocked(state: state, nextEntries: nextEntries, now: now, createIfEmpty: false)
+            }
         }
     }
 
-    /// Merges remote/cached rules with any `detect` rules declared in locally installed apps' manifests
-    /// (installed manifests override or supplement remote entries for the same `(id, asset)`).
-    public func mergedRuleEntries(installedApps: [InstalledApp], remoteRules: StoreAssetRules? = nil) -> [StoreAssetRuleEntry] {
-        let base = (remoteRules ?? loadCached()).entries
-        var result: [StoreAssetRuleEntry] = []
-        var installedKeys = Set<String>()
-
-        for app in installedApps {
-            for slot in app.manifest.splitAssets {
-                guard let detect = slot.detect, !detect.isEmpty else { continue }
-                let key = "\(app.id)\0\(slot.name)"
-                installedKeys.insert(key)
-                result.append(StoreAssetRuleEntry(
-                    repo: "",
-                    id: app.id,
-                    name: app.manifest.name,
-                    names: app.manifest.names,
-                    asset: slot.name,
-                    kind: slot.kind,
-                    mount: slot.mount,
-                    required: slot.required,
-                    download: slot.download,
-                    detect: detect
-                ))
+    /// Removes `source == .installed` entries for `appID` while preserving all `source == .external` entries.
+    @discardableResult
+    public func removeInstalledRules(for appID: String, now: Date = Date()) throws -> AssetRulesSyncResult {
+        try lock.withLock {
+            if !etagExistsUnlocked() && inspectDiskUnlocked() == .missing {
+                return AssetRulesSyncResult(rules: AssetRules(), didWrite: false, migratedFromLegacy: false,
+                                            didRemoveInstalled: false, didRemoveLegacyETag: false)
+            }
+            return try withRulesFileLockUnlocked {
+                let state = inspectDiskUnlocked()
+                let nextEntries: [AssetRuleEntry]
+                switch state {
+                case .valid(let existing):
+                    let kept = existing.entries.filter { $0.source == .external || $0.id != appID }
+                    nextEntries = Self.sortEntries(kept)
+                case .missing, .invalidOrLegacy:
+                    let diskEntries = Self.readInstalledPackages(in: root, includeCardLayoutApps: false)
+                        .filter { $0.manifest.id != appID }
+                        .flatMap { Self.installedEntries(from: $0.manifest, repo: $0.repo) }
+                    nextEntries = Self.sortEntries(diskEntries)
+                }
+                return try commitUnlocked(state: state, nextEntries: nextEntries, now: now, createIfEmpty: false)
             }
         }
-        for entry in base where !entry.detect.isEmpty {
-            let key = "\(entry.id)\0\(entry.asset)"
-            if !installedKeys.contains(key) {
-                result.append(entry)
+    }
+
+    /// Reads `asset-rules.json` and reconciles `.installed` entries strictly in memory (never writes or creates lockfiles).
+    /// Safe on read-only paths and mounted 4-partition cards.
+    public func reconcileInMemory(installedApps: [InstalledApp], origins: [String: String]? = nil) -> AssetRules {
+        let installedEntries = buildInstalledEntries(from: installedApps, origins: origins)
+        return reconcileInMemory(installedEntries: installedEntries)
+    }
+
+    /// Reads `asset-rules.json` and reconciles `.installed` entries against explicit `(manifest, repo)` pairs strictly in memory.
+    public func reconcileInMemory(installedPackages: [(manifest: Manifest, repo: String)]) -> AssetRules {
+        let installedEntries = installedPackages.flatMap { Self.installedEntries(from: $0.manifest, repo: $0.repo) }
+        return reconcileInMemory(installedEntries: installedEntries)
+    }
+
+    /// Reads `asset-rules.json` and reconciles `.installed` entries from manifests on disk strictly in memory.
+    /// Set `includeCardLayoutApps` to `true` when reading a 4-partition `GIZLETDATA` card root (`apps/<id>/manifest.json`).
+    public func reconcileInMemory(includeCardLayoutApps: Bool = false) -> AssetRules {
+        let packages = Self.readInstalledPackages(in: root, includeCardLayoutApps: includeCardLayoutApps)
+        return reconcileInMemory(installedPackages: packages)
+    }
+
+    /// Runs `syncLocalRules`, falling back to read-only `reconcileInMemory` without throwing if the prefix cannot be written.
+    public func syncOrReconcileInMemory(
+        installedApps: [InstalledApp],
+        origins: [String: String]? = nil,
+        now: Date = Date(),
+        createIfEmpty: Bool = true
+    ) -> AssetRulesSyncResult {
+        do {
+            return try syncLocalRules(installedApps: installedApps, origins: origins, now: now, createIfEmpty: createIfEmpty)
+        } catch {
+            let reconciled = reconcileInMemory(installedApps: installedApps, origins: origins)
+            return AssetRulesSyncResult(rules: reconciled, didWrite: false, migratedFromLegacy: false,
+                                        didRemoveInstalled: false, didRemoveLegacyETag: false, usedInMemoryFallback: true)
+        }
+    }
+
+    /// Returns effective scan entries by reconciling `installedApps` with `rules` (or the on-disk `schema: 2` file),
+    /// with `.installed` overriding `.external` for the same `(id, asset)`.
+    public func mergedRuleEntries(
+        installedApps: [InstalledApp],
+        origins: [String: String]? = nil,
+        rules: AssetRules? = nil
+    ) -> [AssetRuleEntry] {
+        let base = (rules ?? loadCached()).entries.filter { $0.source == .external }
+        let installedEntries = buildInstalledEntries(from: installedApps, origins: origins)
+        return Self.effectiveEntries(from: installedEntries + base)
+    }
+
+    /// Deduplicates scan entries with `.installed` overriding `.external` for the same `(id, asset)`
+    /// (and `primary` overriding `secondary` within the same `source`). Drops entries with empty `detect`.
+    public static func effectiveEntries(from primary: [AssetRuleEntry], supplementing secondary: [AssetRuleEntry] = []) -> [AssetRuleEntry] {
+        var result: [AssetRuleEntry] = []
+        var seenPairs = Set<String>()
+        func appendMatching(_ list: [AssetRuleEntry], source: AssetRuleSource) {
+            for entry in sortEntries(list) where entry.source == source && !entry.detect.isEmpty {
+                let key = "\(entry.id)\0\(entry.asset)"
+                if seenPairs.insert(key).inserted {
+                    result.append(entry)
+                }
+            }
+        }
+        appendMatching(primary, source: .installed)
+        appendMatching(secondary, source: .installed)
+        appendMatching(primary, source: .external)
+        appendMatching(secondary, source: .external)
+        return sortEntries(result)
+    }
+
+    /// Deterministically sorts entries by UTF-8 `(id, asset)` and then `source` (`.installed` before `.external`).
+    public static func sortEntries(_ entries: [AssetRuleEntry]) -> [AssetRuleEntry] {
+        entries.enumerated().sorted { lhs, rhs in
+            let a = lhs.element
+            let b = rhs.element
+            let idCmp = compareUTF8(a.id, b.id)
+            if idCmp != .orderedSame { return idCmp == .orderedAscending }
+            let assetCmp = compareUTF8(a.asset, b.asset)
+            if assetCmp != .orderedSame { return assetCmp == .orderedAscending }
+            if a.source != b.source { return a.source.sortRank < b.source.sortRank }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    /// Builds `source == .installed` rule entries from a Schema 5 app or service manifest (skipping empty `detect`).
+    public static func installedEntries(from manifest: Manifest, repo: String = "") -> [AssetRuleEntry] {
+        guard manifest.effectiveSchema >= 5,
+              manifest.kind == .app || manifest.kind == .service else {
+            return []
+        }
+        var entries: [AssetRuleEntry] = []
+        for slot in manifest.splitAssets {
+            guard let detect = slot.detect, !detect.isEmpty else { continue }
+            entries.append(AssetRuleEntry(
+                source: .installed,
+                repo: repo,
+                id: manifest.id,
+                name: manifest.name,
+                names: manifest.names,
+                asset: slot.name,
+                kind: slot.kind,
+                mount: slot.mount,
+                required: slot.required,
+                download: slot.download,
+                detect: detect
+            ))
+        }
+        return entries
+    }
+
+    /// Returns `true` when `url` looks like a Gizlet data prefix or 4-partition `GIZLETDATA` card root (no symlink follow).
+    public static func looksLikeCardPrefix(_ url: URL) -> Bool {
+        guard AssetPathPolicy.isDirectoryNoFollow(url) else { return false }
+        let candidate = DataRoot(url: url)
+        if AssetPathPolicy.isDirectoryNoFollow(candidate.device),
+           AssetPathPolicy.isDirectoryNoFollow(candidate.store),
+           AssetPathPolicy.isRegularFileNoFollow(candidate.assetRulesFile) {
+            return true
+        }
+        if AssetPathPolicy.isDirectoryNoFollow(candidate.device),
+           AssetPathPolicy.isDirectoryNoFollow(candidate.device.appendingPathComponent("packages", isDirectory: true)),
+           (AssetPathPolicy.isDirectoryNoFollow(candidate.apps) || AssetPathPolicy.isDirectoryNoFollow(candidate.services)) {
+            return true
+        }
+        if url.lastPathComponent.caseInsensitiveCompare("GIZLETDATA") == .orderedSame {
+            return AssetPathPolicy.isDirectoryNoFollow(url.appendingPathComponent("apps", isDirectory: true))
+        }
+        return false
+    }
+
+    /// All installed app/service IDs under `root` (apps and services; plus top-level `apps/` when `includeCardLayoutApps` is true).
+    public static func installedPackageIDs(in root: DataRoot, includeCardLayoutApps: Bool = false) -> Set<String> {
+        Set(readInstalledPackages(in: root, includeCardLayoutApps: includeCardLayoutApps).map(\.manifest.id))
+    }
+
+    /// Reads valid installed app/service manifests and their Store `repo` under `root` strictly read-only.
+    static func readInstalledPackages(in root: DataRoot, includeCardLayoutApps: Bool) -> [(manifest: Manifest, repo: String)] {
+        let originRepos = readOriginRepos(in: root)
+        var results: [(manifest: Manifest, repo: String)] = []
+        var seen = Set<String>()
+        let packagesDir = root.device.appendingPathComponent("packages", isDirectory: true)
+        var roots: [(URL, Bool)] = []
+        if AssetPathPolicy.isDirectoryNoFollow(root.device), AssetPathPolicy.isDirectoryNoFollow(packagesDir) {
+            roots.append((root.apps, true))
+            roots.append((root.services, false))
+        }
+        if includeCardLayoutApps {
+            roots.append((root.url.appendingPathComponent("apps", isDirectory: true), false))
+        }
+        let fm = FileManager.default
+        for (parent, checkXattr) in roots {
+            guard AssetPathPolicy.isDirectoryNoFollow(parent),
+                  let names = try? fm.contentsOfDirectory(atPath: parent.path) else {
+                continue
+            }
+            for name in names.sorted() {
+                guard isValidAppID(name), seen.insert(name).inserted else { continue }
+                let dir = parent.appendingPathComponent(name, isDirectory: true)
+                guard AssetPathPolicy.isDirectoryNoFollow(dir) else { continue }
+                let manifestURL = dir.appendingPathComponent("manifest.json")
+                guard let data = readRegularFileNoFollow(manifestURL, maxBytes: Int(AppLibrary.maxManifestBytes)),
+                      let manifest = try? Manifest.parse(data),
+                      manifest.id == name else {
+                    continue
+                }
+                let repo: String
+                if checkXattr {
+                    switch AppOriginRecord.read(from: dir) {
+                    case .recorded(let origin): repo = origin?.repo ?? ""
+                    case .legacy: repo = originRepos[name] ?? ""
+                    }
+                } else {
+                    repo = originRepos[name] ?? ""
+                }
+                results.append((manifest, repo))
+            }
+        }
+        return results
+    }
+
+    static func resolvedRepo(for app: InstalledApp, in root: DataRoot) -> String {
+        switch app.originRecord {
+        case .recorded(let origin): return origin?.repo ?? ""
+        case .legacy: return readOriginRepos(in: root)[app.id] ?? ""
+        }
+    }
+
+    private func buildInstalledEntries(from apps: [InstalledApp], origins: [String: String]?) -> [AssetRuleEntry] {
+        var lazyLegacy: [String: String]?
+        func repoFor(_ app: InstalledApp) -> String {
+            if let origins, let explicit = origins[app.id] {
+                return explicit
+            }
+            switch app.originRecord {
+            case .recorded(let origin): return origin?.repo ?? ""
+            case .legacy:
+                if lazyLegacy == nil { lazyLegacy = Self.readOriginRepos(in: root) }
+                return lazyLegacy?[app.id] ?? ""
+            }
+        }
+        return apps.flatMap { Self.installedEntries(from: $0.manifest, repo: repoFor($0)) }
+    }
+
+    private func reconcileInMemory(installedEntries: [AssetRuleEntry]) -> AssetRules {
+        lock.withLock {
+            switch inspectDiskUnlocked() {
+            case .valid(let existing):
+                let external = existing.entries.filter { $0.source == .external }
+                return AssetRules(
+                    schema: AssetRules.currentSchema,
+                    updatedAt: existing.updatedAt,
+                    entries: Self.sortEntries(external + installedEntries)
+                )
+            case .missing, .invalidOrLegacy:
+                return AssetRules(
+                    schema: AssetRules.currentSchema,
+                    updatedAt: "",
+                    entries: Self.sortEntries(installedEntries)
+                )
+            }
+        }
+    }
+
+    private func syncEntries(_ installedEntries: [AssetRuleEntry], now: Date, createIfEmpty: Bool) throws -> AssetRulesSyncResult {
+        try lock.withLock {
+            if !createIfEmpty && installedEntries.isEmpty && !etagExistsUnlocked() && inspectDiskUnlocked() == .missing {
+                return AssetRulesSyncResult(rules: AssetRules(), didWrite: false, migratedFromLegacy: false,
+                                            didRemoveInstalled: false, didRemoveLegacyETag: false)
+            }
+            return try withRulesFileLockUnlocked {
+                let state = inspectDiskUnlocked()
+                let external: [AssetRuleEntry]
+                switch state {
+                case .valid(let existing):
+                    external = existing.entries.filter { $0.source == .external }
+                case .missing, .invalidOrLegacy:
+                    external = []
+                }
+                let nextEntries = Self.sortEntries(external + installedEntries)
+                return try commitUnlocked(state: state, nextEntries: nextEntries, now: now, createIfEmpty: createIfEmpty)
+            }
+        }
+    }
+
+    private func commitUnlocked(state: DiskState, nextEntries: [AssetRuleEntry], now: Date, createIfEmpty: Bool) throws -> AssetRulesSyncResult {
+        let removedETag = removeLegacyETagUnlocked()
+        switch state {
+        case .valid(let existing):
+            let previousInstalled = Set(existing.entries.lazy.filter { $0.source == .installed }.map(\.id))
+            let nextInstalled = Set(nextEntries.lazy.filter { $0.source == .installed }.map(\.id))
+            let didRemoveInstalled = !previousInstalled.subtracting(nextInstalled).isEmpty
+            if existing.entries == nextEntries {
+                return AssetRulesSyncResult(rules: existing, didWrite: false, migratedFromLegacy: false,
+                                            didRemoveInstalled: didRemoveInstalled, didRemoveLegacyETag: removedETag)
+            }
+            let updated = AssetRules(schema: AssetRules.currentSchema, updatedAt: Self.formatTimestamp(now), entries: nextEntries)
+            try writeAtomicallySynced(JSONEncoder.sorted.encode(updated), to: root.assetRulesFile)
+            return AssetRulesSyncResult(rules: updated, didWrite: true, migratedFromLegacy: false,
+                                        didRemoveInstalled: didRemoveInstalled, didRemoveLegacyETag: removedETag)
+        case .missing:
+            if !createIfEmpty && nextEntries.isEmpty && !removedETag {
+                return AssetRulesSyncResult(rules: AssetRules(), didWrite: false, migratedFromLegacy: false,
+                                            didRemoveInstalled: false, didRemoveLegacyETag: false)
+            }
+            let updated = AssetRules(schema: AssetRules.currentSchema, updatedAt: Self.formatTimestamp(now), entries: nextEntries)
+            try writeAtomicallySynced(JSONEncoder.sorted.encode(updated), to: root.assetRulesFile)
+            return AssetRulesSyncResult(rules: updated, didWrite: true, migratedFromLegacy: false,
+                                        didRemoveInstalled: false, didRemoveLegacyETag: removedETag)
+        case .invalidOrLegacy:
+            let updated = AssetRules(schema: AssetRules.currentSchema, updatedAt: Self.formatTimestamp(now), entries: nextEntries)
+            try writeAtomicallySynced(JSONEncoder.sorted.encode(updated), to: root.assetRulesFile)
+            return AssetRulesSyncResult(rules: updated, didWrite: true, migratedFromLegacy: true,
+                                        didRemoveInstalled: false, didRemoveLegacyETag: removedETag)
+        }
+    }
+
+    private func inspectDiskUnlocked() -> DiskState {
+        var st = stat()
+        if lstat(root.assetRulesFile.path, &st) != 0 {
+            return errno == ENOENT || errno == ENOTDIR ? .missing : .invalidOrLegacy
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG,
+              AssetPathPolicy.isDirectoryNoFollow(root.device),
+              AssetPathPolicy.isDirectoryNoFollow(root.store),
+              let data = readRegularFileNoFollow(root.assetRulesFile, maxBytes: Self.maxRulesBytes),
+              let decoded = try? JSONDecoder().decode(AssetRules.self, from: data),
+              decoded.schema == AssetRules.currentSchema else {
+            return .invalidOrLegacy
+        }
+        return .valid(decoded)
+    }
+
+    private func etagExistsUnlocked() -> Bool {
+        var st = stat()
+        return lstat(legacyETagFile.path, &st) == 0
+    }
+
+    private func removeLegacyETagUnlocked() -> Bool {
+        unlink(legacyETagFile.path) == 0
+    }
+
+    private func withRulesFileLockUnlocked<T>(_ body: () throws -> T) throws -> T {
+        try FileManager.default.ensureDirectory(root.device)
+        guard AssetPathPolicy.isDirectoryNoFollow(root.device) else {
+            throw POSIXError(.ELOOP)
+        }
+        return try withExclusiveFileLock(at: lockFile, body: body)
+    }
+
+    private static func readOriginRepos(in root: DataRoot) -> [String: String] {
+        guard AssetPathPolicy.isDirectoryNoFollow(root.device),
+              AssetPathPolicy.isDirectoryNoFollow(root.store),
+              let data = readRegularFileNoFollow(root.store.appendingPathComponent("origins.json"), maxBytes: maxRulesBytes),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return [:]
+        }
+        var result: [String: String] = [:]
+        for (id, value) in obj {
+            if let dict = value as? [String: Any], let repo = dict["repo"] as? String {
+                result[id] = repo
             }
         }
         return result
+    }
+
+    private static func formatTimestamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter.string(from: date)
+    }
+
+    private static func compareUTF8(_ a: String, _ b: String) -> ComparisonResult {
+        var ai = a.utf8.makeIterator()
+        var bi = b.utf8.makeIterator()
+        while true {
+            switch (ai.next(), bi.next()) {
+            case (nil, nil): return .orderedSame
+            case (nil, _): return .orderedAscending
+            case (_, nil): return .orderedDescending
+            case (let x?, let y?) where x != y: return x < y ? .orderedAscending : .orderedDescending
+            default: continue
+            }
+        }
     }
 }
 
@@ -341,6 +923,7 @@ public final class LocalAssetStore: @unchecked Sendable {
     public let root: DataRoot
     public let rulesCache: AssetRulesCache
     private let lock = NSLock()
+    private var indexLockFile: URL { root.store.appendingPathComponent("asset-index.lock") }
     /// Exposed counter for unit tests to verify zero automatic disk scans ever occurred.
     public private(set) var manualScanCount = 0
 
@@ -356,7 +939,58 @@ public final class LocalAssetStore: @unchecked Sendable {
     }
 
     public func saveIndex(_ index: AssetIndex) throws {
-        try lock.withLock { try saveIndexUnlocked(index) }
+        try lock.withLock {
+            try withIndexFileLockUnlocked {
+                try saveIndexUnlocked(index)
+            }
+        }
+    }
+
+    /// Removes entries from `asset-index.json` for `app_id`s not present in `keepingAppIDs`.
+    /// Does not write to disk or create lockfiles when `asset-index.json` is absent or unchanged.
+    @discardableResult
+    public func pruneIndex(keepingAppIDs: Set<String>) throws -> Bool {
+        try pruneIndexUnlockedPredicate { !keepingAppIDs.contains($0) }
+    }
+
+    /// Removes all entries for `appID` from `asset-index.json` across every recorded volume.
+    /// Does not write to disk or create lockfiles when `asset-index.json` is absent or unchanged.
+    @discardableResult
+    public func pruneIndex(removingAppID appID: String) throws -> Bool {
+        try pruneIndexUnlockedPredicate { $0 == appID }
+    }
+
+    private func pruneIndexUnlockedPredicate(_ shouldRemove: (String) -> Bool) throws -> Bool {
+        var st = stat()
+        guard lstat(root.assetIndexFile.path, &st) == 0 else { return false }
+        return try lock.withLock {
+            guard lstat(root.assetIndexFile.path, &st) == 0 else { return false }
+            return try withIndexFileLockUnlocked {
+                var index = loadIndexUnlocked()
+                var changed = false
+                for volumeKey in Array(index.volumes.keys) {
+                    guard var volume = index.volumes[volumeKey] else { continue }
+                    let before = volume.matches.count
+                    volume.matches = volume.matches.filter { !shouldRemove($0.key) }
+                    if volume.matches.count != before {
+                        index.volumes[volumeKey] = volume
+                        changed = true
+                    }
+                }
+                if changed {
+                    try saveIndexUnlocked(index)
+                }
+                return changed
+            }
+        }
+    }
+
+    private func withIndexFileLockUnlocked<T>(_ body: () throws -> T) throws -> T {
+        try FileManager.default.ensureDirectory(root.device)
+        guard AssetPathPolicy.isDirectoryNoFollow(root.device) else {
+            throw POSIXError(.ELOOP)
+        }
+        return try withExclusiveFileLock(at: indexLockFile, body: body)
     }
 
     public func loadBindings() -> AssetBindings {
@@ -415,7 +1049,7 @@ public final class LocalAssetStore: @unchecked Sendable {
     }
 
     private func saveIndexUnlocked(_ index: AssetIndex) throws {
-        try writeAtomically(JSONEncoder.sorted.encode(index), to: root.assetIndexFile)
+        try writeAtomicallySynced(JSONEncoder.sorted.encode(index), to: root.assetIndexFile)
     }
 
     private func loadBindingsUnlocked() -> AssetBindings {
@@ -453,47 +1087,53 @@ public final class LocalAssetStore: @unchecked Sendable {
     public func autoBindFromCache(for manifest: Manifest) throws -> [String: AssetBinding] {
         guard !manifest.splitAssets.isEmpty else { return [:] }
         return try lock.withLock {
-            let index = loadIndexUnlocked()
-            var bindings = loadBindingsUnlocked()
-            var appBindings = bindings.apps[manifest.id] ?? [:]
-            var changed = false
+            var st = stat()
+            guard lstat(root.assetIndexFile.path, &st) == 0 else {
+                return loadBindingsUnlocked().apps[manifest.id] ?? [:]
+            }
+            return try withIndexFileLockUnlocked {
+                let index = loadIndexUnlocked()
+                var bindings = loadBindingsUnlocked()
+                var appBindings = bindings.apps[manifest.id] ?? [:]
+                var changed = false
 
-            for slot in manifest.splitAssets {
-                if let existing = appBindings[slot.name],
-                   existing.mode == .manual || existing.mode == .unpacked {
-                    continue
+                for slot in manifest.splitAssets {
+                    if let existing = appBindings[slot.name],
+                       existing.mode == .manual || existing.mode == .unpacked {
+                        continue
+                    }
+                    if let existing = appBindings[slot.name], existing.mode == .auto, Self.isBindingOnline(existing) {
+                        continue
+                    }
+                    let candidates = index.matches(appID: manifest.id, slot: slot.name)
+                    if let online = candidates.first(where: { candidate in
+                        let candidateBinding = AssetBinding(
+                            mode: .auto,
+                            kind: slot.kind,
+                            volume: candidate.volumeKey,
+                            path: candidate.match.path,
+                            root: candidate.match.root,
+                            zipEntry: candidate.match.zipEntry
+                        )
+                        return Self.isBindingOnline(candidateBinding)
+                    }) {
+                        appBindings[slot.name] = AssetBinding(
+                            mode: .auto,
+                            kind: slot.kind,
+                            volume: online.volumeKey,
+                            path: online.match.path,
+                            root: online.match.root,
+                            zipEntry: online.match.zipEntry
+                        )
+                        changed = true
+                    }
                 }
-                if let existing = appBindings[slot.name], existing.mode == .auto, Self.isBindingOnline(existing) {
-                    continue
+                if changed {
+                    bindings.apps[manifest.id] = appBindings
+                    try saveBindingsUnlocked(bindings)
                 }
-                let candidates = index.matches(appID: manifest.id, slot: slot.name)
-                if let online = candidates.first(where: { candidate in
-                    let candidateBinding = AssetBinding(
-                        mode: .auto,
-                        kind: slot.kind,
-                        volume: candidate.volumeKey,
-                        path: candidate.match.path,
-                        root: candidate.match.root,
-                        zipEntry: candidate.match.zipEntry
-                    )
-                    return Self.isBindingOnline(candidateBinding)
-                }) {
-                    appBindings[slot.name] = AssetBinding(
-                        mode: .auto,
-                        kind: slot.kind,
-                        volume: online.volumeKey,
-                        path: online.match.path,
-                        root: online.match.root,
-                        zipEntry: online.match.zipEntry
-                    )
-                    changed = true
-                }
+                return appBindings
             }
-            if changed {
-                bindings.apps[manifest.id] = appBindings
-                try saveBindingsUnlocked(bindings)
-            }
-            return appBindings
         }
     }
 
@@ -518,7 +1158,7 @@ public final class LocalAssetStore: @unchecked Sendable {
     /// overwriting `manual` or `unpacked` bindings.
     public func scanManually(
         roots: [URL],
-        entries: [StoreAssetRuleEntry],
+        entries: [AssetRuleEntry],
         installedApps: [InstalledApp],
         steamApps: [UInt64: SteamInstalledApp] = [:],
         now: Date = Date(),
@@ -541,81 +1181,83 @@ public final class LocalAssetStore: @unchecked Sendable {
     public func applyScanResults(
         _ scannedVolumes: [String: AssetIndex.Volume],
         installedApps: [InstalledApp],
-        entries: [StoreAssetRuleEntry]
+        entries: [AssetRuleEntry]
     ) throws {
         try lock.withLock {
-            manualScanCount += 1
-            var index = loadIndexUnlocked()
-            for (volKey, volData) in scannedVolumes {
-                index.volumes[volKey] = volData
-            }
-            try saveIndexUnlocked(index)
-
-            var bindings = loadBindingsUnlocked()
-            var slotKinds: [String: [String: AssetKind]] = [:]
-            for entry in entries {
-                slotKinds[entry.id, default: [:]][entry.asset] = entry.kind
-            }
-            for app in installedApps {
-                for slot in app.manifest.splitAssets {
-                    slotKinds[app.id, default: [:]][slot.name] = slot.kind
+            try withIndexFileLockUnlocked {
+                manualScanCount += 1
+                var index = loadIndexUnlocked()
+                for (volKey, volData) in scannedVolumes {
+                    index.volumes[volKey] = volData
                 }
-            }
+                try saveIndexUnlocked(index)
 
-            // Collect all known (appID, slot) pairs from installed apps + scanned matches.
-            var allPairs: [(appID: String, slot: String, kind: AssetKind)] = []
-            var seenPairs = Set<String>()
-            for app in installedApps {
-                for slot in app.manifest.splitAssets {
-                    let key = "\(app.id)\0\(slot.name)"
-                    if seenPairs.insert(key).inserted {
-                        allPairs.append((app.id, slot.name, slot.kind))
+                var bindings = loadBindingsUnlocked()
+                var slotKinds: [String: [String: AssetKind]] = [:]
+                for entry in entries {
+                    slotKinds[entry.id, default: [:]][entry.asset] = entry.kind
+                }
+                for app in installedApps {
+                    for slot in app.manifest.splitAssets {
+                        slotKinds[app.id, default: [:]][slot.name] = slot.kind
                     }
                 }
-            }
-            for vol in index.volumes.values {
-                for (appID, bySlot) in vol.matches {
-                    for slotName in bySlot.keys {
-                        let key = "\(appID)\0\(slotName)"
+
+                // Collect all known (appID, slot) pairs from installed apps + scanned matches.
+                var allPairs: [(appID: String, slot: String, kind: AssetKind)] = []
+                var seenPairs = Set<String>()
+                for app in installedApps {
+                    for slot in app.manifest.splitAssets {
+                        let key = "\(app.id)\0\(slot.name)"
                         if seenPairs.insert(key).inserted {
-                            let kind = slotKinds[appID]?[slotName] ?? .dir
-                            allPairs.append((appID, slotName, kind))
+                            allPairs.append((app.id, slot.name, slot.kind))
                         }
                     }
                 }
-            }
+                for vol in index.volumes.values {
+                    for (appID, bySlot) in vol.matches {
+                        for slotName in bySlot.keys {
+                            let key = "\(appID)\0\(slotName)"
+                            if seenPairs.insert(key).inserted {
+                                let kind = slotKinds[appID]?[slotName] ?? .dir
+                                allPairs.append((appID, slotName, kind))
+                            }
+                        }
+                    }
+                }
 
-            for (appID, slotName, kind) in allPairs {
-                var appMap = bindings.apps[appID] ?? [:]
-                if let existing = appMap[slotName],
-                   existing.mode == .manual || existing.mode == .unpacked {
-                    // STRICT INVARIANT: rebuild NEVER overwrites manual or unpacked bindings!
-                    continue
+                for (appID, slotName, kind) in allPairs {
+                    var appMap = bindings.apps[appID] ?? [:]
+                    if let existing = appMap[slotName],
+                       existing.mode == .manual || existing.mode == .unpacked {
+                        // STRICT INVARIANT: rebuild NEVER overwrites manual or unpacked bindings!
+                        continue
+                    }
+                    let hits = index.matches(appID: appID, slot: slotName)
+                    if let chosen = hits.first(where: { hit in
+                        let candidate = AssetBinding(mode: .auto, kind: kind, volume: hit.volumeKey,
+                                                     path: hit.match.path, root: hit.match.root, zipEntry: hit.match.zipEntry)
+                        return Self.isBindingOnline(candidate)
+                    }) {
+                        appMap[slotName] = AssetBinding(
+                            mode: .auto,
+                            kind: kind,
+                            volume: chosen.volumeKey,
+                            path: chosen.match.path,
+                            root: chosen.match.root,
+                            zipEntry: chosen.match.zipEntry
+                        )
+                        bindings.apps[appID] = appMap
+                    } else if let existing = appMap[slotName], existing.mode == .auto,
+                              let volKey = existing.volume, scannedVolumes[volKey] != nil {
+                        // The scanned volume no longer holds this auto match; drop stale auto binding.
+                        appMap.removeValue(forKey: slotName)
+                        if appMap.isEmpty { bindings.apps.removeValue(forKey: appID) }
+                        else { bindings.apps[appID] = appMap }
+                    }
                 }
-                let hits = index.matches(appID: appID, slot: slotName)
-                if let chosen = hits.first(where: { hit in
-                    let candidate = AssetBinding(mode: .auto, kind: kind, volume: hit.volumeKey,
-                                                 path: hit.match.path, root: hit.match.root, zipEntry: hit.match.zipEntry)
-                    return Self.isBindingOnline(candidate)
-                }) {
-                    appMap[slotName] = AssetBinding(
-                        mode: .auto,
-                        kind: kind,
-                        volume: chosen.volumeKey,
-                        path: chosen.match.path,
-                        root: chosen.match.root,
-                        zipEntry: chosen.match.zipEntry
-                    )
-                    bindings.apps[appID] = appMap
-                } else if let existing = appMap[slotName], existing.mode == .auto,
-                          let volKey = existing.volume, scannedVolumes[volKey] != nil {
-                    // The scanned volume no longer holds this auto match; drop stale auto binding.
-                    appMap.removeValue(forKey: slotName)
-                    if appMap.isEmpty { bindings.apps.removeValue(forKey: appID) }
-                    else { bindings.apps[appID] = appMap }
-                }
+                try saveBindingsUnlocked(bindings)
             }
-            try saveBindingsUnlocked(bindings)
         }
     }
 
