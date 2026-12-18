@@ -3,10 +3,16 @@ import Foundation
 struct CardUpdate {
     static let sectorSize = 512
     static let dataEntry = 478
+    static let userDataEntry = 494
     private static let profilesUUID: [UInt8] = [0xce, 0xf5, 0x8f, 0x4f, 0xa7, 0xa3, 0x40, 0xac, 0x9c, 0xb3, 0xbd, 0x8d, 0x89, 0xaa, 0xb6, 0x5f]
     let end: UInt64
     let mbr: Data
     let selectionPatch: FAT16SelectionPatch?
+
+    private struct ParsedMBR {
+        let dataStart: UInt64
+        let isFourPartition: Bool
+    }
 
     init(image: FileHandle, size: UInt64, capacity: UInt64, boardSelection: BoardSelection? = nil,
          readCard: (UInt64, Int) throws -> Data) throws {
@@ -15,8 +21,10 @@ struct CardUpdate {
             throw FlashError.updateIncompatible
         }
         let cardMBR = try readCard(0, Self.sectorSize)
-        let imageStart = try Self.dataStart(imageMBR, capacity: size)
-        let cardStart = try Self.dataStart(cardMBR, capacity: capacity)
+        let imageInfo = try Self.parseMBR(imageMBR, capacity: size)
+        let cardInfo = try Self.parseMBR(cardMBR, capacity: capacity)
+        let imageStart = imageInfo.dataStart
+        let cardStart = cardInfo.dataStart
         guard imageStart == cardStart,
               Self.sectors(cardMBR, entry: Self.dataEntry) >= Self.sectors(imageMBR, entry: Self.dataEntry),
               Self.samePartition(imageMBR, cardMBR, entry: 446),
@@ -25,6 +33,23 @@ struct CardUpdate {
         try image.seek(toOffset: imageStart + 1024)
         guard let imageSuperblock = try image.read(upToCount: 1024), Self.validData(imageSuperblock),
               try Self.validData(readCard(cardStart + 1024, 1024)) else { throw FlashError.updateIncompatible }
+
+        let readImage: (UInt64, Int) throws -> Data = { offset, count in
+            try image.seek(toOffset: offset)
+            return try image.read(upToCount: count) ?? Data()
+        }
+        // Anti-downgrade guard: a 4-partition (storage-v2) card must only be updated with an
+        // image whose p1/features declares `storage-v2`, refusing before any byte is written.
+        let imageBootOffset = Self.start(imageMBR, entry: 446)
+        let imageBootLength = Self.sectors(imageMBR, entry: 446) * UInt64(Self.sectorSize)
+        let imageFeaturesData = try? FATRootReader.file("features", partitionStart: imageBootOffset,
+                                                        partitionBytes: imageBootLength, limit: 64 << 10,
+                                                        read: readImage)
+        let imageFeatures = BootInfo.features(imageFeaturesData)
+        if cardInfo.isFourPartition && !imageFeatures.contains(BootInfo.storageV2) {
+            throw FlashError.updateImageTooOldForFourPartition
+        }
+
         let bootOffset = Self.start(cardMBR, entry: 446)
         let bootLength = Self.sectors(cardMBR, entry: 446) * UInt64(Self.sectorSize)
         try Self.checkBootFiles(offset: bootOffset, length: bootLength, readCard: readCard)
@@ -58,39 +83,51 @@ struct CardUpdate {
             }
             return nil
         }()
-        let readImage: (UInt64, Int) throws -> Data = { offset, count in
-            try image.seek(toOffset: offset)
-            return try image.read(upToCount: count) ?? Data()
-        }
         selectionPatch = try effectiveSelection.flatMap { selection in
             try FAT16SelectionPatch.locate(inImage: readImage, selection: selection)
         }
 
         var updatedMBR = imageMBR
-        let dataRange = Self.dataEntry..<(Self.dataEntry + 16)
-        updatedMBR.replaceSubrange(dataRange, with: cardMBR[dataRange])
+        // Preserve BOTH partition 3 (478..<494) and partition 4 (494..<510) from the card's MBR.
+        // On a 3-partition card bytes 494..<510 are all zero, so copying 478..<510 handles both.
+        let preservedRange = Self.dataEntry..<510
+        updatedMBR.replaceSubrange(preservedRange, with: cardMBR[preservedRange])
         mbr = updatedMBR
         end = cardStart
     }
 
-    private static func dataStart(_ mbr: Data, capacity: UInt64) throws -> UInt64 {
+    private static func parseMBR(_ mbr: Data, capacity: UInt64) throws -> ParsedMBR {
         guard mbr.count == sectorSize, u16(mbr, 510) == 0xaa55, u32(mbr, 440) != 0,
-              mbr[450] == 0x0e, mbr[466] == 0x83, mbr[482] == 0x83,
-              mbr[494..<510].allSatisfy({ $0 == 0 }) else { throw FlashError.updateIncompatible }
+              mbr[450] == 0x0e, mbr[466] == 0x83, mbr[482] == 0x83 else { throw FlashError.updateIncompatible }
+        let diskSectors = capacity / UInt64(sectorSize)
         var end: UInt64 = 1
         for entry in [446, 462, dataEntry] {
             let sector = UInt64(u32(mbr, entry + 8))
             let count = sectors(mbr, entry: entry)
-            guard sector >= end, count > 0, sector + count <= capacity / UInt64(sectorSize) else {
+            guard sector >= end, count > 0, sector + count <= diskSectors else {
                 throw FlashError.updateIncompatible
             }
             end = sector + count
+        }
+        let isFourPartition: Bool
+        if mbr[userDataEntry..<510].allSatisfy({ $0 == 0 }) {
+            isFourPartition = false
+        } else {
+            guard mbr[userDataEntry + 4] == CardLayout.userDataPartitionType else {
+                throw FlashError.updateIncompatible
+            }
+            let p4Sector = UInt64(u32(mbr, userDataEntry + 8))
+            let p4Count = sectors(mbr, entry: userDataEntry)
+            guard p4Sector >= end, p4Count > 0, p4Sector + p4Count <= diskSectors else {
+                throw FlashError.updateIncompatible
+            }
+            isFourPartition = true
         }
         let dataStart = start(mbr, entry: dataEntry)
         guard dataStart >= 2 << 20, dataStart % (1 << 20) == 0, sectors(mbr, entry: dataEntry) >= 4 else {
             throw FlashError.updateIncompatible
         }
-        return dataStart
+        return ParsedMBR(dataStart: dataStart, isFourPartition: isFourPartition)
     }
 
     private static func validData(_ superblock: Data) -> Bool {

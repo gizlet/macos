@@ -110,6 +110,48 @@ extension Localizer {
     func updateTo(_ version: String) -> String {
         self("Update to \(version)", "更新到 \(version)", "\(version) にアップデート", "更新到 \(version)")
     }
+
+    /// Header chip text for a handheld storage volume, distinguishing system (`/var/lib/gizlet`),
+    /// TF1 user data (`/media/tf1`), and TF2 (`/media/tf2`) when a separate TF1 volume is present.
+    public func handheldStorageChip(_ storage: HandheldInfo.Storage, hasSeparateTF1: Bool) -> String {
+        if storage.isTF2 {
+            return self("TF2 \(bytes(storage.free)) free", "TF2 剩余 \(bytes(storage.free))", "TF2 空き \(bytes(storage.free))", "TF2 剩餘 \(bytes(storage.free))")
+        }
+        if storage.isTF1UserData {
+            return self("TF1 \(bytes(storage.free)) free", "TF1 剩余 \(bytes(storage.free))", "TF1 空き \(bytes(storage.free))", "TF1 剩餘 \(bytes(storage.free))")
+        }
+        if hasSeparateTF1 && storage.isSystemData {
+            return self("System \(bytes(storage.free)) free", "系统剩余 \(bytes(storage.free))", "システム空き \(bytes(storage.free))", "系統剩餘 \(bytes(storage.free))")
+        }
+        return self("\(bytes(storage.free)) free", "剩余 \(bytes(storage.free))", "空き \(bytes(storage.free))", "剩餘 \(bytes(storage.free))")
+    }
+
+    /// System tab row label for a handheld storage volume.
+    public func handheldStorageRowLabel(_ storage: HandheldInfo.Storage, hasSeparateTF1: Bool) -> String {
+        if storage.isTF2 {
+            return self("TF2 card", "TF2 卡", "TF2 カード", "TF2 卡")
+        }
+        if storage.isTF1UserData {
+            return self("TF1 user storage", "TF1 用户存储", "TF1 ユーザーストレージ", "TF1 使用者儲存空間")
+        }
+        if hasSeparateTF1 && storage.isSystemData {
+            return self("System storage", "系统存储", "システムストレージ", "系統儲存空間")
+        }
+        return self("Storage", "存储空间", "ストレージ", "儲存空間")
+    }
+
+    /// Files tab "Places" menu label for a handheld place.
+    public func handheldPlaceName(_ place: HandheldInfo.Place) -> String {
+        switch place.id {
+        case "home": self("Home", "主目录", "ホーム", "主目錄")
+        case "tf1": self("TF1 Storage (GIZLETDATA)", "TF1 用户盘（GIZLETDATA）", "TF1 ストレージ（GIZLETDATA）", "TF1 使用者磁碟（GIZLETDATA）")
+        case "tf2": self("TF2 Card", "TF2 卡", "TF2 カード", "TF2 卡")
+        case "profile": self("Profile", "Profile", "プロフィール", "Profile")
+        case "device": self("Device", "设备", "デバイス", "裝置")
+        case "root": self("Whole System (/)", "整个系统（/）", "システム全体（/）", "整個系統（/）")
+        default: place.path
+        }
+    }
 }
 
 extension HandheldStatus {
@@ -627,10 +669,9 @@ private struct HandheldPage: View {
                             if let battery = info?.system?.battery {
                                 Chip(text: l.battery(battery))
                             }
+                            let hasSeparateTF1 = info?.system?.hasSeparateTF1Storage ?? false
                             ForEach(info?.system?.storage ?? []) { storage in
-                                Chip(text: storage.id == "tf2"
-                                     ? l("TF2 \(l.bytes(storage.free)) free", "TF2 剩余 \(l.bytes(storage.free))", "TF2 空き \(l.bytes(storage.free))", "TF2 剩餘 \(l.bytes(storage.free))")
-                                     : l("\(l.bytes(storage.free)) free", "剩余 \(l.bytes(storage.free))", "空き \(l.bytes(storage.free))", "剩餘 \(l.bytes(storage.free))"))
+                                Chip(text: l.handheldStorageChip(storage, hasSeparateTF1: hasSeparateTF1))
                             }
                         }
                     }
@@ -1102,14 +1143,7 @@ private struct HandheldFiles: View {
     }
 
     private func placeName(_ place: HandheldInfo.Place) -> String {
-        switch place.id {
-        case "home": l("Home", "主目录", "ホーム", "主目錄")
-        case "tf2": l("TF2 Card", "TF2 卡", "TF2 カード", "TF2 卡")
-        case "profile": l("Profile", "Profile", "プロフィール", "Profile")
-        case "device": l("Device", "设备", "デバイス", "裝置")
-        case "root": l("Whole System (/)", "整个系统（/）", "システム全体（/）", "整個系統（/）")
-        default: place.path
-        }
+        l.handheldPlaceName(place)
     }
 }
 
@@ -1137,9 +1171,10 @@ private struct HandheldSystem: View {
                 infoRow(l("Update channel", "更新通道", "アップデートチャンネル", "更新通道"), system?.channel)
                 Divider().padding(.leading, 16)
                 infoRow(l("Kernel", "内核", "カーネル", "核心"), system?.kernel)
+                let hasSeparateTF1 = system?.hasSeparateTF1Storage ?? false
                 ForEach(system?.storage ?? []) { storage in
                     Divider().padding(.leading, 16)
-                    infoRow(storage.id == "tf2" ? l("TF2 card", "TF2 卡", "TF2 カード", "TF2 卡") : l("Storage", "存储空间", "ストレージ", "儲存空間"),
+                    infoRow(l.handheldStorageRowLabel(storage, hasSeparateTF1: hasSeparateTF1),
                             l("\(l.bytes(storage.free)) free of \(l.bytes(storage.total))", "共 \(l.bytes(storage.total))，剩余 \(l.bytes(storage.free))",
                               "\(l.bytes(storage.total)) 中 \(l.bytes(storage.free)) 空き", "共 \(l.bytes(storage.total))，剩餘 \(l.bytes(storage.free))"))
                 }

@@ -1009,7 +1009,13 @@ struct CardAppsView: View {
                     Divider().frame(height: 32)
                     fact(l("Installed", "已装", "インストール済み", "已裝"), l("\(session.contents.userPackages.count)", "\(session.contents.userPackages.count) 个", "\(session.contents.userPackages.count) 個", "\(session.contents.userPackages.count) 個"))
                     Divider().frame(height: 32)
-                    fact(l("Free space", "剩余空间", "空き容量", "剩餘空間"), l.bytes(session.contents.freeBytes))
+                    if session.isFourPartition, let userBytes = session.layout.userDataBytes {
+                        fact(l("System free", "系统剩余", "システム空き", "系統剩餘"), l.bytes(session.contents.freeBytes))
+                        Divider().frame(height: 32)
+                        fact("GIZLETDATA", l.bytes(userBytes))
+                    } else {
+                        fact(l("Free space", "剩余空间", "空き容量", "剩餘空間"), l.bytes(session.contents.freeBytes))
+                    }
                 }
                 .accessibilityElement(children: .combine)
                 if card.offersInstallNow {

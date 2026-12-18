@@ -267,7 +267,7 @@ public enum HandheldError: Error, Equatable, LocalizedError {
 /// `GET /api/info`.
 public struct HandheldInfo: Decodable, Equatable, Sendable {
     public struct Place: Decodable, Equatable, Identifiable, Sendable {
-        /// `home`, `tf2`, `profile`, `device` or `root`.
+        /// `home`, `tf1`, `tf2`, `profile`, `device` or `root`.
         public var id: String
         public var path: String
 
@@ -278,7 +278,7 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
     }
 
     public struct Storage: Decodable, Equatable, Identifiable, Sendable {
-        /// `data` or `tf2`.
+        /// `data` (or `system`), `tf1` (`/media/tf1`), or `tf2` (`/media/tf2`).
         public var id: String
         public var path: String
         public var fs: String?
@@ -291,6 +291,21 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
             self.fs = fs
             self.free = free
             self.total = total
+        }
+
+        /// Whether this volume is the TF1 exFAT user data partition (`/media/tf1`).
+        public var isTF1UserData: Bool {
+            id == "tf1" || path == "/media/tf1"
+        }
+
+        /// Whether this volume is the TF2 external card (`/media/tf2`).
+        public var isTF2: Bool {
+            id == "tf2" || path == "/media/tf2"
+        }
+
+        /// Whether this volume is the ext4 system data partition (`/var/lib/gizlet` or legacy `/data`).
+        public var isSystemData: Bool {
+            id == "data" || id == "system" || path == "/var/lib/gizlet" || path == "/data"
         }
     }
 
@@ -362,6 +377,11 @@ public struct HandheldInfo: Decodable, Equatable, Sendable {
             storage = try container.decodeIfPresent([Storage].self, forKey: .storage) ?? []
             // A battery it cannot read is no battery, not a handheld it cannot show.
             battery = (try? container.decodeIfPresent(Battery.self, forKey: .battery)) ?? nil
+        }
+
+        /// Whether the handheld reports a separate TF1 user storage volume (`/media/tf1`, `storage-v2`).
+        public var hasSeparateTF1Storage: Bool {
+            storage.contains(where: \.isTF1UserData)
         }
 
         /// Whether a release bundle carries a different Runtime image than the handheld is running.

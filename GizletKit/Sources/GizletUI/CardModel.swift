@@ -31,6 +31,10 @@ public final class CardModel {
         public var state: CardOpenState { health.state }
         public var identity: DiskIdentity { disk.identity }
         public var target: CardTarget { CardTarget(info: contents.info) }
+        /// `true` when the opened card uses the 4-partition (`storage-v2`) MBR layout.
+        public var isFourPartition: Bool { layout.isFourPartition }
+        /// `true` when the card's `GIZLETBOOT/features` lists `storage-v2`.
+        public var supportsStorageV2: Bool { boot.supportsStorageV2 }
     }
 
     /// Why an opened card can only be viewed.
@@ -519,7 +523,8 @@ public final class CardModel {
         descriptor = fd
         openedName = disk.bsdName
         do {
-            let layout = try await Task.detached { try CardLayout.read { try readBytes(fd, at: $0, count: $1) } }.value
+            let capacity = disk.size
+            let layout = try await Task.detached { try CardLayout.read(capacity: capacity) { try readBytes(fd, at: $0, count: $1) } }.value
             // The boot partition is read afresh, through the opened card: a system written
             // since the preview changes its features. Only the preview knows when it last started.
             var boot = (try? await Task.detached { try BootInfo.read(layout: layout) { try readBytes(fd, at: $0, count: $1) } }.value) ?? preview
@@ -533,7 +538,8 @@ public final class CardModel {
             session = Session(disk: disk, layout: layout, boot: boot ?? BootInfo(), contents: contents, health: CardHealth(state: state))
             sessionGeneration += 1
             loadPending()
-            app.log.record("Card: opened \(disk.bsdName): data partition \(state.state)\(state.writable ? "" : ", read-only"), \(contents.packages.count) packages, \(contents.freeBytes) bytes free, features \(boot?.features.sorted().joined(separator: ",") ?? "unknown").")
+            let layoutNote = layout.isFourPartition ? ", 4-partition (GIZLETDATA \(layout.userDataBytes ?? 0) bytes)" : ""
+            app.log.record("Card: opened \(disk.bsdName): data partition \(state.state)\(state.writable ? "" : ", read-only")\(layoutNote), \(contents.packages.count) packages, \(contents.freeBytes) bytes free, features \(boot?.features.sorted().joined(separator: ",") ?? "unknown").")
         } catch {
             if let process { app.log.record("Card: gizlet-card said: \(process.diagnostics.suffix(1000))") }
             teardown()
@@ -1635,21 +1641,36 @@ public final class CardModel {
             return false
         }
         guard let source = systemSource else { return false }
+        let generation = sessionGeneration
+        let hadSession = session != nil
+        let isFourPartitionCard = session?.isFourPartition == true
         preparingSystem = true
         defer {
             preparingSystem = false
             finishRun()
         }
+        if isFourPartitionCard {
+            let imageFeatures = await flash.features(of: source.image)
+            guard sessionGeneration == generation, (!hadSession || session != nil) else { return false }
+            if !imageFeatures.contains(BootInfo.storageV2) {
+                app.log.record("Card: refused system update to \(source.tag): target image lacks storage-v2 for a 4-partition card.")
+                notice = Notice(title: l("The system cannot be updated now", "现在还不能更新系统", "今はシステムを更新できません", "現在還不能更新系統"),
+                                message: app.l.describe(FlashError.updateImageTooOldForFourPartition))
+                return false
+            }
+        }
         app.log.record("Card: preparing the Gizlet OS \(source.tag) system update (Runtime and Launcher).")
         do {
             let bundle = try await flash.systemBundle(source.tag)
             let catalog = await flash.boardCatalog(of: source.image)
+            guard sessionGeneration == generation, (!hadSession || session != nil) else { return false }
             systemImage = source.image
             systemBoardSelection = resolvedUpdateBoardSelection(for: catalog)
             set(.system(SystemStage(tag: source.tag, source: bundle.folder, bytes: bundle.bytes)))
             app.log.record("Card: the Gizlet OS \(source.tag) system update is ready (\(bundle.bytes) bytes, board=\(systemBoardSelection?.rawValue ?? "keep")).")
             return true
         } catch {
+            guard sessionGeneration == generation, (!hadSession || session != nil) else { return false }
             app.log.record("Card: the Gizlet OS \(source.tag) system update could not be prepared", error: error)
             notice = Notice(title: l("The system update cannot be prepared", "系统更新还不能用", "システム更新を準備できません", "系統更新還不能用"),
                             message: l("\(source.tag)'s Runtime and Launcher are not on this Mac and could not be downloaded: \(app.l.describe(error))",
@@ -1900,7 +1921,8 @@ public final class CardModel {
                 try stop.checkpoint()
                 try await writeImage(image, keepData: true, boardSelection: systemBoardSelection, step: 0, verifyStep: nil)
                 let fd = descriptor
-                let updatedLayout = (try? await Task.detached { try CardLayout.read { try readBytes(fd, at: $0, count: $1) } }.value) ?? session.layout
+                let capacity = session.disk.size
+                let updatedLayout = (try? await Task.detached { try CardLayout.read(capacity: capacity) { try readBytes(fd, at: $0, count: $1) } }.value) ?? session.layout
                 self.session?.layout = updatedLayout
                 let boot = try await Task.detached { try BootInfo.read(layout: updatedLayout) { try readBytes(fd, at: $0, count: $1) } }.value
                 self.session?.boot.features = boot.features
@@ -2714,23 +2736,35 @@ public final class CardModel {
             let selectedBoard = resolvedBoardSelection(for: imageCatalog)
             let tool = self.tool
             let grows = image.isGizletR36S && tool != nil
-            if !packages.isEmpty {
-                let features = await flash.features(of: image)
-                guard image.isGizletR36S, features.contains(BootInfo.cardInbox) else { throw CardPageError.imageWithoutInbox }
-                direct = Self.newCardAppsDirect(features: features)
+            let imageFeatures = image.isGizletR36S ? await flash.features(of: image) : []
+            let isStorageV2 = imageFeatures.contains(BootInfo.storageV2)
+            let storageV2Plan: CardGrowth.StorageV2Plan? = if grows && isStorageV2 {
+                try await Task.detached(priority: .userInitiated) {
+                    try CardGrowth.storageV2Plan(image: image.url, diskBytes: chosen.size)
+                }.value
+            } else {
+                nil
             }
-            setSteps(eraseSteps(packages, direct: direct, grows: grows))
+            let createsUserData = storageV2Plan?.createsUserDataPartition == true
+            if !packages.isEmpty {
+                guard image.isGizletR36S, imageFeatures.contains(BootInfo.cardInbox) else { throw CardPageError.imageWithoutInbox }
+                direct = Self.newCardAppsDirect(features: imageFeatures)
+            }
+            setSteps(eraseSteps(packages, direct: direct, grows: grows, createsUserData: createsUserData))
             // Every package must still be there as it was checked before the card is erased.
             let changes = packages.map { CardChange.install($0) }
             try await Task.detached(priority: .userInitiated) { try CardPlan.checkSources(changes) }.value
             // And they must fit, unpacked, on the card grown: else nothing is written.
             if !packages.isEmpty {
                 let url = image.url, size = chosen.size
-                guard let free = try await Task.detached(priority: .userInitiated, operation: { try CardGrowth.freeBytes(image: url, diskBytes: size) }).value else {
+                guard let userFree = try await Task.detached(priority: .userInitiated, operation: { try CardGrowth.freeBytes(image: url, diskBytes: size) }).value else {
                     throw CardPageError.imageWithoutInbox
                 }
+                let systemFree = try await Task.detached(priority: .userInitiated, operation: { try CardGrowth.systemFreeBytes(image: url, diskBytes: size) }).value
+                // Direct installs and inbox staging write to ext4 p3; on storage-v2, p3 is capped.
+                let free = isStorageV2 ? min(userFree, systemFree ?? userFree) : userFree
                 let space = CardSpace.estimate(free: free, changes: changes, inbox: [], appsDirect: direct)
-                app.log.record("Card: the apps and services need \(space.stageBytes) bytes copied and then room to unpack; about \(free) bytes are free once grown; \(space.shortfall) short.")
+                app.log.record("Card: the apps and services need \(space.stageBytes) bytes copied and then room to unpack; about \(free) bytes are free once grown (user partition \(userFree) bytes); \(space.shortfall) short.")
                 guard space.fits else { throw CardPageError.notEnoughSpace(space.shortfall) }
             }
             let apps = packages.filter { $0.kind == .app }.count
@@ -2739,7 +2773,8 @@ public final class CardModel {
             let runtimeText = runtimes > 0 ? ", \(runtimes) runtimes" : ""
             let route = direct ? "\(apps) apps\(runtimeText) to install, \(services) services for the inbox"
                                : "\(packages.count) packages for the inbox, as the image's system does not take stars on a card with no profile"
-            app.log.record("Card: erasing \(chosen.bsdName) with \(image.releaseTag ?? "a local image") (\(image.size) bytes), board=\(selectedBoard?.rawValue ?? "default"), \(route).")
+            let layoutTag = createsUserData ? "storage-v2 (4-partition, p3=\(CardGrowth.targetP3MiB(diskBytes: chosen.size)) MiB)" : "3-partition"
+            app.log.record("Card: erasing \(chosen.bsdName) with \(image.releaseTag ?? "a local image") (\(image.size) bytes), layout=\(layoutTag), board=\(selectedBoard?.rawValue ?? "default"), \(route).")
             let opened = try await flash.authorize(chosen.identity)
             fd = opened.descriptor
             try stop.checkpoint()
@@ -2766,15 +2801,34 @@ public final class CardModel {
             if grows, let tool {
                 advance(to: next)
                 try stop.checkpoint()
+                let targetP3Bytes: UInt64? = createsUserData ? storageV2Plan?.p3Bytes : nil
                 let grown = try await Task.detached(priority: .userInitiated) {
-                    try CardToolProcess.run(tool: tool, device: .descriptor(descriptor), command: ["grow"], as: CardGrowResult.self)
+                    try CardToolProcess.grow(tool: tool, device: .descriptor(descriptor), targetBytes: targetP3Bytes)
                 }.value
-                app.log.record("Card: data partition \(grown.grown ? "grown to \(grown.sectors ?? 0) sectors" : "left as it is").")
+                let capNote = targetP3Bytes.map { " (capped at \($0 >> 20) MiB)" } ?? ""
+                app.log.record("Card: data partition \(grown.grown ? "grown to \(grown.sectors ?? 0) sectors" : "left as it is")\(capNote).")
                 next += 1
+                if createsUserData {
+                    advance(to: next)
+                    try stop.checkpoint()
+                    let userPart = try await Task.detached(priority: .userInitiated) {
+                        try CardPartitioning.createAndFormatUserDataPartition(
+                            descriptor: descriptor,
+                            capacity: disk.size,
+                            blockSize: disk.blockSize
+                        )
+                    }.value
+                    if let userPart {
+                        app.log.record("Card: formatted exFAT GIZLETDATA partition 4 at sector \(userPart.startSector) (\(userPart.bytes) bytes, \(userPart.freeBytes) bytes free, serial \(String(format: "%08X", userPart.volumeSerial))).")
+                    } else {
+                        app.log.record("Card: skipped creating partition 4 (already present or less than 512 MiB remaining).")
+                    }
+                    next += 1
+                }
             }
             if !packages.isEmpty, let tool {
                 advance(to: next)
-                let layout = try await Task.detached { try CardLayout.read { try readBytes(descriptor, at: $0, count: $1) } }.value
+                let layout = try await Task.detached { try CardLayout.read(capacity: disk.size) { try readBytes(descriptor, at: $0, count: $1) } }.value
                 let client = CardToolClient(transport: try CardToolProcess(tool: tool, device: .descriptor(descriptor), offset: layout.dataStart))
                 helper = client
                 next = try await fillNewCard(client, packages: packages, direct: direct, stop: stop, step: next, results: &results, appsStarted: &appsStarted)
@@ -2804,11 +2858,19 @@ public final class CardModel {
         CardWrite.appsDirect(bootProfile: nil, features: features)
     }
 
-    /// The steps of Erase and Write, `grows` when the data partition is grown over the card.
-    private func eraseSteps(_ packages: [StagedPackage], direct: Bool, grows: Bool) -> [String] {
+    /// The steps of Erase and Write, `grows` when the data partition is grown, and
+    /// `createsUserData` when a `storage-v2` exFAT `GIZLETDATA` partition 4 is also formatted.
+    private func eraseSteps(_ packages: [StagedPackage], direct: Bool, grows: Bool, createsUserData: Bool = false) -> [String] {
         var steps = [l("Check the image", "校验镜像", "イメージを検証", "驗證映像檔"), l("Write the card", "写入卡片", "カードに書き込む", "寫入卡片"),
                      l("Read back and compare", "读回比对", "読み戻して照合", "讀取比對")]
-        if grows { steps.append(l("Extend the data partition over the card", "把数据分区扩到整张卡", "データパーティションをカード全体に広げる", "把資料分割區擴到整張卡")) }
+        if grows {
+            if createsUserData {
+                steps.append(l("Extend the system partition", "扩容系统分区", "システムパーティションを拡張", "擴容系統分割區"))
+                steps.append(l("Format GIZLETDATA (exFAT)", "格式化 GIZLETDATA（exFAT）", "GIZLETDATA（exFAT）をフォーマット", "格式化 GIZLETDATA（exFAT）"))
+            } else {
+                steps.append(l("Extend the data partition over the card", "把数据分区扩到整张卡", "データパーティションをカード全体に広げる", "把資料分割區擴到整張卡"))
+            }
+        }
         if !packages.isEmpty {
             let write = CardWrite.make(packages.map { .install($0) }, onCard: [], cardPlan: nil, appsDirect: direct)
             steps.append(l("Check the data partition", "检查数据分区", "データパーティションを確認", "檢查資料分割區"))
