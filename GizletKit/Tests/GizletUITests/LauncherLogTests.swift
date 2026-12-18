@@ -33,6 +33,16 @@ import Testing
         #expect(api == "HTTP 503 unavailable: try later")
         #expect(!api.contains("\n"))
 
+        let cardErr = LauncherLog.formatError(CardToolError(code: "fs_errors", message: "reading inode 2050:\nInode checksum does not match inode"))
+        #expect(cardErr == "CardToolError fs_errors: reading inode 2050: Inode checksum does not match inode")
+        #expect(!cardErr.contains("\n"))
+
+        let cardSpace = LauncherLog.formatError(CardToolError(code: "no_space", message: "full", needed: 2048, free: 1024))
+        #expect(cardSpace == "CardToolError no_space: full (needed=2048 free=1024)")
+
+        let cardVerify = LauncherLog.formatError(CardToolError(code: "verify", message: "", offset: 4096))
+        #expect(cardVerify == "CardToolError verify (offset=4096)")
+
         let posix = NSError(
             domain: NSPOSIXErrorDomain,
             code: 28,
