@@ -102,15 +102,17 @@ public final class StoreModel {
                 }
             }
             do {
+                async let hero = try? client.browse(hero: true, limit: 50)
                 async let top = client.browse()
                 async let games = client.browse(category: Shelf.games.rawValue)
                 async let apps = client.browse(category: Shelf.apps.rawValue)
-                let loaded = try await (top, games, apps)
+                let loaded = try await (hero, top, games, apps)
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                let topItems = loaded.0.filter { !$0.isRuntime }
-                let gameItems = loaded.1.filter { !$0.isRuntime }
-                let appItems = loaded.2.filter { !$0.isRuntime }
-                self.featured = Self.makeDiscover(featured: topItems, games: gameItems, apps: appItems)
+                let heroItems = (loaded.0 ?? []).filter { !$0.isRuntime }
+                let topItems = loaded.1.filter { !$0.isRuntime }
+                let gameItems = loaded.2.filter { !$0.isRuntime }
+                let appItems = loaded.3.filter { !$0.isRuntime }
+                self.featured = Self.makeDiscover(hero: heroItems, featured: topItems, games: gameItems, apps: appItems)
                 shelves[.games] = gameItems
                 shelves[.apps] = appItems
                 platformItems = [:]
@@ -189,12 +191,17 @@ public final class StoreModel {
         }
     }
 
-    static func makeDiscover(featured: [StoreSummary], games: [StoreSummary], apps: [StoreSummary]) -> StoreFeatured {
+    static func makeDiscover(hero explicitHero: [StoreSummary] = [], featured: [StoreSummary], games: [StoreSummary], apps: [StoreSummary]) -> StoreFeatured {
         var hero: [StoreSummary] = []
         var seen = Set<String>()
-        for item in (featured.isEmpty ? games + apps : featured) where seen.insert(item.repo.lowercased()).inserted {
+        for item in explicitHero where !item.isRuntime && seen.insert(item.repo.lowercased()).inserted {
             hero.append(item)
-            if hero.count == 3 { break }
+        }
+        if hero.isEmpty {
+            for item in (featured.isEmpty ? games + apps : featured) where !item.isRuntime && seen.insert(item.repo.lowercased()).inserted {
+                hero.append(item)
+                if hero.count == 3 { break }
+            }
         }
         var sections: [StoreSection] = []
         if !games.isEmpty {

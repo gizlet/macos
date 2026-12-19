@@ -1133,11 +1133,20 @@ let snailKey = "gizlet.io/idy/rocket-snail"
                 let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
                 let category = query.first(where: { $0.name == "category" })?.value
                 let platform = query.first(where: { $0.name == "platform" })?.value
+                let hero = query.first(where: { $0.name == "hero" })?.value
+                if hero == "1" {
+                    return (200, """
+                        {"gizlets":[
+                          {"repo":"github.com/gizlet/rt","id":"io.gizlet.rt","name":"RT","kind":"runtime","category":"app","hero":true},
+                          {"repo":"github.com/gizlet/hero-game","id":"io.gizlet.hero","name":"Hero","kind":"app","category":"game","hero":true}
+                        ]}
+                        """)
+                }
                 if category == nil {
                     return (200, """
                         {"gizlets":[
                           {"repo":"github.com/gizlet/rt","id":"io.gizlet.rt","name":"RT","kind":"runtime","category":"app"},
-                          {"repo":"github.com/gizlet/hero-game","id":"io.gizlet.hero","name":"Hero","kind":"app","category":"game"}
+                          {"repo":"github.com/gizlet/top-fallback","id":"io.gizlet.top","name":"Top","kind":"app","category":"game"}
                         ]}
                         """)
                 }
@@ -1275,13 +1284,25 @@ let snailKey = "gizlet.io/idy/rocket-snail"
             try summary("github.com/gizlet/four", id: "io.gizlet.four", category: "app"),
         ]
 
+        // Explicit hero items keep every curated slide (no 3-item cap) and deduplicate case-insensitively.
+        let explicitHero = [
+            try summary("github.com/gizlet/h1", id: "io.gizlet.h1", category: "game"),
+            try summary("github.com/gizlet/h2", id: "io.gizlet.h2", category: "app"),
+            try summary("github.com/gizlet/h3", id: "io.gizlet.h3", category: "game"),
+            try summary("github.com/gizlet/h4", id: "io.gizlet.h4", category: "app"),
+            try summary("github.com/gizlet/H2", id: "io.gizlet.h2", category: "app"),
+        ]
+        let curated = StoreModel.makeDiscover(hero: explicitHero, featured: top, games: games, apps: apps)
+        #expect(curated.hero.map(\.repo) == ["github.com/gizlet/h1", "github.com/gizlet/h2", "github.com/gizlet/h3", "github.com/gizlet/h4"])
+
+        // When explicit hero is empty, Discover falls back to top 3 deduplicated items from featured (or games + apps).
         let discover = StoreModel.makeDiscover(featured: top, games: games, apps: apps)
         #expect(discover.hero.map(\.repo) == ["github.com/gizlet/one", "github.com/gizlet/two", "github.com/gizlet/three"])
         #expect(discover.sections.map(\.id) == ["games", "apps"])
         #expect(discover.sections[0].gizlets.map(\.repo) == ["github.com/gizlet/one", "github.com/gizlet/three"])
         #expect(discover.sections[1].gizlets.map(\.repo) == ["github.com/gizlet/ONE", "github.com/gizlet/two", "github.com/gizlet/four"])
 
-        // When top browse is empty, hero falls back to the top 3 deduplicated items from games + apps.
+        // When both hero and top browse are empty, hero falls back to the top 3 deduplicated items from games + apps.
         let fallback = StoreModel.makeDiscover(featured: [], games: games, apps: apps)
         #expect(fallback.hero.map(\.repo) == ["github.com/gizlet/one", "github.com/gizlet/three", "github.com/gizlet/two"])
         #expect(fallback.sections.map(\.id) == ["games", "apps"])

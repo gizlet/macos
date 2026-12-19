@@ -227,30 +227,63 @@ struct HeroCarousel: View {
     @State private var index = 0
     @State private var hovering = false
 
+    private var safeIndex: Int { min(index, max(items.count - 1, 0)) }
+
     var body: some View {
-        let current = items[min(index, items.count - 1)]
+        let current = items[safeIndex]
         ZStack(alignment: .bottom) {
             HeroCard(item: current, eyebrow: current.isGame ? l("Featured game", "精选游戏", "注目のゲーム", "精選遊戲") : l("Featured app", "精选应用", "注目のアプリ", "精選應用"))
                 .id(current.repo)
                 .transition(.opacity)
             if items.count > 1 {
-                HStack(spacing: 7) {
-                    ForEach(items.indices, id: \.self) { i in
-                        Button { withAnimation(.easeInOut(duration: 0.4)) { index = i } } label: {
-                            Capsule().fill(.white.opacity(i == index ? 0.95 : 0.4)).frame(width: i == index ? 20 : 7, height: 7)
+                if items.count <= 8 {
+                    HStack(spacing: 7) {
+                        ForEach(items.indices, id: \.self) { i in
+                            Button { withAnimation(.easeInOut(duration: 0.4)) { index = i } } label: {
+                                Capsule().fill(.white.opacity(i == safeIndex ? 0.95 : 0.4)).frame(width: i == safeIndex ? 20 : 7, height: 7)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(items[i].name(for: l.tag))
+                        }
+                    }
+                    .padding(.bottom, 14)
+                } else {
+                    HStack(spacing: 10) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.4)) {
+                                index = (safeIndex - 1 + items.count) % items.count
+                            }
+                        } label: {
+                            Image(systemName: "chevron.left").font(.caption2.weight(.bold)).foregroundStyle(.white)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(items[i].name(for: l.tag))
+                        .accessibilityLabel(l("Previous", "上一张", "前へ", "上一張"))
+                        Text("\(safeIndex + 1) / \(items.count)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.white)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.4)) {
+                                index = (safeIndex + 1) % items.count
+                            }
+                        } label: {
+                            Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(l("Next", "下一张", "次へ", "下一張"))
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.black.opacity(0.45), in: Capsule())
+                    .padding(.bottom, 12)
                 }
-                .padding(.bottom, 14)
             }
         }
         .onHover { hovering = $0 }
+        .onChange(of: items.map(\.repo)) { _, _ in index = 0 }
         .task(id: items.count) {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 7_000_000_000)
-                if !hovering, items.count > 1 { withAnimation(.easeInOut(duration: 0.6)) { index = (index + 1) % items.count } }
+                if !hovering, items.count > 1 { withAnimation(.easeInOut(duration: 0.6)) { index = (safeIndex + 1) % items.count } }
             }
         }
     }
