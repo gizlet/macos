@@ -710,6 +710,369 @@ public final class UsbRelaySession: @unchecked Sendable {
         }
     }
 
+    private struct RelayConnectError: Error {
+        let message: String
+    }
+
+    private final class FdCloser: @unchecked Sendable {
+        private let lock = NSLock()
+        private let fd: Int32
+        private var remaining: Int
+
+        init(fd: Int32, sources: Int) {
+            self.fd = fd
+            self.remaining = sources
+        }
+
+        func sourceCancelled() {
+            let shouldClose: Bool = lock.withLock {
+                remaining -= 1
+                return remaining == 0
+            }
+            if shouldClose {
+                Darwin.close(fd)
+            }
+        }
+    }
+
+    /// Non-blocking POSIX TCP socket for the handheld USB relay link.
+    ///
+    /// Uses `Darwin.socket`/`connect` with explicit `sin6_scope_id` and
+    /// `IPV6_BOUND_IF` instead of `NWConnection` so Apple's `Network.framework`
+    /// per-process `nw_association` cache cannot collapse `fe80::2%<iface>:4438`
+    /// across different USB gadget interfaces or pin new devices to a stale
+    /// unplugged interface path.
+    private final class RelaySocket: @unchecked Sendable {
+        private static let maxPendingWriteBytes = 16 * 1024 * 1024
+        private static let maxReadsPerEvent = 16
+
+        private let fd: Int32
+        private let readSource: DispatchSourceRead
+        private let writeSource: DispatchSourceWrite
+        private let onReady: () -> Void
+        private let onData: (Data) -> Void
+        private let onError: (String?) -> Void
+
+        private let lock = NSLock()
+        private var closed = false
+        private var readSourceSuspended = true
+        private var writeSourceSuspended = true
+
+        // Mutated strictly on the session's serial queue.
+        private var connected: Bool
+        private var writeBuffers: [Data] = []
+        private var writeHeadIndex = 0
+        private var writeOffset = 0
+        private var pendingWriteBytes = 0
+
+        private var isClosed: Bool { lock.withLock { closed } }
+        private var hasPendingWrites: Bool { writeHeadIndex < writeBuffers.count }
+
+        private init(
+            fd: Int32,
+            connected: Bool,
+            queue: DispatchQueue,
+            onReady: @escaping () -> Void,
+            onData: @escaping (Data) -> Void,
+            onError: @escaping (String?) -> Void
+        ) {
+            self.fd = fd
+            self.connected = connected
+            self.onReady = onReady
+            self.onData = onData
+            self.onError = onError
+
+            let closer = FdCloser(fd: fd, sources: 2)
+            let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+            let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+            rs.setCancelHandler { closer.sourceCancelled() }
+            ws.setCancelHandler { closer.sourceCancelled() }
+            self.readSource = rs
+            self.writeSource = ws
+
+            rs.setEventHandler { [weak self] in self?.handleReadReady() }
+            ws.setEventHandler { [weak self] in self?.handleWriteReady() }
+        }
+
+        deinit {
+            close()
+        }
+
+        static func open(
+            endpoint: NWEndpoint,
+            queue: DispatchQueue,
+            onReady: @escaping () -> Void,
+            onData: @escaping (Data) -> Void,
+            onError: @escaping (String?) -> Void
+        ) -> Result<RelaySocket, RelayConnectError> {
+            let family: Int32
+            let boundIfIndex: UInt32
+            var storage = sockaddr_storage()
+            let saLen: socklen_t
+
+            switch endpoint {
+            case .hostPort(host: .ipv4(let v4), port: let port):
+                let bytes = v4.rawValue
+                guard bytes.count == 4 else {
+                    return .failure(RelayConnectError(message: "invalid IPv4 endpoint"))
+                }
+                family = AF_INET
+                boundIfIndex = 0
+                var sa = sockaddr_in()
+                sa.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                sa.sin_family = sa_family_t(AF_INET)
+                sa.sin_port = port.rawValue.bigEndian
+                bytes.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        memcpy(&sa.sin_addr, base, 4)
+                    }
+                }
+                saLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                withUnsafeBytes(of: &sa) { raw in
+                    withUnsafeMutableBytes(of: &storage) { dst in
+                        dst.copyMemory(from: raw)
+                    }
+                }
+            case .hostPort(host: .ipv6(let v6), port: let port):
+                let bytes = v6.rawValue
+                guard bytes.count == 16 else {
+                    return .failure(RelayConnectError(message: "invalid IPv6 endpoint"))
+                }
+                let ifIdx: UInt32 = v6.interface.flatMap { $0.index > 0 ? UInt32($0.index) : nil } ?? 0
+                if v6.isLinkLocal && ifIdx == 0 {
+                    return .failure(RelayConnectError(message: "link-local IPv6 endpoint missing interface scope"))
+                }
+                family = AF_INET6
+                boundIfIndex = ifIdx
+                var sa = sockaddr_in6()
+                sa.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                sa.sin6_family = sa_family_t(AF_INET6)
+                sa.sin6_port = port.rawValue.bigEndian
+                sa.sin6_scope_id = ifIdx
+                bytes.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        memcpy(&sa.sin6_addr, base, 16)
+                    }
+                }
+                saLen = socklen_t(MemoryLayout<sockaddr_in6>.size)
+                withUnsafeBytes(of: &sa) { raw in
+                    withUnsafeMutableBytes(of: &storage) { dst in
+                        dst.copyMemory(from: raw)
+                    }
+                }
+            default:
+                return .failure(RelayConnectError(message: "unsupported USB relay endpoint"))
+            }
+
+            let fd = Darwin.socket(family, SOCK_STREAM, 0)
+            guard fd >= 0 else {
+                return .failure(RelayConnectError(message: String(cString: strerror(errno))))
+            }
+
+            var one: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+
+            if family == AF_INET6 && boundIfIndex != 0 {
+                var ifIdx = boundIfIndex
+                if setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &ifIdx, socklen_t(MemoryLayout<UInt32>.size)) != 0 {
+                    let err = errno
+                    Darwin.close(fd)
+                    return .failure(RelayConnectError(message: String(cString: strerror(err))))
+                }
+            }
+
+            let flags = fcntl(fd, F_GETFL, 0)
+            if flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 {
+                let err = errno
+                Darwin.close(fd)
+                return .failure(RelayConnectError(message: String(cString: strerror(err))))
+            }
+
+            let rc = withUnsafePointer(to: &storage) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(fd, sa, saLen)
+                }
+            }
+            let connectedImmediately: Bool
+            if rc == 0 {
+                connectedImmediately = true
+            } else {
+                let err = errno
+                if err == EINPROGRESS || err == EINTR {
+                    connectedImmediately = false
+                } else {
+                    Darwin.close(fd)
+                    return .failure(RelayConnectError(message: String(cString: strerror(err))))
+                }
+            }
+
+            return .success(RelaySocket(
+                fd: fd,
+                connected: connectedImmediately,
+                queue: queue,
+                onReady: onReady,
+                onData: onData,
+                onError: onError
+            ))
+        }
+
+        func activate() {
+            guard !isClosed else { return }
+            if connected {
+                resumeReadSourceIfNeeded()
+                onReady()
+            } else {
+                resumeWriteSourceIfNeeded()
+            }
+        }
+
+        func send(_ data: Data) {
+            guard !isClosed, !data.isEmpty else { return }
+            if pendingWriteBytes + data.count > Self.maxPendingWriteBytes {
+                onError("relay write buffer overflow")
+                return
+            }
+            writeBuffers.append(data)
+            pendingWriteBytes += data.count
+            if connected {
+                flushWrites()
+            }
+        }
+
+        func close() {
+            let shouldCancel: Bool = lock.withLock {
+                if closed { return false }
+                closed = true
+                if readSourceSuspended {
+                    readSourceSuspended = false
+                    readSource.resume()
+                }
+                if writeSourceSuspended {
+                    writeSourceSuspended = false
+                    writeSource.resume()
+                }
+                return true
+            }
+            guard shouldCancel else { return }
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            readSource.cancel()
+            writeSource.cancel()
+        }
+
+        private func resumeReadSourceIfNeeded() {
+            lock.withLock {
+                guard !closed, readSourceSuspended else { return }
+                readSourceSuspended = false
+                readSource.resume()
+            }
+        }
+
+        private func resumeWriteSourceIfNeeded() {
+            lock.withLock {
+                guard !closed, writeSourceSuspended else { return }
+                writeSourceSuspended = false
+                writeSource.resume()
+            }
+        }
+
+        private func suspendWriteSourceIfNeeded() {
+            lock.withLock {
+                guard !closed, !writeSourceSuspended else { return }
+                writeSourceSuspended = true
+                writeSource.suspend()
+            }
+        }
+
+        private func handleWriteReady() {
+            guard !isClosed else { return }
+            if !connected {
+                var soErr: Int32 = 0
+                var errLen = socklen_t(MemoryLayout<Int32>.size)
+                let grc = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &errLen)
+                if grc != 0 || soErr != 0 {
+                    let code = grc != 0 ? errno : soErr
+                    onError(String(cString: strerror(code)))
+                    return
+                }
+                connected = true
+                resumeReadSourceIfNeeded()
+                onReady()
+                if !isClosed && !hasPendingWrites {
+                    suspendWriteSourceIfNeeded()
+                }
+                return
+            }
+            flushWrites()
+        }
+
+        private func flushWrites() {
+            guard !isClosed, connected else { return }
+            while writeHeadIndex < writeBuffers.count {
+                let buf = writeBuffers[writeHeadIndex]
+                let remaining = buf.count - writeOffset
+                if remaining <= 0 {
+                    writeHeadIndex += 1
+                    writeOffset = 0
+                    continue
+                }
+                let sent: Int = buf.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return 0 }
+                    return Darwin.send(fd, base.advanced(by: writeOffset), remaining, 0)
+                }
+                if sent > 0 {
+                    writeOffset += sent
+                    pendingWriteBytes -= sent
+                    if writeOffset == buf.count {
+                        writeHeadIndex += 1
+                        writeOffset = 0
+                    }
+                } else if sent < 0 {
+                    let err = errno
+                    if err == EINTR { continue }
+                    if err == EAGAIN || err == EWOULDBLOCK {
+                        if writeHeadIndex >= 32 {
+                            writeBuffers.removeFirst(writeHeadIndex)
+                            writeHeadIndex = 0
+                        }
+                        resumeWriteSourceIfNeeded()
+                        return
+                    }
+                    onError(String(cString: strerror(err)))
+                    return
+                } else {
+                    onError("relay socket closed during write")
+                    return
+                }
+            }
+            writeBuffers.removeAll(keepingCapacity: true)
+            writeHeadIndex = 0
+            writeOffset = 0
+            pendingWriteBytes = 0
+            suspendWriteSourceIfNeeded()
+        }
+
+        private func handleReadReady() {
+            var buf = [UInt8](repeating: 0, count: 65_536)
+            for _ in 0..<Self.maxReadsPerEvent {
+                guard !isClosed else { return }
+                let n = Darwin.recv(fd, &buf, buf.count, 0)
+                if n > 0 {
+                    onData(Data(buf[0..<n]))
+                } else if n == 0 {
+                    onError(nil)
+                    return
+                } else {
+                    let err = errno
+                    if err == EINTR { continue }
+                    if err == EAGAIN || err == EWOULDBLOCK { break }
+                    onError(String(cString: strerror(err)))
+                    return
+                }
+            }
+        }
+    }
+
     private let queue: DispatchQueue
     private let dnsQueue = DispatchQueue(label: "io.gizlet.macos.usb-relay.dns", attributes: .concurrent)
     private let endpoint: NWEndpoint
@@ -719,7 +1082,7 @@ public final class UsbRelaySession: @unchecked Sendable {
     /// keeping loopback/link-local blocking unconditionally enforced in production.
     var allowLoopbackForTests = false
 
-    private var connection: NWConnection?
+    private var relaySocket: RelaySocket?
     private var decoder = UsbRelayProto.FrameDecoder()
     private var shareInternet: Bool
     private var closed = false
@@ -740,41 +1103,58 @@ public final class UsbRelaySession: @unchecked Sendable {
     }
 
     deinit {
-        stop()
+        timer?.cancel()
+        closeAllForwardedStreams()
+        relaySocket?.close()
     }
 
     public func start() {
         queue.async { [weak self] in
-            guard let self, !self.closed, self.connection == nil else { return }
-            let params = NWParameters.tcp
-            if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
-                tcp.noDelay = true
-            }
-            let conn = NWConnection(to: self.endpoint, using: params)
-            self.connection = conn
-            conn.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
-                switch state {
-                case .ready:
-                    self.lastSeen = Date()
-                    self.sendHello()
-                    self.receiveLoop()
-                    self.startHeartbeat()
-                case .failed(let error):
-                    self.finish(reason: error.localizedDescription)
-                case .cancelled:
-                    self.finish(reason: nil)
-                default:
-                    break
+            guard let self, !self.closed, self.relaySocket == nil else { return }
+            let result = RelaySocket.open(
+                endpoint: self.endpoint,
+                queue: self.queue,
+                onReady: { [weak self] in
+                    self?.handleRelayReady()
+                },
+                onData: { [weak self] data in
+                    self?.handleRelayData(data)
+                },
+                onError: { [weak self] reason in
+                    self?.finish(reason: reason)
                 }
+            )
+            switch result {
+            case .success(let socket):
+                self.relaySocket = socket
+                socket.activate()
+            case .failure(let error):
+                self.finish(reason: error.message)
+                return
             }
-            conn.start(queue: self.queue)
 
             // Guard against half-open connect hangs.
             self.queue.asyncAfter(deadline: .now() + 6) { [weak self] in
                 guard let self, !self.closed, !self.handshakeReceived else { return }
                 self.finish(reason: "handshake timeout")
             }
+        }
+    }
+
+    private func handleRelayReady() {
+        guard !closed else { return }
+        lastSeen = Date()
+        sendHello()
+        startHeartbeat()
+    }
+
+    private func handleRelayData(_ data: Data) {
+        guard !closed, !data.isEmpty else { return }
+        lastSeen = Date()
+        let frames = decoder.append(data)
+        for frame in frames {
+            guard !closed else { break }
+            handleFrame(frame)
         }
     }
 
@@ -823,32 +1203,9 @@ public final class UsbRelaySession: @unchecked Sendable {
         timer = t
     }
 
-    private func receiveLoop() {
-        guard !closed, let conn = connection else { return }
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
-            guard let self, !self.closed else { return }
-            if let data, !data.isEmpty {
-                self.lastSeen = Date()
-                let frames = self.decoder.append(data)
-                for frame in frames {
-                    self.handleFrame(frame)
-                }
-            }
-            if isComplete || error != nil {
-                self.finish(reason: error?.localizedDescription)
-                return
-            }
-            self.receiveLoop()
-        }
-    }
-
     private func sendFrame(_ frame: UsbRelayProto.Frame) {
-        guard !closed, let conn = connection else { return }
-        conn.send(content: frame.encode(), completion: .contentProcessed { [weak self] error in
-            if let error {
-                self?.finish(reason: error.localizedDescription)
-            }
-        })
+        guard !closed, let socket = relaySocket else { return }
+        socket.send(frame.encode())
     }
 
     private func handleFrame(_ frame: UsbRelayProto.Frame) {
@@ -1206,9 +1563,8 @@ public final class UsbRelaySession: @unchecked Sendable {
         timer?.cancel()
         timer = nil
         closeAllForwardedStreams()
-        connection?.stateUpdateHandler = nil
-        connection?.cancel()
-        connection = nil
+        relaySocket?.close()
+        relaySocket = nil
         onEvent(.closed(reason))
     }
 }
@@ -1224,7 +1580,10 @@ public final class UsbHandheldMonitor: @unchecked Sendable {
         var id: String
         var endpoint: NWEndpoint
         var interfaceName: String
+        var mac: String
+        var interfaceIndex: Int
         var session: UsbRelaySession?
+        var sessionID: UUID?
         var ack: UsbRelayProto.HelloAck?
         var nextRetry: Date = .distantPast
     }
@@ -1297,15 +1656,16 @@ public final class UsbHandheldMonitor: @unchecked Sendable {
     private func reconcile() {
         guard running else { return }
         let ifaces = UsbInterfaceScanner.scan()
-        var desired: [String: (endpoint: NWEndpoint, iface: String)] = [:]
+        var desired: [String: (endpoint: NWEndpoint, iface: String, mac: String, index: Int)] = [:]
 
         // Connect strictly to verified 02:67:7a CDC-NCM USB gadget interfaces
         // via deterministic link-local fe80::2%<iface>:4438.
         for iface in ifaces {
             if let v6 = IPv6Address("\(UsbRelayProto.defaultIPv6LL)%\(iface.name)"),
+               let nwIface = v6.interface, nwIface.index > 0,
                let port = NWEndpoint.Port(rawValue: UsbRelayProto.port) {
                 let id = "if:\(iface.name)"
-                desired[id] = (.hostPort(host: .ipv6(v6), port: port), iface.name)
+                desired[id] = (.hostPort(host: .ipv6(v6), port: port), iface.name, iface.mac, nwIface.index)
             }
         }
 
@@ -1319,18 +1679,45 @@ public final class UsbHandheldMonitor: @unchecked Sendable {
 
         let now = Date()
         for (id, target) in desired {
-            var entry = entries[id] ?? Entry(id: id, endpoint: target.endpoint, interfaceName: target.iface)
-            entry.endpoint = target.endpoint
-            entry.interfaceName = target.iface
+            var entry: Entry
+            if var existing = entries[id] {
+                // If macOS reused the interface name for a freshly plugged handheld
+                // (different MAC or kernel interface index), replace the old session
+                // immediately instead of waiting for heartbeat timeout.
+                if existing.mac != target.mac || existing.interfaceIndex != target.index {
+                    existing.session?.stop()
+                    existing.session = nil
+                    existing.sessionID = nil
+                    existing.ack = nil
+                    existing.nextRetry = .distantPast
+                    changed = true
+                }
+                existing.endpoint = target.endpoint
+                existing.interfaceName = target.iface
+                existing.mac = target.mac
+                existing.interfaceIndex = target.index
+                entry = existing
+            } else {
+                entry = Entry(
+                    id: id,
+                    endpoint: target.endpoint,
+                    interfaceName: target.iface,
+                    mac: target.mac,
+                    interfaceIndex: target.index
+                )
+            }
+
             if entry.session == nil, now >= entry.nextRetry {
+                let sid = UUID()
                 let session = UsbRelaySession(
                     endpoint: target.endpoint,
                     hostName: hostName,
                     shareInternet: shareInternet
                 ) { [weak self] event in
-                    self?.handleSessionEvent(id: id, event: event)
+                    self?.handleSessionEvent(id: id, sessionID: sid, event: event)
                 }
                 entry.session = session
+                entry.sessionID = sid
                 entries[id] = entry
                 session.start()
             } else {
@@ -1340,9 +1727,9 @@ public final class UsbHandheldMonitor: @unchecked Sendable {
         if changed { emit() }
     }
 
-    private func handleSessionEvent(id: String, event: UsbRelaySession.Event) {
+    private func handleSessionEvent(id: String, sessionID: UUID, event: UsbRelaySession.Event) {
         queue.async { [weak self] in
-            guard let self, self.running, var entry = self.entries[id] else { return }
+            guard let self, self.running, var entry = self.entries[id], entry.sessionID == sessionID else { return }
             switch event {
             case .handshake(let ack):
                 entry.ack = ack
@@ -1350,6 +1737,7 @@ public final class UsbHandheldMonitor: @unchecked Sendable {
                 self.emit()
             case .closed:
                 entry.session = nil
+                entry.sessionID = nil
                 entry.ack = nil
                 entry.nextRetry = Date().addingTimeInterval(2)
                 self.entries[id] = entry
