@@ -501,9 +501,43 @@ import Testing
             let dirCluster = Int(entrySet.u32(32 + 20))
             #expect(dirCluster > rootCluster)
             #expect(p4.u32(fatOffset + dirCluster * 4) == 0xFFFF_FFFF)
-            // Target directory cluster is all zeros (empty exFAT dir has no '.' or '..')
             let dirClusterOff = heapOffset + (dirCluster - 2) * clusterBytes
-            #expect(p4[dirClusterOff..<(dirClusterOff + clusterBytes)].allSatisfy { $0 == 0 })
+            if expectedName == "apps" {
+                // `apps/` cluster is all zeros (empty exFAT dir has no '.' or '..')
+                #expect(p4[dirClusterOff..<(dirClusterOff + clusterBytes)].allSatisfy { $0 == 0 })
+            } else {
+                // `shared/` contains `launcher/` -> `README.md`
+                let sharedDir = Data(p4[dirClusterOff..<(dirClusterOff + clusterBytes)])
+                let launcherSet = Data(sharedDir[0..<96])
+                #expect(launcherSet[0] == 0x85)
+                #expect(launcherSet.u16(2) == ExFATFormatter.entrySetChecksum(launcherSet))
+                #expect(launcherSet.u16(4) == 0x0010)
+                #expect(launcherSet[32 + 3] == 8)
+                #expect(launcherSet.u16(32 + 4) == ExFATFormatter.UpcaseTable.shared.nameHash("launcher"))
+                let launcherCluster = Int(launcherSet.u32(32 + 20))
+                #expect(p4.u32(fatOffset + launcherCluster * 4) == 0xFFFF_FFFF)
+                #expect(sharedDir[96...].allSatisfy { $0 == 0 })
+
+                let launcherOff = heapOffset + (launcherCluster - 2) * clusterBytes
+                let launcherDir = Data(p4[launcherOff..<(launcherOff + clusterBytes)])
+                let readmeSet = Data(launcherDir[0..<96])
+                #expect(readmeSet[0] == 0x85)
+                #expect(readmeSet.u16(2) == ExFATFormatter.entrySetChecksum(readmeSet))
+                #expect(readmeSet.u16(4) == 0x0020) // Regular file (Archive)
+                #expect(readmeSet[32 + 3] == 9)
+                #expect(readmeSet.u16(32 + 4) == ExFATFormatter.UpcaseTable.shared.nameHash("README.md"))
+                let expectedLen = UInt32(ExFATFormatter.launcherReadmeData.count)
+                #expect(readmeSet.u32(32 + 8) == expectedLen)
+                #expect(readmeSet.u32(32 + 24) == expectedLen)
+                let readmeCluster = Int(readmeSet.u32(32 + 20))
+                #expect(p4.u32(fatOffset + readmeCluster * 4) == 0xFFFF_FFFF)
+                #expect(launcherDir[96...].allSatisfy { $0 == 0 })
+
+                let readmeOff = heapOffset + (readmeCluster - 2) * clusterBytes
+                let readmeData = Data(p4[readmeOff..<(readmeOff + Int(expectedLen))])
+                #expect(readmeData == ExFATFormatter.launcherReadmeData)
+                #expect(p4[(readmeOff + Int(expectedLen))..<(readmeOff + clusterBytes)].allSatisfy { $0 == 0 })
+            }
             // Name entry (0xC1)
             #expect(entrySet[64] == 0xC1)
             let nameUnits = (0..<expectedName.utf16.count).map { entrySet.u16(64 + 2 + $0 * 2) }
@@ -580,6 +614,12 @@ import Testing
             },
             CorruptionCase(name: "dir-shared", expectedLabelFragment: "directory shared") { geom in
                 geom.partitionOffset * 512 + geom.clusterOffset(geom.directoryClusters[1]) + 256
+            },
+            CorruptionCase(name: "dir-launcher", expectedLabelFragment: "directory shared/launcher") { geom in
+                geom.partitionOffset * 512 + geom.clusterOffset(geom.launcherCluster!) + 16
+            },
+            CorruptionCase(name: "file-launcher-readme", expectedLabelFragment: "shared/launcher/README.md") { geom in
+                geom.partitionOffset * 512 + geom.clusterOffset(geom.launcherReadmeCluster!) + 16
             },
         ]
 

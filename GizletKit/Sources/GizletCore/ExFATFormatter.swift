@@ -10,6 +10,75 @@ public enum ExFATFormatter {
     public static let defaultVolumeLabel = "GIZLETDATA"
     public static let defaultDirectories = ["apps", "shared"]
 
+    /// Canonical `shared/launcher/README.md` written into fresh `GIZLETDATA` volumes so users
+    /// immediately see custom BGM/SFX instructions even before the handheld's first boot.
+    /// Must stay under 4,096 bytes so it always fits in a single exFAT cluster.
+    public static let launcherReadmeText = """
+    # Gizlet Launcher Custom Audio / 质子 OS 启动器自定义音乐与音效
+
+    Place your own audio files in this folder (`GIZLETDATA/shared/launcher/`) to customize the Gizlet OS Launcher's background music (BGM) and UI sound effects (SFX).
+
+    把自己的音频文件放到这个目录（`GIZLETDATA/shared/launcher/`）即可自定义质子 OS 启动器的背景音乐（BGM）与界面音效（SFX）。
+
+    > This `README.md` is created and updated automatically by Gizlet OS. Your other files in this folder are never modified or removed.
+    > 本 `README.md` 会在刷机或系统更新后自动创建并更新，目录中你的其他文件不会被修改或删除。
+
+    ## Directory Layout / 目录结构
+
+    ```text
+    shared/launcher/
+      README.md          (managed by Gizlet OS / 系统自动维护)
+      bgm.mp3            (optional single BGM: .mp3, .ogg, or .wav / 单曲背景音乐)
+      bgm/               (optional playlist folder; plays in alphabetical order / 多曲循环目录)
+        01-shop.mp3
+        02-plaza.ogg
+      sfx/               (optional UI sound overrides: .wav, .ogg, or .mp3 / 界面音效目录)
+        move.wav
+        confirm.wav
+        back.wav
+        open.wav
+        close.wav
+        on.wav
+        off.wav
+        edge.wav
+        tab.wav
+        volume.wav
+        launch.wav
+    ```
+
+    ## Background Music (BGM) / 背景音乐
+
+    - **Single track / 单曲循环**: Put `bgm.mp3`, `bgm.ogg`, or `bgm.wav` directly in `shared/launcher/` (priority: `.mp3` > `.ogg` > `.wav`).
+    - **Playlist / 多曲轮播**: Put `.mp3`, `.ogg`, or `.wav` files in `shared/launcher/bgm/` (used when no root `bgm.*` file is present; played in alphabetical order, up to 64 tracks).
+    - **Limit / 限制**: Max 24 MB per file. Unreadable files are skipped; if none can play, the built-in BGM plays instead.
+
+    ## UI Sound Effects (SFX) / 界面音效
+
+    Place matching files in `shared/launcher/sfx/` (or directly in `shared/launcher/`). Priority per cue: `.wav` > `.ogg` > `.mp3`.
+
+    | File / 文件名 | Trigger / 触发场景 |
+    | --- | --- |
+    | `move` | Move focus / 移动焦点 |
+    | `confirm` | Confirm (`A`) / 确认（A 键） |
+    | `back` | Go back (`B`) / 返回（B 键） |
+    | `open` | Open drawer or menu / 打开抽屉或菜单 |
+    | `close` | Close drawer or menu / 关闭抽屉或菜单 |
+    | `on` | Toggle on / 开关打开 |
+    | `off` | Toggle off / 开关关闭 |
+    | `edge` | Hit list edge / 到达列表边缘 |
+    | `tab` | Switch tab (`L1` / `R1`) / 切换标签页（L1 / R1） |
+    | `volume` | Volume feedback / 音量调节反馈 |
+    | `launch` | Launch app or game / 启动游戏或应用 |
+
+    - **Limits / 限制**: Max 1 MB and 3 seconds per file. `.wav` gives the lowest latency.
+    - **Formats / 支持格式**: `.wav`, `.ogg`, `.mp3` (case-insensitive; `.flac` and `.m4a` are not supported).
+    - **Reset / 恢复默认**: Delete any custom file and restart the launcher (or open and close an app) to restore the built-in sound.
+
+    Full guide / 完整教程: https://gizlet.io/blog/custom-launcher-audio
+
+    """
+    public static let launcherReadmeData = Data(launcherReadmeText.utf8)
+
     /// Computed geometry for an exFAT volume.
     public struct Geometry: Equatable, Sendable {
         public let partitionOffset: UInt64
@@ -27,6 +96,9 @@ public enum ExFATFormatter {
         public let upcaseClusters: UInt32
         public let rootCluster: UInt32
         public let directoryClusters: [UInt32]
+        /// Optional `shared/launcher/` directory cluster and its `README.md` file cluster.
+        public let launcherCluster: UInt32?
+        public let launcherReadmeCluster: UInt32?
         public let allocatedClusters: UInt32
 
         /// Byte offset of `cluster` (2-based) relative to the start of the partition.
@@ -137,7 +209,8 @@ public enum ExFATFormatter {
     /// Computes exFAT volume geometry for a partition of `volumeLength` 512-byte sectors at
     /// `partitionOffset` sectors from disk byte 0. Returns `nil` if the partition is too small.
     public static func geometry(partitionOffset: UInt64, volumeLength: UInt64,
-                                directoryCount: Int = defaultDirectories.count) -> Geometry? {
+                                directoryCount: Int = defaultDirectories.count,
+                                includeLauncherReadme: Bool = true) -> Geometry? {
         guard volumeLength >= 256, directoryCount >= 0 else { return nil }
         let spcShift = sectorsPerClusterShift(forSectors: volumeLength)
         let spc = UInt64(1) << UInt64(spcShift)
@@ -180,7 +253,8 @@ public enum ExFATFormatter {
         let bitmapClusters64 = (bitmapBytes + clusterBytes - 1) / clusterBytes
         let upcaseBytes = UInt64(UpcaseTable.shared.encoded.count)
         let upcaseClusters64 = (upcaseBytes + clusterBytes - 1) / clusterBytes
-        let allocated64 = bitmapClusters64 + upcaseClusters64 + 1 + UInt64(directoryCount)
+        let extraLauncherClusters: UInt64 = includeLauncherReadme ? 2 : 0
+        let allocated64 = bitmapClusters64 + upcaseClusters64 + 1 + UInt64(directoryCount) + extraLauncherClusters
         guard clusterCount64 >= allocated64 + 1 else { return nil }
 
         let bitmapClusters = UInt32(bitmapClusters64)
@@ -188,6 +262,8 @@ public enum ExFATFormatter {
         let upcaseClusters = UInt32(upcaseClusters64)
         let rootCluster = upcaseStart + upcaseClusters
         let dirClusters = (0..<directoryCount).map { rootCluster + 1 + UInt32($0) }
+        let launcherCluster: UInt32? = includeLauncherReadme ? (rootCluster + 1 + UInt32(directoryCount)) : nil
+        let launcherReadmeCluster: UInt32? = launcherCluster.map { $0 + 1 }
 
         return Geometry(
             partitionOffset: partitionOffset,
@@ -205,13 +281,17 @@ public enum ExFATFormatter {
             upcaseClusters: upcaseClusters,
             rootCluster: rootCluster,
             directoryClusters: dirClusters,
+            launcherCluster: launcherCluster,
+            launcherReadmeCluster: launcherReadmeCluster,
             allocatedClusters: UInt32(allocated64)
         )
     }
 
     /// Exact free bytes available in a freshly formatted exFAT partition of `sectors` 512-byte sectors.
-    public static func freeBytes(sectors: UInt64, directoryCount: Int = defaultDirectories.count) -> UInt64? {
-        geometry(partitionOffset: 0, volumeLength: sectors, directoryCount: directoryCount)?.freeBytes
+    public static func freeBytes(sectors: UInt64, directoryCount: Int = defaultDirectories.count,
+                                 includeLauncherReadme: Bool = true) -> UInt64? {
+        geometry(partitionOffset: 0, volumeLength: sectors, directoryCount: directoryCount,
+                 includeLauncherReadme: includeLauncherReadme)?.freeBytes
     }
 
     /// Result metadata from formatting an exFAT partition.
@@ -275,9 +355,15 @@ public enum ExFATFormatter {
                 throw FlashError.write("Invalid exFAT initial directory name")
             }
         }
+        let sharedIndex = directories.firstIndex { $0.caseInsensitiveCompare("shared") == .orderedSame }
+        let includeLauncherReadme = sharedIndex != nil
         guard let geom = geometry(partitionOffset: partitionStartSector, volumeLength: volumeLengthSectors,
-                                  directoryCount: directories.count) else {
+                                  directoryCount: directories.count,
+                                  includeLauncherReadme: includeLauncherReadme) else {
             throw FlashError.write("Partition 4 is too small to format as exFAT")
+        }
+        guard !includeLauncherReadme || UInt64(launcherReadmeData.count) <= geom.clusterBytes else {
+            throw FlashError.write("Launcher README exceeds exFAT cluster size")
         }
 
         let serial = volumeSerial ?? randomNonZeroSerial()
@@ -287,6 +373,37 @@ public enum ExFATFormatter {
         let upcase = buildUpcaseClusterData(geometry: geom)
         let rootDir = buildRootDirectory(geometry: geom, volumeLabel: volumeLabel, directories: directories, date: date)
         let emptyCluster = Data(count: Int(geom.clusterBytes))
+        let timestamp = dosTimestampUTC(date)
+        let upcaseTable = UpcaseTable.shared
+        let sharedDirData: Data? = geom.launcherCluster.map { launcherCluster in
+            var cluster = Data(count: Int(geom.clusterBytes))
+            let entrySet = buildDirectoryEntrySet(
+                name: "launcher",
+                firstCluster: launcherCluster,
+                clusterBytes: geom.clusterBytes,
+                timestamp: timestamp,
+                upcase: upcaseTable
+            )
+            cluster.replaceSubrange(0..<entrySet.count, with: entrySet)
+            return cluster
+        }
+        let launcherDirData: Data? = geom.launcherReadmeCluster.map { readmeCluster in
+            var cluster = Data(count: Int(geom.clusterBytes))
+            let entrySet = buildFileEntrySet(
+                name: "README.md",
+                firstCluster: readmeCluster,
+                dataLength: UInt64(launcherReadmeData.count),
+                timestamp: timestamp,
+                upcase: upcaseTable
+            )
+            cluster.replaceSubrange(0..<entrySet.count, with: entrySet)
+            return cluster
+        }
+        let readmeClusterData: Data? = geom.launcherReadmeCluster.map { _ in
+            var cluster = Data(count: Int(geom.clusterBytes))
+            cluster.replaceSubrange(0..<launcherReadmeData.count, with: launcherReadmeData)
+            return cluster
+        }
 
         // 1. Main Boot Region (sectors 0..11) + Backup Boot Region (sectors 12..23) = 12 KiB (4 KiB aligned).
         var bothBootRegions = Data(capacity: bootRegion.count * 2)
@@ -316,10 +433,19 @@ public enum ExFATFormatter {
         let rootOffset = partitionByteOffset + geom.clusterOffset(geom.rootCluster)
         try writeAligned(descriptor, at: rootOffset, data: rootDir, blockSize: blockSize)
 
-        // 6. Empty clusters for each pre-created top-level directory (`apps/`, `shared/`).
-        for cluster in geom.directoryClusters {
+        // 6. Initial top-level directory clusters (`apps/`, `shared/`) plus `shared/launcher/README.md`.
+        for (index, cluster) in geom.directoryClusters.enumerated() {
             let dirOffset = partitionByteOffset + geom.clusterOffset(cluster)
-            try writeAligned(descriptor, at: dirOffset, data: emptyCluster, blockSize: blockSize)
+            let data = (index == sharedIndex ? sharedDirData : nil) ?? emptyCluster
+            try writeAligned(descriptor, at: dirOffset, data: data, blockSize: blockSize)
+        }
+        if let launcherCluster = geom.launcherCluster, let launcherDirData {
+            try writeAligned(descriptor, at: partitionByteOffset + geom.clusterOffset(launcherCluster),
+                             data: launcherDirData, blockSize: blockSize)
+        }
+        if let readmeCluster = geom.launcherReadmeCluster, let readmeClusterData {
+            try writeAligned(descriptor, at: partitionByteOffset + geom.clusterOffset(readmeCluster),
+                             data: readmeClusterData, blockSize: blockSize)
         }
 
         // Flush to media and read back EVERY written metadata region before committing the MBR entry.
@@ -335,7 +461,21 @@ public enum ExFATFormatter {
         try verifyAligned(descriptor, at: rootOffset, expected: rootDir, blockSize: blockSize, label: "exFAT root directory")
         for (index, cluster) in geom.directoryClusters.enumerated() {
             let dirOffset = partitionByteOffset + geom.clusterOffset(cluster)
-            try verifyZeroRange(descriptor, at: dirOffset, length: geom.clusterBytes, blockSize: blockSize, label: "exFAT directory \(directories[index])")
+            if index == sharedIndex, let sharedDirData {
+                try verifyAligned(descriptor, at: dirOffset, expected: sharedDirData, blockSize: blockSize,
+                                  label: "exFAT directory \(directories[index])")
+            } else {
+                try verifyZeroRange(descriptor, at: dirOffset, length: geom.clusterBytes, blockSize: blockSize,
+                                    label: "exFAT directory \(directories[index])")
+            }
+        }
+        if let launcherCluster = geom.launcherCluster, let launcherDirData {
+            try verifyAligned(descriptor, at: partitionByteOffset + geom.clusterOffset(launcherCluster),
+                              expected: launcherDirData, blockSize: blockSize, label: "exFAT directory shared/launcher")
+        }
+        if let readmeCluster = geom.launcherReadmeCluster, let readmeClusterData {
+            try verifyAligned(descriptor, at: partitionByteOffset + geom.clusterOffset(readmeCluster),
+                              expected: readmeClusterData, blockSize: blockSize, label: "exFAT file shared/launcher/README.md")
         }
 
         return FormatResult(geometry: geom, volumeSerial: serial, volumeLabel: volumeLabel)
@@ -430,6 +570,12 @@ public enum ExFATFormatter {
         for cluster in geom.directoryClusters {
             writeChain(start: cluster, count: 1)
         }
+        if let launcherCluster = geom.launcherCluster {
+            writeChain(start: launcherCluster, count: 1)
+        }
+        if let readmeCluster = geom.launcherReadmeCluster {
+            writeChain(start: readmeCluster, count: 1)
+        }
         return fat
     }
 
@@ -498,9 +644,22 @@ public enum ExFATFormatter {
         return cluster
     }
 
-    /// Builds a File (0x85) + Stream Extension (0xC0) + File Name (0xC1...) entry set for an empty directory.
+    /// Builds a File (0x85) + Stream Extension (0xC0) + File Name (0xC1...) entry set for a directory.
     static func buildDirectoryEntrySet(name: String, firstCluster: UInt32, clusterBytes: UInt64,
                                        timestamp: UInt32, upcase: UpcaseTable) -> Data {
+        buildEntrySet(name: name, fileAttributes: 0x0010, firstCluster: firstCluster,
+                      dataLength: clusterBytes, timestamp: timestamp, upcase: upcase)
+    }
+
+    /// Builds a File (0x85) + Stream Extension (0xC0) + File Name (0xC1...) entry set for a regular file.
+    static func buildFileEntrySet(name: String, firstCluster: UInt32, dataLength: UInt64,
+                                  timestamp: UInt32, upcase: UpcaseTable) -> Data {
+        buildEntrySet(name: name, fileAttributes: 0x0020, firstCluster: firstCluster,
+                      dataLength: dataLength, timestamp: timestamp, upcase: upcase)
+    }
+
+    private static func buildEntrySet(name: String, fileAttributes: UInt16, firstCluster: UInt32,
+                                      dataLength: UInt64, timestamp: UInt32, upcase: UpcaseTable) -> Data {
         let nameUnits = Array(name.utf16)
         let nameEntryCount = (nameUnits.count + 14) / 15
         let secondaryCount = 1 + nameEntryCount
@@ -510,7 +669,7 @@ public enum ExFATFormatter {
         set[0] = 0x85
         set[1] = UInt8(secondaryCount)
         // Bytes 2..3: SetChecksum (computed below)
-        putLE16(&set, 4, 0x0010) // FileAttributes: Directory
+        putLE16(&set, 4, fileAttributes)
         putLE32(&set, 8, timestamp)  // CreateTimestamp
         putLE32(&set, 12, timestamp) // LastModifiedTimestamp
         putLE32(&set, 16, timestamp) // LastAccessedTimestamp
@@ -526,9 +685,9 @@ public enum ExFATFormatter {
         set[s1 + 1] = 0x01 // GeneralSecondaryFlags: AllocationPossible = 1, NoFatChain = 0
         set[s1 + 3] = UInt8(nameUnits.count)
         putLE16(&set, s1 + 4, upcase.nameHash(name))
-        putLE64(&set, s1 + 8, clusterBytes)  // ValidDataLength == DataLength for directories
+        putLE64(&set, s1 + 8, dataLength)  // ValidDataLength
         putLE32(&set, s1 + 20, firstCluster)
-        putLE64(&set, s1 + 24, clusterBytes) // DataLength
+        putLE64(&set, s1 + 24, dataLength) // DataLength
 
         // Secondary 2..N: File Name Directory Entries (0xC1, §7.7)
         for entryIdx in 0..<nameEntryCount {
