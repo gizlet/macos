@@ -134,6 +134,85 @@ struct UsbRelayTests {
         #expect(echoed == Data("ping-over-usb-relay".utf8))
     }
 
+    @Test func scopedIPv6LinkLocalRelayBypassesNetworkFrameworkCachePoisoning() async throws {
+        // Bind a mock handheld relay server on [fe80::1%lo0]:0.
+        let (relayPort, serverResult) = try startMockHandheldRelayV6LinkLocal(interface: "lo0", blockedPort: 8080)
+
+        // Poison Apple Network.framework's process-global nw_association cache for
+        // (fe80::1, relayPort) with an unscoped NWConnection (which previously
+        // caused scoped NWConnections to fe80::2%enX:4438 to stall or inherit a
+        // dead interface path).
+        await poisonNetworkFrameworkCache(ipv6: "fe80::1", port: relayPort)
+
+        let scopedV6 = try #require(IPv6Address("fe80::1%lo0"))
+        let ackBox = Box<UsbRelayProto.HelloAck?>(nil)
+        let session = UsbRelaySession(
+            endpoint: .hostPort(host: .ipv6(scopedV6), port: NWEndpoint.Port(rawValue: relayPort)!),
+            hostName: "Test Mac",
+            shareInternet: true
+        ) { event in
+            if case .handshake(let ack) = event {
+                ackBox.value = ack
+            }
+        }
+        session.start()
+        defer { session.stop() }
+
+        let outcome = try await serverResult.value
+        #expect(outcome.hello.host == "Test Mac")
+        #expect(outcome.blockedStatus == UsbRelayProto.ackBlocked)
+        #expect(outcome.pongStreamID == 77)
+        #expect(ackBox.value?.hostname == "r36-v6-test")
+    }
+
+    @Test func unscopedIPv6LinkLocalEndpointFailsImmediately() async throws {
+        let unscoped = try #require(IPv6Address("fe80::2"))
+        let sessionBox = Box<UsbRelaySession?>(nil)
+        let closedReason: String? = await withCheckedContinuation { continuation in
+            let resumed = Box(false)
+            let session = UsbRelaySession(
+                endpoint: .hostPort(host: .ipv6(unscoped), port: NWEndpoint.Port(rawValue: UsbRelayProto.port)!),
+                hostName: "Test Mac",
+                shareInternet: false
+            ) { event in
+                if case .closed(let reason) = event {
+                    let shouldResume = resumed.swap(true) == false
+                    if shouldResume {
+                        continuation.resume(returning: reason)
+                    }
+                }
+            }
+            sessionBox.value = session
+            session.start()
+        }
+        sessionBox.value?.stop()
+        sessionBox.value = nil
+        #expect(closedReason?.contains("interface scope") == true)
+    }
+
+    @Test func scopedIPv6LinkLocalEchoHandlesMultiChunkPayload() async throws {
+        let echoPort = try startEchoServer()
+        let payload = Data((0..<(96 * 1024)).map { UInt8($0 & 0xFF) })
+        let (relayPort, serverResult) = try startEchoRelayCheckV6LinkLocal(
+            interface: "lo0",
+            echoPort: echoPort,
+            payload: payload
+        )
+
+        let scopedV6 = try #require(IPv6Address("fe80::1%lo0"))
+        let session = UsbRelaySession(
+            endpoint: .hostPort(host: .ipv6(scopedV6), port: NWEndpoint.Port(rawValue: relayPort)!),
+            hostName: "Test Mac",
+            shareInternet: true
+        ) { _ in }
+        session.allowLoopbackForTests = true
+        session.start()
+        defer { session.stop() }
+
+        let echoed = try await serverResult.value
+        #expect(echoed == payload)
+    }
+
     // MARK: Test helpers
 
     private final class Box<T>: @unchecked Sendable {
@@ -143,6 +222,13 @@ struct UsbRelayTests {
         var value: T {
             get { lock.withLock { storage } }
             set { lock.withLock { storage = newValue } }
+        }
+        func swap(_ newValue: T) -> T {
+            lock.withLock {
+                let old = storage
+                storage = newValue
+                return old
+            }
         }
     }
 
@@ -328,5 +414,205 @@ struct UsbRelayTests {
             }
         }
         return UInt16(bigEndian: sa.sin_port)
+    }
+
+    private func bindIPv6LinkLocalTCP(interface: String) throws -> (Int32, UInt16) {
+        let ifIndex = if_nametoindex(interface)
+        guard ifIndex != 0 else { throw NSError(domain: "if_nametoindex", code: Int(errno)) }
+        let fd = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: "socket6", code: Int(errno)) }
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var sa = sockaddr_in6()
+        sa.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        sa.sin6_family = sa_family_t(AF_INET6)
+        sa.sin6_port = 0
+        sa.sin6_scope_id = ifIndex
+        guard inet_pton(AF_INET6, "fe80::1", &sa.sin6_addr) == 1 else {
+            Darwin.close(fd)
+            throw NSError(domain: "inet_pton", code: 1)
+        }
+        let rc = withUnsafePointer(to: &sa) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        guard rc == 0, listen(fd, 4) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: "bind6", code: Int(err))
+        }
+        var bound = sockaddr_in6()
+        var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
+        _ = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        return (fd, UInt16(bigEndian: bound.sin6_port))
+    }
+
+    private func poisonNetworkFrameworkCache(ipv6: String, port: UInt16) async {
+        guard let v6 = IPv6Address(ipv6), let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let done = Box(false)
+            let queue = DispatchQueue(label: "io.gizlet.macos.test.nw-poison")
+            let conn = NWConnection(to: .hostPort(host: .ipv6(v6), port: nwPort), using: .tcp)
+            let finish: @Sendable () -> Void = {
+                if done.swap(true) == false {
+                    conn.cancel()
+                    continuation.resume()
+                }
+            }
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .waiting, .ready, .failed:
+                    finish()
+                default:
+                    break
+                }
+            }
+            conn.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 1) { finish() }
+        }
+    }
+
+    private func startMockHandheldRelayV6LinkLocal(interface: String, blockedPort: UInt16) throws -> (UInt16, Task<MockRelayOutcome, Error>) {
+        let (fd, port) = try bindIPv6LinkLocalTCP(interface: interface)
+        let task = Task.detached { () throws -> MockRelayOutcome in
+            defer { Darwin.close(fd) }
+            let client = accept(fd, nil, nil)
+            guard client >= 0 else { throw NSError(domain: "test", code: 21) }
+            defer { Darwin.close(client) }
+
+            var queue: [UsbRelayProto.Frame] = []
+            var decoder = UsbRelayProto.FrameDecoder()
+            func nextFrame() throws -> UsbRelayProto.Frame {
+                if !queue.isEmpty { return queue.removeFirst() }
+                while true {
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    let n = recv(client, &buf, buf.count, 0)
+                    guard n > 0 else { throw NSError(domain: "test", code: 22) }
+                    queue.append(contentsOf: decoder.append(Data(buf[0..<n])))
+                    if !queue.isEmpty { return queue.removeFirst() }
+                }
+            }
+            func writeFrame(_ f: UsbRelayProto.Frame) throws {
+                let d = f.encode()
+                try d.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var offset = 0
+                    while offset < raw.count {
+                        let sent = send(client, base.advanced(by: offset), raw.count - offset, 0)
+                        guard sent > 0 else { throw NSError(domain: "test", code: 23) }
+                        offset += sent
+                    }
+                }
+            }
+
+            let helloFrame = try nextFrame()
+            #expect(helloFrame.type == UsbRelayProto.typeHello)
+            let hello = try JSONDecoder().decode(UsbRelayProto.Hello.self, from: helloFrame.payload)
+
+            let ack = UsbRelayProto.HelloAck(
+                hostname: "r36-v6-test", model: "R36MAX2", signedIn: false,
+                keyPrefix: "", ipv4: "169.254.1.2", ipv6LL: "fe80::1"
+            )
+            try writeFrame(try .helloAck(ack))
+
+            let target = UsbRelayProto.TargetAddress(host: .ipv4(127, 0, 0, 1), port: blockedPort)
+            try writeFrame(UsbRelayProto.Frame(type: UsbRelayProto.typeTcpOpen, streamID: 1, payload: target.encode()))
+            var blockedStatus: UInt8 = 255
+            while true {
+                let f = try nextFrame()
+                if f.type == UsbRelayProto.typeTcpOpenAck && f.streamID == 1 {
+                    blockedStatus = f.payload.first ?? 255
+                    break
+                }
+            }
+
+            try writeFrame(.ping(77))
+            var pongID: UInt32 = 0
+            while true {
+                let f = try nextFrame()
+                if f.type == UsbRelayProto.typePong {
+                    pongID = f.streamID
+                    break
+                }
+            }
+            return MockRelayOutcome(hello: hello, blockedStatus: blockedStatus, pongStreamID: pongID)
+        }
+        return (port, task)
+    }
+
+    private func startEchoRelayCheckV6LinkLocal(interface: String, echoPort: UInt16, payload: Data) throws -> (UInt16, Task<Data, Error>) {
+        let (fd, port) = try bindIPv6LinkLocalTCP(interface: interface)
+        let task = Task.detached { () throws -> Data in
+            defer { Darwin.close(fd) }
+            let client = accept(fd, nil, nil)
+            guard client >= 0 else { throw NSError(domain: "test", code: 30) }
+            defer { Darwin.close(client) }
+
+            var queue: [UsbRelayProto.Frame] = []
+            var decoder = UsbRelayProto.FrameDecoder()
+            func nextFrame() throws -> UsbRelayProto.Frame {
+                if !queue.isEmpty { return queue.removeFirst() }
+                while true {
+                    var buf = [UInt8](repeating: 0, count: 16_384)
+                    let n = recv(client, &buf, buf.count, 0)
+                    guard n > 0 else { throw NSError(domain: "test", code: 31) }
+                    queue.append(contentsOf: decoder.append(Data(buf[0..<n])))
+                    if !queue.isEmpty { return queue.removeFirst() }
+                }
+            }
+            func writeFrame(_ f: UsbRelayProto.Frame) throws {
+                let d = f.encode()
+                try d.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var offset = 0
+                    while offset < raw.count {
+                        let sent = send(client, base.advanced(by: offset), raw.count - offset, 0)
+                        guard sent > 0 else { throw NSError(domain: "test", code: 32) }
+                        offset += sent
+                    }
+                }
+            }
+
+            _ = try nextFrame() // HELLO
+            try writeFrame(try .helloAck(UsbRelayProto.HelloAck(
+                hostname: "r36-v6-echo", model: "R36S", signedIn: false, keyPrefix: "", ipv4: nil, ipv6LL: "fe80::1"
+            )))
+
+            let target = UsbRelayProto.TargetAddress(host: .ipv4(127, 0, 0, 1), port: echoPort)
+            try writeFrame(UsbRelayProto.Frame(type: UsbRelayProto.typeTcpOpen, streamID: 5, payload: target.encode()))
+            while true {
+                let f = try nextFrame()
+                if f.type == UsbRelayProto.typeTcpOpenAck && f.streamID == 5 {
+                    #expect(f.payload.first == UsbRelayProto.ackOk)
+                    break
+                }
+            }
+
+            let writer = Task.detached { () throws -> Void in
+                var sentOffset = 0
+                while sentOffset < payload.count {
+                    let end = min(sentOffset + UsbRelayProto.maxChunk, payload.count)
+                    try writeFrame(.tcpData(streamID: 5, data: Data(payload[sentOffset..<end]), fin: false))
+                    sentOffset = end
+                }
+            }
+
+            var received = Data()
+            while received.count < payload.count {
+                let f = try nextFrame()
+                if f.type == UsbRelayProto.typeTcpData && f.streamID == 5 {
+                    received.append(f.payload)
+                }
+            }
+            try await writer.value
+            try writeFrame(.tcpClose(streamID: 5))
+            return received
+        }
+        return (port, task)
     }
 }
