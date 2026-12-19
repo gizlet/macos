@@ -71,6 +71,7 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
     public var tiers: [String]?
     public var downloads: Int?
     public var visibility: String?
+    public var hero: Bool?
     public var shareURL: URL?
     /// Each channel's newest release; nil from a Store that does not know channels.
     public var channels: StoreChannels?
@@ -80,7 +81,7 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
                 kind: String? = nil, category: String? = nil, platform: String? = nil,
                 tags: [String]? = nil, color: String? = nil, iconURL: URL? = nil, coverURL: URL? = nil,
                 version: String? = nil, tag: String? = nil, targets: [String]? = nil, tiers: [String]? = nil,
-                downloads: Int? = nil, visibility: String? = nil, shareURL: URL? = nil,
+                downloads: Int? = nil, visibility: String? = nil, hero: Bool? = nil, shareURL: URL? = nil,
                 channels: StoreChannels? = nil) {
         self.repo = repo
         self.appID = appID
@@ -101,12 +102,13 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
         self.tiers = tiers
         self.downloads = downloads
         self.visibility = visibility
+        self.hero = hero
         self.shareURL = shareURL
         self.channels = channels
     }
 
     enum CodingKeys: String, CodingKey {
-        case repo, name, names, description, descriptions, kind, category, platform, tags, color, version, tag, targets, tiers, downloads, visibility, channels
+        case repo, name, names, description, descriptions, kind, category, platform, tags, color, version, tag, targets, tiers, downloads, visibility, hero, channels
         case appID = "id"
         case iconURL = "icon_url"
         case coverURL = "cover_url"
@@ -567,15 +569,16 @@ public struct StoreClient: Sendable {
         rewrite(try await get("/v1/featured", catalogQuery))
     }
 
-    /// Listed gizlets, optionally of one category (`game` or `app`), game platform, mark (such as `scanned`), and matching words.
+    /// Listed gizlets, optionally filtered by category (`game` or `app`), game platform, mark (`scanned`), `hero`, and search words.
     /// Leave sorting to the Store (`default`) unless a caller requests a different order.
-    public func browse(category: String? = nil, platform: String? = nil, mark: String? = nil, words: String? = nil, sort: String? = nil) async throws -> [StoreSummary] {
+    public func browse(category: String? = nil, platform: String? = nil, mark: String? = nil, hero: Bool? = nil, words: String? = nil, sort: String? = nil, limit: Int = 48) async throws -> [StoreSummary] {
         struct Page: Decodable { var gizlets: [StoreSummary] }
-        var query = catalogQuery + [URLQueryItem(name: "limit", value: "48")]
+        var query = catalogQuery + [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 100)))]
         if let sort { query.append(URLQueryItem(name: "sort", value: sort)) }
         if let category { query.append(URLQueryItem(name: "category", value: category)) }
         if let platform { query.append(URLQueryItem(name: "platform", value: platform)) }
         if let mark { query.append(URLQueryItem(name: "mark", value: mark)) }
+        if let hero { query.append(URLQueryItem(name: "hero", value: hero ? "1" : "0")) }
         if let words = words?.trimmingCharacters(in: .whitespacesAndNewlines), !words.isEmpty {
             query.append(URLQueryItem(name: "q", value: words))
         }
