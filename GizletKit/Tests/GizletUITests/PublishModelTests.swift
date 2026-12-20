@@ -1135,11 +1135,19 @@ let snailKey = "gizlet.io/idy/rocket-snail"
                 let platform = query.first(where: { $0.name == "platform" })?.value
                 let hero = query.first(where: { $0.name == "hero" })?.value
                 if hero == "1" {
+                    if query.contains(URLQueryItem(name: "cursor", value: "second")) {
+                        return (200, """
+                            {"gizlets":[
+                              {"repo":"github.com/gizlet/HERO-GAME","id":"io.gizlet.hero","name":"Duplicate","hero":true},
+                              {"repo":"gizlet.io/dev/second","id":"io.gizlet.second","name":"Second","kind":"service","hero":true}
+                            ]}
+                            """)
+                    }
                     return (200, """
                         {"gizlets":[
                           {"repo":"github.com/gizlet/rt","id":"io.gizlet.rt","name":"RT","kind":"runtime","category":"app","hero":true},
                           {"repo":"github.com/gizlet/hero-game","id":"io.gizlet.hero","name":"Hero","kind":"app","category":"game","hero":true}
-                        ]}
+                        ],"next_cursor":"second"}
                         """)
                 }
                 if category == nil {
@@ -1202,7 +1210,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
             let items = req.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
             return items.contains { $0.name == "mark" }
         })
-        #expect(model.storeModel.featured?.hero.map(\.repo) == ["github.com/gizlet/hero-game"])
+        #expect(model.storeModel.featured?.hero.map(\.repo) == ["github.com/gizlet/hero-game", "gizlet.io/dev/second"])
         #expect(model.storeModel.featured?.sections.map(\.id) == ["games", "apps"])
         #expect(model.storeModel.featured?.sections.first?.gizlets.map(\.repo) == ["github.com/gizlet/legacy-game", "github.com/gizlet/port-game", "github.com/gizlet/pm-game"])
         #expect(model.storeModel.featured?.sections.last?.gizlets.map(\.repo) == ["github.com/gizlet/plain-app", "github.com/gizlet/nes-app"])
@@ -1259,6 +1267,26 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(Localizer(language: .chinese).gamePlatform(.port) == "移植")
         #expect(Localizer(language: .japanese).gamePlatform(.port) == "移植")
         #expect(Localizer(language: .traditionalChinese).gamePlatform(.port) == "移植")
+    }
+
+    @Test func discoverFallsBackWhenTheSiteIgnoresHeroFiltering() async throws {
+        let host = "\(UUID().uuidString.lowercased()).test"
+        let session = PublishSiteProtocol.serve(host) { _ in
+            (200, """
+                {"gizlets":[
+                  {"repo":"github.com/dev/first","id":"dev.first","name":"First","hero":false,"awesome":true},
+                  {"repo":"github.com/dev/second","id":"dev.second","name":"Second"},
+                  {"repo":"github.com/dev/third","id":"dev.third","name":"Third"},
+                  {"repo":"github.com/dev/fourth","id":"dev.fourth","name":"Fourth"}
+                ]}
+                """)
+        }
+        let client = StoreClient(api: URL(string: "https://\(host)/api")!, session: session)
+        let heroes = try await client.discoverHeroes()
+        let top = try await client.browse()
+        let discover = StoreModel.makeDiscover(hero: heroes, featured: top, games: [], apps: [])
+        #expect(heroes.isEmpty)
+        #expect(discover.hero.map(\.name) == ["First", "Second", "Third"])
     }
 
     @Test func makeDiscoverUsesTopThreeAndOmitsStaffPicks() throws {

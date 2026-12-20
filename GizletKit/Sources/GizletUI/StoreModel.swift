@@ -102,17 +102,16 @@ public final class StoreModel {
                 }
             }
             do {
-                async let hero = try? client.browse(hero: true, limit: 50)
+                async let hero = client.discoverHeroes()
                 async let top = client.browse()
                 async let games = client.browse(category: Shelf.games.rawValue)
                 async let apps = client.browse(category: Shelf.apps.rawValue)
                 let loaded = try await (hero, top, games, apps)
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                let heroItems = (loaded.0 ?? []).filter { !$0.isRuntime }
                 let topItems = loaded.1.filter { !$0.isRuntime }
                 let gameItems = loaded.2.filter { !$0.isRuntime }
                 let appItems = loaded.3.filter { !$0.isRuntime }
-                self.featured = Self.makeDiscover(hero: heroItems, featured: topItems, games: gameItems, apps: appItems)
+                self.featured = Self.makeDiscover(hero: loaded.0, featured: topItems, games: gameItems, apps: appItems)
                 shelves[.games] = gameItems
                 shelves[.apps] = appItems
                 platformItems = [:]
