@@ -561,7 +561,11 @@ public struct StoreClient: Sendable {
     /// every card its `channels`; `hosted=1` lists hosted gizlets
     /// (`gizlet.io/<owner>/<slug>`), which this Launcher installs.
     private var catalogQuery: [URLQueryItem] {
-        [URLQueryItem(name: "kind", value: "app"), URLQueryItem(name: "channel", value: StoreChannel.dev.rawValue),
+        [URLQueryItem(name: "kind", value: "app")] + listingQuery
+    }
+
+    private var listingQuery: [URLQueryItem] {
+        [URLQueryItem(name: "channel", value: StoreChannel.dev.rawValue),
          URLQueryItem(name: "hosted", value: "1"), URLQueryItem(name: "split", value: "2")]
     }
 
@@ -584,6 +588,37 @@ public struct StoreClient: Sendable {
         }
         let page: Page = try await get("/v1/gizlets", query)
         return page.gizlets.map(rewrite)
+    }
+
+    /// All marked slides in Store order, including services. A failed page leaves
+    /// earlier slides available, and an empty result lets Discover use its fallback.
+    public func discoverHeroes() async throws -> [StoreSummary] {
+        struct Page: Decodable {
+            var gizlets: [StoreSummary]
+            var nextCursor: String?
+            enum CodingKeys: String, CodingKey { case gizlets, nextCursor = "next_cursor" }
+        }
+        let base = listingQuery + [URLQueryItem(name: "limit", value: "50"), URLQueryItem(name: "hero", value: "1")]
+        var query = base
+        var visited = Set<String>()
+        var slides: [StoreSummary] = []
+        while true {
+            try Task.checkCancellation()
+            let page: Page
+            do {
+                page = try await get("/v1/gizlets", query)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                break
+            }
+            // Older sites may ignore the hero filter and return the whole catalog.
+            slides += page.gizlets.filter { $0.hero == true && !$0.isRuntime }.map(rewrite)
+            guard let next = page.nextCursor, !next.isEmpty, visited.insert(next).inserted else { break }
+            query = base + [URLQueryItem(name: "cursor", value: next)]
+        }
+        try Task.checkCancellation()
+        return slides
     }
 
     public func search(_ words: String) async throws -> [StoreSummary] {
@@ -744,6 +779,10 @@ public struct StoreClient: Sendable {
     private func get<T: Decodable>(_ path: String, _ query: [URLQueryItem]) async throws -> T {
         var components = URLComponents(url: api.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { components.queryItems = query }
+        // URLComponents leaves '+' literal, but form-style query parsers read it as a space.
+        if query.contains(where: { $0.name == "cursor" }) {
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
         return try await send(URLRequest(url: components.url!))
     }
 

@@ -46,6 +46,66 @@ import Testing
         #expect(store.origins().isEmpty)
     }
 
+    @Test func discoverFollowsHeroCursorsWithoutChangingOrdinaryBrowse() async throws {
+        let host = testHost()
+        let first = (1...50).map { n in
+            #"{"repo":"github.com/dev/item-\#(n)","id":"dev.item-\#(n)","name":"Item \#(n)","hero":true,"awesome":false}"#
+        }.joined(separator: ",")
+        let pages = Answers([
+            .json(200, #"{"gizlets":[\#(first)],"next_cursor":"a+/=&"}"#),
+            .json(200, #"{"gizlets":[{"repo":"github.com/dev/rt","id":"dev.rt","name":"RT","kind":"runtime","hero":true}],"next_cursor":"b"}"#),
+            .json(200, """
+                {"gizlets":[
+                    {"repo":"github.com/dev/not-marked","id":"dev.no","name":"No","hero":false,"awesome":true},
+                    {"repo":"github.com/dev/legacy","id":"dev.legacy","name":"Legacy"},
+                    {"repo":"gizlet.io/dev/final","id":"dev.final","name":"Last","kind":"service","hero":true}
+                ],"next_cursor":"a+/=&"}
+                """),
+            .error(500, "unexpected_repeat"),
+        ])
+        let session = RouteProtocol.session(host: host) { request in
+            if request.url.query?.contains("hero=1") == true { return pages.next() }
+            return .json(200, #"{"gizlets":[{"repo":"github.com/dev/top","id":"dev.top","name":"Top"}],"next_cursor":"unused"}"#)
+        }
+        let client = StoreClient(api: URL(string: "https://\(host)/api")!, session: session)
+        let slides = try await client.discoverHeroes()
+        #expect(slides.map(\.name) == (1...50).map { "Item \($0)" } + ["Last"])
+        let top = try await client.browse()
+        #expect(top.map(\.name) == ["Top"])
+        let urls = RouteProtocol.requests(to: host).map(\.url)
+        #expect(urls.count == 4)
+        let queries = urls.map { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems ?? [] }
+        for query in queries.prefix(3) {
+            #expect(query.contains(URLQueryItem(name: "hero", value: "1")))
+            #expect(query.contains(URLQueryItem(name: "hosted", value: "1")))
+            #expect(query.contains(URLQueryItem(name: "channel", value: "dev")))
+            #expect(!query.contains { ["mark", "sort", "kind", "category"].contains($0.name) })
+        }
+        #expect(queries.compactMap { $0.first { $0.name == "cursor" }?.value } == ["a+/=&", "b"])
+        #expect(urls.contains { $0.query?.contains("%2B") == true })
+        #expect(queries.last?.contains(URLQueryItem(name: "kind", value: "app")) == true)
+    }
+
+    @Test func discoverKeepsEarlierHeroesOnFailureAndPropagatesCancellation() async throws {
+        let host = testHost()
+        let pages = Answers([
+            .json(200, #"{"gizlets":[{"repo":"github.com/dev/first","id":"dev.first","name":"First","hero":true}],"next_cursor":"more"}"#),
+            .error(503, "offline"),
+        ])
+        let session = RouteProtocol.session(host: host) { _ in pages.next() }
+        let client = StoreClient(api: URL(string: "https://\(host)/api")!, session: session)
+        let slides = try await client.discoverHeroes()
+        #expect(slides.map(\.name) == ["First"])
+        let empty = try await client.discoverHeroes()
+        #expect(empty.isEmpty)
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await client.discoverHeroes()
+        }
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+        #expect(RouteProtocol.requests(to: host).count == 3)
+    }
+
     @Test func rewritesStoreArtworkAndPackageURLsToCurrentSite() async throws {
         let mirrors = try #require(SiteMirrorTable.parse("cn: gizlet.cc"))
         let site = GizletSite.resolve(mirrors: mirrors, preferences: SitePreferences(region: "cn"), location: nil, environment: [:])
