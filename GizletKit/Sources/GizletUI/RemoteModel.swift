@@ -225,6 +225,14 @@ public final class RemoteModel {
         usbMonitor?.setShareInternet(enabled)
     }
 
+    public func setGamepadModeOverUSB(id: String, enabled: Bool) {
+        if let idx = usbHandhelds.firstIndex(where: { $0.id == id }) {
+            guard usbHandhelds[idx].gamepadActive != enabled else { return }
+            usbHandhelds[idx].gamepadActive = enabled
+        }
+        usbMonitor?.setGamepadMode(id: id, enabled: enabled)
+    }
+
     /// The live USB relay connection matching one of the account's handhelds, if plugged in.
     public func usbConnection(for device: AccountDevice) -> UsbHandheld? {
         guard let lan = device.lan else { return nil }

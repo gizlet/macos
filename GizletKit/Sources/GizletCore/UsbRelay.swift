@@ -83,8 +83,11 @@ public enum UsbRelayProto {
             Frame(type: typeHelloAck, payload: try JSONEncoder().encode(msg))
         }
 
-        public static func policyUpdate(shareInternet: Bool) throws -> Frame {
-            Frame(type: typePolicyUpdate, payload: try JSONEncoder().encode(PolicyUpdate(shareInternet: shareInternet)))
+        public static func policyUpdate(shareInternet: Bool, gamepadMode: Bool? = nil) throws -> Frame {
+            Frame(
+                type: typePolicyUpdate,
+                payload: try JSONEncoder().encode(PolicyUpdate(shareInternet: shareInternet, gamepadMode: gamepadMode))
+            )
         }
 
         public static func tcpOpenAck(streamID: UInt32, status: UInt8) -> Frame {
@@ -179,16 +182,21 @@ public enum UsbRelayProto {
         public var keyPrefix: String
         public var ipv4: String?
         public var ipv6LL: String?
+        public var gamepadAvailable: Bool
+        public var gamepadActive: Bool
 
         enum CodingKeys: String, CodingKey {
             case v, hostname, model, ipv4
             case signedIn = "signed_in"
             case keyPrefix = "key_prefix"
             case ipv6LL = "ipv6_ll"
+            case gamepadAvailable = "gamepad_available"
+            case gamepadActive = "gamepad_active"
         }
 
         public init(v: UInt8 = protocolVersion, hostname: String, model: String, signedIn: Bool,
-                    keyPrefix: String, ipv4: String?, ipv6LL: String?) {
+                    keyPrefix: String, ipv4: String?, ipv6LL: String?,
+                    gamepadAvailable: Bool = false, gamepadActive: Bool = false) {
             self.v = v
             self.hostname = hostname
             self.model = model
@@ -196,18 +204,36 @@ public enum UsbRelayProto {
             self.keyPrefix = keyPrefix
             self.ipv4 = ipv4
             self.ipv6LL = ipv6LL
+            self.gamepadAvailable = gamepadAvailable
+            self.gamepadActive = gamepadActive
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            v = try c.decode(UInt8.self, forKey: .v)
+            hostname = try c.decode(String.self, forKey: .hostname)
+            model = try c.decode(String.self, forKey: .model)
+            signedIn = try c.decode(Bool.self, forKey: .signedIn)
+            keyPrefix = try c.decodeIfPresent(String.self, forKey: .keyPrefix) ?? ""
+            ipv4 = try c.decodeIfPresent(String.self, forKey: .ipv4)
+            ipv6LL = try c.decodeIfPresent(String.self, forKey: .ipv6LL)
+            gamepadAvailable = try c.decodeIfPresent(Bool.self, forKey: .gamepadAvailable) ?? false
+            gamepadActive = try c.decodeIfPresent(Bool.self, forKey: .gamepadActive) ?? false
         }
     }
 
     public struct PolicyUpdate: Codable, Equatable, Sendable {
         public var shareInternet: Bool
+        public var gamepadMode: Bool?
 
         enum CodingKeys: String, CodingKey {
             case shareInternet = "share_internet"
+            case gamepadMode = "gamepad_mode"
         }
 
-        public init(shareInternet: Bool) {
+        public init(shareInternet: Bool, gamepadMode: Bool? = nil) {
             self.shareInternet = shareInternet
+            self.gamepadMode = gamepadMode
         }
     }
 
@@ -624,6 +650,31 @@ public enum UsbInterfaceScanner {
     }
 }
 
+// MARK: - USB HID Gamepad SDL mapping
+
+public enum GizletUsbGamepad {
+    public static let vendorID: UInt16 = 0x1D6B
+    public static let productID: UInt16 = 0x0104
+    public static let bcdDevice: UInt16 = 0x0200
+
+    /// Matches the composite CDC-NCM + USB HID Gamepad exposed by Gizlet OS.
+    public static func isMatch(vendor: UInt16, product: UInt16, version: UInt16, name: String) -> Bool {
+        guard vendor == vendorID, product == productID else { return false }
+        return version == bcdDevice || name.lowercased().hasPrefix("gizlet")
+    }
+
+    /// Standard SDL 2/3 controller mapping string matching Gizlet OS's 13-byte HID Gamepad report descriptor.
+    public static func sdlMappingLine(guid: String, name: String, platform: String = "Mac OS X") -> String {
+        let cleanName = name
+            .replacingOccurrences(of: ",", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = cleanName.isEmpty ? "Gizlet Handheld" : cleanName
+        return "\(guid),\(label),a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b8,start:b9,leftstick:b10,rightstick:b11,guide:b12,dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,leftx:a0,lefty:a1,lefttrigger:a2,rightx:a3,righty:a4,righttrigger:a5,platform:\(platform),"
+    }
+}
+
 // MARK: - Discovered USB handheld snapshot
 
 public struct UsbHandheld: Equatable, Identifiable, Sendable {
@@ -637,9 +688,12 @@ public struct UsbHandheld: Equatable, Identifiable, Sendable {
     public var interfaceName: String?
     public var sharingInternet: Bool
     public var connected: Bool
+    public var gamepadAvailable: Bool
+    public var gamepadActive: Bool
 
     public init(id: String, hostname: String, model: String, signedIn: Bool, keyPrefix: String?,
-                ipv4: String?, ipv6LL: String?, interfaceName: String?, sharingInternet: Bool, connected: Bool) {
+                ipv4: String?, ipv6LL: String?, interfaceName: String?, sharingInternet: Bool, connected: Bool,
+                gamepadAvailable: Bool = false, gamepadActive: Bool = false) {
         self.id = id
         self.hostname = hostname
         self.model = model
@@ -650,6 +704,8 @@ public struct UsbHandheld: Equatable, Identifiable, Sendable {
         self.interfaceName = interfaceName
         self.sharingInternet = sharingInternet
         self.connected = connected
+        self.gamepadAvailable = gamepadAvailable
+        self.gamepadActive = gamepadActive
     }
 
     public var displayName: String {
@@ -1172,6 +1228,15 @@ public final class UsbRelaySession: @unchecked Sendable {
         }
     }
 
+    public func setGamepadMode(_ enabled: Bool) {
+        queue.async { [weak self] in
+            guard let self, !self.closed, self.handshakeReceived else { return }
+            if let frame = try? UsbRelayProto.Frame.policyUpdate(shareInternet: self.shareInternet, gamepadMode: enabled) {
+                self.sendFrame(frame)
+            }
+        }
+    }
+
     public func stop() {
         queue.async { [weak self] in
             self?.finish(reason: nil)
@@ -1653,6 +1718,13 @@ public final class UsbHandheldMonitor: @unchecked Sendable {
         }
     }
 
+    public func setGamepadMode(id: String, enabled: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.entries[id]?.session?.setGamepadMode(enabled)
+        }
+    }
+
     private func reconcile() {
         guard running else { return }
         let ifaces = UsbInterfaceScanner.scan()
@@ -1760,7 +1832,9 @@ public final class UsbHandheldMonitor: @unchecked Sendable {
                 ipv6LL: ack.ipv6LL,
                 interfaceName: entry.interfaceName,
                 sharingInternet: shareInternet,
-                connected: true
+                connected: true,
+                gamepadAvailable: ack.gamepadAvailable,
+                gamepadActive: ack.gamepadActive
             )
         }
         .sorted { $0.id < $1.id }

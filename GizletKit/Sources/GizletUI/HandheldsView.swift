@@ -98,6 +98,26 @@ extension Localizer {
     var usbSharingOff: String {
         self("Connected via USB · Internet Sharing Off", "已通过 USB 连接 · 未共享网络", "USB で接続済み · インターネット共有オフ", "已透過 USB 連線 · 未共享網路")
     }
+    var usbGamepadChip: String {
+        self("Gamepad", "手柄", "ゲームパッド", "手把")
+    }
+    var useAsGamepad: String {
+        self("Use as PC Gamepad", "作为电脑手柄", "ゲームパッドとして使う", "作為電腦手把")
+    }
+    func usbStatus(sharing: Bool, gamepadActive: Bool) -> String {
+        if gamepadActive {
+            return sharing
+                ? self("Connected via USB · Sharing Internet · Gamepad Active",
+                       "已通过 USB 连接 · 正在共享网络 · 手柄已启用",
+                       "USB で接続済み · インターネット共有中 · ゲームパッド有効",
+                       "已透過 USB 連線 · 正在共享網路 · 手把已啟用")
+                : self("Connected via USB · Gamepad Active",
+                       "已通过 USB 连接 · 手柄已启用",
+                       "USB で接続済み · ゲームパッド有効",
+                       "已透過 USB 連線 · 手把已啟用")
+        }
+        return sharing ? usbSharingOn : usbSharingOff
+    }
 
     /// A handheld's battery, as its page's header chip says it.
     func battery(_ battery: HandheldInfo.Battery) -> String {
@@ -426,6 +446,7 @@ private struct HandheldRow: View {
                     HStack(spacing: 6) {
                         Text(device.displayName).font(.headline)
                         if usb != nil { Chip(text: "USB", tint: .blue) }
+                        if usb?.gamepadActive == true { Chip(text: l.usbGamepadChip, tint: .green) }
                     }
                     Text(meta).font(.caption).foregroundStyle(.secondary)
                     if let hint = l.handheldHint(status) {
@@ -444,12 +465,19 @@ private struct HandheldRow: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(!status.isOnNetwork && !isUnconfirmed(status))
             }
-            if usb != nil {
-                HStack(spacing: 10) {
+            if let usb {
+                HStack(spacing: 12) {
                     Image(systemName: "cable.connector").foregroundStyle(.blue).font(.caption)
-                    Text(remote.shareInternetOverUSB ? l.usbSharingOn : l.usbSharingOff)
+                    Text(l.usbStatus(sharing: remote.shareInternetOverUSB, gamepadActive: usb.gamepadActive))
                         .font(.caption).foregroundStyle(.secondary)
                     Spacer()
+                    if usb.gamepadAvailable {
+                        Toggle(l.useAsGamepad, isOn: Binding(
+                            get: { usb.gamepadActive },
+                            set: { remote.setGamepadModeOverUSB(id: usb.id, enabled: $0) }
+                        ))
+                        .toggleStyle(.switch).controlSize(.mini).font(.caption)
+                    }
                     Toggle(l.shareMacInternet, isOn: Binding(
                         get: { remote.shareInternetOverUSB },
                         set: { remote.setShareInternetOverUSB($0) }
@@ -519,26 +547,41 @@ private struct UsbHandheldsSection: View {
             Card(padding: 0, spacing: 0) {
                 ForEach(Array(remote.unmatchedUsbHandhelds.enumerated()), id: \.element.id) { index, usb in
                     if index > 0 { Divider().padding(.leading, 70) }
-                    HStack(alignment: .center, spacing: 14) {
-                        HandheldGlyph(size: 40)
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(usb.displayName).font(.headline)
-                                Chip(text: "USB", tint: .blue)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center, spacing: 14) {
+                            HandheldGlyph(size: 40)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(usb.displayName).font(.headline)
+                                    Chip(text: "USB", tint: .blue)
+                                    if usb.gamepadActive { Chip(text: l.usbGamepadChip, tint: .green) }
+                                }
+                                if !usb.model.isEmpty && usb.model != usb.displayName {
+                                    Text(usb.model).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Text(hint(for: usb, signedInOnMac: publish.isSignedIn))
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            if !usb.model.isEmpty && usb.model != usb.displayName {
-                                Text(usb.model).font(.caption).foregroundStyle(.secondary)
+                            Spacer(minLength: 12)
+                            HStack(spacing: 7) {
+                                StatusDot(color: .green)
+                                Text(l.usbStatus(sharing: remote.shareInternetOverUSB, gamepadActive: usb.gamepadActive))
+                                    .font(.callout).foregroundStyle(.green)
+                                    .lineLimit(1)
                             }
-                            Text(hint(for: usb, signedInOnMac: publish.isSignedIn))
-                                .font(.caption).foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        Spacer(minLength: 12)
-                        HStack(spacing: 7) {
-                            StatusDot(color: .green)
-                            Text(remote.shareInternetOverUSB ? l.usbSharingOn : l.usbSharingOff)
-                                .font(.callout).foregroundStyle(.green)
-                                .lineLimit(1)
+                        if usb.gamepadAvailable {
+                            HStack(spacing: 10) {
+                                Image(systemName: "gamecontroller").foregroundStyle(usb.gamepadActive ? .green : .secondary).font(.caption)
+                                Toggle(l.useAsGamepad, isOn: Binding(
+                                    get: { usb.gamepadActive },
+                                    set: { remote.setGamepadModeOverUSB(id: usb.id, enabled: $0) }
+                                ))
+                                .toggleStyle(.switch).controlSize(.mini).font(.caption)
+                                Spacer()
+                            }
+                            .padding(.leading, 54)
                         }
                     }
                     .padding(.horizontal, 16).padding(.vertical, 12)
@@ -683,12 +726,19 @@ private struct HandheldPage: View {
                     Button(l("All Handhelds", "所有掌机", "すべての携帯機", "所有掌機")) { remote.selected = nil }
                 }
             }
-            if usb != nil {
-                HStack(spacing: 10) {
+            if let usb {
+                HStack(spacing: 12) {
                     Image(systemName: "cable.connector").foregroundStyle(.blue)
-                    Text(remote.shareInternetOverUSB ? l.usbSharingOn : l.usbSharingOff)
+                    Text(l.usbStatus(sharing: remote.shareInternetOverUSB, gamepadActive: usb.gamepadActive))
                         .font(.callout).foregroundStyle(.secondary)
                     Spacer()
+                    if usb.gamepadAvailable {
+                        Toggle(l.useAsGamepad, isOn: Binding(
+                            get: { usb.gamepadActive },
+                            set: { remote.setGamepadModeOverUSB(id: usb.id, enabled: $0) }
+                        ))
+                        .toggleStyle(.switch).controlSize(.small)
+                    }
                     Toggle(l.shareMacInternet, isOn: Binding(
                         get: { remote.shareInternetOverUSB },
                         set: { remote.setShareInternetOverUSB($0) }
