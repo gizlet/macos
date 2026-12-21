@@ -307,9 +307,9 @@ public final class LanControl: @unchecked Sendable {
         if fd >= 0 { Darwin.close(fd) }
     }
 
-    /// The oldest daemon that hosts each LAN in its own process. An older one (0.1.x, which a
-    /// Launcher update leaves running) must be restarted before hosting.
-    public static let minimumDaemonVersion = "0.2.0"
+    /// The oldest daemon this Launcher hosts with (same-socket STUN discovery and zero-relay UDP
+    /// hole-punching). An older daemon left running across a Launcher update is restarted before hosting.
+    public static let minimumDaemonVersion = "0.3.0"
 
     /// Whether a daemon of `version` is older than `minimumDaemonVersion`.
     public static func isOutdated(_ version: String?) -> Bool {

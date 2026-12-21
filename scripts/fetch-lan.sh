@@ -9,9 +9,9 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 output="$root/build/lan/gizlet-lan"
-version=v0.2.0
+version=v0.3.0
 url=https://github.com/gizlet/lan/releases/download/${version}/gizlet-lan-macos
-checksum=0599e8331974d64722efc550350219b873b1a23d56169ef31d0b75660e0b2de7
+checksum=be9d1376422d37228f89fd37098743325d5d33a5d6a6bf2e8d0c441454c893aa
 
 # The Launcher hosts through gizlet-lan's per-LAN protocol: the bundled daemon must be at least
 # LanControl.minimumDaemonVersion, or the app could never host.

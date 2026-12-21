@@ -4,7 +4,7 @@ import GizletCore
 @testable import GizletUI
 import Testing
 
-/// A fake `gizlet-lan serve` 0.2.0: hosts kept in memory, each owned by the connection that
+/// A fake `gizlet-lan serve` 0.3.0: hosts kept in memory, each owned by the connection that
 /// started it and stopped when that connection closes, as the real daemon does.
 final class FakeLanDaemon: @unchecked Sendable {
     let dir: URL
@@ -15,7 +15,7 @@ final class FakeLanDaemon: @unchecked Sendable {
     private var owners: [String: Int] = [:]
     private var seen: [[String: Any]] = []
     private var accepted = 0
-    private var _version = "0.2.0"
+    private var _version = "0.3.0"
     private var _holdStarts: DispatchSemaphore?
     private var _holdHosts: DispatchSemaphore?
     private var _holdStops: DispatchSemaphore?
@@ -122,13 +122,13 @@ final class FakeLanDaemon: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         seen.append(request)
-        let old = LanControl.isOutdated(_version)
+        let legacyProtocol = _version.hasPrefix("0.1.")
         switch request["op"] as? String {
         case "status":
             return json(["ok": true, "version": _version, "signed_in": false, "mode": "idle", "state": "idle", "peers": []])
-        case "hosts" where !old:
+        case "hosts" where !legacyProtocol:
             return json(["ok": true, "hosts": entries.keys.sorted().compactMap { entries[$0] }])
-        case "host_start" where !old:
+        case "host_start" where !legacyProtocol:
             let gateway = request["gateway_id"] as? String ?? ""
             let net = request["net"] as? Int ?? 0
             if let live = entries[gateway], ["starting", "running", "stopping"].contains(live["state"] as? String ?? "") {
@@ -142,7 +142,7 @@ final class FakeLanDaemon: @unchecked Sendable {
             entries[gateway] = entry
             owners[gateway] = connection
             return json(["ok": true, "host": entry])
-        case "host_stop" where !old:
+        case "host_stop" where !legacyProtocol:
             let gateway = request["gateway_id"] as? String ?? ""
             let stopped = entries.removeValue(forKey: gateway) != nil
             owners[gateway] = nil
@@ -627,7 +627,7 @@ struct LanModelTests {
     }
 
     @MainActor
-    @Test("restarts a background service older than 0.2.0 before hosting, and never sends it host_start")
+    @Test("restarts a background service older than 0.3.0 before hosting, and never sends it host_start")
     func restartsAnOutdatedDaemon() async throws {
         let dir = try tempDir("outdated")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -651,7 +651,40 @@ struct LanModelTests {
         lan.unregisterService = { calls.add("unregister") }
         lan.registerService = {
             calls.add("register")
-            daemon.version = "0.2.0"
+            daemon.version = "0.3.0"
+        }
+        app.section = .lan
+        await lan.refreshDaemon()
+        try await waitUntil(8) { lan.daemonReachable && !lan.serviceBusy }
+        #expect(calls.all == ["unregister", "register"])
+        #expect(!lan.daemonOutdated)
+    }
+
+    @MainActor
+    @Test("restarts a 0.2.x background service that already supports hosts before hosting")
+    func restartsAnOutdated02Daemon() async throws {
+        let dir = try tempDir("outdated-02")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let daemon = try FakeLanDaemon()
+        defer { daemon.stop() }
+        daemon.version = "0.2.0"
+        let (app, _) = makeApp(dir, daemon: daemon)
+        let lan = app.lanModel!
+        await lan.reloadList()
+
+        await lan.refreshDaemon()
+        #expect(lan.daemonOutdated)
+        #expect(!lan.daemonReachable)
+        lan.setHosting(try #require(lan.gateway("gw_a")), on: true)
+        try await waitUntil { lan.switching.isEmpty }
+        #expect(daemon.requests("host_start").isEmpty)
+        #expect(lan.rowProblems["gw_a"] == app.l.lanServiceOutdated)
+
+        let calls = Calls()
+        lan.unregisterService = { calls.add("unregister") }
+        lan.registerService = {
+            calls.add("register")
+            daemon.version = "0.3.0"
         }
         app.section = .lan
         await lan.refreshDaemon()

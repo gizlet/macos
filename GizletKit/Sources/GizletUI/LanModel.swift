@@ -48,7 +48,7 @@ public final class LanModel {
     // The background service.
     public private(set) var registration: LanDaemonRegistration = .notRegistered
     public private(set) var daemonReachable = false
-    /// A daemon from before 0.2.0 answers; it must restart before it can host.
+    /// A daemon older than `LanControl.minimumDaemonVersion` answers; it must restart before it can host.
     public private(set) var daemonOutdated = false
     public private(set) var serviceBusy = false
     public private(set) var serviceProblem: String?
@@ -88,6 +88,8 @@ public final class LanModel {
     @ObservationIgnored private var nextListLoad = Date.distantPast
     @ObservationIgnored private var listRun: Task<Void, Never>?
     @ObservationIgnored private var listAgain = false
+    /// Connection number whose daemon version has already been verified against `minimumDaemonVersion`.
+    @ObservationIgnored private var verifiedConnection: Int?
     @ObservationIgnored private var netsLoaded = false
     @ObservationIgnored private var accountKey: String?
     @ObservationIgnored private var restartTried = false
@@ -264,7 +266,22 @@ public final class LanModel {
         registration = await Task.detached { readReg() }.value
         let changes = hostChanges
         do {
-            let (list, _) = try await control.hosts()
+            let (list, connection) = try await control.hosts()
+            if verifiedConnection != connection {
+                let version = try await control.version()
+                if LanControl.isOutdated(version) {
+                    daemonOutdated = true
+                    daemonReachable = false
+                    verifiedConnection = nil
+                    await apply([])
+                    if pageVisible, !restartTried, registration == .enabled {
+                        restartTried = true
+                        restartService()
+                    }
+                    return
+                }
+                verifiedConnection = connection
+            }
             daemonReachable = true
             daemonOutdated = false
             // A switch answered meanwhile: this reading is older than what it set.
@@ -274,10 +291,11 @@ public final class LanModel {
             // Busy, not gone: the connection and the hosts it owns are still there.
             daemonReachable = true
         } catch LanClientError.refused {
-            // Only a daemon from before 0.2.0 does not know `hosts`.
+            // A daemon from before 0.2.0 does not know `hosts`.
             let version = try? await control.version()
             daemonOutdated = LanControl.isOutdated(version)
             daemonReachable = !daemonOutdated
+            verifiedConnection = nil
             await apply([])
             if daemonOutdated, pageVisible, !restartTried, registration == .enabled {
                 restartTried = true
@@ -285,6 +303,7 @@ public final class LanModel {
             }
         } catch {
             daemonReachable = false
+            verifiedConnection = nil
             await apply([])
         }
     }
@@ -414,6 +433,7 @@ public final class LanModel {
         guard !serviceBusy else { return }
         serviceBusy = true
         serviceProblem = nil
+        verifiedConnection = nil
         let unregister = unregisterService, register = registerService, readReg = readRegistration
         let control = control
         Task {
@@ -476,7 +496,7 @@ public final class LanModel {
                 wake()
             }
             do {
-                // A daemon from before 0.2.0 reads `host_start` its own way.
+                // Ensure the running daemon meets `minimumDaemonVersion` before hosting.
                 if LanControl.isOutdated(try await control.version()) {
                     daemonOutdated = true
                     daemonReachable = false
