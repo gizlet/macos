@@ -475,6 +475,10 @@ public struct Manifest: Codable, Equatable, Sendable {
     /// `CAP_NET_BIND_SERVICE`, `CAP_NET_RAW`), which a handheld that runs
     /// services without root gives it; the handheld refuses any other.
     public var capabilities: [String]?
+    /// Gizlet OS app permissions declared in `gizlet.toml` (`apps.read`,
+    /// `apps.launch`, `assets.scan`, `store.install`, etc.). Unknown future
+    /// permission IDs are preserved so older Launchers do not reject newer packages.
+    public var permissions: [String]?
     public var rootfs: String?
     public var runner: String?
     public var runtimes: [String]?
@@ -485,13 +489,15 @@ public struct Manifest: Codable, Equatable, Sendable {
     public var assets: [ManifestAsset]?
 
     enum CodingKeys: String, CodingKey {
-        case schema, id, name, names, version, description, descriptions, color, runtime, target, tier, entry, icon, capabilities
+        case schema, id, name, names, version, description, descriptions, color, runtime, target, tier, entry, icon, capabilities, permissions
         case rootfs, runner, runtimes, args, payload, platform, assets
         case declaredKind = "kind"
         case mountNames = "mount_names"
     }
 
     public var kind: PackageKind { PackageKind(rawValue: declaredKind ?? "") ?? .app }
+    /// Declared app permissions, trimmed and deduplicated in declared order.
+    public var declaredPermissions: [String] { normalizeStoreIdentifiers(permissions ?? [], lowercased: false) }
     public var effectiveSchema: Int { schema ?? 1 }
     public var splitAssets: [ManifestAsset] { assets ?? [] }
     public var isSplit: Bool { !splitAssets.isEmpty }

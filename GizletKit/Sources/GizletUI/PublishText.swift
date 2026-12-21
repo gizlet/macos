@@ -41,12 +41,148 @@ extension Localizer {
         gamePlatform(platform.rawValue)
     }
 
+    /// Localized name of a Store subcategory (`installer`, `launcher`, `action`, `utility`, etc.).
+    func subcategory(_ key: String) -> String {
+        switch key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "action": self("Action", "动作", "アクション", "動作")
+        case "adventure": self("Adventure", "冒险", "アドベンチャー", "冒險")
+        case "arcade": self("Arcade & retro", "街机与复古", "アーケード・レトロ", "街機與復古")
+        case "puzzle": self("Puzzle", "益智", "パズル", "益智")
+        case "platformer": self("Platformer", "平台跳跃", "プラットフォーマー", "平台跳躍")
+        case "rpg": self("RPG & roguelike", "角色扮演与肉鸽", "RPG・ローグライク", "角色扮演與肉鴿")
+        case "racing": self("Racing", "竞速", "レース", "競速")
+        case "shooter": self("Shooter", "射击", "シューティング", "射擊")
+        case "strategy": self("Strategy & cards", "策略与卡牌", "ストラテジー・カード", "策略與卡牌")
+        case "sports": self("Sports", "体育", "スポーツ", "體育")
+        case "simulation": self("Simulation", "模拟经营", "シミュレーション", "模擬經營")
+        case "casual": self("Casual & family", "休闲与亲子", "カジュアル・ファミリー", "休閒與親子")
+        case "emulator": self("Emulators", "模拟器", "エミュレーター", "模擬器")
+        case "media": self("Music & media", "音乐与影音", "音楽・メディア", "音樂與影音")
+        case "reading": self("Reading", "阅读", "読書", "閱讀")
+        case "productivity": self("Productivity", "效率", "仕事効率化", "效率")
+        case "learning", "education": self("Learning", "学习", "学習", "學習")
+        case "utility": self("Utilities", "实用工具", "ユーティリティ", "實用工具")
+        case "developer": self("Developer tools", "开发者工具", "開発ツール", "開發者工具")
+        case "launcher": self("Launchers", "启动器", "ランチャー", "啟動器")
+        case "installer": self("Installers", "安装器", "インストーラー", "安裝器")
+        case "network": self("Network & remote", "网络与远程", "ネットワーク・リモート", "網路與遠端")
+        case "sync": self("Sync & backup", "同步与备份", "同期・バックアップ", "同步與備份")
+        case "server": self("Servers", "服务器", "サーバー", "伺服器")
+        default: key
+        }
+    }
+
+    /// Localized display label of a Gizlet OS app permission ID (`apps.read`, `assets.scan`, `store.install`, etc.).
+    func appPermission(_ key: String) -> String {
+        switch key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "apps.read":
+            self("Read installed apps", "读取本机应用库", "インストール済みアプリの読み取り", "讀取本機應用程式庫")
+        case "apps.launch":
+            self("Start other apps", "交权启动应用", "ほかのアプリの起動", "交權啟動應用程式")
+        case "status.read":
+            self("Read device and playback status", "读取设备与播放状态", "端末と再生状態の読み取り", "讀取裝置與播放狀態")
+        case "system.open":
+            self("Open system pages", "跳转内置系统页面", "システム画面を開く", "開啟內建系統頁面")
+        case "device.control":
+            self("Control volume, brightness, playback and sleep", "调节音量、亮度、播放与休眠", "音量・明るさ・再生・スリープの操作", "調整音量、亮度、播放與休眠")
+        case "fs.external":
+            self("Manage card and home files, read USB drives", "管理存储卡与主目录文件，读取 U 盘", "カードやホームのファイル管理・USB ドライブ読み取り", "管理記憶卡與主目錄檔案，讀取 USB 隨身碟")
+        case "saves.manage":
+            self("Back up, restore and clear saves", "备份、还原与清空存档", "セーブのバックアップ・復元・消去", "備份、還原與清除存檔")
+        case "packages.manage":
+            self("Install and uninstall apps", "本地安装与卸载应用", "アプリのインストールとアンインストール", "本機安裝與解除安裝應用程式")
+        case "assets.scan":
+            self("Scan storage index for local game assets", "扫描本地存储索引匹配游戏资源", "ローカルストレージのゲーム素材をスキャン", "掃描本機儲存索引配對遊戲資源")
+        case "store.install":
+            self("Install packages from the Gizlet Store", "从质子商店请求安装应用与游戏", "Gizlet ストアからパッケージをインストール", "從質子商店請求安裝應用程式與遊戲")
+        default:
+            key
+        }
+    }
+
+    func appPermission(_ permission: StoreAppPermission) -> String {
+        appPermission(permission.rawValue)
+    }
+
+    /// Short localized description of what a Gizlet OS app permission allows, or nil for unknown future IDs.
+    func appPermissionDescription(_ key: String) -> String? {
+        switch key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "apps.read":
+            self("List installed apps, icons, and recent play status.",
+                 "读取已安装应用列表、图标与最近运行状态。",
+                 "インストール済みアプリの一覧・アイコン・最近の起動状態を読み取ります。",
+                 "讀取已安裝應用程式清單、圖示與最近執行狀態。")
+        case "apps.launch":
+            self("Hand off the screen to launch another installed app.",
+                 "将屏幕交权给其他已安装的应用并启动它。",
+                 "画面を引き渡してほかのインストール済みアプリを起動します。",
+                 "將螢幕交權給其他已安裝的應用程式並啟動它。")
+        case "status.read":
+            self("Read battery, network, audio, brightness, and playback status.",
+                 "读取电量、网络、音量、亮度与播放状态。",
+                 "バッテリー・ネットワーク・音量・明るさ・再生状態を読み取ります。",
+                 "讀取電量、網路、音量、亮度與播放狀態。")
+        case "system.open":
+            self("Open built-in Gizlet OS system screens.",
+                 "打开质子 OS 内置的系统页面。",
+                 "Gizlet OS の組み込みシステム画面を開きます。",
+                 "開啟質子 OS 內建的系統頁面。")
+        case "device.control":
+            self("Adjust system volume, brightness, background playback, and sleep.",
+                 "调节系统音量、屏幕亮度、后台播放与休眠。",
+                 "システムの音量・明るさ・バックグラウンド再生・スリープを操作します。",
+                 "調整系統音量、螢幕亮度、背景播放與休眠。")
+        case "fs.external":
+            self("Browse and manage files on storage cards, home folders, and USB drives.",
+                 "浏览并管理存储卡、主目录与 USB 存储设备中的文件。",
+                 "ストレージカード・ホームフォルダ・USB ドライブのファイルを閲覧・管理します。",
+                 "瀏覽並管理記憶卡、主目錄與 USB 儲存裝置中的檔案。")
+        case "saves.manage":
+            self("Back up, restore, and clear app saves for the current profile.",
+                 "备份、还原或清空当前用户配置的应用存档。",
+                 "現在のプロファイルのアプリセーブをバックアップ・復元・消去します。",
+                 "備份、還原或清除目前使用者設定檔的應用程式存檔。")
+        case "packages.manage":
+            self("Inspect storage usage, install local .gzl packages, and uninstall apps.",
+                 "查看存储占用、安装本地 .gzl 安装包或卸载应用。",
+                 "ストレージ使用量の確認、ローカル .gzl パッケージのインストール、アンインストールを行います。",
+                 "查看儲存空間使用量、安裝本機 .gzl 套件或解除安裝應用程式。")
+        case "assets.scan":
+            self("Read-only scan of the handheld’s storage index to match local ROMs or game files without modifying system bindings.",
+                 "只读借用掌机本地存储索引匹配游戏文件或 ROM，不修改系统资源绑定。",
+                 "携帯機のストレージ索引を読み取り専用でスキャンし、システム設定を変更せずにローカルの ROM やゲームファイルを照合します。",
+                 "唯讀借用掌機本機儲存索引配對遊戲檔案或 ROM，不修改系統資源綁定。")
+        case "store.install":
+            self("Queue Gizlet Store packages for installation on the handheld after a single confirmation prompt.",
+                 "经用户单次确认后，按顺序从质子商店下载并安装应用、游戏及所需运行时。",
+                 "一度の確認ダイアログの後、Gizlet ストアからパッケージと必要なランタイムを順番にインストールします。",
+                 "經使用者單次確認後，依序從質子商店下載並安裝應用程式、遊戲及所需執行時期。")
+        default:
+            nil
+        }
+    }
+
+    func appPermissionDescription(_ permission: StoreAppPermission) -> String? {
+        appPermissionDescription(permission.rawValue)
+    }
+
+    var appPermissionsNote: String {
+        self("Installing grants none of them: on Gizlet OS each profile turns them on, one by one, in the app’s details.",
+             "安装后均为关闭：在质子 OS 上，每位用户在应用详情里逐项开启。",
+             "インストールしただけではどれも許可されません。Gizlet OS ではプロファイルごとに、アプリの詳細で 1 つずつオンにします。",
+             "安裝後皆為關閉：在質子 OS 上，每位使用者在應用程式詳細資訊裡逐項開啟。")
+    }
+
     /// Concise type/platform badge for a gizlet in "My Gizlets" switcher & header.
-    func gizletTypeBadge(kind: String?, category: String?, platform: String?) -> String {
+    func gizletTypeBadge(kind: String?, category: String?, platform: String?, subcategories: [String]? = nil) -> String {
         if kind == "runtime" { return self("Runtime", "Runtime", "ランタイム", "Runtime") }
         if kind == "service" { return self("Service", "服务", "サービス", "服務") }
+        let cat = category?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedSubcategories = (subcategories ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        if cat == "installer" || normalizedSubcategories.contains("installer") { return subcategory("installer") }
+        if cat == "launcher" || normalizedSubcategories.contains("launcher") { return subcategory("launcher") }
         let p = (platform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? "native"
-        if category == "game" {
+        if cat == "game" {
             if p == "native" { return self("Native Game", "原生游戏", "ネイティブゲーム", "原生遊戲") }
             return gamePlatform(p)
         }

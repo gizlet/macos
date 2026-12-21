@@ -5,7 +5,9 @@ extension StoreSummary {
     var isGame: Bool { category == "game" }
 
     func kindLabel(_ l: Localizer) -> String {
-        isGame ? l("Game", "游戏", "ゲーム", "遊戲") : l("App", "应用", "アプリ", "應用")
+        if isInstaller { return l.subcategory("installer") }
+        if isLauncher { return l.subcategory("launcher") }
+        return isGame ? l("Game", "游戏", "ゲーム", "遊戲") : l("App", "应用", "アプリ", "應用")
     }
 }
 
@@ -152,7 +154,7 @@ private struct PlatformFilterBar: View {
                 chip(title: l("All", "全部", "すべて", "全部"), selected: selected == nil) {
                     store.selectPlatform(nil, on: shelf)
                 }
-                ForEach(StoreGamePlatform.allCases) { platform in
+                ForEach(StoreGamePlatform.storeFilterCases) { platform in
                     chip(title: l.gamePlatform(platform), selected: selected == platform) {
                         store.selectPlatform(platform, on: shelf)
                     }
@@ -178,7 +180,7 @@ private struct PlatformFilterBar: View {
     }
 }
 
-/// Compact badge showing a non-native game's platform (e.g. PortMaster, NES, PSP).
+/// Compact badge showing a non-native game's platform (e.g. Port, NES, PSP).
 struct GamePlatformPill: View {
     let text: String
     var onDark = false
@@ -395,6 +397,7 @@ struct GameCard: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(item.name(for: l.tag)).font(.headline).lineLimit(1)
+                        if item.isInstaller { GamePlatformPill(text: l.subcategory("installer")) }
                         if let p = item.gamePlatform, p != .native { GamePlatformPill(text: l.gamePlatform(p)) }
                         if item.isDevOnly { DevOnlyLabel() }
                     }
@@ -655,6 +658,29 @@ struct StoreDetailView: View {
                     Text(description).font(.title3).textSelection(.enabled).frame(maxWidth: 760, alignment: .leading)
                 }
 
+                if !info.effectiveSubcategories.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(info.effectiveSubcategories, id: \.self) { sub in
+                                Text(l.subcategory(sub))
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 10).padding(.vertical, 4)
+                                    .background(Color.primary.opacity(0.07), in: Capsule())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                let declaredPermissions: [String] = {
+                    if !info.declaredPermissions.isEmpty { return info.declaredPermissions }
+                    if detail != nil && info.permissions != nil { return [] }
+                    return model.storeModel.installed(info)?.manifest.declaredPermissions ?? []
+                }()
+                if !declaredPermissions.isEmpty {
+                    StorePermissionsSection(permissions: declaredPermissions)
+                }
+
                 if let detail {
                     if !detail.screenshots.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
@@ -785,6 +811,43 @@ struct StoreDetailView: View {
             }
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// Permissions declared by an app in `gizlet.toml` / `manifest.json`, shown on its Store detail page.
+struct StorePermissionsSection: View {
+    @Environment(\.l) private var l
+    let permissions: [String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ShelfHeader(title: l("Permissions", "权限", "権限", "權限"))
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(permissions, id: \.self) { perm in
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(l.appPermission(perm)).font(.callout.weight(.semibold))
+                            if let desc = l.appPermissionDescription(perm) {
+                                Text(desc).font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        Spacer(minLength: 8)
+                        Text(perm).font(.caption.monospaced())
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                            .foregroundStyle(.secondary)
+                    }
+                    if perm != permissions.last { Divider() }
+                }
+            }
+            .padding(14)
+            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.separator.opacity(0.4)))
+            Text(l.appPermissionsNote)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 }
 
