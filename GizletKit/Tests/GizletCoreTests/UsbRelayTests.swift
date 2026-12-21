@@ -654,7 +654,8 @@ struct UsbRelayTests {
 
         let line = GizletUsbGamepad.sdlMappingLine(guid: "030000006b1d00000401000000020000", name: "Gizlet R36MAX2, Rev 2")
         #expect(line.hasPrefix("030000006b1d00000401000000020000,Gizlet R36MAX2  Rev 2,"))
-        #expect(line.contains("a:b0,b:b1,x:b2,y:b3,"))
+        #expect(line.contains("a:b0,b:b1,y:b2,x:b3,"))
+        #expect(line.contains("guide:b10,leftstick:b11,rightstick:b12,"))
         #expect(line.contains("lefttrigger:a2,rightx:a3,righty:a4,righttrigger:a5,"))
         #expect(line.contains("platform:Mac OS X,"))
     }
