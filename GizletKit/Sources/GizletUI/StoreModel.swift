@@ -108,9 +108,9 @@ public final class StoreModel {
                 async let apps = client.browse(category: Shelf.apps.rawValue)
                 let loaded = try await (hero, top, games, apps)
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                let topItems = loaded.1.filter { !$0.isRuntime }
-                let gameItems = loaded.2.filter { !$0.isRuntime }
-                let appItems = loaded.3.filter { !$0.isRuntime }
+                let topItems = loaded.1.filter { !$0.isRuntime && !$0.isInstaller }
+                let gameItems = loaded.2.filter { !$0.isRuntime && !$0.isInstaller }
+                let appItems = loaded.3.filter { !$0.isRuntime && !$0.isInstaller }
                 self.featured = Self.makeDiscover(hero: loaded.0, featured: topItems, games: gameItems, apps: appItems)
                 shelves[.games] = gameItems
                 shelves[.apps] = appItems
@@ -164,12 +164,14 @@ public final class StoreModel {
     }
 
     /// Selects a platform filter for `shelf` (`.games` or `.apps`) and refreshes that slice from the Store API.
+    /// Hidden legacy platforms (such as `.portmaster`) are ignored and clear the filter back to All.
     public func selectPlatform(_ platform: StoreGamePlatform?, on shelf: Shelf) {
-        selectedPlatform[shelf] = platform
+        let effective = platform.flatMap { $0.isShownInStoreFilter ? $0 : nil }
+        selectedPlatform[shelf] = effective
         platformTasks[shelf]?.cancel()
         platformTasks[shelf] = nil
         loadingPlatform[shelf] = nil
-        guard let platform else { return }
+        guard let platform = effective else { return }
         let generation = siteGeneration
         loadingPlatform[shelf] = platform
         platformTasks[shelf] = Task {
@@ -179,7 +181,7 @@ public final class StoreModel {
             do {
                 let loaded = try await client.browse(category: shelf.rawValue, platform: platform.rawValue)
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                platformItems[shelf, default: [:]][platform] = loaded.filter { !$0.isRuntime }
+                platformItems[shelf, default: [:]][platform] = loaded.filter { !$0.isRuntime && !$0.isInstaller }
             } catch is CancellationError {
             } catch {
                 // Keep local fallback slice if offline or transient failure.
@@ -191,13 +193,15 @@ public final class StoreModel {
     }
 
     static func makeDiscover(hero explicitHero: [StoreSummary] = [], featured: [StoreSummary], games: [StoreSummary], apps: [StoreSummary]) -> StoreFeatured {
+        let games = games.filter { !$0.isRuntime && !$0.isInstaller }
+        let apps = apps.filter { !$0.isRuntime && !$0.isInstaller }
         var hero: [StoreSummary] = []
         var seen = Set<String>()
-        for item in explicitHero where !item.isRuntime && seen.insert(item.repo.lowercased()).inserted {
+        for item in explicitHero where !item.isRuntime && !item.isInstaller && seen.insert(item.repo.lowercased()).inserted {
             hero.append(item)
         }
         if hero.isEmpty {
-            for item in (featured.isEmpty ? games + apps : featured) where !item.isRuntime && seen.insert(item.repo.lowercased()).inserted {
+            for item in (featured.isEmpty ? games + apps : featured) where !item.isRuntime && !item.isInstaller && seen.insert(item.repo.lowercased()).inserted {
                 hero.append(item)
                 if hero.count == 3 { break }
             }

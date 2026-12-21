@@ -638,13 +638,14 @@ private struct ProjectDetails: View {
     }
 }
 
-/// Type-adapted configuration summary card (Native App / Emulator·Port Game / Runtime / Service).
+/// Type-adapted configuration summary card (Native App / Emulator·Port Game / Installer / Runtime / Service).
 private struct TypeConfigurationCard: View {
     @Environment(\.l) private var l
     let state: HostedState
 
     private var isRuntime: Bool { state.effectiveGizletKind == "runtime" }
     private var isService: Bool { state.effectiveGizletKind == "service" }
+    private var isInstaller: Bool { state.isInstaller }
     private var isRunnerBackedGame: Bool {
         if let p = state.effectiveGamePlatform, p != "native" { return true }
         return state.runner != nil || state.payload != nil
@@ -653,7 +654,8 @@ private struct TypeConfigurationCard: View {
     var body: some View {
         let rows = configRows
         let note = typeNote
-        if !rows.isEmpty || note != nil {
+        let permissions = state.declaredPermissions
+        if !rows.isEmpty || note != nil || !permissions.isEmpty {
             Card(spacing: 10) {
                 HStack(spacing: 10) {
                     IconTile(symbol: symbol, tint: isRuntime ? .accentColor : isService ? .orange : .secondary, size: 30)
@@ -664,7 +666,7 @@ private struct TypeConfigurationCard: View {
                         }
                     }
                     Spacer(minLength: 8)
-                    StatusPill(text: l.gizletTypeBadge(kind: state.gizletKind, category: state.category, platform: state.platform),
+                    StatusPill(text: l.gizletTypeBadge(kind: state.gizletKind, category: state.category, platform: state.platform, subcategories: state.effectiveSubcategories),
                                tone: isRuntime ? .busy : .plain)
                 }
                 if !rows.isEmpty {
@@ -674,10 +676,38 @@ private struct TypeConfigurationCard: View {
                             HStack(alignment: .firstTextBaseline, spacing: 12) {
                                 Text(row.label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
                                     .frame(width: 110, alignment: .leading)
-                                Text(row.value).font(.callout.monospaced()).textSelection(.enabled)
+                                Text(row.value).font(row.monospaced ? .callout.monospaced() : .callout).textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
+                    }
+                }
+                if !permissions.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(l("Permissions", "权限", "権限", "權限"))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        ForEach(permissions, id: \.self) { perm in
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(l.appPermission(perm)).font(.callout.weight(.medium))
+                                    if let desc = l.appPermissionDescription(perm) {
+                                        Text(desc).font(.caption).foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                Text(perm).font(.caption.monospaced())
+                                    .padding(.horizontal, 7).padding(.vertical, 2)
+                                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(l.appPermissionsNote)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -687,6 +717,7 @@ private struct TypeConfigurationCard: View {
     private var symbol: String {
         if isRuntime { return "cube.box.fill" }
         if isService { return "gearshape.2.fill" }
+        if isInstaller { return "tray.and.arrow.down.fill" }
         if isRunnerBackedGame { return state.category == "game" ? "gamecontroller.fill" : "app.badge.checkmark" }
         return "app.badge.checkmark"
     }
@@ -694,6 +725,7 @@ private struct TypeConfigurationCard: View {
     private var title: String {
         if isRuntime { return l("Shared Runtime Package", "共享运行时包", "共有ランタイムパッケージ", "共用執行時期套件") }
         if isService { return l("Background Service", "后台服务", "バックグラウンドサービス", "背景服務") }
+        if isInstaller { return l("Handheld Store Installer", "掌机商店安装器", "携帯機ストアインストーラー", "掌機商店安裝器") }
         if isRunnerBackedGame {
             return state.category == "game"
                 ? l("Emulator / Port Game", "模拟器 / 移植游戏", "エミュレータ / 移植ゲーム", "模擬器 / 移植遊戲")
@@ -717,6 +749,12 @@ private struct TypeConfigurationCard: View {
                      "Gizlet OS のバックグラウンドで動作し、インストール前に権限の確認が必要です。",
                      "在質子 OS 背景運行；使用者安裝前需要確認權限。")
         }
+        if isInstaller {
+            return l("Shown in the handheld Store’s Installers shelf on Gizlet OS; hidden from desktop Store browsing.",
+                     "仅展示在质子 OS 掌机商店的「安装器」分类，不在桌面端商店主列表中展示。",
+                     "Gizlet OS 携帯機ストアの「インストーラー」に表示され、デスクトップ版ストアの一覧には表示されません。",
+                     "僅顯示在質子 OS 掌機商店的「安裝器」分類，不在桌面端商店主列表中顯示。")
+        }
         if isRunnerBackedGame {
             return l("Required runner and runtime packages are resolved and downloaded automatically during installation.",
                      "安装时会自动解析并拉取所需的 runner 与运行时依赖包。",
@@ -726,28 +764,32 @@ private struct TypeConfigurationCard: View {
         return nil
     }
 
-    private var configRows: [(label: String, value: String)] {
-        var rows: [(String, String)] = []
+    private var configRows: [(label: String, value: String, monospaced: Bool)] {
+        var rows: [(String, String, Bool)] = []
         if let p = state.effectiveGamePlatform {
-            rows.append((l("Platform", "平台", "プラットフォーム", "平台"), l.gamePlatform(p)))
+            rows.append((l("Platform", "平台", "プラットフォーム", "平台"), l.gamePlatform(p), false))
+        }
+        if !state.effectiveSubcategories.isEmpty {
+            let names = state.effectiveSubcategories.map { l.subcategory($0) }.joined(separator: ", ")
+            rows.append((l("Subcategories", "子分类", "サブカテゴリ", "子分類"), names, false))
         }
         if let rootfs = state.rootfs, !rootfs.isEmpty {
-            rows.append(("RootFS", rootfs))
+            rows.append(("RootFS", rootfs, true))
         }
         if !state.mountNames.isEmpty {
-            rows.append((l("Mount names", "挂载名", "マウント名", "掛載名稱"), state.mountNames.joined(separator: ", ")))
+            rows.append((l("Mount names", "挂载名", "マウント名", "掛載名稱"), state.mountNames.joined(separator: ", "), true))
         }
         if let runner = state.runner, !runner.isEmpty {
-            rows.append((l("Runner", "运行器", "ランナー", "執行器"), runner))
+            rows.append((l("Runner", "运行器", "ランナー", "執行器"), runner, true))
         }
         if !state.runtimes.isEmpty {
-            rows.append((l("Runtimes", "运行时依赖", "ランタイム", "執行時期依賴"), state.runtimes.joined(separator: ", ")))
+            rows.append((l("Runtimes", "运行时依赖", "ランタイム", "執行時期依賴"), state.runtimes.joined(separator: ", "), true))
         }
         if let payload = state.payload, !payload.isEmpty {
-            rows.append((l("Payload", "载荷包", "ペイロード", "載荷包"), payload))
+            rows.append((l("Payload", "载荷包", "ペイロード", "載荷包"), payload, true))
         }
         if !state.args.isEmpty {
-            rows.append((l("Arguments", "启动参数", "起動引数", "啟動參數"), state.args.joined(separator: " ")))
+            rows.append((l("Arguments", "启动参数", "起動引数", "啟動參數"), state.args.joined(separator: " "), true))
         }
         return rows
     }
@@ -1902,11 +1944,18 @@ private struct NewGizletSheet: View {
                 }
                 if let inspect = draft.inspect {
                     let platforms = Set(inspect.packages.map(\.platform)).count
-                    let typeBadge = l.gizletTypeBadge(kind: inspect.kind, category: inspect.category, platform: inspect.platform)
+                    let typeBadge = l.gizletTypeBadge(kind: inspect.kind, category: inspect.category, platform: inspect.platform, subcategories: inspect.effectiveSubcategories)
                     HStack(spacing: 8) {
                         Text("gizlet.toml：") + Text(inspect.name).bold() + Text(" · \(inspect.appID) · version \(inspect.version ?? "0.1.0") · ")
                             + Text(l("\(platforms) platforms", "\(platforms) 个平台", "\(platforms) プラットフォーム", "\(platforms) 個平台"))
                         StatusPill(text: typeBadge, tone: inspect.kind == "runtime" ? .busy : .plain)
+                    }
+                    if !inspect.declaredPermissions.isEmpty {
+                        Text(l("Permissions: ", "权限：", "権限：", "權限：")
+                             + inspect.declaredPermissions.map { l.appPermission($0) }.joined(separator: " · "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     if let existing = draft.existing {
                         HStack {

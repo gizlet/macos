@@ -100,6 +100,8 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
     public var kind: String?
     public var category: String?
     public var platform: String?
+    public var subcategories: [String]
+    public var permissions: [String]
     public var hosted: String?
     /// Every repository path the file names (icon, cover, screenshots, about pages), each uploaded or reused with a build.
     public var files: [String]
@@ -108,18 +110,21 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
     public var packages: [Package]
 
     enum CodingKeys: String, CodingKey {
-        case name, version, kind, category, platform, hosted, files, assets, packages
+        case name, version, kind, category, platform, subcategories, tags, permissions, hosted, files, assets, packages
         case appID = "id"
     }
 
     public init(appID: String, name: String, version: String? = nil, kind: String? = nil, category: String? = nil,
-                platform: String? = nil, hosted: String? = nil, files: [String] = [], assets: [Asset] = [], packages: [Package] = []) {
+                platform: String? = nil, hosted: String? = nil, files: [String] = [], assets: [Asset] = [], packages: [Package] = [],
+                subcategories: [String] = [], permissions: [String] = []) {
         self.appID = appID
         self.name = name
         self.version = version
         self.kind = kind
         self.category = category
         self.platform = platform
+        self.subcategories = subcategories
+        self.permissions = permissions
         self.hosted = hosted
         self.files = files
         self.assets = assets
@@ -134,10 +139,27 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
         kind = try container.decodeIfPresent(String.self, forKey: .kind)
         category = try container.decodeIfPresent(String.self, forKey: .category)
         platform = try container.decodeIfPresent(String.self, forKey: .platform)
+        let decodedSubcategories = try container.decodeIfPresent([String].self, forKey: .subcategories) ?? []
+        let decodedTags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
+        subcategories = normalizeStoreIdentifiers(decodedSubcategories + decodedTags, lowercased: true)
+        permissions = normalizeStoreIdentifiers(try container.decodeIfPresent([String].self, forKey: .permissions) ?? [], lowercased: false)
         hosted = try container.decodeIfPresent(String.self, forKey: .hosted)
         files = try container.decodeIfPresent([String].self, forKey: .files) ?? []
         assets = try container.decodeIfPresent([Asset].self, forKey: .assets) ?? []
         packages = try container.decodeIfPresent([Package].self, forKey: .packages) ?? []
+    }
+
+    public var effectiveSubcategories: [String] { normalizeStoreIdentifiers(subcategories, lowercased: true) }
+    public var declaredPermissions: [String] { normalizeStoreIdentifiers(permissions, lowercased: false) }
+    public var isInstaller: Bool {
+        guard kind != "service" && kind != "runtime" else { return false }
+        let cat = category?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return cat == "installer" || effectiveSubcategories.contains("installer")
+    }
+    public var isLauncher: Bool {
+        guard kind != "service" && kind != "runtime" else { return false }
+        let cat = category?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return cat == "launcher" || effectiveSubcategories.contains("launcher")
     }
 }
 
@@ -153,6 +175,8 @@ public struct HostedGizlet: Decodable, Equatable, Identifiable, Sendable {
     public var kind: String?
     public var category: String?
     public var platform: String?
+    public var subcategories: [String]
+    public var permissions: [String]
     public var iconURL: URL?
     public var version: String?
     public var nextBuild: Int?
@@ -166,7 +190,7 @@ public struct HostedGizlet: Decodable, Equatable, Identifiable, Sendable {
     public var canManage: Bool
 
     enum CodingKeys: String, CodingKey {
-        case repo, owner, slug, name, kind, category, platform, version, stable, dev, github, hosted, link
+        case repo, owner, slug, name, kind, category, platform, subcategories, tags, permissions, version, stable, dev, github, hosted, link
         case appID = "id"
         case iconURL = "icon_url"
         case deviceIconURL = "device_icon_url"
@@ -186,7 +210,8 @@ public struct HostedGizlet: Decodable, Equatable, Identifiable, Sendable {
                 iconURL: URL? = nil, version: String? = nil,
                 nextBuild: Int? = nil, stable: String? = nil, dev: String? = nil, github: String? = nil,
                 gizletID: String? = nil, shareURL: URL? = nil,
-                isHosted: Bool? = nil, canManage: Bool = true) {
+                isHosted: Bool? = nil, canManage: Bool = true,
+                subcategories: [String] = [], permissions: [String] = []) {
         self.repo = repo
         self.owner = owner
         self.slug = slug
@@ -195,6 +220,8 @@ public struct HostedGizlet: Decodable, Equatable, Identifiable, Sendable {
         self.kind = kind
         self.category = category
         self.platform = platform
+        self.subcategories = subcategories
+        self.permissions = permissions
         self.iconURL = iconURL
         self.version = version
         self.nextBuild = nextBuild
@@ -218,6 +245,10 @@ public struct HostedGizlet: Decodable, Equatable, Identifiable, Sendable {
         kind = try container.decodeIfPresent(String.self, forKey: .kind)
         category = try container.decodeIfPresent(String.self, forKey: .category)
         platform = try container.decodeIfPresent(String.self, forKey: .platform)
+        let decodedSubcategories = try container.decodeIfPresent([String].self, forKey: .subcategories) ?? []
+        let decodedTags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
+        subcategories = normalizeStoreIdentifiers(decodedSubcategories + decodedTags, lowercased: true)
+        permissions = normalizeStoreIdentifiers(try container.decodeIfPresent([String].self, forKey: .permissions) ?? [], lowercased: false)
         iconURL = (try? container.decodeIfPresent(URL.self, forKey: .iconURL))
             ?? (try? container.decodeIfPresent(URL.self, forKey: .deviceIconURL))
         version = try container.decodeIfPresent(String.self, forKey: .version)
@@ -238,6 +269,18 @@ public struct HostedGizlet: Decodable, Equatable, Identifiable, Sendable {
         guard kind != "service" && kind != "runtime" else { return nil }
         let normalized = platform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return (normalized?.isEmpty == false) ? normalized : StoreGamePlatform.native.rawValue
+    }
+    public var effectiveSubcategories: [String] { normalizeStoreIdentifiers(subcategories, lowercased: true) }
+    public var declaredPermissions: [String] { normalizeStoreIdentifiers(permissions, lowercased: false) }
+    public var isInstaller: Bool {
+        guard kind != "service" && kind != "runtime" else { return false }
+        let cat = category?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return cat == "installer" || effectiveSubcategories.contains("installer")
+    }
+    public var isLauncher: Bool {
+        guard kind != "service" && kind != "runtime" else { return false }
+        let cat = category?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return cat == "launcher" || effectiveSubcategories.contains("launcher")
     }
 }
 
@@ -426,6 +469,8 @@ public struct HostedState: Decodable, Equatable, Sendable {
     public var gizletKind: String?
     public var category: String?
     public var platform: String?
+    public var subcategories: [String]
+    public var permissions: [String]
     public var runner: String?
     public var runtimes: [String]
     public var args: [String]
@@ -451,7 +496,7 @@ public struct HostedState: Decodable, Equatable, Sendable {
     public var builds: [HostedBuild]
 
     enum CodingKeys: String, CodingKey {
-        case kind, repo, owner, slug, name, category, platform, runner, runtimes, args, payload, rootfs, version, stable, dev, github, visibility, builds
+        case kind, repo, owner, slug, name, category, platform, subcategories, tags, permissions, runner, runtimes, args, payload, rootfs, version, stable, dev, github, visibility, builds
         case gizletKind = "gizlet_kind"
         case mountNames = "mount_names"
         case canManage = "can_manage"
@@ -477,7 +522,8 @@ public struct HostedState: Decodable, Equatable, Sendable {
                 builds: [HostedBuild] = [], kind: String? = nil, canManage: Bool = true,
                 gizletKind: String? = nil, category: String? = nil, platform: String? = nil,
                 runner: String? = nil, runtimes: [String] = [], args: [String] = [],
-                payload: String? = nil, rootfs: String? = nil, mountNames: [String] = []) {
+                payload: String? = nil, rootfs: String? = nil, mountNames: [String] = [],
+                subcategories: [String] = [], permissions: [String] = []) {
         self.repo = repo
         let key = StoreRepo(repo)
         self.kind = kind ?? (key?.isHosted == false ? "github" : "hosted")
@@ -489,6 +535,8 @@ public struct HostedState: Decodable, Equatable, Sendable {
         self.gizletKind = gizletKind
         self.category = category
         self.platform = platform
+        self.subcategories = subcategories
+        self.permissions = permissions
         self.runner = runner
         self.runtimes = runtimes
         self.args = args
@@ -527,6 +575,10 @@ public struct HostedState: Decodable, Equatable, Sendable {
         gizletKind = try container.decodeIfPresent(String.self, forKey: .gizletKind)
         category = try container.decodeIfPresent(String.self, forKey: .category)
         platform = try container.decodeIfPresent(String.self, forKey: .platform)
+        let decodedSubcategories = try container.decodeIfPresent([String].self, forKey: .subcategories) ?? []
+        let decodedTags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
+        subcategories = normalizeStoreIdentifiers(decodedSubcategories + decodedTags, lowercased: true)
+        permissions = normalizeStoreIdentifiers(try container.decodeIfPresent([String].self, forKey: .permissions) ?? [], lowercased: false)
         runner = try container.decodeIfPresent(String.self, forKey: .runner)
         runtimes = try container.decodeIfPresent([String].self, forKey: .runtimes) ?? []
         args = try container.decodeIfPresent([String].self, forKey: .args) ?? []
@@ -563,6 +615,18 @@ public struct HostedState: Decodable, Equatable, Sendable {
         guard effectiveGizletKind != "service" && effectiveGizletKind != "runtime" else { return nil }
         let normalized = platform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return (normalized?.isEmpty == false) ? normalized : StoreGamePlatform.native.rawValue
+    }
+    public var effectiveSubcategories: [String] { normalizeStoreIdentifiers(subcategories, lowercased: true) }
+    public var declaredPermissions: [String] { normalizeStoreIdentifiers(permissions, lowercased: false) }
+    public var isInstaller: Bool {
+        guard effectiveGizletKind != "service" && effectiveGizletKind != "runtime" else { return false }
+        let cat = category?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return cat == "installer" || effectiveSubcategories.contains("installer")
+    }
+    public var isLauncher: Bool {
+        guard effectiveGizletKind != "service" && effectiveGizletKind != "runtime" else { return false }
+        let cat = category?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return cat == "launcher" || effectiveSubcategories.contains("launcher")
     }
     public var reusableArtPaths: Set<String> { Set(latestArt.map(\.path)) }
     public var devBuilds: [HostedBuild] { builds.filter { !$0.isStablePointer } }

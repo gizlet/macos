@@ -425,6 +425,9 @@ import Testing
 
     @Test func filtersGamesAndAppsByPlatformAndDefaultsNullAppPlatformToNative() async throws {
         #expect(StoreGamePlatform.allCases == [.native, .port, .portmaster, .nes, .snes, .gb, .gba, .pce, .wswan, .psp, .dc, .naomi, .atomiswave])
+        #expect(StoreGamePlatform.storeFilterCases == [.native, .port, .nes, .snes, .gb, .gba, .pce, .wswan, .psp, .dc, .naomi, .atomiswave])
+        #expect(!StoreGamePlatform.portmaster.isShownInStoreFilter)
+        #expect(StoreGamePlatform.port.isShownInStoreFilter)
         let session = StubProtocol.session([
             "https://store.test/v1/gizlets": .init(status: 200, body: Data("""
                 {"gizlets":[
@@ -724,5 +727,57 @@ import Testing
         await #expect(throws: StoreInstallError.updateBaseGameForDLC(appName: "Schema5 Game", slotName: "voice")) {
             try await installer.installDLC(appID: "io.gizlet.s5", slotName: "voice", isRunning: { _ in false })
         }
+    }
+
+    @Test func decodesInstallerSubcategoryAndPermissionsInStoreAndManifest() async throws {
+        #expect(StoreAppPermission.allCases.map(\.rawValue) == [
+            "apps.read", "apps.launch", "status.read", "system.open", "device.control",
+            "fs.external", "saves.manage", "packages.manage", "assets.scan", "store.install",
+        ])
+
+        let detailJSON = """
+            {"repo":"github.com/gizlet/installer-port","id":"io.gizlet.installer-port","name":"Port Installer",
+             "kind":"app","category":"app","platform":"native","tags":["installer"],
+             "permissions":["apps.read","apps.launch","assets.scan","store.install","assets.scan"],
+             "owner":"gizlet","screenshots":[],"controls":[],"packages":[],"about_urls":{}}
+            """
+        let detail = try JSONDecoder().decode(StoreDetail.self, from: Data(detailJSON.utf8))
+        #expect(detail.summary.isInstaller)
+        #expect(!detail.summary.isLauncher)
+        #expect(detail.summary.effectiveSubcategories == ["installer"])
+        #expect(detail.summary.declaredPermissions == ["apps.read", "apps.launch", "assets.scan", "store.install"])
+
+        let explicitSubcatJSON = """
+            {"repo":"github.com/gizlet/installer-nes","id":"io.gizlet.installer-nes","name":"NES Installer",
+             "kind":"app","category":"app","subcategories":["Installer"],"permissions":["assets.scan","store.install"]}
+            """
+        let explicitSubcat = try JSONDecoder().decode(StoreSummary.self, from: Data(explicitSubcatJSON.utf8))
+        #expect(explicitSubcat.isInstaller)
+        #expect(explicitSubcat.effectiveSubcategories == ["installer"])
+        #expect(explicitSubcat.declaredPermissions == ["assets.scan", "store.install"])
+
+        // discoverHeroes omits installer items defensively even when marked hero=true.
+        let session = StubProtocol.session([
+            "https://store.test/v1/gizlets": .init(status: 200, body: Data("""
+                {"gizlets":[
+                  {"repo":"github.com/gizlet/installer-port","id":"io.gizlet.installer-port","name":"Port Installer",
+                   "kind":"app","category":"app","tags":["installer"],"hero":true},
+                  {"repo":"github.com/gizlet/real-game","id":"io.gizlet.real-game","name":"Real Game",
+                   "kind":"app","category":"game","hero":true}
+                ]}
+                """.utf8)),
+        ])
+        let client = StoreClient(api: api, session: session)
+        let heroes = try await client.discoverHeroes()
+        #expect(heroes.map(\.repo) == ["github.com/gizlet/real-game"])
+
+        // Manifest parses permissions cleanly (including assets.scan, store.install, and unknown future IDs).
+        let manifestData = Data("""
+            {"schema":3,"kind":"app","id":"io.gizlet.installer-port","name":"Port Installer","version":"0.1.0",
+             "target":"aarch64-unknown-linux-gnu","tier":"lite","entry":"bin/installer",
+             "permissions":["apps.read","apps.launch","assets.scan","store.install","future.perm"]}
+            """.utf8)
+        let manifest = try Manifest.parse(manifestData)
+        #expect(manifest.declaredPermissions == ["apps.read", "apps.launch", "assets.scan", "store.install", "future.perm"])
     }
 }

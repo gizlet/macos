@@ -1170,6 +1170,7 @@ let snailKey = "gizlet.io/idy/rocket-snail"
                         {"gizlets":[
                           {"repo":"github.com/gizlet/plain-app","id":"io.gizlet.plain","name":"Plain App","kind":"app","category":"app","platform":null},
                           {"repo":"github.com/gizlet/nes-app","id":"io.gizlet.nesapp","name":"NES Tracker","kind":"app","category":"app","platform":"nes"},
+                          {"repo":"github.com/gizlet/installer-port","id":"io.gizlet.installer-port","name":"Port Installer","kind":"app","category":"app","platform":"native","tags":["installer"],"permissions":["apps.read","apps.launch","assets.scan","store.install"]},
                           {"repo":"github.com/gizlet/rt","id":"io.gizlet.rt","name":"RT","kind":"runtime","category":"app"}
                         ]}
                         """)
@@ -1244,18 +1245,21 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(model.storeModel.items(on: .games, for: .port).map(\.repo) == ["github.com/gizlet/port-game"])
         #expect(model.storeModel.items(on: .apps, for: .nes).map(\.repo) == ["github.com/gizlet/nes-app"])
 
+        // PortMaster is retired from visible Store filter chips, so selecting it clears to All instead of loading a hidden filter,
+        // while legacy portmaster packages remain decoded, listed under All, and keep their PortMaster badge.
+        #expect(!StoreGamePlatform.storeFilterCases.contains(.portmaster))
         model.storeModel.selectPlatform(.portmaster, on: .games)
-        #expect(model.storeModel.selectedPlatform(on: .games) == .portmaster)
-        try await eventually(5, "portmaster slice loaded") {
-            model.storeModel.loadingPlatform(on: .games) == nil
-                && model.storeModel.platformItems[.games]?[.portmaster] != nil
-        }
-        #expect(model.storeModel.items(on: .games, for: .portmaster).map(\.repo) == ["github.com/gizlet/pm-game"])
+        #expect(model.storeModel.selectedPlatform(on: .games) == nil)
+        #expect(model.storeModel.loadingPlatform(on: .games) == nil)
+        #expect(model.storeModel.items(on: .games, for: nil).map(\.repo) == ["github.com/gizlet/legacy-game", "github.com/gizlet/port-game", "github.com/gizlet/pm-game"])
 
-        // Type badge shows App for native app, platform name for non-native app, Native Game for native game.
+        // Type badge shows App for native app, platform name for non-native app, Native Game for native game,
+        // Installers for installer subcategory, and PortMaster badge fallback for legacy portmaster packages.
         let l = Localizer(language: .english)
         #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: nil) == "App")
         #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: "native") == "App")
+        #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: "native", subcategories: ["installer"]) == "Installers")
+        #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: "native", subcategories: ["launcher"]) == "Launchers")
         #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: "port") == "Port")
         #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: "nes") == "NES")
         #expect(l.gizletTypeBadge(kind: "app", category: "game", platform: nil) == "Native Game")
@@ -1267,6 +1271,64 @@ let snailKey = "gizlet.io/idy/rocket-snail"
         #expect(Localizer(language: .chinese).gamePlatform(.port) == "移植")
         #expect(Localizer(language: .japanese).gamePlatform(.port) == "移植")
         #expect(Localizer(language: .traditionalChinese).gamePlatform(.port) == "移植")
+    }
+
+    @Test func localizesInstallerSubcategoryAndAppPermissionsInAllFourLanguages() throws {
+        let expectedInstaller: [(ProfileSettings.Language, String)] = [
+            (.english, "Installers"),
+            (.chinese, "安装器"),
+            (.traditionalChinese, "安裝器"),
+            (.japanese, "インストーラー"),
+        ]
+        let installerSummary = try JSONDecoder().decode(
+            StoreSummary.self,
+            from: Data("""
+                {"repo":"github.com/gizlet/installer-port","id":"io.gizlet.installer-port","name":"Port Installer",
+                 "kind":"app","category":"app","platform":"native","tags":["installer"],
+                 "permissions":["apps.read","apps.launch","assets.scan","store.install"]}
+                """.utf8)
+        )
+        #expect(installerSummary.isInstaller)
+        #expect(installerSummary.declaredPermissions == ["apps.read", "apps.launch", "assets.scan", "store.install"])
+
+        for (language, expectedLabel) in expectedInstaller {
+            let l = Localizer(language: language)
+            #expect(l.subcategory("installer") == expectedLabel)
+            #expect(l.subcategory("INSTALLER") == expectedLabel)
+            #expect(installerSummary.kindLabel(l) == expectedLabel)
+            #expect(l.gizletTypeBadge(kind: "app", category: "app", platform: "native", subcategories: ["installer"]) == expectedLabel)
+
+            // Every known Gizlet OS permission (especially assets.scan and store.install) has a localized label & description.
+            for perm in StoreAppPermission.allCases {
+                let label = l.appPermission(perm)
+                #expect(!label.isEmpty && label != perm.rawValue, "\(language) missing label for \(perm.rawValue)")
+                let desc = l.appPermissionDescription(perm)
+                #expect(desc?.isEmpty == false, "\(language) missing description for \(perm.rawValue)")
+            }
+            #expect(l.appPermission("assets.scan") != "assets.scan")
+            #expect(l.appPermission("store.install") != "store.install")
+            #expect(l.appPermission("future.unknown") == "future.unknown")
+            #expect(l.appPermissionDescription("future.unknown") == nil)
+        }
+
+        // Desktop Discover omits installer gizlets and keeps only Games and Apps shelves (no Installers shelf).
+        let game = try JSONDecoder().decode(
+            StoreSummary.self,
+            from: Data(#"{"repo":"github.com/gizlet/g1","id":"io.gizlet.g1","name":"G1","kind":"app","category":"game"}"#.utf8)
+        )
+        let app = try JSONDecoder().decode(
+            StoreSummary.self,
+            from: Data(#"{"repo":"github.com/gizlet/a1","id":"io.gizlet.a1","name":"A1","kind":"app","category":"app"}"#.utf8)
+        )
+        let discover = StoreModel.makeDiscover(
+            hero: [installerSummary, game],
+            featured: [installerSummary, game, app],
+            games: [game],
+            apps: [installerSummary, app]
+        )
+        #expect(discover.hero.map(\.repo) == ["github.com/gizlet/g1"])
+        #expect(discover.sections.map(\.id) == ["games", "apps"])
+        #expect(discover.sections.flatMap(\.gizlets).map(\.repo) == ["github.com/gizlet/g1", "github.com/gizlet/a1"])
     }
 
     @Test func discoverFallsBackWhenTheSiteIgnoresHeroFiltering() async throws {

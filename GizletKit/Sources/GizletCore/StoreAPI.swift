@@ -47,6 +47,43 @@ public struct StoreChannels: Codable, Hashable, Sendable {
 public enum StoreGamePlatform: String, Codable, CaseIterable, Hashable, Identifiable, Sendable {
     case native, port, portmaster, nes, snes, gb, gba, pce, wswan, psp, dc, naomi, atomiswave
     public var id: String { rawValue }
+
+    /// Whether this platform is shown in visible Store filter chips/pickers.
+    /// `.portmaster` stays in the enum for decoding and badge display on legacy packages, but is retired from Store filters.
+    public var isShownInStoreFilter: Bool { self != .portmaster }
+
+    /// Visible platforms shown in Store filter bars/pickers (excludes retired `.portmaster`).
+    public static let storeFilterCases: [StoreGamePlatform] = allCases.filter(\.isShownInStoreFilter)
+}
+
+/// Known Gizlet OS app permissions declared in `gizlet.toml` and `manifest.json`.
+public enum StoreAppPermission: String, Codable, CaseIterable, Hashable, Identifiable, Sendable {
+    case appsRead = "apps.read"
+    case appsLaunch = "apps.launch"
+    case statusRead = "status.read"
+    case systemOpen = "system.open"
+    case deviceControl = "device.control"
+    case fsExternal = "fs.external"
+    case savesManage = "saves.manage"
+    case packagesManage = "packages.manage"
+    case assetsScan = "assets.scan"
+    case storeInstall = "store.install"
+
+    public var id: String { rawValue }
+}
+
+func normalizeStoreIdentifiers(_ values: [String], lowercased: Bool) -> [String] {
+    var seen = Set<String>()
+    var result: [String] = []
+    for raw in values {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { continue }
+        let key = trimmed.lowercased()
+        if seen.insert(key).inserted {
+            result.append(lowercased ? key : trimmed)
+        }
+    }
+    return result
 }
 
 /// A gizlet as the Store lists it.
@@ -62,6 +99,8 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
     public var category: String?
     public var platform: String?
     public var tags: [String]?
+    public var subcategories: [String]?
+    public var permissions: [String]?
     public var color: String?
     public var iconURL: URL?
     public var coverURL: URL?
@@ -82,7 +121,7 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
                 tags: [String]? = nil, color: String? = nil, iconURL: URL? = nil, coverURL: URL? = nil,
                 version: String? = nil, tag: String? = nil, targets: [String]? = nil, tiers: [String]? = nil,
                 downloads: Int? = nil, visibility: String? = nil, hero: Bool? = nil, shareURL: URL? = nil,
-                channels: StoreChannels? = nil) {
+                channels: StoreChannels? = nil, subcategories: [String]? = nil, permissions: [String]? = nil) {
         self.repo = repo
         self.appID = appID
         self.name = name
@@ -93,6 +132,8 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
         self.category = category
         self.platform = platform
         self.tags = tags
+        self.subcategories = subcategories
+        self.permissions = permissions
         self.color = color
         self.iconURL = iconURL
         self.coverURL = coverURL
@@ -108,7 +149,7 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case repo, name, names, description, descriptions, kind, category, platform, tags, color, version, tag, targets, tiers, downloads, visibility, hero, channels
+        case repo, name, names, description, descriptions, kind, category, platform, tags, subcategories, permissions, color, version, tag, targets, tiers, downloads, visibility, hero, channels
         case appID = "id"
         case iconURL = "icon_url"
         case coverURL = "cover_url"
@@ -120,6 +161,30 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
 
     /// Whether this gizlet is a shared runtime package (hidden from normal Store browsing).
     public var isRuntime: Bool { kind == "runtime" }
+
+    /// Canonical subcategory IDs reported by the Store (from `subcategories` and/or `tags`), lowercased and deduplicated in order.
+    public var effectiveSubcategories: [String] {
+        normalizeStoreIdentifiers((subcategories ?? []) + (tags ?? []), lowercased: true)
+    }
+
+    /// Gizlet OS app permissions declared by this gizlet (e.g. `apps.read`, `assets.scan`, `store.install`), deduplicated in order.
+    public var declaredPermissions: [String] {
+        normalizeStoreIdentifiers(permissions ?? [], lowercased: false)
+    }
+
+    /// Whether this gizlet is a handheld-only Store installer (`subcategories = ["installer"]`).
+    public var isInstaller: Bool {
+        guard kind != "service" && !isRuntime else { return false }
+        let cat = category?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return cat == "installer" || effectiveSubcategories.contains("installer")
+    }
+
+    /// Whether this gizlet is a custom home launcher (`subcategories = ["launcher"]`).
+    public var isLauncher: Bool {
+        guard kind != "service" && !isRuntime else { return false }
+        let cat = category?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return cat == "launcher" || effectiveSubcategories.contains("launcher")
+    }
 
     /// Effective platform string for foreground apps (`kind = "app"`, both games and apps); legacy items with `nil` default to `"native"`.
     public var effectiveGamePlatform: String? {
@@ -613,7 +678,7 @@ public struct StoreClient: Sendable {
                 break
             }
             // Older sites may ignore the hero filter and return the whole catalog.
-            slides += page.gizlets.filter { $0.hero == true && !$0.isRuntime }.map(rewrite)
+            slides += page.gizlets.filter { $0.hero == true && !$0.isRuntime && !$0.isInstaller }.map(rewrite)
             guard let next = page.nextCursor, !next.isEmpty, visited.insert(next).inserted else { break }
             query = base + [URLQueryItem(name: "cursor", value: next)]
         }

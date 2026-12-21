@@ -1118,4 +1118,39 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         #expect(resolved[0].manifestAsset.download == false && resolved[0].manifestAsset.size == nil)
         #expect(resolved[1].download && resolved[1].required == false && resolved[1].size == UInt64(hostedGzla.count))
     }
+
+    @Test func decodesInstallerSubcategoriesAndPermissionsAcrossPublishModels() throws {
+        let inspectJSON = """
+            {"id":"io.gizlet.installer-port","name":"Port Installer","version":"0.1.0",
+             "kind":"app","category":"app","platform":"native",
+             "subcategories":["installer"],"permissions":["apps.read","apps.launch","assets.scan","store.install"],
+             "files":["store/icon.png"],"packages":[]}
+            """
+        let inspect = try JSONDecoder().decode(HostedInspect.self, from: Data(inspectJSON.utf8))
+        #expect(inspect.isInstaller)
+        #expect(inspect.effectiveSubcategories == ["installer"])
+        #expect(inspect.declaredPermissions == ["apps.read", "apps.launch", "assets.scan", "store.install"])
+
+        let gizletJSON = """
+            {"repo":"github.com/gizlet/installer-port","id":"io.gizlet.installer-port","name":"Port Installer",
+             "kind":"app","category":"app","platform":"native",
+             "tags":["installer"],"permissions":["assets.scan","store.install"]}
+            """
+        let gizlet = try JSONDecoder().decode(HostedGizlet.self, from: Data(gizletJSON.utf8))
+        #expect(gizlet.isInstaller)
+        #expect(gizlet.effectiveSubcategories == ["installer"])
+        #expect(gizlet.declaredPermissions == ["assets.scan", "store.install"])
+
+        let stateJSON = """
+            {"kind":"github","can_manage":true,"repo":"github.com/gizlet/installer-port","owner":"gizlet","slug":"installer-port",
+             "id":"io.gizlet.installer-port","name":"Port Installer","gizlet_kind":"app","category":"app","platform":"native",
+             "subcategories":["installer"],"permissions":["apps.read","apps.launch","assets.scan","store.install"],
+             "version":"0.1.0","next_build":1,"latest_art":[],"builds":[]}
+            """
+        let state = try JSONDecoder().decode(HostedState.self, from: Data(stateJSON.utf8))
+        #expect(state.isInstaller)
+        #expect(!state.isLauncher)
+        #expect(state.effectiveSubcategories == ["installer"])
+        #expect(state.declaredPermissions == ["apps.read", "apps.launch", "assets.scan", "store.install"])
+    }
 }
