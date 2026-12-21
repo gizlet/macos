@@ -44,6 +44,7 @@ final class Gamepads {
     func poll() -> [Connected] {
         guard running, let sdl = SDL.shared else { return [] }
         sdl.updateGamepads()
+        _ = sdl.registerGizletUsbGamepads()
         var count: Int32 = 0
         var ids: [UInt32] = []
         if let list = sdl.getGamepads(&count) {
@@ -71,13 +72,38 @@ final class Gamepads {
         }
         return connected
     }
+
+    /// Probes connected SDL joysticks for Gizlet composite USB HID gamepads and
+    /// returns SDL_GAMECONTROLLERCONFIG mapping lines for apps launched by Gizlet.
+    static func gizletControllerMappings() -> [String] {
+        guard let sdl = SDL.shared else { return [] }
+        _ = sdl.setHint("SDL_NO_SIGNAL_HANDLERS", "1")
+        guard sdl.initSubSystem(SDL.initGamepad) else { return [] }
+        defer { sdl.quitSubSystem(SDL.initGamepad) }
+        sdl.setGamepadEventsEnabled(false)
+        sdl.setJoystickEventsEnabled(false)
+        sdl.updateGamepads()
+        return sdl.registerGizletUsbGamepads()
+    }
 }
+
+/// 16-byte C struct (`in6_addr`, 16 raw bytes) matching `<SDL3/SDL_guid.h>`'s
+/// `struct SDL_GUID { Uint8 data[16]; }` ABI on both arm64 and x86_64 macOS.
+private typealias SDLGUID = in6_addr
 
 /// The SDL 3 functions the controller settings use, looked up at run time.
 private struct SDL {
     static let initGamepad: UInt32 = 0x0000_2000
     /// `SDL_GAMEPAD_BUTTON_SOUTH` to `SDL_GAMEPAD_BUTTON_DPAD_RIGHT`, the order of `InputMapping.positions`.
     static let buttonCount = 15
+
+    typealias GetJoysticksFn = @convention(c) (UnsafeMutablePointer<Int32>) -> UnsafeMutablePointer<UInt32>?
+    typealias IsGamepadFn = @convention(c) (UInt32) -> Bool
+    typealias JoystickU16Fn = @convention(c) (UInt32) -> UInt16
+    typealias JoystickNameFn = @convention(c) (UInt32) -> UnsafePointer<CChar>?
+    typealias JoystickGUIDFn = @convention(c) (UInt32) -> SDLGUID
+    typealias GUIDToStringFn = @convention(c) (SDLGUID, UnsafeMutablePointer<CChar>, Int32) -> Void
+    typealias AddMappingFn = @convention(c) (UnsafePointer<CChar>) -> Int32
 
     let setHint: @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>) -> Bool
     let initSubSystem: @convention(c) (UInt32) -> Bool
@@ -92,8 +118,58 @@ private struct SDL {
     let button: @convention(c) (OpaquePointer, Int32) -> Bool
     let axis: @convention(c) (OpaquePointer, Int32) -> Int16
     let free: @convention(c) (UnsafeMutableRawPointer?) -> Void
+    let getJoysticks: GetJoysticksFn?
+    let isGamepad: IsGamepadFn?
+    let joystickVendorForID: JoystickU16Fn?
+    let joystickProductForID: JoystickU16Fn?
+    let joystickVersionForID: JoystickU16Fn?
+    let joystickNameForID: JoystickNameFn?
+    let joystickGUIDForID: JoystickGUIDFn?
+    let guidToString: GUIDToStringFn?
+    let addGamepadMapping: AddMappingFn?
 
     static let shared: SDL? = load()
+
+    /// Registers SDL gamepad mappings for any connected Gizlet USB HID handheld
+    /// not yet known to SDL's built-in database, returning every Gizlet mapping line.
+    func registerGizletUsbGamepads() -> [String] {
+        guard let getJoysticks,
+              let joystickVendorForID,
+              let joystickProductForID,
+              let joystickVersionForID,
+              let joystickNameForID,
+              let joystickGUIDForID,
+              let guidToString,
+              let addGamepadMapping
+        else { return [] }
+        var count: Int32 = 0
+        guard let list = getJoysticks(&count) else { return [] }
+        let ids = Array(UnsafeBufferPointer(start: list, count: Int(count)))
+        free(list)
+        var lines: [String] = []
+        var buf = [CChar](repeating: 0, count: 64)
+        for id in ids {
+            let vendor = joystickVendorForID(id)
+            let product = joystickProductForID(id)
+            let version = joystickVersionForID(id)
+            let rawName = joystickNameForID(id).map { String(cString: $0) } ?? ""
+            guard GizletUsbGamepad.isMatch(vendor: vendor, product: product, version: version, name: rawName) else {
+                continue
+            }
+            let guid = joystickGUIDForID(id)
+            guidToString(guid, &buf, Int32(buf.count))
+            let guidStr = String(cString: buf)
+            guard !guidStr.isEmpty else { continue }
+            let line = GizletUsbGamepad.sdlMappingLine(guid: guidStr, name: rawName, platform: "Mac OS X")
+            if isGamepad?(id) != true {
+                _ = line.withCString { addGamepadMapping($0) }
+            }
+            if !lines.contains(line) {
+                lines.append(line)
+            }
+        }
+        return lines
+    }
 
     private static func load() -> SDL? {
         guard let library = Bundle.main.privateFrameworksURL?.appendingPathComponent("SDL3.framework/SDL3"),
@@ -116,8 +192,29 @@ private struct SDL {
               let axis: @convention(c) (OpaquePointer, Int32) -> Int16 = find("SDL_GetGamepadAxis"),
               let free: @convention(c) (UnsafeMutableRawPointer?) -> Void = find("SDL_free")
         else { return nil }
-        return SDL(setHint: setHint, initSubSystem: initSubSystem, quitSubSystem: quitSubSystem, setGamepadEventsEnabled: setGamepadEventsEnabled,
-                   setJoystickEventsEnabled: setJoystickEventsEnabled, updateGamepads: updateGamepads, getGamepads: getGamepads,
-                   openGamepad: openGamepad, closeGamepad: closeGamepad, name: name, button: button, axis: axis, free: free)
+        let getJoysticks: GetJoysticksFn? = find("SDL_GetJoysticks")
+        let isGamepad: IsGamepadFn? = find("SDL_IsGamepad")
+        let joystickVendorForID: JoystickU16Fn? = find("SDL_GetJoystickVendorForID")
+        let joystickProductForID: JoystickU16Fn? = find("SDL_GetJoystickProductForID")
+        let joystickVersionForID: JoystickU16Fn? = find("SDL_GetJoystickProductVersionForID")
+        let joystickNameForID: JoystickNameFn? = find("SDL_GetJoystickNameForID")
+        let joystickGUIDForID: JoystickGUIDFn? = find("SDL_GetJoystickGUIDForID")
+        let guidToString: GUIDToStringFn? = find("SDL_GUIDToString")
+        let addGamepadMapping: AddMappingFn? = find("SDL_AddGamepadMapping")
+        return SDL(
+            setHint: setHint, initSubSystem: initSubSystem, quitSubSystem: quitSubSystem,
+            setGamepadEventsEnabled: setGamepadEventsEnabled, setJoystickEventsEnabled: setJoystickEventsEnabled,
+            updateGamepads: updateGamepads, getGamepads: getGamepads, openGamepad: openGamepad,
+            closeGamepad: closeGamepad, name: name, button: button, axis: axis, free: free,
+            getJoysticks: getJoysticks,
+            isGamepad: isGamepad,
+            joystickVendorForID: joystickVendorForID,
+            joystickProductForID: joystickProductForID,
+            joystickVersionForID: joystickVersionForID,
+            joystickNameForID: joystickNameForID,
+            joystickGUIDForID: joystickGUIDForID,
+            guidToString: guidToString,
+            addGamepadMapping: addGamepadMapping
+        )
     }
 }

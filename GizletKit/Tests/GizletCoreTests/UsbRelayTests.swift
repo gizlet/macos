@@ -615,4 +615,47 @@ struct UsbRelayTests {
         }
         return (port, task)
     }
+
+    @Test func gamepadProtocolBackwardCompatibilityAndMapping() throws {
+        // Older OS HelloAck without gamepad_available / gamepad_active decodes cleanly as false.
+        let legacyJSON = Data("""
+            {"v":1,"hostname":"gizlet-old","model":"R36S","signed_in":false,"key_prefix":"","ipv6_ll":"fe80::2"}
+            """.utf8)
+        let legacy = try JSONDecoder().decode(UsbRelayProto.HelloAck.self, from: legacyJSON)
+        #expect(!legacy.gamepadAvailable)
+        #expect(!legacy.gamepadActive)
+
+        // Newer OS HelloAck round-trips gamepad capability and active state.
+        let modern = UsbRelayProto.HelloAck(
+            hostname: "gizlet-7b01", model: "R36MAX2", signedIn: false, keyPrefix: "",
+            ipv4: nil, ipv6LL: "fe80::2", gamepadAvailable: true, gamepadActive: true
+        )
+        let modernFrame = try UsbRelayProto.Frame.helloAck(modern)
+        let decoded = try JSONDecoder().decode(UsbRelayProto.HelloAck.self, from: modernFrame.payload)
+        #expect(decoded == modern)
+        #expect(decoded.gamepadAvailable)
+        #expect(decoded.gamepadActive)
+
+        // PolicyUpdate omits gamepad_mode when nil and encodes it when explicitly toggled.
+        let shareOnly = try UsbRelayProto.Frame.policyUpdate(shareInternet: true)
+        let shareOnlyText = String(decoding: shareOnly.payload, as: UTF8.self)
+        #expect(!shareOnlyText.contains("gamepad_mode"))
+
+        let withGamepad = try UsbRelayProto.Frame.policyUpdate(shareInternet: true, gamepadMode: true)
+        let decodedPolicy = try JSONDecoder().decode(UsbRelayProto.PolicyUpdate.self, from: withGamepad.payload)
+        #expect(decodedPolicy.shareInternet)
+        #expect(decodedPolicy.gamepadMode == true)
+
+        // Gizlet USB HID Gamepad identification and SDL mapping string.
+        #expect(GizletUsbGamepad.isMatch(vendor: 0x1D6B, product: 0x0104, version: 0x0200, name: "R36MAX2"))
+        #expect(GizletUsbGamepad.isMatch(vendor: 0x1D6B, product: 0x0104, version: 0x0100, name: "Gizlet R36S"))
+        #expect(!GizletUsbGamepad.isMatch(vendor: 0x1D6B, product: 0x0104, version: 0x0100, name: "Other Gadget"))
+        #expect(!GizletUsbGamepad.isMatch(vendor: 0x054C, product: 0x09CC, version: 0x0200, name: "Gizlet"))
+
+        let line = GizletUsbGamepad.sdlMappingLine(guid: "030000006b1d00000401000000020000", name: "Gizlet R36MAX2, Rev 2")
+        #expect(line.hasPrefix("030000006b1d00000401000000020000,Gizlet R36MAX2  Rev 2,"))
+        #expect(line.contains("a:b0,b:b1,x:b2,y:b3,"))
+        #expect(line.contains("lefttrigger:a2,rightx:a3,righty:a4,righttrigger:a5,"))
+        #expect(line.contains("platform:Mac OS X,"))
+    }
 }

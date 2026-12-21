@@ -342,6 +342,15 @@ public final class AppModel {
             environment["GIZLET_PROFILE_ID"] = profile.id
             for key in ["GIZLET_PREFIX", "GIZLET_MIRROR", "GIZLET_PAGE", "GIZLET_INPUT_CONFIG"] { environment.removeValue(forKey: key) }
             if let path = profileStore.inputConfigPath { environment["GIZLET_INPUT_CONFIG"] = path }
+            let gizletMappings = Gamepads.gizletControllerMappings()
+            if !gizletMappings.isEmpty {
+                let extra = gizletMappings.joined(separator: "\n")
+                if let existing = environment["SDL_GAMECONTROLLERCONFIG"], !existing.isEmpty {
+                    environment["SDL_GAMECONTROLLERCONFIG"] = existing + "\n" + extra
+                } else {
+                    environment["SDL_GAMECONTROLLERCONFIG"] = extra
+                }
+            }
             if !app.manifest.splitAssets.isEmpty {
                 let hostedInstalled = Set(library.installedHostedAssets(of: app.id))
                 let assetPlan = try AssetMounter.prepareLaunch(
