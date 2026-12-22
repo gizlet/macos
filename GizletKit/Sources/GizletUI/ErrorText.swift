@@ -84,11 +84,17 @@ extension Localizer {
                             "卡片与镜像须使用相同的质子 OS 分区及本地用户资料布局。没有写入任何内容。",
                             "カードとイメージのGizlet OSパーティションおよびローカルプロフィールの構成が一致している必要があります。書き込みは行われませんでした。",
                             "卡片與映像檔須使用相同的質子 OS 分割區及本機使用者資料配置。沒有寫入任何內容。")
-            case .updateBootFiles:
-                return self("Use the Gizlet OS update script to keep setup.ini and authorized_keys on the boot partition. Nothing was written.",
-                            "请使用质子 OS 更新脚本保留启动分区上的 setup.ini 和 authorized_keys。没有写入任何内容。",
-                            "起動パーティションのsetup.iniとauthorized_keysを保持するには、Gizlet OS更新スクリプトを使ってください。書き込みは行われませんでした。",
-                            "請使用質子 OS 更新指令碼保留開機分割區上的 setup.ini 和 authorized_keys。沒有寫入任何內容。")
+            case .updateBootFilesInvalid(let detail):
+                return self("Cannot safely preserve setup.ini or authorized_keys on GIZLETBOOT: \(detail) Nothing was written.",
+                            "无法安全保留 GIZLETBOOT 上的 setup.ini 或 authorized_keys：\(detail)没有写入任何内容。",
+                            "GIZLETBOOT 上の setup.ini または authorized_keys を安全に退避できませんでした：\(detail)書き込みは行われませんでした。",
+                            "無法安全保留 GIZLETBOOT 上的 setup.ini 或 authorized_keys：\(detail)沒有寫入任何內容。")
+            case .updateBootFilesRestoreFailed(let files, let detail):
+                let names = files.joined(separator: ", ")
+                return self("The system was updated, but \(names) could not be written back and verified on GIZLETBOOT (\(detail)). Copy them back to GIZLETBOOT manually. Details were saved to device/launcher.log.",
+                            "系统已更新，但没能将 \(names) 写回 GIZLETBOOT 并完成校验（\(detail)）。请手动把它们拷回 GIZLETBOOT 根目录。详细日志已写入 device/launcher.log。",
+                            "システムは更新されましたが、\(names) を GIZLETBOOT に書き戻して検証できませんでした（\(detail)）。手動で GIZLETBOOT のルートへ戻してください。詳細は device/launcher.log に記録されています。",
+                            "系統已更新，但沒能將 \(names) 寫回 GIZLETBOOT 並完成驗證（\(detail)）。請手動把它們拷回 GIZLETBOOT 根目錄。詳細日誌已寫入 device/launcher.log。")
             case .updateModel:
                 return self("Cannot verify that this image supports this card's board and display. Nothing was written. Keep this card and use a spare card for a fresh installation.",
                             "无法确认这个镜像支持这张卡的主板和屏幕，没有写入任何内容。请保留这张卡，用另一张卡全新安装。",

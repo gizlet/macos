@@ -32,6 +32,25 @@ public final class CardWriter: @unchecked Sendable {
     public func write(_ image: PreparedImage, to descriptor: Int32, blockSize: Int, capacity: UInt64, keepData: Bool = false,
                       boardSelection: BoardSelection? = nil,
                       progress: (WritePhase, UInt64, UInt64) -> Void) throws {
+        _ = try writeInternal(image, to: descriptor, blockSize: blockSize, capacity: capacity, keepData: keepData,
+                              boardSelection: boardSelection, onBackup: nil, progress: progress)
+    }
+
+    /// Writes a keep-data system update and returns `authorized_keys` / `setup.ini` captured from the
+    /// card's previous `GIZLETBOOT` partition before any bytes were written.
+    /// `onBackup`, when provided, is invoked with any preserved files before the first destructive write.
+    public func writeKeepingData(_ image: PreparedImage, to descriptor: Int32, blockSize: Int, capacity: UInt64,
+                                 boardSelection: BoardSelection? = nil,
+                                 onBackup: (([PreservedBootFile]) throws -> Void)? = nil,
+                                 progress: (WritePhase, UInt64, UInt64) -> Void) throws -> [PreservedBootFile] {
+        try writeInternal(image, to: descriptor, blockSize: blockSize, capacity: capacity, keepData: true,
+                          boardSelection: boardSelection, onBackup: onBackup, progress: progress)
+    }
+
+    private func writeInternal(_ image: PreparedImage, to descriptor: Int32, blockSize: Int, capacity: UInt64, keepData: Bool,
+                               boardSelection: BoardSelection?,
+                               onBackup: (([PreservedBootFile]) throws -> Void)?,
+                               progress: (WritePhase, UInt64, UInt64) -> Void) throws -> [PreservedBootFile] {
         guard blockSize > 0, Self.chunk % blockSize == 0 else { throw FlashError.write("The card reports an unusual sector size (\(blockSize))") }
         let padded = (image.size + UInt64(blockSize) - 1) / UInt64(blockSize) * UInt64(blockSize)
         guard padded <= capacity else { throw FlashError.write("The card is smaller than the image") }
@@ -67,8 +86,11 @@ public final class CardWriter: @unchecked Sendable {
             let update = try CardUpdate(image: snapshot, size: image.size, capacity: capacity, boardSelection: boardSelection) { offset, count in
                 try readBytes(descriptor, at: offset, count: count, sector: blockSize)
             }
+            if !update.preservedBootFiles.isEmpty {
+                try onBackup?(update.preservedBootFiles)
+            }
             try writeUpdate(update, source: snapshot, to: descriptor, buffer: buffer, readBack: readBack, progress: progress)
-            return
+            return update.preservedBootFiles
         }
 
         let selectionPatch: FAT16SelectionPatch? = try boardSelection.flatMap { selection in
@@ -109,6 +131,7 @@ public final class CardWriter: @unchecked Sendable {
             offset += UInt64(length)
             progress(.verifying, offset, image.size)
         }
+        return []
     }
 
     private func temporaryImage() throws -> FileHandle {
