@@ -125,7 +125,7 @@ public struct OSReleaseFeed: Sendable {
             throw FlashError.release("the release is not on an allowed Gizlet site")
         }
         let request = URLRequest(url: latestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
-        let (body, response) = try await session.data(for: request)
+        let (body, response) = try await session.gizletData(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200, let latest = try? JSONDecoder().decode(Latest.self, from: body) else {
             throw FlashError.release("the latest release cannot be found")
         }
@@ -171,11 +171,11 @@ public struct OSReleaseFeed: Sendable {
     private func signedManifest(at base: URL) async throws -> (Data, String) {
         let manifestURL = base.appendingPathComponent("manifest.json")
         let signatureURL = base.appendingPathComponent("manifest.json.sig")
-        let (manifest, manifestResponse) = try await session.data(for: URLRequest(gizletDownload: manifestURL, cachePolicy: .reloadIgnoringLocalCacheData))
+        let (manifest, manifestResponse) = try await session.gizletData(for: URLRequest(gizletDownload: manifestURL, cachePolicy: .reloadIgnoringLocalCacheData))
         guard (manifestResponse as? HTTPURLResponse)?.statusCode == 200 else {
             throw FlashError.release("the release manifest cannot be downloaded")
         }
-        let (signature, signatureResponse) = try await session.data(for: URLRequest(gizletDownload: signatureURL, cachePolicy: .reloadIgnoringLocalCacheData))
+        let (signature, signatureResponse) = try await session.gizletData(for: URLRequest(gizletDownload: signatureURL, cachePolicy: .reloadIgnoringLocalCacheData))
         guard (signatureResponse as? HTTPURLResponse)?.statusCode == 200 else {
             throw FlashError.release("the release manifest's signature cannot be downloaded")
         }
