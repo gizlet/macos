@@ -264,7 +264,10 @@ public enum FlashError: Error, LocalizedError, Equatable {
     case write(String)
     case verify(String)
     case updateIncompatible
-    case updateBootFiles
+    /// `authorized_keys` or `setup.ini` in `GIZLETBOOT` could not be safely backed up before writing.
+    case updateBootFilesInvalid(String)
+    /// The system update succeeded, but restoring `authorized_keys` / `setup.ini` to `GIZLETBOOT` failed.
+    case updateBootFilesRestoreFailed(files: [String], detail: String)
     /// The image's update models do not list the card's board and display.
     case updateModel
     /// The card uses the 4-partition storage-v2 layout, but the target image does not support it.
@@ -281,7 +284,8 @@ public enum FlashError: Error, LocalizedError, Equatable {
         case .write(let message): message
         case .verify(let message): message
         case .updateIncompatible: "The card and image need matching Gizlet OS partitions and the local profiles layout. Nothing was written."
-        case .updateBootFiles: "Use the Gizlet OS update script to keep setup.ini and authorized_keys on the boot partition. Nothing was written."
+        case .updateBootFilesInvalid(let detail): "Cannot safely preserve setup.ini or authorized_keys on GIZLETBOOT: \(detail) Nothing was written."
+        case .updateBootFilesRestoreFailed(let files, let detail): "The system was updated, but \(files.joined(separator: ", ")) could not be written back and verified on GIZLETBOOT (\(detail)). Copy them back to GIZLETBOOT manually. Details were saved to device/launcher.log."
         case .updateModel: "Cannot verify that this image supports this card's board and display. Nothing was written."
         case .updateImageTooOldForFourPartition: "This image is too old for a 4-partition Gizlet OS card. Use a newer Gizlet OS image or Erase and Write. Nothing was written."
         }

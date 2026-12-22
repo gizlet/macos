@@ -235,6 +235,7 @@ public final class DiskMonitor: @unchecked Sendable {
     private let session: DASession
     private var known: [String: DADisk] = [:]
     private var blockedMounts = Set<String>()
+    private var allowedMountPartitions = Set<String>()
     private var started = false
 
     public init() {
@@ -262,6 +263,10 @@ public final class DiskMonitor: @unchecked Sendable {
             let monitor = Unmanaged<DiskMonitor>.fromOpaque(context!).takeUnretainedValue()
             guard let whole = DADiskCopyWholeDisk(disk), let name = DADiskGetBSDName(whole).map({ String(cString: $0) }),
                   monitor.blockedMounts.contains(name) else { return nil }
+            if let partName = DADiskGetBSDName(disk).map({ String(cString: $0) }),
+               monitor.allowedMountPartitions.contains(partName) {
+                return nil
+            }
             return Unmanaged.passRetained(DADissenterCreate(kCFAllocatorDefault, DAReturn(kDAReturnExclusiveAccess), "Gizlet is writing this card" as CFString))
         }, context)
         DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
@@ -275,7 +280,17 @@ public final class DiskMonitor: @unchecked Sendable {
 
     /// While blocked, macOS is refused when it tries to mount the disk's volumes.
     public func setMountsBlocked(_ blocked: Bool, for bsdName: String) {
-        if blocked { blockedMounts.insert(bsdName) } else { blockedMounts.remove(bsdName) }
+        if blocked {
+            blockedMounts.insert(bsdName)
+        } else {
+            blockedMounts.remove(bsdName)
+            allowedMountPartitions = allowedMountPartitions.filter { !$0.hasPrefix(bsdName + "s") }
+        }
+    }
+
+    /// Temporarily allows one specific partition (e.g. `disk4s1`) to mount while keeping the rest of its disk blocked.
+    public func setMountAllowed(_ allowed: Bool, forPartition partitionBSDName: String) {
+        if allowed { allowedMountPartitions.insert(partitionBSDName) } else { allowedMountPartitions.remove(partitionBSDName) }
     }
 
     public func mountsBlocked(_ bsdName: String) -> Bool { blockedMounts.contains(bsdName) }
@@ -285,6 +300,98 @@ public final class DiskMonitor: @unchecked Sendable {
         try await callback { context, done in
             DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionWhole), done, context)
         }
+    }
+
+    /// Mounts one specific partition on `identity`, waiting briefly while macOS re-probes a freshly written MBR.
+    @MainActor
+    public func mountPartition(_ partitionBSDName: String, for identity: DiskIdentity,
+                               expectedVolumeName: String? = nil, timeout: TimeInterval = 15) async throws -> URL {
+        guard partitionBSDName.hasPrefix(identity.bsdName + "s") else { throw FlashError.cardChanged }
+        let deadline = Date().addingTimeInterval(timeout)
+        var lastError: Error?
+        while true {
+            guard describe(identity.bsdName)?.identity == identity else { throw FlashError.cardChanged }
+            if let partDisk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, partitionBSDName) {
+                if let details = DADiskCopyDescription(partDisk) as? [CFString: Any],
+                   let mountURL = details[kDADiskDescriptionVolumePathKey] as? URL {
+                    let volumeName = details[kDADiskDescriptionVolumeNameKey] as? String
+                    if let expectedVolumeName, volumeName?.caseInsensitiveCompare(expectedVolumeName) != .orderedSame {
+                        throw FlashError.updateBootFilesInvalid("Mounted partition \(partitionBSDName) is not \(expectedVolumeName).")
+                    }
+                    return mountURL
+                }
+                do {
+                    try await callback { context, done in
+                        DADiskMount(partDisk, nil, DADiskMountOptions(kDADiskMountOptionDefault), done, context)
+                    }
+                    if let details = DADiskCopyDescription(partDisk) as? [CFString: Any],
+                       let mountURL = details[kDADiskDescriptionVolumePathKey] as? URL {
+                        let volumeName = details[kDADiskDescriptionVolumeNameKey] as? String
+                        if let expectedVolumeName, volumeName?.caseInsensitiveCompare(expectedVolumeName) != .orderedSame {
+                            throw FlashError.updateBootFilesInvalid("Mounted partition \(partitionBSDName) is not \(expectedVolumeName).")
+                        }
+                        return mountURL
+                    }
+                } catch let refusal as DiskRefusal {
+                    lastError = refusal
+                }
+            }
+            if Date() >= deadline {
+                throw lastError ?? FlashError.disk("Could not mount \(partitionBSDName)")
+            }
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
+    }
+
+    /// Unmounts one specific partition, retrying while Disk Arbitration reports busy.
+    @MainActor
+    public func unmountPartition(_ partitionBSDName: String,
+                                 retryDelays: [TimeInterval] = BusyRetry.ejectDelays) async throws {
+        try await BusyRetry.run(delays: retryDelays, isBusy: { ($0 as? DiskRefusal)?.isBusy == true }) {
+            guard let partDisk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, partitionBSDName) else { return }
+            if let details = DADiskCopyDescription(partDisk) as? [CFString: Any],
+               details[kDADiskDescriptionVolumePathKey] == nil {
+                return
+            }
+            try await callback { context, done in
+                DADiskUnmount(partDisk, DADiskUnmountOptions(kDADiskUnmountOptionDefault), done, context)
+            }
+        }
+    }
+
+    /// Verifies that an open directory fd belongs to the expected writable mounted partition of `expectedIdentity`.
+    public static func verifyMountedPartition(_ partitionBSDName: String, expectedIdentity: DiskIdentity,
+                                              expectedVolumeName: String, dirFD: Int32, mountURL: URL) -> Bool {
+        var fsStat = statfs()
+        guard fstatfs(dirFD, &fsStat) == 0, (fsStat.f_flags & UInt32(MNT_RDONLY)) == 0 else { return false }
+        let mountedFrom = withUnsafePointer(to: &fsStat.f_mntfromname) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+        }
+        let mountedOn = withUnsafePointer(to: &fsStat.f_mntonname) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+        }
+        let expectedDevice = "/dev/\(partitionBSDName)"
+        let resolvedMountOn = URL(fileURLWithPath: mountedOn).resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedExpected = mountURL.resolvingSymlinksInPath().standardizedFileURL.path
+        guard mountedFrom == expectedDevice, resolvedMountOn == resolvedExpected else { return false }
+        guard let session = DASessionCreate(kCFAllocatorDefault),
+              let wholeDisk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, expectedIdentity.bsdName),
+              let wholeDesc = DADiskCopyDescription(wholeDisk) as? [CFString: Any],
+              let partDisk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, partitionBSDName),
+              let partDesc = DADiskCopyDescription(partDisk) as? [CFString: Any] else {
+            return false
+        }
+        let appearance = (wholeDesc["DAAppearanceTime" as CFString] as? NSNumber)?.doubleValue ?? 0
+        let size = (wholeDesc[kDADiskDescriptionMediaSizeKey] as? NSNumber)?.uint64Value ?? 0
+        let mediaName = wholeDesc[kDADiskDescriptionMediaNameKey] as? String
+        let writable = wholeDesc[kDADiskDescriptionMediaWritableKey] as? Bool ?? false
+        let liveIdentity = DiskIdentity(bsdName: expectedIdentity.bsdName, appearanceTime: appearance, size: size, mediaName: mediaName)
+        guard liveIdentity == expectedIdentity, writable,
+              let volumeName = partDesc[kDADiskDescriptionVolumeNameKey] as? String,
+              volumeName.caseInsensitiveCompare(expectedVolumeName) == .orderedSame else {
+            return false
+        }
+        return true
     }
 
     /// Unmounts the disk's volumes and ejects it. Busy is tried again after each

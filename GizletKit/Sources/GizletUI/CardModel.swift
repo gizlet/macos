@@ -208,6 +208,7 @@ public final class CardModel {
     private var client: CardToolClient?
     private var process: CardToolProcess?
     private var descriptor: Int32 = -1
+    private var pendingPreservedBootFiles: [PreservedBootFile] = []
     /// The opened card, whose mounts stay blocked until it is closed.
     private var openedName: String?
     /// Counts openings and closings, so a result for one card session never lands in another.
@@ -564,6 +565,7 @@ public final class CardModel {
             close(descriptor)
             descriptor = -1
         }
+        pendingPreservedBootFiles = []
         if let openedName, releasingMounts { flash.release(openedName) }
         openedName = nil
         session = nil
@@ -608,6 +610,8 @@ public final class CardModel {
         guard let session else { return nil }
         var problems: [String]?
         var closeError: Error?
+        let preserved = pendingPreservedBootFiles
+        pendingPreservedBootFiles = []
         if let client {
             do {
                 let result = try await client.close()
@@ -618,13 +622,26 @@ public final class CardModel {
         }
         let identity = session.identity
         // Closing the device makes macOS read the card's partitions again; its
-        // boot volume must not mount before the eject, or it refuses the eject.
-        teardown(releasingMounts: !eject)
-        if eject, problems != nil || closeError != nil { flash.release(identity.bsdName) }
+        // boot volume must not mount before the restore/eject, or it refuses it.
+        teardown(releasingMounts: !eject && preserved.isEmpty)
+        var restoreError: Error?
+        if !preserved.isEmpty {
+            do {
+                try await restorePreservedBootFiles(preserved, on: identity)
+            } catch {
+                restoreError = error
+            }
+            if !eject || restoreError != nil || problems != nil || closeError != nil {
+                flash.release(identity.bsdName)
+            }
+        } else if eject, problems != nil || closeError != nil {
+            flash.release(identity.bsdName)
+        }
         if let problems {
             app.log.record("Card: the data partition check after closing found problems: \(problems.joined(separator: "; "))")
-            throw CardPageError.checkFailed(problems)
         }
+        if let restoreError { throw restoreError }
+        if let problems { throw CardPageError.checkFailed(problems) }
         if let closeError { throw closeError }
         guard eject else { return nil }
         return await ejectClosed(identity)
@@ -1919,7 +1936,11 @@ public final class CardModel {
                 guard let image = systemImage else { throw FlashError.image("The system image is not ready") }
                 try await flash.checkUnchanged(image)
                 try stop.checkpoint()
-                try await writeImage(image, keepData: true, boardSelection: systemBoardSelection, step: 0, verifyStep: nil)
+                let preserved = try await writeImage(image, keepData: true, boardSelection: systemBoardSelection, step: 0, verifyStep: nil)
+                if !preserved.isEmpty {
+                    pendingPreservedBootFiles = preserved
+                    app.log.record("Card: backed up \(preserved.map(\.name).joined(separator: ", ")) from \(session.disk.bsdName)s1 (GIZLETBOOT) before updating system areas.")
+                }
                 let fd = descriptor
                 let capacity = session.disk.size
                 let updatedLayout = (try? await Task.detached { try CardLayout.read(capacity: capacity) { try readBytes(fd, at: $0, count: $1) } }.value) ?? session.layout
@@ -2051,6 +2072,18 @@ public final class CardModel {
             // The page shows what the card holds now: the apps installed, what waits for the handheld.
             self.session?.contents = try await client.info()
             loadPending()
+            if stayOpen && !pendingPreservedBootFiles.isEmpty {
+                // Close and restore backed-up GIZLETBOOT files immediately instead of keeping them only in memory.
+                let ejectFailure = try await endSession(eject: true)
+                showDone(Done(title: l("“\(name)” is updated", "「\(name)」已更新", "「\(name)」を更新しました", "「\(name)」已更新"),
+                              detail: l("Your data and boot configuration files were kept, and the card is safe to remove.",
+                                        "数据和启动配置文件已保留，可以安全取出。",
+                                        "データと起動設定ファイルは保持されています。カードを取り出せます。",
+                                        "資料和啟動設定檔已保留，可以安全取出。")),
+                         target: session.identity, ejectFailure: ejectFailure)
+                finishRun()
+                return .written
+            }
             if stayOpen {
                 phase = .idle
                 finishRun()
@@ -2074,6 +2107,15 @@ public final class CardModel {
             // Before any stage nothing on the card changed, and the page is as it was.
             if stageStarted || appsStarted, !helperStopped, self.session != nil {
                 await keepWhatWasNotDone(page, made: made)
+            }
+            if !pendingPreservedBootFiles.isEmpty, self.session != nil {
+                do {
+                    _ = try await endSession(eject: false)
+                } catch let restoreError {
+                    failRun(restoreError, apps: appsStarted ? apps : nil, keptOnPage: true)
+                    finishRun()
+                    return .failed
+                }
             }
             failRun(error, apps: appsStarted ? apps : nil, keptOnPage: true)
         }
@@ -2336,7 +2378,9 @@ public final class CardModel {
     }
 
     /// Writes an image to the opened card, keeping the data partition when asked.
-    private func writeImage(_ image: PreparedImage, keepData: Bool, boardSelection: BoardSelection? = nil, step: Int, verifyStep: Int?) async throws {
+    /// Returns any `authorized_keys` / `setup.ini` files backed up from `GIZLETBOOT` before writing.
+    @discardableResult
+    private func writeImage(_ image: PreparedImage, keepData: Bool, boardSelection: BoardSelection? = nil, step: Int, verifyStep: Int?) async throws -> [PreservedBootFile] {
         guard let session else { throw FlashError.cardChanged }
         let writer = CardWriter()
         self.writer = writer
@@ -2349,11 +2393,56 @@ public final class CardModel {
                 self.setFraction(fraction)
             }
         }
-        try await Task.detached(priority: .userInitiated) {
-            try writer.write(image, to: fd, blockSize: blockSize, capacity: capacity, keepData: keepData, boardSelection: boardSelection) { phase, done, total in
+        return try await Task.detached(priority: .userInitiated) {
+            if keepData {
+                return try writer.writeKeepingData(image, to: fd, blockSize: blockSize, capacity: capacity, boardSelection: boardSelection) { phase, done, total in
+                    reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
+                }
+            }
+            try writer.write(image, to: fd, blockSize: blockSize, capacity: capacity, keepData: false, boardSelection: boardSelection) { phase, done, total in
                 reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
             }
+            return []
         }.value
+    }
+
+    /// Mounts only partition 1 (`GIZLETBOOT`) of `identity` after the raw disk handle is closed,
+    /// writes back preserved boot files without following symlinks, verifies them byte-for-byte,
+    /// unmounts partition 1, and records the outcome in `device/launcher.log`.
+    private func restorePreservedBootFiles(_ preserved: [PreservedBootFile], on identity: DiskIdentity) async throws {
+        let names = preserved.map(\.name).joined(separator: ", ")
+        let partitionBSDName = "\(identity.bsdName)s1"
+        flash.monitor.setMountsBlocked(true, for: identity.bsdName)
+        flash.monitor.setMountAllowed(true, forPartition: partitionBSDName)
+        defer {
+            flash.monitor.setMountAllowed(false, forPartition: partitionBSDName)
+        }
+        var didMount = false
+        do {
+            let mountURL = try await flash.monitor.mountPartition(partitionBSDName, for: identity, expectedVolumeName: CardBootLogs.gizletBootVolumeName)
+            didMount = true
+            try await Task.detached(priority: .userInitiated) {
+                try PreservedBootFiles.writeAndVerify(preserved, toMountedRoot: mountURL) { dirFD in
+                    guard DiskMonitor.verifyMountedPartition(partitionBSDName, expectedIdentity: identity,
+                                                             expectedVolumeName: CardBootLogs.gizletBootVolumeName,
+                                                             dirFD: dirFD, mountURL: mountURL) else {
+                        throw FlashError.cardChanged
+                    }
+                }
+            }.value
+        } catch {
+            if didMount {
+                try? await flash.monitor.unmountPartition(partitionBSDName)
+            }
+            app.log.record("Card: failed to restore preserved boot files (\(names)) to \(partitionBSDName) (GIZLETBOOT); please copy them back manually", error: error)
+            throw FlashError.updateBootFilesRestoreFailed(files: preserved.map(\.name), detail: english(error))
+        }
+        do {
+            try await flash.monitor.unmountPartition(partitionBSDName)
+        } catch {
+            app.log.record("Card: restored and verified \(names) on \(partitionBSDName), but unmounting it before eject was delayed (\(english(error))).")
+        }
+        app.log.record("Card: restored and verified \(names) on \(partitionBSDName) (GIZLETBOOT).")
     }
 
     /// Shows why a write ended early. `apps` are the apps it was changing, once
@@ -3095,20 +3184,28 @@ public final class CardModel {
                     self.setFraction(fraction)
                 }
             }
-            try await Task.detached(priority: .userInitiated) {
-                try writer.write(image, to: descriptorCopy, blockSize: chosen.blockSize, capacity: chosen.size, keepData: true, boardSelection: boardSelection) { phase, done, total in
+            let preserved = try await Task.detached(priority: .userInitiated) {
+                try writer.writeKeepingData(image, to: descriptorCopy, blockSize: chosen.blockSize, capacity: chosen.size, boardSelection: boardSelection) { phase, done, total in
                     reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
                 }
             }.value
             self.writer = nil
-            advance(to: 3)
+            if !preserved.isEmpty {
+                app.log.record("Card: backed up \(preserved.map(\.name).joined(separator: ", ")) from \(chosen.bsdName)s1 (GIZLETBOOT) before updating system areas.")
+            }
             let identity = session?.identity ?? chosen.identity
             let ejectFailure: Error?
             if opened {
+                if !preserved.isEmpty { pendingPreservedBootFiles = preserved }
+                advance(to: 3)
                 ejectFailure = try await endSession(eject: true)
             } else {
                 close(fd)
                 fd = -1
+                if !preserved.isEmpty {
+                    try await restorePreservedBootFiles(preserved, on: identity)
+                }
+                advance(to: 3)
                 ejectFailure = await ejectClosed(chosen.identity)
             }
             showDone(Done(title: l("“\(name)” is updated", "「\(name)」已更新", "「\(name)」を更新しました", "「\(name)」已更新"),
