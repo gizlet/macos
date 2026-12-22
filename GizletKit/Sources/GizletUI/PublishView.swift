@@ -1973,7 +1973,7 @@ private struct NewGizletSheet: View {
                 Button(l("Choose Project Folder…", "选择项目文件夹…", "プロジェクトフォルダを選択…", "選擇專案資料夾…")) { choosing = true }.buttonStyle(.borderedProminent)
             }
             if let problem = draft.problem {
-                Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                NoticeBox(text: problem)
                 if draft.needsOtherFolder {
                     Button(l("Choose Another Folder", "换文件夹", "別のフォルダを選択", "換資料夾")) { choosing = true }
                 }

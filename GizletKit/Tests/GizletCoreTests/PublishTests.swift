@@ -515,6 +515,21 @@ let snailInspect = HostedInspect(appID: "io.gizlet.rocket-snail", name: "Rocket 
         let folder = try temporaryDirectory()
         #expect(throws: PublishProjectError.noGizletToml(folder.path)) { try GizletToml.read(in: folder) }
     }
+
+    @Test func readsAndWritesHostedInChineseDirectoryPaths() throws {
+        let root = try temporaryDirectory()
+        let folder = root.appendingPathComponent("质子项目", isDirectory: true)
+            .appendingPathComponent("裂隙猎人", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        #expect(throws: PublishProjectError.noGizletToml(folder.path)) { try GizletToml.read(in: folder) }
+
+        let file = folder.appendingPathComponent(GizletToml.fileName)
+        let original = "id = \"io.gizlet.rift-hunter\"\nname = \"裂隙猎人\"\n"
+        try Data(original.utf8).write(to: file)
+        #expect(try GizletToml.read(in: folder) == original)
+        try GizletToml.writeHosted("gizlet.io/idy/rift-hunter", in: folder)
+        #expect(try GizletToml.read(in: folder) == original + "hosted = \"gizlet.io/idy/rift-hunter\"\n")
+    }
 }
 
 @Suite struct HostedLineTests {

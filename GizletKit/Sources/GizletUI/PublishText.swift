@@ -307,7 +307,11 @@ extension Localizer {
         if let error = error as? PublishProjectError {
             switch error {
             case .noGizletToml:
-                return self("This folder has no gizlet.toml.", "这个文件夹里没有 gizlet.toml。", "このフォルダには gizlet.toml がありません。", "這個資料夾裡沒有 gizlet.toml。")
+                return self(
+                    "This folder has no gizlet.toml. Choose the project root folder containing gizlet.toml.",
+                    "这个文件夹里没有 gizlet.toml。请选择包含 gizlet.toml 的项目根目录。",
+                    "このフォルダには gizlet.toml がありません。gizlet.toml を含むプロジェクトのルートフォルダを選んでください。",
+                    "這個資料夾裡沒有 gizlet.toml。請選擇包含 gizlet.toml 的專案根目錄。")
             case .fileChanged(let file):
                 guard let n = build else {
                     return self("\(file) changed after it was scanned. Scan again and upload.", "\(file) 在扫描后变了。重新扫描后再上传。",
