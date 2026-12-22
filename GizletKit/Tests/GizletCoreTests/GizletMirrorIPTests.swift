@@ -119,7 +119,7 @@ struct GizletMirrorIPTests {
 
         nowBox.set(nowBox.get().addingTimeInterval(6 * 60))
         _ = try await session.gizletData(for: req, mirrorIP: mirrorIP)
-        #expect(MirrorIPStubProtocol.requests().last?.url?.host == "203.0.113.10")
+        #expect(MirrorIPStubProtocol.requests().map { $0.url?.host } == ["203.0.113.10", "gizlet.cc", "gizlet.cc", "203.0.113.10", "gizlet.cc"])
     }
 
     @Test func httpErrorFallsBackToDomainAndCaches() async throws {

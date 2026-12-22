@@ -379,6 +379,7 @@ extension URLSession {
                 response, ip: candidate.ip, originalURL: candidate.originalURL, logicalHost: candidate.logicalHost
             )
             if result.retryDomain {
+                stream.task.cancel()
                 return try await bytes(for: request)
             }
             return (stream, result.response)
