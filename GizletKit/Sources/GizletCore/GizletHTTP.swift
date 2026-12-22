@@ -29,8 +29,14 @@ public enum GizletHTTP {
         return configuration
     }
 
+    private static let redirectDelegate = GizletRedirectDelegate()
+
     /// Shared `URLSession` configured with Gizlet's standardized `User-Agent` and `X-Gizlet-Client`.
-    public static let session: URLSession = URLSession(configuration: configuration())
+    public static let session: URLSession = URLSession(
+        configuration: configuration(),
+        delegate: redirectDelegate,
+        delegateQueue: nil
+    )
 
     /// Formats `GizletLauncher/<ver> (macOS <os_ver>; <target>)` with sanitized components.
     public static func formatUserAgent(

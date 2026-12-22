@@ -784,6 +784,7 @@ public struct SiteResolver: Sendable {
     public func cached() -> GizletSite {
         let preferences = SitePreferences.load(from: root)
         let mirrors = SiteMirrorTable.cached(from: root)
+        GizletMirrorIP.shared.registerMirrors(mirrors)
         let network = networkKeyProvider()
         let saved = SiteLocation.load(from: root)
         let location = saved?.network == network ? saved : nil
@@ -849,6 +850,7 @@ public struct SiteResolver: Sendable {
         let previousLocation = SiteLocation.load(from: root)
         let sameNetworkPrevious = previousLocation?.network == network ? previousLocation : nil
         let ((mirrors, mirrorsCurrent), address) = await (mirrorsTask, addressTask)
+        GizletMirrorIP.shared.registerMirrors(mirrors)
         // When offline on a new or transient network (neither IP nor region resolved), keep the last
         // known location until connectivity returns so the active site does not flap to the default host.
         let fallbackPrevious = (address.ip == nil && address.region == nil) ? previousLocation : sameNetworkPrevious

@@ -91,7 +91,7 @@ public struct Downloader: Sendable {
         var request = URLRequest(gizletDownload: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.timeoutInterval = 60
         if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
-        let (bytes, response) = try await session.bytes(for: request)
+        let (bytes, response) = try await session.gizletBytes(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let fm = FileManager.default
         var written = offset

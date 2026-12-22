@@ -1232,7 +1232,7 @@ public struct PublishClient: Sendable {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: req)
+            (data, response) = try await session.gizletData(for: req)
         } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
         } catch let error as URLError where [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .timedOut,
@@ -1334,9 +1334,9 @@ public struct PublishClient: Sendable {
         let response: URLResponse
         do {
             if let upload {
-                (data, response) = try await session.upload(for: request, from: upload, delegate: progress.map(UploadProgress.init))
+                (data, response) = try await session.gizletUpload(for: request, from: upload, delegate: progress.map(UploadProgress.init))
             } else {
-                (data, response) = try await session.data(for: request)
+                (data, response) = try await session.gizletData(for: request)
             }
         } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()

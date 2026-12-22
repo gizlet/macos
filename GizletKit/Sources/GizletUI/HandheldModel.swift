@@ -128,7 +128,7 @@ public final class HandheldModel {
         Task.detached {
             var request = URLRequest(url: url)
             request.timeoutInterval = 30
-            guard let (data, response) = try? await GizletHTTP.session.data(for: request),
+            guard let (data, response) = try? await GizletHTTP.session.gizletData(for: request),
                   (response as? HTTPURLResponse)?.statusCode == 200 else { return }
             try? store.saveIcon(data, for: id)
         }
