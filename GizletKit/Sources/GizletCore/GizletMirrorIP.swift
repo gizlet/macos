@@ -20,7 +20,6 @@ public final class GizletMirrorIP: @unchecked Sendable {
     private let lock = NSLock()
     private var fallbackUntil: [String: Date] = [:]
     private var knownMirrors: Set<String> = ["gizlet.cc"]
-    private var activeIPToLogicalHost: [String: String] = [:]
     private let resolver: @Sendable (String) -> [String]
     private let proxyDetector: @Sendable (URL) -> Bool
     private let clock: @Sendable () -> Date
@@ -58,18 +57,6 @@ public final class GizletMirrorIP: @unchecked Sendable {
         return ok
     }
 
-    func logicalHost(forActiveIP ip: String) -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return activeIPToLogicalHost[ip]
-    }
-
-    func rememberActiveIP(_ ip: String, logicalHost: String) {
-        lock.lock()
-        activeIPToLogicalHost[ip] = logicalHost
-        lock.unlock()
-    }
-
     public func isFallenBack(_ host: String) -> Bool {
         let normalized = host.lowercased()
         let now = clock()
@@ -92,7 +79,6 @@ public final class GizletMirrorIP: @unchecked Sendable {
     public func clearCache() {
         lock.lock()
         fallbackUntil.removeAll()
-        activeIPToLogicalHost.removeAll()
         lock.unlock()
     }
 
@@ -121,8 +107,6 @@ public final class GizletMirrorIP: @unchecked Sendable {
         components.host = ip
         components.port = nil
         guard let ipURL = components.url else { return nil }
-
-        rememberActiveIP(ip, logicalHost: origin.host)
 
         var rewritten = request
         rewritten.url = ipURL
@@ -260,10 +244,54 @@ public final class GizletMirrorIP: @unchecked Sendable {
     }
 }
 
-/// Strips `Authorization` and `X-Gizlet-Device` on cross-origin redirects, intercepts redirects
-/// from a direct-IP attempt back to the logical mirror host so the caller retries cleanly on the
-/// domain, and verifies dual IP+DNS SAN identity on direct-IP TLS challenges.
+/// Strips `Authorization` and `X-Gizlet-Device` on cross-origin redirects. When bound to a
+/// direct-IP attempt (`directIP` non-nil), also intercepts redirects back to the logical mirror
+/// host so the caller retries cleanly on the domain, verifies dual IP+DNS SAN identity on TLS
+/// challenges, and records certificate rejection separately from caller cancellation.
 final class GizletRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let directIP: (mirrorIP: GizletMirrorIP, ip: String, logicalHost: String)?
+    private let lock = NSLock()
+    private var rejectedCertificate = false
+
+    init(directIP: (mirrorIP: GizletMirrorIP, ip: String, logicalHost: String)? = nil) {
+        self.directIP = directIP
+    }
+
+    var didRejectCertificate: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return rejectedCertificate
+    }
+
+    func markCertificateRejected() {
+        lock.lock()
+        rejectedCertificate = true
+        lock.unlock()
+        if let directIP {
+            directIP.mirrorIP.recordFallback(directIP.logicalHost)
+        }
+    }
+
+    func evaluateServerTrust(
+        _ trust: SecTrust,
+        host: String,
+        validator: (SecTrust, String, String) -> Bool = GizletMirrorIP.validateDualSAN
+    ) -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        guard let directIP, host == directIP.ip else {
+            return (.performDefaultHandling, nil)
+        }
+        if validator(trust, directIP.ip, directIP.logicalHost) {
+            return (.useCredential, URLCredential(trust: trust))
+        }
+        markCertificateRejected()
+        return (.cancelAuthenticationChallenge, nil)
+    }
+
+    static func shouldFallback(error: URLError, didRejectCertificate: Bool, taskCancelled: Bool) -> Bool {
+        if error.code != .cancelled { return true }
+        return didRejectCertificate && !taskCancelled
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -272,14 +300,10 @@ final class GizletRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked
     ) {
         let space = challenge.protectionSpace
         if space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           let trust = space.serverTrust,
-           let logicalHost = GizletMirrorIP.shared.logicalHost(forActiveIP: space.host)
+           let trust = space.serverTrust
         {
-            if GizletMirrorIP.validateDualSAN(trust: trust, ip: space.host, logicalHost: logicalHost) {
-                completionHandler(.useCredential, URLCredential(trust: trust))
-            } else {
-                completionHandler(.cancelAuthenticationChallenge, nil)
-            }
+            let (disposition, credential) = evaluateServerTrust(trust, host: space.host)
+            completionHandler(disposition, credential)
             return
         }
         completionHandler(.performDefaultHandling, nil)
@@ -292,13 +316,12 @@ final class GizletRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        if let from = task.originalRequest?.url.flatMap(GizletSite.Origin.init(url:)),
+        if let directIP,
            let to = request.url.flatMap(GizletSite.Origin.init(url:)),
-           let logicalHost = GizletMirrorIP.shared.logicalHost(forActiveIP: from.host),
-           to.scheme == "https", to.port == 443, to.host == logicalHost
+           to.scheme == "https", to.port == 443, to.host == directIP.logicalHost
         {
             // Stop following so gizletData/gizletBytes retries the original request on the domain.
-            GizletMirrorIP.shared.recordFallback(logicalHost)
+            directIP.mirrorIP.recordFallback(directIP.logicalHost)
             completionHandler(nil)
             return
         }
@@ -319,8 +342,13 @@ extension URLSession {
         guard let candidate = mirrorIP.candidateRequest(for: request) else {
             return try await data(for: request)
         }
+        // Bind dual-SAN TLS verification and redirect interception to this task so even injected
+        // sessions (e.g. URLSession.shared) enforce logical mirror hostname authentication.
+        let taskDelegate = GizletRedirectDelegate(
+            directIP: (mirrorIP: mirrorIP, ip: candidate.ip, logicalHost: candidate.logicalHost)
+        )
         do {
-            let (body, response) = try await data(for: candidate.ipRequest)
+            let (body, response) = try await data(for: candidate.ipRequest, delegate: taskDelegate)
             let result = mirrorIP.finalizeResponse(
                 response, ip: candidate.ip, originalURL: candidate.originalURL, logicalHost: candidate.logicalHost
             )
@@ -328,7 +356,11 @@ extension URLSession {
                 return try await data(for: request)
             }
             return (body, result.response)
-        } catch let error as URLError where error.code != .cancelled {
+        } catch let error as URLError where GizletRedirectDelegate.shouldFallback(
+            error: error,
+            didRejectCertificate: taskDelegate.didRejectCertificate,
+            taskCancelled: Task.isCancelled
+        ) {
             mirrorIP.recordFallback(candidate.logicalHost)
             return try await data(for: request)
         }
@@ -338,8 +370,11 @@ extension URLSession {
         guard let candidate = mirrorIP.candidateRequest(for: request) else {
             return try await bytes(for: request)
         }
+        let taskDelegate = GizletRedirectDelegate(
+            directIP: (mirrorIP: mirrorIP, ip: candidate.ip, logicalHost: candidate.logicalHost)
+        )
         do {
-            let (stream, response) = try await bytes(for: candidate.ipRequest)
+            let (stream, response) = try await bytes(for: candidate.ipRequest, delegate: taskDelegate)
             let result = mirrorIP.finalizeResponse(
                 response, ip: candidate.ip, originalURL: candidate.originalURL, logicalHost: candidate.logicalHost
             )
@@ -347,7 +382,11 @@ extension URLSession {
                 return try await bytes(for: request)
             }
             return (stream, result.response)
-        } catch let error as URLError where error.code != .cancelled {
+        } catch let error as URLError where GizletRedirectDelegate.shouldFallback(
+            error: error,
+            didRejectCertificate: taskDelegate.didRejectCertificate,
+            taskCancelled: Task.isCancelled
+        ) {
             mirrorIP.recordFallback(candidate.logicalHost)
             return try await bytes(for: request)
         }

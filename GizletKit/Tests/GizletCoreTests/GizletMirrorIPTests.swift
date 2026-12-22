@@ -227,6 +227,65 @@ struct GizletMirrorIPTests {
         #expect(MirrorIPStubProtocol.requests()[1].value(forHTTPHeaderField: "X-Gizlet-Device") == "dev-123")
         #expect(mirrorIP.isFallenBack("gizlet.cc"))
     }
+
+    @Test func certificateRejectionFallsBackButCallerCancellationDoesNot() async throws {
+        let mirrorIP = GizletMirrorIP(
+            resolver: { _ in ["203.0.113.10"] },
+            proxyDetector: { _ in false }
+        )
+        let delegate = GizletRedirectDelegate(
+            directIP: (mirrorIP: mirrorIP, ip: "203.0.113.10", logicalHost: "gizlet.cc")
+        )
+        #expect(!delegate.didRejectCertificate)
+        #expect(!GizletRedirectDelegate.shouldFallback(error: URLError(.cancelled), didRejectCertificate: false, taskCancelled: false))
+        #expect(GizletRedirectDelegate.shouldFallback(error: URLError(.timedOut), didRejectCertificate: false, taskCancelled: false))
+
+        delegate.markCertificateRejected()
+        #expect(delegate.didRejectCertificate)
+        #expect(mirrorIP.isFallenBack("gizlet.cc"))
+        #expect(GizletRedirectDelegate.shouldFallback(error: URLError(.cancelled), didRejectCertificate: true, taskCancelled: false))
+        #expect(!GizletRedirectDelegate.shouldFallback(error: URLError(.cancelled), didRejectCertificate: true, taskCancelled: true))
+    }
+
+    @Test func perTaskDelegateInterceptsDomainRedirectAndRecordsFallbackOnInjectedSession() async throws {
+        let mirrorIP = GizletMirrorIP(
+            resolver: { _ in ["203.0.113.10"] },
+            proxyDetector: { _ in false }
+        )
+        let delegate = GizletRedirectDelegate(
+            directIP: (mirrorIP: mirrorIP, ip: "203.0.113.10", logicalHost: "gizlet.cc")
+        )
+        let session = makeSession()
+        let task = session.dataTask(with: URL(string: "https://203.0.113.10/api/v1/featured")!)
+        let redirect = HTTPURLResponse(
+            url: URL(string: "https://203.0.113.10/api/v1/featured")!,
+            statusCode: 301,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Location": "https://gizlet.cc/api/v1/featured"]
+        )!
+        var nextReq = URLRequest(url: URL(string: "https://gizlet.cc/api/v1/featured")!)
+        nextReq.setValue("dev-123", forHTTPHeaderField: "X-Gizlet-Device")
+
+        var intercepted: URLRequest? = nextReq
+        delegate.urlSession(session, task: task, willPerformHTTPRedirection: redirect, newRequest: nextReq) { result in
+            intercepted = result
+        }
+        #expect(intercepted == nil)
+        #expect(mirrorIP.isFallenBack("gizlet.cc"))
+
+        // Cross-origin redirect to CDN strips sensitive headers.
+        let cdnReq = URLRequest(url: URL(string: "https://dl.gizway.com/assets/file.bin")!)
+        var cdnWithHeaders = cdnReq
+        cdnWithHeaders.setValue("Bearer tok", forHTTPHeaderField: "Authorization")
+        cdnWithHeaders.setValue("dev-123", forHTTPHeaderField: "X-Gizlet-Device")
+        var forwarded: URLRequest?
+        delegate.urlSession(session, task: task, willPerformHTTPRedirection: redirect, newRequest: cdnWithHeaders) { result in
+            forwarded = result
+        }
+        #expect(forwarded?.url?.host == "dl.gizway.com")
+        #expect(forwarded?.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(forwarded?.value(forHTTPHeaderField: "X-Gizlet-Device") == nil)
+    }
 }
 
 private final class LockBox<T>: @unchecked Sendable {
