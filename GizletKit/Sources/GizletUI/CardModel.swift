@@ -209,6 +209,22 @@ public final class CardModel {
     private var process: CardToolProcess?
     private var descriptor: Int32 = -1
     private var pendingPreservedBootFiles: [PreservedBootFile] = []
+    private var pendingBootBackupURL: URL?
+
+    private final class BackupBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var url: URL?
+        func set(_ value: URL) {
+            lock.lock()
+            url = value
+            lock.unlock()
+        }
+        func get() -> URL? {
+            lock.lock()
+            defer { lock.unlock() }
+            return url
+        }
+    }
     /// The opened card, whose mounts stay blocked until it is closed.
     private var openedName: String?
     /// Counts openings and closings, so a result for one card session never lands in another.
@@ -566,6 +582,7 @@ public final class CardModel {
             descriptor = -1
         }
         pendingPreservedBootFiles = []
+        pendingBootBackupURL = nil
         if let openedName, releasingMounts { flash.release(openedName) }
         openedName = nil
         session = nil
@@ -611,7 +628,9 @@ public final class CardModel {
         var problems: [String]?
         var closeError: Error?
         let preserved = pendingPreservedBootFiles
+        let backupURL = pendingBootBackupURL
         pendingPreservedBootFiles = []
+        pendingBootBackupURL = nil
         if let client {
             do {
                 let result = try await client.close()
@@ -627,7 +646,7 @@ public final class CardModel {
         var restoreError: Error?
         if !preserved.isEmpty {
             do {
-                try await restorePreservedBootFiles(preserved, on: identity)
+                try await restorePreservedBootFiles(preserved, backupURL: backupURL, on: identity)
             } catch {
                 restoreError = error
             }
@@ -2108,16 +2127,19 @@ public final class CardModel {
             if stageStarted || appsStarted, !helperStopped, self.session != nil {
                 await keepWhatWasNotDone(page, made: made)
             }
+            var closedForBootRestore = false
             if !pendingPreservedBootFiles.isEmpty, self.session != nil {
+                closedForBootRestore = true
                 do {
                     _ = try await endSession(eject: false)
                 } catch let restoreError {
-                    failRun(restoreError, apps: appsStarted ? apps : nil, keptOnPage: true)
+                    failRun(restoreError, apps: appsStarted ? apps : nil, keptOnPage: false)
                     finishRun()
                     return .failed
                 }
             }
-            failRun(error, apps: appsStarted ? apps : nil, keptOnPage: true)
+            failRun(error, apps: appsStarted ? apps : nil, keptOnPage: !closedForBootRestore,
+                    closedForBootRestore: closedForBootRestore && (stageStarted || appsStarted))
         }
         finishRun()
         return .failed
@@ -2386,6 +2408,8 @@ public final class CardModel {
         self.writer = writer
         defer { self.writer = nil }
         let fd = descriptor, blockSize = session.disk.blockSize, capacity = session.disk.size
+        let backupRoot = app.root.url.appendingPathComponent("device/boot-backups", isDirectory: true)
+        let backupBox = BackupBox()
         let reporter = ProgressThrottle { [weak self] phase, fraction in
             Task { @MainActor in
                 guard let self else { return }
@@ -2393,23 +2417,39 @@ public final class CardModel {
                 self.setFraction(fraction)
             }
         }
-        return try await Task.detached(priority: .userInitiated) {
-            if keepData {
-                return try writer.writeKeepingData(image, to: fd, blockSize: blockSize, capacity: capacity, boardSelection: boardSelection) { phase, done, total in
+        do {
+            let preserved = try await Task.detached(priority: .userInitiated) {
+                if keepData {
+                    return try writer.writeKeepingData(image, to: fd, blockSize: blockSize, capacity: capacity,
+                                                       boardSelection: boardSelection,
+                                                       onBackup: { files in
+                                                           let saved = try PreservedBootFiles.saveRecoveryBackup(files, in: backupRoot)
+                                                           backupBox.set(saved)
+                                                       }) { phase, done, total in
+                        reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
+                    }
+                }
+                try writer.write(image, to: fd, blockSize: blockSize, capacity: capacity, keepData: false, boardSelection: boardSelection) { phase, done, total in
                     reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
                 }
+                return [PreservedBootFile]()
+            }.value
+            pendingBootBackupURL = backupBox.get()
+            return preserved
+        } catch {
+            if let saved = backupBox.get() {
+                pendingBootBackupURL = saved
+                app.log.record("Card: system update did not finish; recovery backup kept at \(saved.path).", error: error)
             }
-            try writer.write(image, to: fd, blockSize: blockSize, capacity: capacity, keepData: false, boardSelection: boardSelection) { phase, done, total in
-                reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
-            }
-            return []
-        }.value
+            throw error
+        }
     }
 
     /// Mounts only partition 1 (`GIZLETBOOT`) of `identity` after the raw disk handle is closed,
     /// writes back preserved boot files without following symlinks, verifies them byte-for-byte,
-    /// unmounts partition 1, and records the outcome in `device/launcher.log`.
-    private func restorePreservedBootFiles(_ preserved: [PreservedBootFile], on identity: DiskIdentity) async throws {
+    /// deletes `backupURL` only after verification succeeds, unmounts partition 1, and records the
+    /// outcome in `device/launcher.log`.
+    private func restorePreservedBootFiles(_ preserved: [PreservedBootFile], backupURL: URL?, on identity: DiskIdentity) async throws {
         let names = preserved.map(\.name).joined(separator: ", ")
         let partitionBSDName = "\(identity.bsdName)s1"
         flash.monitor.setMountsBlocked(true, for: identity.bsdName)
@@ -2434,9 +2474,11 @@ public final class CardModel {
             if didMount {
                 try? await flash.monitor.unmountPartition(partitionBSDName)
             }
-            app.log.record("Card: failed to restore preserved boot files (\(names)) to \(partitionBSDName) (GIZLETBOOT); please copy them back manually", error: error)
-            throw FlashError.updateBootFilesRestoreFailed(files: preserved.map(\.name), detail: english(error))
+            let backupNote = backupURL.map { " · backup: \($0.path)" } ?? ""
+            app.log.record("Card: failed to restore preserved boot files (\(names)) to \(partitionBSDName) (GIZLETBOOT)\(backupNote); please copy them back manually", error: error)
+            throw FlashError.updateBootFilesRestoreFailed(files: preserved.map(\.name), detail: english(error) + backupNote)
         }
+        PreservedBootFiles.deleteRecoveryBackup(at: backupURL)
         do {
             try await flash.monitor.unmountPartition(partitionBSDName)
         } catch {
@@ -2448,7 +2490,7 @@ public final class CardModel {
     /// Shows why a write ended early. `apps` are the apps it was changing, once
     /// it got to them, said with which were done; `keptOnPage` says the ones
     /// not done stay on the page to write again.
-    private func failRun(_ error: Error, apps: [AppResult]? = nil, keptOnPage: Bool = false) {
+    private func failRun(_ error: Error, apps: [AppResult]? = nil, keptOnPage: Bool = false, closedForBootRestore: Bool = false) {
         var message: String
         if stopFlag.isStopped && !stopFlag.changedCard {
             message = l("Stopped before anything was written to the card.", "已停止，卡上没有写入任何内容。", "カードに何も書き込む前に停止しました。", "已停止，卡上沒有寫入任何內容。")
@@ -2473,6 +2515,24 @@ public final class CardModel {
             message = app.l.describe(error)
         }
         if let apps, !apps.isEmpty { message += "\n\n" + appSummary(apps, keptOnPage: keptOnPage) }
+        if closedForBootRestore {
+            message += "\n\n" + l("The card was closed so its backed-up boot configuration files could be written back. Open the card again to finish the remaining changes.",
+                                  "卡片已关闭以写回备份的启动配置文件。请重新打开卡片继续完成剩余更改。",
+                                  "バックアップした起動設定ファイルを書き戻すためカードを閉じました。残りの変更を続けるにはカードを開き直してください。",
+                                  "卡片已關閉以寫回備份的啟動設定檔。請重新開啟卡片繼續完成剩餘更改。")
+        }
+        let isRestoreError: Bool
+        if case .updateBootFilesRestoreFailed? = error as? FlashError {
+            isRestoreError = true
+        } else {
+            isRestoreError = false
+        }
+        if let saved = pendingBootBackupURL, !isRestoreError {
+            message += "\n\n" + l("A backup of your boot configuration files was kept at \(saved.path).",
+                                  "启动配置文件的备份已保留在 \(saved.path)。",
+                                  "起動設定ファイルのバックアップは \(saved.path) に保持されています。",
+                                  "啟動設定檔的備份已保留在 \(saved.path)。")
+        }
         app.log.record("Card: writing stopped", error: error)
         if helperStopped || (error as? CardToolError)?.code == "exited" { teardown() }
         phase = .failed(message)
@@ -3184,26 +3244,46 @@ public final class CardModel {
                     self.setFraction(fraction)
                 }
             }
-            let preserved = try await Task.detached(priority: .userInitiated) {
-                try writer.writeKeepingData(image, to: descriptorCopy, blockSize: chosen.blockSize, capacity: chosen.size, boardSelection: boardSelection) { phase, done, total in
-                    reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
+            let backupRoot = app.root.url.appendingPathComponent("device/boot-backups", isDirectory: true)
+            let backupBox = BackupBox()
+            let preserved: [PreservedBootFile]
+            do {
+                preserved = try await Task.detached(priority: .userInitiated) {
+                    try writer.writeKeepingData(image, to: descriptorCopy, blockSize: chosen.blockSize, capacity: chosen.size,
+                                                boardSelection: boardSelection,
+                                                onBackup: { files in
+                                                    let saved = try PreservedBootFiles.saveRecoveryBackup(files, in: backupRoot)
+                                                    backupBox.set(saved)
+                                                }) { phase, done, total in
+                        reporter.report(phase, total > 0 ? Double(done) / Double(total) : 0)
+                    }
+                }.value
+            } catch {
+                if let saved = backupBox.get() {
+                    pendingBootBackupURL = saved
+                    app.log.record("Card: system update did not finish; recovery backup kept at \(saved.path).", error: error)
                 }
-            }.value
+                throw error
+            }
             self.writer = nil
+            let backupURL = backupBox.get()
             if !preserved.isEmpty {
                 app.log.record("Card: backed up \(preserved.map(\.name).joined(separator: ", ")) from \(chosen.bsdName)s1 (GIZLETBOOT) before updating system areas.")
             }
             let identity = session?.identity ?? chosen.identity
             let ejectFailure: Error?
             if opened {
-                if !preserved.isEmpty { pendingPreservedBootFiles = preserved }
+                if !preserved.isEmpty {
+                    pendingPreservedBootFiles = preserved
+                    pendingBootBackupURL = backupURL
+                }
                 advance(to: 3)
                 ejectFailure = try await endSession(eject: true)
             } else {
                 close(fd)
                 fd = -1
                 if !preserved.isEmpty {
-                    try await restorePreservedBootFiles(preserved, on: identity)
+                    try await restorePreservedBootFiles(preserved, backupURL: backupURL, on: identity)
                 }
                 advance(to: 3)
                 ejectFailure = await ejectClosed(chosen.identity)

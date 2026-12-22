@@ -207,6 +207,66 @@ import Testing
         }
     }
 
+    @Test func savesRecoveryBackupBeforeWritingAndKeepsItOnCancel() throws {
+        let directory = try temporaryDirectory()
+        let backupRoot = try temporaryDirectory()
+        let sshKey = Data("ssh-ed25519 AAAA recovery@mac\n".utf8)
+        let setupIni = Data("mode=1\n".utf8)
+        let card = imageWithRootFiles([
+            (longName: "authorized_keys", short83: Array("AUTHOR~1   ".utf8), attr: 0x20, data: sshKey),
+            (longName: "Setup.ini", short83: Array("SETUP   INI".utf8), attr: 0x20, data: setupIni),
+        ])
+        let newImg = image()
+        let imageURL = try write(newImg, to: directory, name: "image")
+        let cardURL = try write(card, to: directory, name: "card")
+        let prepared = PreparedImage(url: imageURL, size: UInt64(newImg.count), sha256: sha256(of: newImg),
+                                     isGizletR36S: true, releaseTag: nil)
+        let fd = open(cardURL.path, O_RDWR)
+        #expect(fd >= 0)
+        defer { close(fd) }
+
+        let writer = CardWriter()
+        var savedURL: URL?
+        var backupExistedBeforeWrite = false
+        do {
+            _ = try writer.writeKeepingData(
+                prepared, to: fd, blockSize: 512, capacity: UInt64(card.count),
+                onBackup: { files in
+                    savedURL = try PreservedBootFiles.saveRecoveryBackup(files, in: backupRoot)
+                    #expect(try Data(contentsOf: cardURL) == card)
+                    backupExistedBeforeWrite = true
+                },
+                progress: { phase, _, _ in
+                    if phase == .writing { writer.cancel() }
+                }
+            )
+            Issue.record("Expected FlashError.cancelled")
+        } catch FlashError.cancelled {
+            // expected
+        }
+        #expect(backupExistedBeforeWrite)
+        let backupDir = try #require(savedURL)
+        #expect(try Data(contentsOf: backupDir.appendingPathComponent("authorized_keys")) == sshKey)
+        #expect(try Data(contentsOf: backupDir.appendingPathComponent("Setup.ini")) == setupIni)
+        let dirPerms = try FileManager.default.attributesOfItem(atPath: backupDir.path)[.posixPermissions] as? Int
+        let filePerms = try FileManager.default.attributesOfItem(atPath: backupDir.appendingPathComponent("authorized_keys").path)[.posixPermissions] as? Int
+        #expect(dirPerms == 0o700)
+        #expect(filePerms == 0o600)
+
+        PreservedBootFiles.deleteRecoveryBackup(at: backupDir)
+        #expect(!FileManager.default.fileExists(atPath: backupDir.path))
+
+        expectBootFilesInvalid {
+            _ = try PreservedBootFiles.saveRecoveryBackup([PreservedBootFile(name: "../evil", data: Data([1]))], in: backupRoot)
+        }
+        expectBootFilesInvalid {
+            _ = try PreservedBootFiles.saveRecoveryBackup([
+                PreservedBootFile(name: "setup.ini", data: Data([1])),
+                PreservedBootFile(name: "SETUP.INI", data: Data([2])),
+            ], in: backupRoot)
+        }
+    }
+
     private func expectBootFilesInvalid(_ body: () throws -> Void) {
         do {
             try body()

@@ -290,6 +290,82 @@ public enum PreservedBootFiles {
         _ = fsync(dirFD)
     }
 
+    /// Writes a recoverable backup copy of `files` into a unique `0700` subdirectory under `backupRoot`
+    /// with `0600` files using `O_CREAT | O_EXCL | O_NOFOLLOW` before overwriting the boot partition.
+    public static func saveRecoveryBackup(_ files: [PreservedBootFile], in backupRoot: URL) throws -> URL {
+        guard !files.isEmpty else {
+            throw FlashError.updateBootFilesInvalid("No preserved boot files to back up.")
+        }
+        var seen = Set<String>()
+        for file in files {
+            guard PreservedBootFile.isPreservedName(file.name) else {
+                throw FlashError.updateBootFilesInvalid("Refused unexpected boot file name “\(file.name)”.")
+            }
+            guard seen.insert(file.name.lowercased()).inserted else {
+                throw FlashError.updateBootFilesInvalid("Duplicate preserved boot file “\(file.name)”.")
+            }
+            guard file.data.count <= maxFileBytes else {
+                throw FlashError.updateBootFilesInvalid("“\(file.name)” exceeds the \(maxFileBytes) byte limit.")
+            }
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: backupRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = chmod(backupRoot.path, 0o700)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withFullDate, .withTime]
+        let stamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "")
+        let backupDir = backupRoot.appendingPathComponent("boot-backup-\(stamp)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        guard mkdir(backupDir.path, 0o700) == 0 else {
+            throw FlashError.updateBootFilesInvalid("Cannot create boot backup directory: \(String(cString: strerror(errno)))")
+        }
+        let dirFD = open(backupDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard dirFD >= 0 else {
+            try? fm.removeItem(at: backupDir)
+            throw FlashError.updateBootFilesInvalid("Cannot open boot backup directory: \(String(cString: strerror(errno)))")
+        }
+        defer { close(dirFD) }
+
+        do {
+            for file in files {
+                let fd = openat(dirFD, file.name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+                guard fd >= 0 else {
+                    throw FlashError.updateBootFilesInvalid("Cannot create backup file “\(file.name)”: \(String(cString: strerror(errno)))")
+                }
+                defer { close(fd) }
+                try file.data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var written = 0
+                    while written < raw.count {
+                        let moved = write(fd, base.advanced(by: written), raw.count - written)
+                        if moved < 0 {
+                            if errno == EINTR { continue }
+                            throw FlashError.updateBootFilesInvalid("Cannot write backup file “\(file.name)”: \(String(cString: strerror(errno)))")
+                        }
+                        guard moved > 0 else {
+                            throw FlashError.updateBootFilesInvalid("Short write for backup file “\(file.name)”.")
+                        }
+                        written += moved
+                    }
+                }
+                guard fsync(fd) == 0 else {
+                    throw FlashError.updateBootFilesInvalid("Cannot flush backup file “\(file.name)”: \(String(cString: strerror(errno)))")
+                }
+            }
+            _ = fsync(dirFD)
+            return backupDir
+        } catch {
+            try? fm.removeItem(at: backupDir)
+            throw error
+        }
+    }
+
+    /// Best-effort cleanup of a recovery backup directory after restoration succeeds and verifies.
+    public static func deleteRecoveryBackup(at url: URL?) {
+        guard let url else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
     private static func listEntries(in dirFD: Int32) throws -> [String] {
         let dupFD = dup(dirFD)
         guard dupFD >= 0 else {
