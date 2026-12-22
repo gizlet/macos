@@ -177,6 +177,56 @@ struct GizletMirrorIPTests {
         let (_, response) = try await session.gizletData(for: dlReq, mirrorIP: mirrorIP)
         #expect((response as? HTTPURLResponse)?.url?.host == "dl.gizway.com")
     }
+
+    @Test func authenticatedAndNonIdempotentRequestsStayOnDomain() async throws {
+        let mirrorIP = GizletMirrorIP(
+            resolver: { _ in ["203.0.113.10"] },
+            proxyDetector: { _ in false }
+        )
+        MirrorIPStubProtocol.reset { request in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data())
+        }
+        let session = makeSession()
+
+        var authGet = URLRequest(url: URL(string: "https://gizlet.cc/api/v1/me")!)
+        authGet.setValue("Bearer secret-token", forHTTPHeaderField: "Authorization")
+        _ = try await session.gizletData(for: authGet, mirrorIP: mirrorIP)
+
+        var postReq = URLRequest(url: URL(string: "https://gizlet.cc/api/v1/gateways")!)
+        postReq.httpMethod = "POST"
+        postReq.httpBody = Data(#"{"name":"home"}"#.utf8)
+        _ = try await session.gizletData(for: postReq, mirrorIP: mirrorIP)
+
+        #expect(MirrorIPStubProtocol.requests().map { $0.url?.host } == ["gizlet.cc", "gizlet.cc"])
+    }
+
+    @Test func redirectBackToLogicalDomainRetriesOriginalRequestOnDomain() async throws {
+        let mirrorIP = GizletMirrorIP(
+            resolver: { _ in ["203.0.113.10"] },
+            proxyDetector: { _ in false }
+        )
+        MirrorIPStubProtocol.reset { request in
+            if request.url?.host == "203.0.113.10" {
+                let redirect = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 301,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Location": "https://gizlet.cc/api/v1/featured"]
+                )!
+                return (redirect, Data())
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("ok".utf8))
+        }
+        let session = makeSession()
+        var req = URLRequest(url: URL(string: "https://gizlet.cc/api/v1/featured")!)
+        req.setValue("dev-123", forHTTPHeaderField: "X-Gizlet-Device")
+        let (data, response) = try await session.gizletData(for: req, mirrorIP: mirrorIP)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        #expect(String(decoding: data, as: UTF8.self) == "ok")
+        #expect(MirrorIPStubProtocol.requests().map { $0.url?.host } == ["203.0.113.10", "gizlet.cc"])
+        #expect(MirrorIPStubProtocol.requests()[1].value(forHTTPHeaderField: "X-Gizlet-Device") == "dev-123")
+        #expect(mirrorIP.isFallenBack("gizlet.cc"))
+    }
 }
 
 private final class LockBox<T>: @unchecked Sendable {

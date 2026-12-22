@@ -1,14 +1,18 @@
 import CFNetwork
 import Foundation
+import Security
 
 /// Thread-safe direct-IPv4 HTTPS (no SNI) helper for official Gizlet mirror hosts (e.g. `gizlet.cc`).
 ///
-/// Mirrors receive requests at `https://<resolved_ipv4>/...` without overriding `Host` (avoiding
-/// macOS `URLSession` restrictions and HTTP/2 `:authority` mismatches). Standard TLS verification
-/// runs strictly against the system trust store and the certificate's IP SAN.
-/// On IPv6-only resolution, connection/TLS/timeout errors, 4xx/5xx responses, or redirects back to
-/// the logical mirror host, the host falls back to normal domain HTTPS for 10 minutes.
-/// Requests routed through a system HTTP/SOCKS proxy always use the domain directly.
+/// Only safe, unauthenticated (`GET`/`HEAD` without `Authorization`) requests use direct IP HTTPS:
+/// - Never replays non-idempotent mutations (`POST`/`PUT`/`PATCH`/`DELETE`).
+/// - Never exposes bearer tokens or triggers stripped-`Authorization` 401s on redirects.
+/// - Connects to `https://<resolved_ipv4>/...` without overriding `Host`, and verifies BOTH
+///   standard OS trust / IP SAN validation for `<resolved_ipv4>` AND a matching `DNS` SAN for the
+///   logical mirror hostname (preventing DNS-spoofed IP certs from impersonating the mirror).
+/// - Falls back to the logical domain for 10 minutes on IPv6-only resolution, TLS/connection/timeout
+///   errors, HTTP 4xx/5xx responses, or redirects back to the logical mirror host.
+/// - Bypasses IP rewriting whenever a system HTTP/SOCKS proxy is active for the URL.
 public final class GizletMirrorIP: @unchecked Sendable {
     public static let shared = GizletMirrorIP()
     public static let defaultFallbackDuration: TimeInterval = 10 * 60
@@ -16,6 +20,7 @@ public final class GizletMirrorIP: @unchecked Sendable {
     private let lock = NSLock()
     private var fallbackUntil: [String: Date] = [:]
     private var knownMirrors: Set<String> = ["gizlet.cc"]
+    private var activeIPToLogicalHost: [String: String] = [:]
     private let resolver: @Sendable (String) -> [String]
     private let proxyDetector: @Sendable (URL) -> Bool
     private let clock: @Sendable () -> Date
@@ -53,6 +58,18 @@ public final class GizletMirrorIP: @unchecked Sendable {
         return ok
     }
 
+    func logicalHost(forActiveIP ip: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeIPToLogicalHost[ip]
+    }
+
+    func rememberActiveIP(_ ip: String, logicalHost: String) {
+        lock.lock()
+        activeIPToLogicalHost[ip] = logicalHost
+        lock.unlock()
+    }
+
     public func isFallenBack(_ host: String) -> Bool {
         let normalized = host.lowercased()
         let now = clock()
@@ -75,10 +92,14 @@ public final class GizletMirrorIP: @unchecked Sendable {
     public func clearCache() {
         lock.lock()
         fallbackUntil.removeAll()
+        activeIPToLogicalHost.removeAll()
         lock.unlock()
     }
 
     fileprivate func candidateRequest(for request: URLRequest) -> (ipRequest: URLRequest, ip: String, originalURL: URL, logicalHost: String)? {
+        let method = (request.httpMethod ?? "GET").uppercased()
+        guard method == "GET" || method == "HEAD" else { return nil }
+        guard request.value(forHTTPHeaderField: "Authorization") == nil else { return nil }
         guard let url = request.url,
               let origin = GizletSite.Origin(url: url),
               origin.scheme == "https",
@@ -101,6 +122,8 @@ public final class GizletMirrorIP: @unchecked Sendable {
         components.port = nil
         guard let ipURL = components.url else { return nil }
 
+        rememberActiveIP(ip, logicalHost: origin.host)
+
         var rewritten = request
         rewritten.url = ipURL
         // Never override Host on macOS URLSession (disallowed and breaks HTTP/2 :authority).
@@ -117,10 +140,23 @@ public final class GizletMirrorIP: @unchecked Sendable {
         guard let http = response as? HTTPURLResponse else {
             return (false, response)
         }
+        // If redirection back to the logical mirror domain was intercepted (3xx with Location)
+        // or returned an error after redirect, record fallback and retry cleanly on the domain.
+        if (300...399).contains(http.statusCode),
+           let location = http.value(forHTTPHeaderField: "Location"),
+           let next = URL(string: location, relativeTo: originalURL)?.absoluteURL,
+           let nextOrigin = GizletSite.Origin(url: next),
+           nextOrigin.scheme == "https", nextOrigin.port == 443, nextOrigin.host == logicalHost
+        {
+            recordFallback(logicalHost)
+            return (true, http)
+        }
         if let finalURL = http.url, let finalOrigin = GizletSite.Origin(url: finalURL) {
             if finalOrigin.scheme == "https" && finalOrigin.port == 443 && finalOrigin.host == logicalHost {
-                // Legacy server redirected bare-IP back to https://<domain>/...; cache fallback.
                 recordFallback(logicalHost)
+                if (400...599).contains(http.statusCode) {
+                    return (true, http)
+                }
                 return (false, http)
             }
             if (400...599).contains(http.statusCode) {
@@ -154,6 +190,24 @@ public final class GizletMirrorIP: @unchecked Sendable {
             return (true, http)
         }
         return (false, http)
+    }
+
+    /// Evaluates that `trust` is valid for both the connected IP address and `logicalHost`.
+    static func validateDualSAN(trust: SecTrust, ip: String, logicalHost: String) -> Bool {
+        // 1) Standard system trust check for the connected IP literal (no SNI).
+        SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, ip as CFString))
+        guard SecTrustEvaluateWithError(trust, nil) else { return false }
+
+        // 2) Confirm the same certificate chain also proves ownership of the logical mirror hostname.
+        guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], !chain.isEmpty else {
+            return false
+        }
+        var hostnameTrust: SecTrust?
+        let policy = SecPolicyCreateSSL(true, logicalHost as CFString)
+        guard SecTrustCreateWithCertificates(chain as CFArray, policy, &hostnameTrust) == errSecSuccess,
+              let hostnameTrust
+        else { return false }
+        return SecTrustEvaluateWithError(hostnameTrust, nil)
     }
 
     public static func resolveSystemIPv4(_ host: String) -> [String] {
@@ -206,8 +260,31 @@ public final class GizletMirrorIP: @unchecked Sendable {
     }
 }
 
-/// Strips `Authorization` and `X-Gizlet-Device` whenever a request redirects to a different origin.
+/// Strips `Authorization` and `X-Gizlet-Device` on cross-origin redirects, intercepts redirects
+/// from a direct-IP attempt back to the logical mirror host so the caller retries cleanly on the
+/// domain, and verifies dual IP+DNS SAN identity on direct-IP TLS challenges.
 final class GizletRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        let space = challenge.protectionSpace
+        if space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = space.serverTrust,
+           let logicalHost = GizletMirrorIP.shared.logicalHost(forActiveIP: space.host)
+        {
+            if GizletMirrorIP.validateDualSAN(trust: trust, ip: space.host, logicalHost: logicalHost) {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -215,6 +292,16 @@ final class GizletRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        if let from = task.originalRequest?.url.flatMap(GizletSite.Origin.init(url:)),
+           let to = request.url.flatMap(GizletSite.Origin.init(url:)),
+           let logicalHost = GizletMirrorIP.shared.logicalHost(forActiveIP: from.host),
+           to.scheme == "https", to.port == 443, to.host == logicalHost
+        {
+            // Stop following so gizletData/gizletBytes retries the original request on the domain.
+            GizletMirrorIP.shared.recordFallback(logicalHost)
+            completionHandler(nil)
+            return
+        }
         var next = request
         if let from = task.originalRequest?.url.flatMap(GizletSite.Origin.init(url:)),
            let to = request.url.flatMap(GizletSite.Origin.init(url:)),
@@ -272,21 +359,7 @@ extension URLSession {
         delegate: (any URLSessionTaskDelegate)? = nil,
         mirrorIP: GizletMirrorIP = .shared
     ) async throws -> (Data, URLResponse) {
-        guard let candidate = mirrorIP.candidateRequest(for: request) else {
-            return try await upload(for: request, from: bodyData, delegate: delegate)
-        }
-        do {
-            let (body, response) = try await upload(for: candidate.ipRequest, from: bodyData, delegate: delegate)
-            let result = mirrorIP.finalizeResponse(
-                response, ip: candidate.ip, originalURL: candidate.originalURL, logicalHost: candidate.logicalHost
-            )
-            if result.retryDomain {
-                return try await upload(for: request, from: bodyData, delegate: delegate)
-            }
-            return (body, result.response)
-        } catch let error as URLError where error.code != .cancelled {
-            mirrorIP.recordFallback(candidate.logicalHost)
-            return try await upload(for: request, from: bodyData, delegate: delegate)
-        }
+        // Uploads are non-idempotent / authenticated mutations and stay on domain HTTPS.
+        return try await upload(for: request, from: bodyData, delegate: delegate)
     }
 }
