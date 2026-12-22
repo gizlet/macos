@@ -792,6 +792,75 @@ final class FakeLAN: @unchecked Sendable {
         let originAssets = try #require(origin["assets"] as? [[String: Any]])
         #expect(originAssets.compactMap { $0["name"] as? String } == ["base", "voice"])
     }
+
+    @Test func removingADeviceDropsItLocallyClosesItsSessionAndReturnsToTheList() async throws {
+        let root = try scratchRoot()
+        let host = "p\(UUID().uuidString.lowercased().filter(\.isHexDigit).prefix(12)).test"
+        setenv("GIZLET_MIRROR", "https://\(host)", 1)
+        defer { unsetenv("GIZLET_MIRROR") }
+        let removedLock = NSLock()
+        var removedIDs: [String] = []
+        var deleteStatus = 204
+        let model = AppModel(root: root, tokens: MemoryTokenStore("tok"))
+        model.update { $0.language = .english }
+        let publish = model.publishModel!
+        publish.session = PublishSiteProtocol.serve(host) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/v1/me"): return (200, #"{"user": {"name": "Yan", "handle": "yan"}}"#)
+            case ("GET", "/api/v1/hosted"): return (200, #"{"gizlets": []}"#)
+            case ("GET", "/api/v1/me/devices"):
+                let ids = removedLock.withLock { Set(removedIDs) }
+                let items = [
+                    ("sa", !ids.contains("sa"), #"{"id": "sa", "client_id": "gizlet-os", "name": "gizlet-a1b2", "model": "R36S", "os_version": "0.6.0", "lan": {"key": "\#(keyA)", "host": "gizlet-a1b2", "addresses": ["10.0.8.23"], "access": true}}"#),
+                    ("sb", !ids.contains("sb"), #"{"id": "sb", "client_id": "gizlet-os", "name": "yan-max2", "model": "R36MAX2", "os_version": "0.6.0"}"#),
+                ].filter(\.1).map(\.2).joined(separator: ",")
+                return (200, #"{"devices": [\#(items)]}"#)
+            case ("DELETE", "/api/v1/me/devices/sa"):
+                let status = removedLock.withLock { () -> Int in
+                    if deleteStatus == 204 { removedIDs.append("sa") }
+                    return deleteStatus
+                }
+                return status == 204 ? (204, "") : (status, #"{"error": {"code": "server", "message": "boom"}}"#)
+            case ("DELETE", "/api/v1/me/devices/sb"):
+                return (404, #"{"error": {"code": "not_found", "message": "no such device"}}"#)
+            default: return (404, #"{"error": {"code": "not_found", "message": "no"}}"#)
+            }
+        }
+        publish.openInBrowser = { _ in }
+        publish.notify = { _, _ in }
+        let remote = model.remoteModel!
+        remote.makeBrowser = { _ in nil }
+        remote.makeUsbMonitor = { _, _, _ in nil }
+        remote.probe = { _, _ in .none }
+        remote.start()
+        publish.start()
+        try await eventually(10, "the list") { remote.loaded && !remote.searching }
+        #expect(remote.devices.map(\.id) == ["sa", "sb"])
+
+        // A server failure keeps the device listed and selected with an error note.
+        remote.selected = "sa"
+        removedLock.withLock { deleteStatus = 500 }
+        #expect(!(await remote.removeDevice("sa")))
+        #expect(remote.selected == "sa")
+        #expect(remote.devices.map(\.id) == ["sa", "sb"])
+        #expect(remote.notes["sa"]?.kind == .failure)
+
+        // Success removes the device immediately, returns to the list, and refreshes from server.
+        removedLock.withLock { deleteStatus = 204 }
+        #expect(await remote.removeDevice("sa"))
+        #expect(remote.selected == nil)
+        #expect(remote.devices.map(\.id) == ["sb"])
+        #expect(remote.listNote?.kind == .success)
+        #expect(remote.notes["sa"] == nil)
+        try await eventually(10, "refresh finished") { !remote.searching }
+        #expect(remote.devices.map(\.id) == ["sb"])
+
+        // A 404 (already removed on gizlet.io) also clears the device locally.
+        remote.selected = "sb"
+        #expect(await remote.removeDevice("sb"))
+        #expect(remote.selected == nil)
+        #expect(remote.devices.isEmpty)
+    }
 }
 
 private final class BinaryStoreProtocol: URLProtocol {
