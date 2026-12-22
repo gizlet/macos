@@ -104,6 +104,30 @@ private let keyOther = "41957f3c07e9db6957dda684a00ec9076f1d4f2a6c9dadbb9c74d976
         #expect(ticket.json["name"] as? String == "Yan's MacBook Pro")
         await #expect(throws: PublishAPIError.self) { try await client.lanTicket(device: "../me", nonce: "n", name: nil) }
     }
+
+    @Test func removesADeviceFromTheAccount() async throws {
+        let host = testHost()
+        let client = publishClient(host) { request in
+            switch (request.method, request.path) {
+            case ("DELETE", "/api/v1/me/devices/s1"): return RouteProtocol.Answer(status: 204)
+            default: return .error(404, "not_found")
+            }
+        }
+        try await client.removeDevice(id: "s1")
+        let deleted = try #require(RouteProtocol.requests(to: host).last)
+        #expect(deleted.method == "DELETE")
+        #expect(deleted.path == "/api/v1/me/devices/s1")
+        #expect(deleted.headers["Authorization"] == "Bearer t0ken")
+
+        do {
+            try await client.removeDevice(id: "missing")
+            Issue.record("expected 404 PublishAPIError")
+        } catch let error as PublishAPIError {
+            #expect(error.status == 404)
+            #expect(error.code == "not_found")
+        }
+        await #expect(throws: PublishAPIError.self) { try await client.removeDevice(id: "../me") }
+    }
 }
 
 /// A handheld answering the LAN protocol and the parts of the remote API the tests use.

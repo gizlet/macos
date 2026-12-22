@@ -1116,6 +1116,14 @@ public struct PublishClient: Sendable {
         return answer.ticket
     }
 
+    /// Signs out one of the account's devices (`DELETE /api/v1/me/devices/{id}`); its session ends at once.
+    public func removeDevice(id: String) async throws {
+        guard id.range(of: #"^[A-Za-z0-9_-]{1,128}$"#, options: .regularExpression) != nil else {
+            throw PublishAPIError(status: 400, code: "bad_device", message: "\(id) is not a device id")
+        }
+        let _: Empty = try await send("DELETE", "/v1/me/devices/\(id)")
+    }
+
     // MARK: Publishing (hosted & GitHub-linked)
 
     public func inspect(_ gizletToml: String) async throws -> HostedInspect {

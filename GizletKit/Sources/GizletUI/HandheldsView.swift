@@ -86,6 +86,21 @@ extension Localizer {
     var allHandhelds: String { self("All Handhelds", "所有掌机", "すべての携帯機", "所有掌機") }
     var findHandhelds: String { self("Find Handhelds", "查找掌机", "携帯機を探す", "查找掌機") }
     var installOnHandheld: String { self("Install on Handheld", "装到掌机", "携帯機にインストール", "裝到掌機") }
+    var removeHandheldFromAccount: String {
+        self("Remove from Account", "从账号移除这台掌机", "アカウントからこの携帯機を削除", "從帳號移除這台掌機")
+    }
+    func removeHandheldTitle(_ name: String) -> String {
+        self("Remove “\(name)” from your account?", "从账号移除「\(name)」？", "「\(name)」をアカウントから削除しますか？", "從帳號移除「\(name)」？")
+    }
+    var removeHandheldBody: String {
+        self("This signs the handheld out of gizlet.io immediately and removes it from your list. To use it again, sign in on the handheld again.",
+             "这会立即退出这台掌机的登录，并将它从你的列表中移除。如果以后还要使用，请在掌机上重新登录。",
+             "この携帯機はすぐに gizlet.io からログアウトされ、一覧から削除されます。再び使うには、携帯機でサインインし直してください。",
+             "這會立即登出這台掌機，並將它從你的清單中移除。如果以後還要使用，請在掌機上重新登入。")
+    }
+    func handheldRemoved(_ name: String) -> String {
+        self("Removed “\(name)” from your account.", "已从账号移除「\(name)」。", "「\(name)」をアカウントから削除しました。", "已從帳號移除「\(name)」。")
+    }
     var shareMacInternet: String {
         self("Share This Mac's Internet", "共享本机网络给掌机", "この Mac のインターネットを共有", "共享本機網路給掌機")
     }
@@ -271,12 +286,13 @@ struct HandheldsView: View {
                     ProgressView()
                 }
             } else if remote.devices.isEmpty {
-                if remote.unmatchedUsbHandhelds.isEmpty {
+                if remote.unmatchedUsbHandhelds.isEmpty && remote.listNote == nil {
                     NoHandhelds()
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 20) {
-                            UsbHandheldsSection()
+                            if let note = remote.listNote { NoteBar(note: note) { remote.listNote = nil } }
+                            if !remote.unmatchedUsbHandhelds.isEmpty { UsbHandheldsSection() }
                             NoHandhelds()
                         }
                         .padding(28)
@@ -397,6 +413,7 @@ private struct HandheldList: View {
                     Text(subtitle(remote, account: account)).foregroundStyle(.secondary)
                 }
                 if remote.localNetworkDenied { LocalNetworkBanner() }
+                if let note = remote.listNote { NoteBar(note: note) { remote.listNote = nil } }
                 if let problem = remote.listProblem { NoticeBox(text: problem) }
                 if !remote.unmatchedUsbHandhelds.isEmpty { UsbHandheldsSection() }
                 Card(padding: 0, spacing: 0) {
@@ -433,6 +450,7 @@ private struct HandheldList: View {
 private struct HandheldRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
+    @State private var confirmingRemove = false
     let device: AccountDevice
 
     var body: some View {
@@ -464,6 +482,12 @@ private struct HandheldRow: View {
                 Button(l("Open", "打开", "開く", "打開")) { remote.open(device.id) }
                     .buttonStyle(.borderedProminent)
                     .disabled(!status.isOnNetwork && !isUnconfirmed(status))
+                Button(role: .destructive) { confirmingRemove = true } label: {
+                    Image(systemName: "trash")
+                }
+                .help(l.removeHandheldFromAccount)
+                .accessibilityLabel(l.removeHandheldFromAccount)
+                .disabled(remote.removing.contains(device.id))
             }
             if let usb {
                 HStack(spacing: 12) {
@@ -490,6 +514,14 @@ private struct HandheldRow: View {
         .padding(.horizontal, 16).padding(.vertical, 12)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { if status.isOnNetwork { remote.open(device.id) } }
+        .confirmationDialog(l.removeHandheldTitle(device.displayName), isPresented: $confirmingRemove, titleVisibility: .visible) {
+            Button(l.removeHandheldFromAccount, role: .destructive) {
+                Task { await model.remoteModel.removeDevice(device.id) }
+            }
+            Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) {}
+        } message: {
+            Text(l.removeHandheldBody)
+        }
     }
 
     private func isUnconfirmed(_ status: HandheldStatus) -> Bool { if case .unconfirmed = status { true } else { false } }
@@ -658,6 +690,7 @@ private struct AddressSheet: View {
 private struct HandheldPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
+    @State private var confirmingRemove = false
     let device: AccountDevice
 
     var body: some View {
@@ -676,10 +709,14 @@ private struct HandheldPage: View {
                     HandheldTabs(device: device)
                 case .failed(let message)?:
                     NoticeBox(text: message, symbol: "xmark.octagon.fill", tint: .red)
-                    Button(l("Try Again", "重试", "再試行", "重試")) { remote.refresh(); remote.connect(device.id) }
-                        .disabled(!status.isOnNetwork)
+                    HStack(spacing: 10) {
+                        Button(l("Try Again", "重试", "再試行", "重試")) { remote.refresh(); remote.connect(device.id) }
+                            .disabled(!status.isOnNetwork)
+                        Button(l.removeHandheldFromAccount, role: .destructive) { confirmingRemove = true }
+                            .disabled(remote.removing.contains(device.id))
+                    }
                 case .mismatch(let expected, let presented)?:
-                    MismatchAlarm(device: device, expected: expected, presented: presented)
+                    MismatchAlarm(device: device, expected: expected, presented: presented) { confirmingRemove = true }
                 case nil:
                     unavailable(status, remote)
                 }
@@ -687,6 +724,14 @@ private struct HandheldPage: View {
             .padding(28)
             .frame(maxWidth: 900, alignment: .leading)
             .frame(maxWidth: .infinity)
+        }
+        .confirmationDialog(l.removeHandheldTitle(device.displayName), isPresented: $confirmingRemove, titleVisibility: .visible) {
+            Button(l.removeHandheldFromAccount, role: .destructive) {
+                Task { await remote.removeDevice(device.id) }
+            }
+            Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) {}
+        } message: {
+            Text(l.removeHandheldBody)
         }
         .task(id: device.id) {
             if remote.connections[device.id] == nil, status.isOnNetwork { remote.connect(device.id) }
@@ -772,9 +817,11 @@ private struct HandheldPage: View {
                        "携帯機の電源が入っていて、この Mac と同じ Wi-Fi に接続され、Wi-Fi アクセスがオンになっていることを確認してください。",
                        "確認掌機開著機、和這台 Mac 連著同一個 Wi-Fi，並且打開了 Wi-Fi 存取。")).foregroundStyle(.secondary)
             }
-            HStack {
+            HStack(spacing: 10) {
                 Button(l("Find Again", "重新查找", "もう一度探す", "重新查找")) { remote.refresh() }.disabled(remote.searching)
                 if status.isOnNetwork { Button(l("Connect", "连接", "接続", "連線")) { remote.connect(device.id) }.buttonStyle(.borderedProminent) }
+                Button(l.removeHandheldFromAccount, role: .destructive) { confirmingRemove = true }
+                    .disabled(remote.removing.contains(device.id))
             }
         }
         .padding(18)
@@ -864,6 +911,7 @@ private struct MismatchAlarm: View {
     let device: AccountDevice
     let expected: String
     let presented: String
+    let onRemove: () -> Void
 
     var body: some View {
         let remote = model.remoteModel!
@@ -889,7 +937,11 @@ private struct MismatchAlarm: View {
                    "ネットワーク上の機器がこの携帯機になりすましている可能性があります。携帯機がたった今サインインし直した場合は、gizlet.io への報告を待ってからもう一度お試しください。",
                    "可能是網路裡有設備在冒充這台掌機。如果掌機剛剛重新登入過，稍等它向 gizlet.io 回報後再試。"))
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
-            Button(l("Try Again", "重试", "再試行", "重試")) { remote.disconnect(device.id); remote.selected = device.id; remote.refresh() }
+            HStack(spacing: 10) {
+                Button(l("Try Again", "重试", "再試行", "重試")) { remote.disconnect(device.id); remote.selected = device.id; remote.refresh() }
+                Button(l.removeHandheldFromAccount, role: .destructive, action: onRemove)
+                    .disabled(remote.removing.contains(device.id))
+            }
         }
         .padding(22)
         .frame(maxWidth: 560, alignment: .leading)

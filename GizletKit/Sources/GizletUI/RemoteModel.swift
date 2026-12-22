@@ -60,6 +60,8 @@ public final class RemoteModel {
     public private(set) var devices: [AccountDevice] = []
     public private(set) var loaded = false
     public private(set) var listProblem: String?
+    public var listNote: Note?
+    public private(set) var removing: Set<String> = []
     public private(set) var searching = false
     public private(set) var localNetworkDenied = false
     /// Handhelds on this network that are not the account's: only how many.
@@ -167,6 +169,8 @@ public final class RemoteModel {
         devices = []
         loaded = false
         listProblem = nil
+        listNote = nil
+        removing = []
         found = [:]
         presented = [:]
         connections = [:]
@@ -551,6 +555,51 @@ public final class RemoteModel {
     public func disconnect(_ id: String) {
         drop(id)
         selected = nil
+    }
+
+    /// Signs a handheld out of the gizlet.io account and removes it from the list.
+    @discardableResult
+    public func removeDevice(_ id: String) async -> Bool {
+        guard isSignedIn, !removing.contains(id) else { return false }
+        let generation = self.generation
+        let name = device(id)?.displayName ?? id
+        let client = publish.client
+        removing.insert(id)
+        defer { if generation == self.generation { removing.remove(id) } }
+        await app.ensureSiteReady()
+        guard generation == self.generation, isSignedIn else { return false }
+        do {
+            try await client.removeDevice(id: id)
+        } catch let error as PublishAPIError where error.status == 404 {
+            // Already signed out or removed on gizlet.io: clear it locally too.
+        } catch let error as PublishAPIError where error.status == 401 {
+            guard generation == self.generation else { return false }
+            publish.refusedByServer()
+            return false
+        } catch {
+            guard generation == self.generation else { return false }
+            let message = l.handheldError(error)
+            if selected == id {
+                notes[id] = Note(kind: .failure, text: message)
+            } else {
+                listNote = Note(kind: .failure, text: message)
+            }
+            return false
+        }
+        guard generation == self.generation, isSignedIn else { return false }
+        refreshTask?.cancel()
+        probeTask?.cancel()
+        drop(id)
+        devices.removeAll { $0.id == id }
+        found[id] = nil
+        presented[id] = nil
+        notes[id] = nil
+        listProblem = nil
+        listNote = Note(kind: .success, text: l.handheldRemoved(name))
+        if selected == id { selected = nil }
+        app.log.record("Removed handheld \(name) from account.")
+        refresh()
+        return true
     }
 
     /// Ends a handheld's link: the connection under way stops, the link asks nothing more of
