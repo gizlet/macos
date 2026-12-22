@@ -234,7 +234,7 @@ struct GizletMirrorIPTests {
             proxyDetector: { _ in false }
         )
         let delegate = GizletRedirectDelegate(
-            directIP: (mirrorIP: mirrorIP, ip: "203.0.113.10", logicalHost: "gizlet.cc")
+            directIP: (mirrorIP: mirrorIP, logicalHost: "gizlet.cc")
         )
         #expect(!delegate.didRejectCertificate)
         #expect(!GizletRedirectDelegate.shouldFallback(error: URLError(.cancelled), didRejectCertificate: false, taskCancelled: false))
@@ -253,7 +253,7 @@ struct GizletMirrorIPTests {
             proxyDetector: { _ in false }
         )
         let delegate = GizletRedirectDelegate(
-            directIP: (mirrorIP: mirrorIP, ip: "203.0.113.10", logicalHost: "gizlet.cc")
+            directIP: (mirrorIP: mirrorIP, logicalHost: "gizlet.cc")
         )
         let session = makeSession()
         let task = session.dataTask(with: URL(string: "https://203.0.113.10/api/v1/featured")!)
@@ -285,6 +285,42 @@ struct GizletMirrorIPTests {
         #expect(forwarded?.url?.host == "dl.gizway.com")
         #expect(forwarded?.value(forHTTPHeaderField: "Authorization") == nil)
         #expect(forwarded?.value(forHTTPHeaderField: "X-Gizlet-Device") == nil)
+    }
+
+    @Test func directSessionsIsolateConnectionPoolsPerLogicalHost() async throws {
+        let mirrorIP = GizletMirrorIP(
+            resolver: { _ in ["203.0.113.10"] },
+            proxyDetector: { _ in false }
+        )
+        let base = makeSession()
+        let ccSession = mirrorIP.directSession(for: base, logicalHost: "gizlet.cc")
+        let ccSessionAgain = mirrorIP.directSession(for: base, logicalHost: "GIZLET.CC")
+        let jpSession = mirrorIP.directSession(for: base, logicalHost: "jp.gizlet.cc")
+
+        #expect(ccSession !== base)
+        #expect(ccSession === ccSessionAgain)
+        #expect(ccSession !== jpSession)
+        mirrorIP.clearCache()
+    }
+
+    @Test func midBodyStreamingFailureRecordsDomainFallback() async throws {
+        let mirrorIP = GizletMirrorIP(
+            resolver: { _ in ["203.0.113.10"] },
+            proxyDetector: { _ in false }
+        )
+        let delegate = GizletRedirectDelegate(
+            directIP: (mirrorIP: mirrorIP, logicalHost: "gizlet.cc")
+        )
+        let session = makeSession()
+        let task = session.dataTask(with: URL(string: "https://203.0.113.10/assets/releases/v1.0.0/card.img.gz")!)
+
+        // Caller cancellation must not poison the fallback cache.
+        delegate.urlSession(session, task: task, didCompleteWithError: URLError(.cancelled))
+        #expect(!mirrorIP.isFallenBack("gizlet.cc"))
+
+        // Connection reset mid-body records fallback so Downloader's next retry switches to domain.
+        delegate.urlSession(session, task: task, didCompleteWithError: URLError(.networkConnectionLost))
+        #expect(mirrorIP.isFallenBack("gizlet.cc"))
     }
 }
 
