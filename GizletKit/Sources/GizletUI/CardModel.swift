@@ -298,8 +298,9 @@ public final class CardModel {
     /// pending so `loadRelease()` can apply it once the release manifest loads (unless the user
     /// already changed `flash.source` or switched cards).
     private var deferredDefaultBoard: (disk: DiskIdentity, board: OSBoard, sourceAtDefer: FlashModel.Source)?
-    /// Guard flag while `CardModel` itself applies a card-matched default to `flash.source`.
-    private var applyingCardDefaultSource = false
+    /// The disk for which the user explicitly changed `flash.source`, suppressing card-SoC defaulting
+    /// even if `loadPreview` was still awaiting I/O when the user made their choice.
+    private var userChoseImageDisk: DiskIdentity?
     /// Whether the user explicitly changed `eraseBoardSelection` for the current disk.
     private var userChoseEraseBoard = false
 
@@ -435,6 +436,7 @@ public final class CardModel {
             lastUpdateBoardDisk = disk.identity
             updateBoardSelection = nil
             userChoseEraseBoard = false
+            userChoseImageDisk = nil
             eraseBoardSelection = eraseBoardCatalog?.defaultSelection ?? .auto
             if deferredDefaultBoard?.disk != disk.identity {
                 deferredDefaultBoard = nil
@@ -453,19 +455,18 @@ public final class CardModel {
     }
 
     func sourceDidChange() {
-        if !applyingCardDefaultSource {
-            deferredDefaultBoard = nil
+        deferredDefaultBoard = nil
+        if let activeIdentity = session?.identity ?? flash.selectedDisk?.identity {
+            userChoseImageDisk = activeIdentity
         }
     }
 
     private func setDefaultImageSource(_ board: OSBoard) {
-        applyingCardDefaultSource = true
-        defer { applyingCardDefaultSource = false }
-        flash.source = .cached(board)
+        flash.setSourceInternally(.cached(board))
     }
 
     /// Applies `disk`'s detected SoC and Start board as the initial default once per card,
-    /// without locking or overriding choices the user makes afterwards.
+    /// without locking or overriding choices the user makes afterwards (including while preview loads).
     func applyCardDefaultsIfNeeded(for disk: DiskInfo, detectedBoard explicitBoard: OSBoard? = nil) {
         guard lastDefaultedImageDisk != disk.identity else { return }
         guard !isWriting, !preparingSystem, change(for: CardChange.systemKey) == nil else { return }
@@ -477,6 +478,10 @@ public final class CardModel {
         if !userChoseEraseBoard, let catalog = eraseBoardCatalog,
            let matched = cardBoardSelection(for: disk, in: catalog) {
             eraseBoardSelection = matched
+        }
+        guard userChoseImageDisk != disk.identity else {
+            deferredDefaultBoard = nil
+            return
         }
         guard let detected else {
             deferredDefaultBoard = nil
@@ -832,6 +837,7 @@ public final class CardModel {
         if written {
             if lastDefaultedImageDisk == target { lastDefaultedImageDisk = nil }
             if deferredDefaultBoard?.disk == target { deferredDefaultBoard = nil }
+            if userChoseImageDisk == target { userChoseImageDisk = nil }
             if lastUpdateBoardDisk == target { userChoseEraseBoard = false }
         }
         var done = done

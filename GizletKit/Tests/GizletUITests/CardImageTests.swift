@@ -1083,4 +1083,211 @@ private struct MultiSoCFakeRelease {
         #expect(flash.source == .cached(.a133))
         #expect(flash.cardBoard == .a133)
     }
+
+    /// Regression test (Codex P2): an explicit image switch made before `loadPreview` finishes
+    /// (or before a delayed `GIZLETBOOT` mount completes) must not be overwritten when preview
+    /// loading finishes, whereas internal `FlashModel` source remaps do not suppress card defaults.
+    @Test func manualImageChoiceBeforePreviewCompletesIsPreserved() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .rk3326, signature: CardLayout.diskSignature, tag: "v0.17.1")
+        try cacheSoCImage(in: root, board: .h700, signature: CardLayout.h700DiskSignature, tag: "v0.17.1")
+        try cacheSoCImage(in: root, board: .a133, signature: CardLayout.a133DiskSignature, tag: "v0.17.1")
+        try cacheBundle(in: root, tag: "v0.17.1")
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        let card = model.cardModel!
+
+        let a133Boot = root.url.appendingPathComponent("boot-a133-early-switch", isDirectory: true)
+        try FileManager.default.createDirectory(at: a133Boot, withIntermediateDirectories: true)
+        try Data("setenv gizlet_root PARTUUID=41313333-02\n".utf8).write(to: a133Boot.appendingPathComponent("boot.scr"))
+        let a133Disk = makeCard("disk25", bootVolume: a133Boot)
+
+        flash.disksChanged([a133Disk])
+        flash.selection = a133Disk.bsdName
+        card.resetUpdateBoardIfDiskChanged(a133Disk)
+
+        // User explicitly selects H700 before loadPreview finishes for the A133 card.
+        flash.source = .cached(.h700)
+        await card.loadPreview(a133Disk)
+        await flash.loadRelease()
+        #expect(flash.source == .cached(.h700))
+        #expect(flash.cardBoard == .h700)
+
+        // Switching to a different A133 card clears the per-disk override and defaults to A133 again.
+        let otherA133Disk = makeCard("disk26", bootVolume: a133Boot)
+        flash.disksChanged([a133Disk, otherA133Disk])
+        flash.selection = otherA133Disk.bsdName
+        card.resetUpdateBoardIfDiskChanged(otherA133Disk)
+        await card.loadPreview(otherA133Disk)
+        #expect(flash.source == .cached(.a133))
+        #expect(flash.cardBoard == .a133)
+    }
+
+    private func cacheSoCImageWithCatalog(in root: DataRoot, board: OSBoard, signature: UInt32,
+                                          tag: String, selection: String, catalog: BoardCatalog) throws {
+        let sector = 512
+        let bootStart = 1 * sector
+        let bootSectors = 16
+        let dataStart = (1 + bootSectors + 2) * sector
+        var raw = Data(count: dataStart + 4 * sector)
+
+        func setInt(_ value: Int, at offset: Int, bytes: Int) {
+            for i in 0..<bytes { raw[offset + i] = UInt8((value >> (8 * i)) & 0xFF) }
+        }
+        for i in 0..<4 { raw[440 + i] = UInt8((signature >> (8 * UInt32(i))) & 0xFF) }
+        raw[446 + 4] = 0x0E; setInt(1, at: 446 + 8, bytes: 4); setInt(bootSectors, at: 446 + 12, bytes: 4)
+        raw[462 + 4] = 0x83; setInt(1 + bootSectors, at: 462 + 8, bytes: 4); setInt(2, at: 462 + 12, bytes: 4)
+        raw[478 + 4] = 0x83; setInt(1 + bootSectors + 2, at: 478 + 8, bytes: 4); setInt(4, at: 478 + 12, bytes: 4)
+        raw[510] = 0x55; raw[511] = 0xAA
+
+        // Minimal FAT16 boot partition: 1 reserved, 2 FATs of 1 sector, 16 root entries (1 sector), 1 sector/cluster.
+        setInt(sector, at: bootStart + 11, bytes: 2)
+        raw[bootStart + 13] = 1
+        setInt(1, at: bootStart + 14, bytes: 2)
+        raw[bootStart + 16] = 2
+        setInt(16, at: bootStart + 17, bytes: 2)
+        setInt(bootSectors, at: bootStart + 19, bytes: 2)
+        setInt(1, at: bootStart + 22, bytes: 2)
+        raw[bootStart + 510] = 0x55; raw[bootStart + 511] = 0xAA
+
+        let fat1 = bootStart + sector
+        let rootDir = bootStart + 3 * sector
+        let fatData = bootStart + 4 * sector
+        setInt(0xFFF8, at: fat1, bytes: 2)
+        setInt(0xFFFF, at: fat1 + 2, bytes: 2)
+
+        // Root entry "DTBS" at cluster 2.
+        raw.replaceSubrange(rootDir..<(rootDir + 11), with: Array("DTBS       ".utf8))
+        raw[rootDir + 11] = 0x10
+        setInt(2, at: rootDir + 26, bytes: 2)
+        setInt(0xFFFF, at: fat1 + 2 * 2, bytes: 2)
+
+        func writeLFN(name: String, short83: [UInt8], cluster: Int, size: Int, at pos: inout Int) {
+            let utf16 = Array(name.utf16)
+            let chunks = (utf16.count + 12) / 13
+            var sum: UInt8 = 0
+            for b in short83 { sum = ((sum & 1) << 7) &+ (sum >> 1) &+ b }
+            let nameOffsets = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+            for seq in stride(from: chunks, through: 1, by: -1) {
+                let base = pos
+                raw[base] = UInt8(seq) | (seq == chunks ? 0x40 : 0)
+                raw[base + 11] = 0x0F
+                raw[base + 13] = sum
+                let startChar = (seq - 1) * 13
+                for idx in 0..<13 {
+                    let i = startChar + idx
+                    let code: UInt16 = i < utf16.count ? utf16[i] : (i == utf16.count ? 0x0000 : 0xFFFF)
+                    setInt(Int(code), at: base + nameOffsets[idx], bytes: 2)
+                }
+                pos += 32
+            }
+            raw.replaceSubrange(pos..<(pos + 11), with: short83)
+            raw[pos + 11] = 0x20
+            setInt(cluster, at: pos + 26, bytes: 2)
+            setInt(size, at: pos + 28, bytes: 4)
+            pos += 32
+        }
+
+        var dtbsPos = fatData
+        var nextCluster = 3
+        func writeFile(_ name: String, short83: [UInt8], bytes: [UInt8]) {
+            let firstCluster = nextCluster
+            writeLFN(name: name, short83: short83, cluster: firstCluster, size: bytes.count, at: &dtbsPos)
+            let count = max(1, (bytes.count + sector - 1) / sector)
+            for c in 0..<count {
+                let cluster = firstCluster + c
+                let nextVal = (c + 1 < count) ? (cluster + 1) : 0xFFFF
+                setInt(nextVal, at: fat1 + cluster * 2, bytes: 2)
+                let start = c * sector
+                let end = min(bytes.count, start + sector)
+                if start < end {
+                    let off = fatData + (cluster - 2) * sector
+                    raw.replaceSubrange(off..<(off + (end - start)), with: bytes[start..<end])
+                }
+            }
+            nextCluster += count
+        }
+
+        writeFile("selection.txt", short83: Array("SELECT~1TXT".utf8), bytes: Array(selection.utf8))
+        let jsonBytes = Array(try JSONEncoder().encode(catalog))
+        writeFile("boards.json", short83: Array("BOARDS~1JSO".utf8), bytes: jsonBytes)
+
+        let folder = root.launcher.appendingPathComponent("os-images/\(board.id)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = UUID()
+        try raw.write(to: folder.appendingPathComponent("\(file.uuidString).img"))
+        let receipt = #"{"file": "\#(file.uuidString)", "tag": "\#(tag)", "size": \#(raw.count), "sha256": "\#(GizletCore.sha256(of: raw))", "isGizletR36S": true}"#
+        try Data(receipt.utf8).write(to: folder.appendingPathComponent("current.json"))
+    }
+
+    /// Regression test (Codex P2): switching target disks inside Erase and Write refreshes
+    /// `eraseBoardSelection` to the newly selected card's Start board (or the image default for a
+    /// blank card), never leaking the previous card's DTB onto another card, while preserving an
+    /// explicit `selectEraseBoard` override while staying on the same card.
+    @Test func switchingEraseTargetCardRefreshesStartBoardAndNeverLeaksPreviousCardDTB() async throws {
+        let root = try scratchRoot()
+        let h700Catalog = BoardCatalog(
+            supportsAuto: false,
+            defaultDTB: "sun50i-h700-anbernic-rg35xx-plus.dtb",
+            boards: [
+                BoardOption(id: "rg35xx-plus", dtb: "sun50i-h700-anbernic-rg35xx-plus.dtb", name: "Anbernic RG35XX Plus", root: "PARTUUID=48373030-02"),
+                BoardOption(id: "rg40xx-h", dtb: "sun50i-h700-anbernic-rg40xx-h.dtb", name: "Anbernic RG40XX H", root: "PARTUUID=48373030-02"),
+                BoardOption(id: "rg35xx-sp", dtb: "sun50i-h700-anbernic-rg35xx-sp.dtb", name: "Anbernic RG35XX SP", root: "PARTUUID=48373030-02"),
+            ]
+        )
+        try cacheSoCImageWithCatalog(in: root, board: .h700, signature: CardLayout.h700DiskSignature,
+                                     tag: "v0.17.1", selection: "sun50i-h700-anbernic-rg35xx-plus.dtb\n", catalog: h700Catalog)
+        try cacheBundle(in: root, tag: "v0.17.1")
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        let card = model.cardModel!
+
+        func makeH700Card(_ bsdName: String, dtb: String) throws -> DiskInfo {
+            let boot = root.url.appendingPathComponent("boot-\(bsdName)", isDirectory: true)
+            let dtbs = boot.appendingPathComponent("dtbs", isDirectory: true)
+            try FileManager.default.createDirectory(at: dtbs, withIntermediateDirectories: true)
+            try JSONEncoder().encode(h700Catalog).write(to: dtbs.appendingPathComponent("boards.json"))
+            try Data("\(dtb)\n".utf8).write(to: dtbs.appendingPathComponent("selection.txt"))
+            try Data([0]).write(to: dtbs.appendingPathComponent(dtb))
+            return makeCard(bsdName, bootVolume: boot)
+        }
+
+        let cardA = try makeH700Card("disk31", dtb: "sun50i-h700-anbernic-rg40xx-h.dtb")
+        let cardB = try makeH700Card("disk32", dtb: "sun50i-h700-anbernic-rg35xx-sp.dtb")
+        let blankCard = DiskInfo(
+            bsdName: "disk33", mediaName: "Blank SD", size: 32_000_000_000, blockSize: 512,
+            isRemovable: true, isEjectable: true, isInternal: false, isWritable: true,
+            isVirtual: false, isSynthesized: false, appearanceTime: 1, volumes: []
+        )
+        flash.disksChanged([cardA, cardB, blankCard])
+
+        // Select Card A (RG40XX H) and enter Erase and Write.
+        card.mode = .erase
+        flash.selection = cardA.bsdName
+        card.resetUpdateBoardIfDiskChanged(cardA)
+        await card.loadPreview(cardA)
+        await card.loadEraseImageFeatures()
+        #expect(card.eraseBoardCatalog?.boards.count == 3)
+        #expect(card.eraseBoardSelection == .dtb("sun50i-h700-anbernic-rg40xx-h.dtb"))
+
+        // Switch target disk inside Erase and Write to Card B (RG35XX SP): updates immediately to Card B's DTB.
+        flash.selection = cardB.bsdName
+        card.resetUpdateBoardIfDiskChanged(cardB)
+        await card.loadPreview(cardB)
+        #expect(card.eraseBoardSelection == .dtb("sun50i-h700-anbernic-rg35xx-sp.dtb"))
+
+        // Switch target disk to a blank card: resets to the H700 image default rather than leaking Card B's DTB.
+        flash.selection = blankCard.bsdName
+        card.resetUpdateBoardIfDiskChanged(blankCard)
+        #expect(card.eraseBoardSelection == .dtb("sun50i-h700-anbernic-rg35xx-plus.dtb"))
+
+        // Switch back to Card A, then override explicitly with selectEraseBoard: reload keeps user choice.
+        flash.selection = cardA.bsdName
+        card.resetUpdateBoardIfDiskChanged(cardA)
+        await card.loadPreview(cardA)
+        #expect(card.eraseBoardSelection == .dtb("sun50i-h700-anbernic-rg40xx-h.dtb"))
+        card.selectEraseBoard(.dtb("sun50i-h700-anbernic-rg35xx-plus.dtb"))
+        await card.loadEraseImageFeatures()
+        #expect(card.eraseBoardSelection == .dtb("sun50i-h700-anbernic-rg35xx-plus.dtb"))
+    }
 }

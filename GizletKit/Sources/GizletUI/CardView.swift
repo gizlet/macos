@@ -535,6 +535,11 @@ struct CardEraseView: View {
         @Bindable var card = model.cardModel!
         let flash = model.flashModel!
         let disk = flash.selectedDisk.flatMap { flash.problem($0) == nil ? $0 : nil }
+        let cardTaskKey: String = {
+            guard let disk else { return "none" }
+            let mount = disk.volumes.first(where: { $0.name == "GIZLETBOOT" })?.mountPoint?.path ?? ""
+            return "\(disk.bsdName):\(disk.appearanceTime):\(disk.size):\(mount)"
+        }()
         Form {
             CardImageSection(choosingFile: $choosingFile)
             CardList()
@@ -560,6 +565,13 @@ struct CardEraseView: View {
             if case .success(let urls) = result, let url = urls.first {
                 _ = url.startAccessingSecurityScopedResource()
                 flash.source = .file(url)
+            }
+        }
+        .task(id: cardTaskKey) {
+            guard let disk else { return }
+            card.resetUpdateBoardIfDiskChanged(disk)
+            if card.isGizletCard(disk) {
+                await card.loadPreview(disk)
             }
         }
         .task(id: card.eraseImageTaskKey) { await card.loadEraseImageFeatures() }

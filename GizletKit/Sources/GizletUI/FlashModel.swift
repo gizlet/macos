@@ -49,13 +49,22 @@ public final class FlashModel {
     public private(set) var releaseError: String?
     public var isCheckingRelease: Bool { releaseCheck != nil }
     public private(set) var prepared: PreparedImage?
+    private var updatingSourceInternally = false
     public var source = Source.cached(.rk3326) {
         didSet {
             if source != oldValue {
                 prepared = nil
-                app.cardModel?.sourceDidChange()
+                if !updatingSourceInternally {
+                    app.cardModel?.sourceDidChange()
+                }
             }
         }
+    }
+
+    func setSourceInternally(_ newSource: Source) {
+        updatingSourceInternally = true
+        defer { updatingSourceInternally = false }
+        source = newSource
     }
     /// The boot partition `features` of each image read, by SHA-256.
     private var cachedFeatures: [String: Set<String>] = [:]
@@ -152,9 +161,9 @@ public final class FlashModel {
                 if case .cached(let chosen) = source, releases[chosen] == nil {
                     let resolved = resolveBoard(for: chosen)
                     if releases[resolved] != nil, installed[resolved] != nil || installed[chosen] == nil {
-                        source = .cached(resolved)
+                        setSourceInternally(.cached(resolved))
                     } else if installed[chosen] == nil, let preferred = OSBoard.sort(releases.keys).first {
-                        source = .cached(preferred)
+                        setSourceInternally(.cached(preferred))
                     }
                 }
                 lastReleaseCheck = Date()
@@ -281,9 +290,9 @@ public final class FlashModel {
         if source == .cached(board) {
             prepared = nil
             if let next = OSBoard.sort(installed.keys).first {
-                source = .cached(next)
+                setSourceInternally(.cached(next))
             } else if let next = OSBoard.sort(releases.keys).first {
-                source = .cached(next)
+                setSourceInternally(.cached(next))
             }
         }
         app.log.record("Deleted cached Gizlet OS image for \(board.id) (\(removedTag ?? "unknown")).")
@@ -346,7 +355,7 @@ public final class FlashModel {
                     let renamedReplacement = self.source == sourceAtStart && chosen.compatibleBoards.contains(board) && self.releases[chosen] == nil
                     let chosenUnavailable = self.releases[chosen] == nil && self.installedImage(for: chosen) == nil
                     if firstImage || renamedReplacement || chosenUnavailable {
-                        self.source = .cached(board)
+                        self.setSourceInternally(.cached(board))
                     }
                 }
                 if self.source == .cached(board) { self.prepared = nil }
@@ -673,7 +682,7 @@ public final class FlashModel {
         if let board = installed.first(where: { $0.value == image })?.key {
             try? library.discard(board, ifMatching: image)
             installed[board] = nil
-            if source == .cached(board), let next = OSBoard.sort(installed.keys).first { source = .cached(next) }
+            if source == .cached(board), let next = OSBoard.sort(installed.keys).first { setSourceInternally(.cached(next)) }
             Task { await loadRelease() }
             throw FlashError.image(app.l("The downloaded image changed since it was checked, so it was removed. Download it again before writing. Nothing was written.",
                                          "下载的镜像在校验后发生了变化，已删除。写入前请重新下载。没有写入任何内容。",
