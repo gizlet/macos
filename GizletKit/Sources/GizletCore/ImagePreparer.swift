@@ -65,7 +65,7 @@ public struct ImagePreparer: Sendable {
     }
 
     func unpack(_ file: URL, into folder: URL, progress: @escaping @Sendable (PreparePhase, UInt64, UInt64?) -> Void) async throws -> PreparedImage {
-        try await Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             try fm.ensureDirectory(folder)
             let input = try FileHandle(forReadingFrom: file)
@@ -109,10 +109,16 @@ public struct ImagePreparer: Sendable {
                 progress(.unpacking, consumed, total)
             }
             try decoder.finish()
+            try Task.checkCancellation()
             guard written > 0 else { throw FlashError.image("The image is empty") }
             finished = true
             return PreparedImage(url: output, size: written, sha256: hasher.finalize().hex, isGizletR36S: Self.looksLikeR36S(output), releaseTag: nil)
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     /// The known Gizlet OS MBR disk signature of `url` (RK3326, H700, A133), or `nil`.

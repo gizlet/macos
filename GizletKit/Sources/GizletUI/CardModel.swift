@@ -2619,10 +2619,10 @@ public final class CardModel {
                      "最新の Gizlet OS \(tag) をダウンロード中です。ダウンロードが終わると消去して書き込めます。何も書き込んでいません。",
                      "最新的質子 OS \(tag) 正在下載，下載完成後才能清空並寫入。沒有寫入任何內容。")
         case nil:
-            return l("No Gizlet OS image is on this Mac yet. This page downloads the newest one by itself while this Mac is online; nothing was written.",
-                     "这台 Mac 上还没有质子 OS 镜像。联网时，这个页面会自动下载最新的镜像。没有写入任何内容。",
-                     "この Mac にはまだ Gizlet OS イメージがありません。オンラインのとき、このページが最新のイメージを自動でダウンロードします。何も書き込んでいません。",
-                     "這台 Mac 上還沒有質子 OS 映像檔。連網時，這個頁面會自動下載最新的映像檔。沒有寫入任何內容。")
+            return l("No Gizlet OS image is on this Mac yet. Download it first or choose a local file; nothing was written.",
+                     "这台 Mac 上还没有质子 OS 镜像。请先下载镜像，或选择本地文件。没有写入任何内容。",
+                     "この Mac にはまだ Gizlet OS イメージがありません。先にダウンロードするか、ローカルファイルを選んでください。何も書き込んでいません。",
+                     "這台 Mac 上還沒有質子 OS 映像檔。請先下載映像檔，或選擇本地檔案。沒有寫入任何內容。")
         }
     }
 
@@ -2675,15 +2675,15 @@ public final class CardModel {
                          "這台 Mac 上沒有質子 OS 映像檔，也沒能下載最新的：\(reason)。請連上網路後再試。")
             }
             if let model {
-                return l("No Gizlet OS image is on this Mac yet (\(model)). This page downloads the newest one by itself while this Mac is online; try again then.",
-                         "这台 Mac 上还没有 \(model) 的质子 OS 镜像。联网时，这个页面会自动下载最新的镜像，之后再试。",
-                         "この Mac にはまだ \(model) 用の Gizlet OS イメージがありません。オンラインのとき、このページが最新のイメージを自動でダウンロードします。その後もう一度お試しください。",
-                         "這台 Mac 上還沒有 \(model) 的質子 OS 映像檔。連網時，這個頁面會自動下載最新的映像檔，之後再試。")
+                return l("No Gizlet OS image is on this Mac yet (\(model)). Download it here or in Updates first, then try again.",
+                         "这台 Mac 上还没有 \(model) 的质子 OS 镜像。请先在这里或「更新」中下载，之后再试。",
+                         "この Mac にはまだ \(model) 用の Gizlet OS イメージがありません。先にここまたは「更新」からダウンロードしてから、もう一度お試しください。",
+                         "這台 Mac 上還沒有 \(model) 的質子 OS 映像檔。請先在這裡或「更新」中下載，之後再試。")
             }
-            return l("No Gizlet OS image is on this Mac yet. This page downloads the newest one by itself while this Mac is online; try again then.",
-                     "这台 Mac 上还没有质子 OS 镜像。联网时，这个页面会自动下载最新的镜像，之后再试。",
-                     "この Mac にはまだ Gizlet OS イメージがありません。オンラインのとき、このページが最新のイメージを自動でダウンロードします。その後もう一度お試しください。",
-                     "這台 Mac 上還沒有質子 OS 映像檔。連網時，這個頁面會自動下載最新的映像檔，之後再試。")
+            return l("No Gizlet OS image is on this Mac yet. Download it here or in Updates first, then try again.",
+                     "这台 Mac 上还没有质子 OS 镜像。请先在这里或「更新」中下载，之后再试。",
+                     "この Mac にはまだ Gizlet OS イメージがありません。先にここまたは「更新」からダウンロードしてから、もう一度お試しください。",
+                     "這台 Mac 上還沒有質子 OS 映像檔。請先在這裡或「更新」中下載，之後再試。")
         case .readOnly(let reason):
             return readOnlyText(reason, l)
         }
@@ -3201,7 +3201,7 @@ public final class CardModel {
                 refuse(.imageComing(work), disk: chosen.bsdName, board: board)
             } else {
                 refuse(.noImage, disk: chosen.bsdName, board: board)
-                Task { await flash.refreshCardImage(reason: "\(chosen.bsdName) board detected") }
+                Task { await flash.loadRelease() }
             }
             return
         }
