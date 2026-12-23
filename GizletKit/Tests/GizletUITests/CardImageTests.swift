@@ -381,11 +381,18 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
         #expect(flash.installed[.h700] == nil)
         #expect(flash.installed[r36] != nil)
 
-        // Undo the pending update, then delete r36 too.
+        // Undo the pending update, then delete r36 too; its now-unused bundle is pruned immediately
+        // so a subsequent download cannot race against a stale deferred snapshot.
         _ = await model.cardModel.toggleSystem()
         #expect(flash.canDelete(r36))
         try flash.deleteImage(r36)
         #expect(flash.installed[r36] == nil)
+        #expect(flash.bundles.installed("v0.5.0") == nil)
+
+        await flash.loadRelease()
+        await flash.download(r36)
+        #expect(flash.installed[r36]?.releaseTag == "v0.5.1")
+        #expect(flash.bundles.installed("v0.5.1") != nil)
     }
 
     /// Cancelling during the Runtime/Launcher phase leaves the image installed, exposes

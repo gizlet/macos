@@ -282,11 +282,8 @@ public final class FlashModel {
         }
         app.log.record("Deleted cached Gizlet OS image for \(board.id) (\(removedTag ?? "unknown")).")
         if transfers.isEmpty {
-            let kept = keptBundleTags
-            let cache = bundles
-            Task.detached(priority: .utility) {
-                cache.pruneUnused(keeping: kept)
-            }
+            // Prune synchronously on MainActor so `keptBundleTags` cannot go stale if a new download starts immediately after.
+            bundles.pruneUnused(keeping: keptBundleTags)
         }
     }
 
