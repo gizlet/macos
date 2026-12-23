@@ -774,6 +774,22 @@ struct CardImageStatusView: View {
         case .current(let tag):
             Label(l("\(osName) \(tag), the newest, is on this Mac.", "这台 Mac 上已有最新的\(osName) \(tag)。", "最新の \(osName) \(tag) がこの Mac にあります。", "這台 Mac 上已有最新的\(osName) \(tag)。"), systemImage: "checkmark.circle")
                 .foregroundStyle(.secondary)
+        case .systemBundleMissing(let tag):
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Label(l("The Runtime and Launcher of \(osName) \(tag) are not downloaded yet.",
+                        "\(osName) \(tag) 的 Runtime 和 Launcher 尚未下载。",
+                        "\(osName) \(tag) の Runtime と Launcher はまだダウンロードされていません。",
+                        "\(osName) \(tag) 的 Runtime 和 Launcher 尚未下載。"),
+                      systemImage: "arrow.down.circle")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let board {
+                    Button(l("Download", "下载", "ダウンロード", "下載")) {
+                        Task { await flash.downloadSystem(board) }
+                    }
+                    .disabled(!flash.canDownload(board))
+                }
+            }
         case .updateAvailable(let tag, let cached):
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 if let cached {
@@ -1155,7 +1171,7 @@ struct CardAppsView: View {
                     // Show an in-place update/download button, failure retry, or offline notice under the row.
                     if pending == nil {
                         switch model.flashModel.cardImageStatus {
-                        case .updateAvailable, .failed, .offline:
+                        case .updateAvailable, .systemBundleMissing, .failed, .offline:
                             CardImageStatusView()
                         default:
                             EmptyView()

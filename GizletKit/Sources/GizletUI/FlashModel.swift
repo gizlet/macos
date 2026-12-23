@@ -352,6 +352,7 @@ public final class FlashModel {
                     try await self.installSystem(system, for: board)
                 }
             } catch let error where error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                self.library.removeIncoming(board)
                 self.downloadErrors[board] = nil
                 self.app.log.record("Cancelled download of Gizlet OS \(release.tag) for \(board.id).")
             } catch {
@@ -398,6 +399,11 @@ public final class FlashModel {
     // MARK: The TF Card page's image
 
     /// What the TF Card page says about its image.
+    func needsSystemBundle(for board: OSBoard) -> Bool {
+        guard let tag = installed[board]?.releaseTag, bundles.installed(tag) == nil else { return false }
+        return releases[board]?.tag == tag && latestSystem?.tag == tag
+    }
+
     public enum CardImageStatus: Equatable {
         case checking
         /// `system` while it is the release's Runtime and Launcher, which come after its image.
@@ -406,6 +412,8 @@ public final class FlashModel {
         case current(String)
         /// A newer release is available; `cached` (if any) stays in use until the user clicks to update or download.
         case updateAvailable(tag: String, cached: String?)
+        /// The newest image is installed, but its Runtime and Launcher bundle is missing or incomplete.
+        case systemBundleMissing(tag: String)
         /// The Gizlet site could not be asked; the image on this Mac, if any, is used.
         case offline(cached: String?, reason: String)
         /// The newest could not be downloaded; the image on this Mac, if any, is used.
@@ -463,6 +471,9 @@ public final class FlashModel {
         }
         guard let board, let exactCached = installed[board]?.releaseTag, let newest = releases[board]?.tag,
               let local = ReleaseVersion(exactCached), let remote = ReleaseVersion(newest), local >= remote else { return nil }
+        if needsSystemBundle(for: board) {
+            return .systemBundleMissing(tag: exactCached)
+        }
         return .current(exactCached)
     }
 
@@ -528,7 +539,7 @@ public final class FlashModel {
 
     /// Downloads the system update of the board's image's release when it is
     /// not on this Mac, as `download` does after an image.
-    private func downloadSystem(_ board: OSBoard) async {
+    func downloadSystem(_ board: OSBoard) async {
         if let existing = downloadTasks[board] {
             await existing.value
             return

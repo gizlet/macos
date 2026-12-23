@@ -387,6 +387,43 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
         try flash.deleteImage(r36)
         #expect(flash.installed[r36] == nil)
     }
+
+    /// Cancelling during the Runtime/Launcher phase leaves the image installed, exposes
+    /// `.systemBundleMissing`, and allows completing the bundle with a bundle-only download.
+    @Test func cancellingSystemBundlePhaseExposesBundleOnlyDownload() async throws {
+        let root = try scratchRoot()
+        let (model, release) = try CardImageTests().siteModel(root, release: "v0.5.1")
+        let flash = model.flashModel!
+        await flash.loadRelease()
+        let runtimeURL = "\(try #require(release).origin)/assets/releases/v0.5.1/runtime/gizlet-runtime-1.sqfs"
+        FakeSiteProtocol.hold(runtimeURL)
+        defer { FakeSiteProtocol.release(runtimeURL) }
+
+        let downloadTask = Task { await flash.download(r36) }
+        for _ in 0..<400 {
+            if case .downloading("v0.5.1", true, _) = flash.cardImageStatus(for: r36) { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        guard case .downloading("v0.5.1", true, _) = flash.cardImageStatus(for: r36) else {
+            Issue.record("expected system bundle downloading, got \(String(describing: flash.cardImageStatus(for: r36)))")
+            return
+        }
+
+        flash.cancelDownload(r36)
+        FakeSiteProtocol.release(runtimeURL)
+        await downloadTask.value
+
+        #expect(flash.installed[r36]?.releaseTag == "v0.5.1")
+        #expect(flash.bundles.installed("v0.5.1") == nil)
+        #expect(flash.downloadErrors[r36] == nil)
+        #expect(flash.needsSystemBundle(for: r36))
+        #expect(flash.cardImageStatus(for: r36) == .systemBundleMissing(tag: "v0.5.1"))
+
+        await flash.downloadSystem(r36)
+        #expect(flash.bundles.installed("v0.5.1") != nil)
+        #expect(!flash.needsSystemBundle(for: r36))
+        #expect(flash.cardImageStatus(for: r36) == .current("v0.5.1"))
+    }
 }
 
 /// A multi-SoC Gizlet OS release (RK3326, H700, A133) served from a fake origin.

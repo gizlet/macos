@@ -115,6 +115,7 @@ private struct OSImageUpdateRow: View {
         let available = board.flatMap(flash.availableImage)
         let cachedImage = board.flatMap { flash.installed[$0] }
         let cached = cachedImage?.releaseTag
+        let needsBundle = board.map(flash.needsSystemBundle) ?? false
         let transfer = board.flatMap { flash.transfers[$0] }
         let name = board.map { board in
             let model = board.model.uppercased()
@@ -148,6 +149,11 @@ private struct OSImageUpdateRow: View {
                                    ? l("Update", "更新", "更新", "更新")
                                    : l("Download", "下载", "ダウンロード", "下載")) {
                                 Task { await flash.download(board) }
+                            }
+                            .disabled(!flash.canDownload(board))
+                        } else if let board, needsBundle, !flash.isCheckingRelease, flash.releaseError == nil {
+                            Button(l("Download", "下载", "ダウンロード", "下載")) {
+                                Task { await flash.downloadSystem(board) }
                             }
                             .disabled(!flash.canDownload(board))
                         } else if board == nil || cached == nil {

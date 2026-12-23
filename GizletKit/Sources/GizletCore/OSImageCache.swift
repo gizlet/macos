@@ -88,6 +88,18 @@ public struct OSImageCache: Sendable {
         if let firstError { throw firstError }
     }
 
+    /// Removes any staged `.incoming` files for `board` without touching the installed image.
+    public func removeIncoming(_ board: OSBoard) {
+        let files = FileManager.default
+        let folder = root.appendingPathComponent(board.id, isDirectory: true)
+        guard files.fileExists(atPath: folder.path) else { return }
+        let lock = open(folder.appendingPathComponent(".install.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard lock >= 0 else { return }
+        defer { close(lock) }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return }
+        try? files.removeItem(at: folder.appendingPathComponent(".incoming", isDirectory: true))
+    }
+
     public func install(_ release: OSImageRelease, for board: OSBoard, previousDownloads: URL? = nil,
                         progress: @escaping @Sendable (PreparePhase, UInt64, UInt64?) -> Void) async throws -> PreparedImage {
         let files = FileManager.default
