@@ -50,7 +50,12 @@ public final class FlashModel {
     public var isCheckingRelease: Bool { releaseCheck != nil }
     public private(set) var prepared: PreparedImage?
     public var source = Source.cached(.rk3326) {
-        didSet { if source != oldValue { prepared = nil } }
+        didSet {
+            if source != oldValue {
+                prepared = nil
+                app.cardModel?.sourceDidChange()
+            }
+        }
     }
     /// The boot partition `features` of each image read, by SHA-256.
     private var cachedFeatures: [String: Set<String>] = [:]
@@ -143,6 +148,7 @@ public final class FlashModel {
                 guard !Task.isCancelled, siteGeneration == generation else { return }
                 releases = loaded.images
                 latestSystem = loaded.system
+                app.cardModel?.applyDeferredDefaultBoardIfAvailable()
                 if case .cached(let chosen) = source, releases[chosen] == nil {
                     let resolved = resolveBoard(for: chosen)
                     if releases[resolved] != nil, installed[resolved] != nil || installed[chosen] == nil {

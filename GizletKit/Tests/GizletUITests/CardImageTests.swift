@@ -530,10 +530,10 @@ private struct MultiSoCFakeRelease {
     }
 
     /// Regression test: with allwinner/a133 (even with a legacy isGizletR36S: false receipt),
-    /// gameconsole/r36, and rockchip/rk3326 all cached, the page prefers RK3326 over
-    /// alphabetical allwinner/a133, never overrides the user's selected image by sniffing the
-    /// inserted card, and lets the user pick any image for Update System (including cross-SoC).
-    @Test func usesUserSelectedImageRegardlessOfInsertedCardAndHealsLegacyReceipt() async throws {
+    /// gameconsole/r36, and rockchip/rk3326 all cached, startup prefers RK3326 over
+    /// alphabetical allwinner/a133, selecting an A133 card defaults the image picker to A133,
+    /// and the user can still freely switch to RK3326 (cross-SoC) without being overridden.
+    @Test func defaultsToInsertedCardSoCWhileAllowingFreeCrossSoCSwitchAndHealsLegacyReceipt() async throws {
         let root = try scratchRoot()
         try cacheSoCImage(in: root, board: .a133, signature: CardLayout.a133DiskSignature, tag: "v0.17.1", receiptFlag: false)
         try cacheSoCImage(in: root, board: .r36, signature: CardLayout.diskSignature, tag: "v0.7.3", receiptFlag: true)
@@ -554,23 +554,27 @@ private struct MultiSoCFakeRelease {
         flash.disksChanged([a133Disk])
         flash.selection = a133Disk.bsdName
 
-        // With an A133 card inserted and RK3326 chosen by the user, RK3326 stays selected (cross-SoC allowed).
+        // Selecting an A133 card defaults the OS image to A133 (matching the card's SoC).
         await model.cardModel.loadPreview(a133Disk)
         await flash.refreshCardImage(reason: "disk7 selected")
-        #expect(flash.cardBoard == .rk3326)
+        #expect(flash.source == .cached(.a133))
+        #expect(flash.cardBoard == .a133)
         #expect(flash.cardImageStatus == .current("v0.17.1"))
-        #expect(model.cardModel.systemSource(for: a133Disk)?.image == flash.installed[.rk3326])
+        #expect(model.cardModel.systemSource(for: a133Disk)?.image == flash.installed[.a133])
         model.cardModel.requestSystemUpdate(a133Disk)
         #expect(model.cardModel.notice == nil)
         #expect(model.cardModel.confirming == .updateSystem(a133Disk))
 
-        // User explicitly switches the image picker to A133.
+        // User freely switches the image picker to RK3326 (cross-SoC allowed), and re-loading
+        // the same card's preview does not override their manual choice.
         model.cardModel.confirming = nil
-        flash.source = .cached(.a133)
-        await flash.refreshCardImage(reason: "allwinner/a133 selected")
-        #expect(flash.cardBoard == .a133)
+        flash.source = .cached(.rk3326)
+        await model.cardModel.loadPreview(a133Disk)
+        await flash.refreshCardImage(reason: "rockchip/rk3326 selected")
+        #expect(flash.source == .cached(.rk3326))
+        #expect(flash.cardBoard == .rk3326)
         #expect(flash.cardImageStatus == .current("v0.17.1"))
-        #expect(model.cardModel.systemSource(for: a133Disk)?.image == flash.installed[.a133])
+        #expect(model.cardModel.systemSource(for: a133Disk)?.image == flash.installed[.rk3326])
         model.cardModel.requestSystemUpdate(a133Disk)
         #expect(model.cardModel.notice == nil)
         #expect(model.cardModel.confirming == .updateSystem(a133Disk))
@@ -920,5 +924,163 @@ private struct MultiSoCFakeRelease {
         #expect(flash.source == .cached(.rk3326))
         #expect(flash.cardBoard == .rk3326)
         #expect(flash.cachedImage?.releaseTag == "v0.17.1")
+    }
+
+    /// Selecting a card defaults both the OS image (SoC) and Start board context to match the card's
+    /// own configuration, switching between cards updates the default to each card, and explicit user
+    /// overrides are never clobbered while staying on the same card.
+    @Test func cardSelectionDefaultsImageAndStartBoardAndPreservesUserSwitches() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .rk3326, signature: CardLayout.diskSignature, tag: "v0.17.1")
+        try cacheSoCImage(in: root, board: .h700, signature: CardLayout.h700DiskSignature, tag: "v0.17.1")
+        try cacheSoCImage(in: root, board: .a133, signature: CardLayout.a133DiskSignature, tag: "v0.17.1")
+        try cacheBundle(in: root, tag: "v0.17.1")
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        let card = model.cardModel!
+        let l = Localizer(language: .english)
+
+        // Build an A133 card (TRIMUI Brick Pro) and an H700 card (Anbernic RG40XX H, non-default DTB).
+        let a133Boot = root.url.appendingPathComponent("boot-a133-dtbs", isDirectory: true)
+        let a133Dtbs = a133Boot.appendingPathComponent("dtbs", isDirectory: true)
+        try FileManager.default.createDirectory(at: a133Dtbs, withIntermediateDirectories: true)
+        let a133Catalog = BoardCatalog(
+            supportsAuto: false,
+            defaultDTB: "sun50i-a133-trimui-brick-pro.dtb",
+            boards: [
+                BoardOption(id: "trimui-brick-pro", dtb: "sun50i-a133-trimui-brick-pro.dtb", name: "TRIMUI Brick Pro", root: "PARTUUID=41313333-02"),
+            ]
+        )
+        try JSONEncoder().encode(a133Catalog).write(to: a133Dtbs.appendingPathComponent("boards.json"))
+        try Data("sun50i-a133-trimui-brick-pro.dtb\n".utf8).write(to: a133Dtbs.appendingPathComponent("selection.txt"))
+        try Data([0]).write(to: a133Dtbs.appendingPathComponent("sun50i-a133-trimui-brick-pro.dtb"))
+
+        let h700Boot = root.url.appendingPathComponent("boot-h700-dtbs", isDirectory: true)
+        let h700Dtbs = h700Boot.appendingPathComponent("dtbs", isDirectory: true)
+        try FileManager.default.createDirectory(at: h700Dtbs, withIntermediateDirectories: true)
+        let h700Catalog = BoardCatalog(
+            supportsAuto: false,
+            defaultDTB: "sun50i-h700-anbernic-rg35xx-plus.dtb",
+            boards: [
+                BoardOption(id: "rg35xx-plus", dtb: "sun50i-h700-anbernic-rg35xx-plus.dtb", name: "Anbernic RG35XX Plus", root: "PARTUUID=48373030-02"),
+                BoardOption(id: "rg40xx-h", dtb: "sun50i-h700-anbernic-rg40xx-h.dtb", name: "Anbernic RG40XX H", root: "PARTUUID=48373030-02"),
+            ]
+        )
+        try JSONEncoder().encode(h700Catalog).write(to: h700Dtbs.appendingPathComponent("boards.json"))
+        try Data("sun50i-h700-anbernic-rg40xx-h.dtb\n".utf8).write(to: h700Dtbs.appendingPathComponent("selection.txt"))
+        try Data([0]).write(to: h700Dtbs.appendingPathComponent("sun50i-h700-anbernic-rg35xx-plus.dtb"))
+        try Data([0]).write(to: h700Dtbs.appendingPathComponent("sun50i-h700-anbernic-rg40xx-h.dtb"))
+
+        let rkCatalog = BoardCatalog(
+            supportsAuto: true,
+            defaultDTB: "r36s-v30.dtb",
+            boards: [
+                BoardOption(id: "r36s-v30", dtb: "r36s-v30.dtb", name: "R36S V30", root: "PARTUUID=36335030-02"),
+            ]
+        )
+
+        let a133Disk = makeCard("disk21", bootVolume: a133Boot)
+        let h700Disk = makeCard("disk22", bootVolume: h700Boot)
+        flash.disksChanged([a133Disk, h700Disk])
+
+        // 1. Select the A133 card: defaults OS image to A133 and Update Start board label shows TRIMUI Brick Pro.
+        flash.selection = a133Disk.bsdName
+        card.resetUpdateBoardIfDiskChanged(a133Disk)
+        await card.loadPreview(a133Disk)
+        #expect(card.detectedCardBoard(for: a133Disk) == .a133)
+        #expect(flash.source == .cached(.a133))
+        #expect(card.cardBoardSelection(for: a133Disk, in: a133Catalog) == .dtb("sun50i-a133-trimui-brick-pro.dtb"))
+        #expect(card.keepCardBoardLabel(for: a133Catalog, l) == "Keep card setting (TRIMUI Brick Pro)")
+
+        // Switching image to RK3326 (cross-SoC) switches the label back to target image's default.
+        flash.source = .cached(.rk3326)
+        #expect(card.cardBoardSelection(for: a133Disk, in: rkCatalog) == nil)
+        #expect(card.keepCardBoardLabel(for: rkCatalog, l) == "Keep card setting (default: Auto-detect)")
+
+        // Staying on the same card preserves the user's RK3326 switch even if loadPreview runs again.
+        await card.loadPreview(a133Disk)
+        #expect(flash.source == .cached(.rk3326))
+
+        // 2. Switch to the H700 card: defaults OS image to H700 and recognizes non-default RG40XX H board.
+        flash.selection = h700Disk.bsdName
+        card.resetUpdateBoardIfDiskChanged(h700Disk)
+        await card.loadPreview(h700Disk)
+        #expect(card.detectedCardBoard(for: h700Disk) == .h700)
+        #expect(flash.source == .cached(.h700))
+        #expect(card.cardBoardSelection(for: h700Disk, in: h700Catalog) == .dtb("sun50i-h700-anbernic-rg40xx-h.dtb"))
+        #expect(card.keepCardBoardLabel(for: h700Catalog, l) == "Keep card setting (Anbernic RG40XX H)")
+    }
+
+    /// When a card's SoC is not cached locally and `releases` has not loaded yet, `loadPreview`
+    /// keeps the usable local source until `loadRelease()` populates the card's SoC — and skips
+    /// applying the deferred default if the user already picked another image manually.
+    @Test func deferredCardDefaultAppliesOnLoadReleaseUnlessUserSwitched() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .rk3326, signature: CardLayout.diskSignature, tag: "v0.17.1")
+        try cacheSoCImage(in: root, board: .h700, signature: CardLayout.h700DiskSignature, tag: "v0.17.1")
+        try cacheBundle(in: root, tag: "v0.17.1")
+
+        let a133Boot = root.url.appendingPathComponent("boot-a133-defer", isDirectory: true)
+        try FileManager.default.createDirectory(at: a133Boot, withIntermediateDirectories: true)
+        try Data("setenv gizlet_root PARTUUID=41313333-02\n".utf8).write(to: a133Boot.appendingPathComponent("boot.scr"))
+        let a133Disk = makeCard("disk23", bootVolume: a133Boot)
+
+        // Case 1: user doesn't touch the picker; loadRelease() promotes the deferred A133 default.
+        let (model1, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash1 = model1.flashModel!
+        flash1.disksChanged([a133Disk])
+        flash1.selection = a133Disk.bsdName
+        await model1.cardModel.loadPreview(a133Disk)
+        #expect(flash1.source == .cached(.rk3326))
+        await flash1.refreshCardImage(reason: "disk23 selected")
+        #expect(flash1.source == .cached(.a133))
+        #expect(flash1.cardBoard == .a133)
+        #expect(flash1.cardImageStatus == .updateAvailable(tag: "v0.17.1", cached: nil))
+
+        // Case 2: user manually switches to H700 before loadRelease(); loadRelease() respects H700.
+        let (model2, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash2 = model2.flashModel!
+        flash2.disksChanged([a133Disk])
+        flash2.selection = a133Disk.bsdName
+        await model2.cardModel.loadPreview(a133Disk)
+        flash2.source = .cached(.h700)
+        await flash2.loadRelease()
+        #expect(flash2.source == .cached(.h700))
+        #expect(flash2.cardBoard == .h700)
+    }
+
+    /// Regression test: if a Gizlet OS card first appears before macOS mounts `GIZLETBOOT` and
+    /// mounts moments later, the card's SoC default still applies once the mount appears.
+    @Test func delayedGizletBootMountStillDefaultsToCardSoC() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .rk3326, signature: CardLayout.diskSignature, tag: "v0.17.1")
+        try cacheSoCImage(in: root, board: .a133, signature: CardLayout.a133DiskSignature, tag: "v0.17.1")
+        try cacheBundle(in: root, tag: "v0.17.1")
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        let card = model.cardModel!
+
+        let a133Boot = root.url.appendingPathComponent("boot-a133-delayed", isDirectory: true)
+        try FileManager.default.createDirectory(at: a133Boot, withIntermediateDirectories: true)
+        try Data("setenv gizlet_root PARTUUID=41313333-02\n".utf8).write(to: a133Boot.appendingPathComponent("boot.scr"))
+
+        let unmounted = DiskInfo(
+            bsdName: "disk24", mediaName: "SD Card", size: 32_000_000_000, blockSize: 512,
+            isRemovable: true, isEjectable: true, isInternal: false, isWritable: true,
+            isVirtual: false, isSynthesized: false, appearanceTime: 1,
+            volumes: [VolumeInfo(bsdName: "disk24s1", name: "GIZLETBOOT", kind: "msdos", mountPoint: nil)]
+        )
+        flash.disksChanged([unmounted])
+        flash.selection = unmounted.bsdName
+        card.resetUpdateBoardIfDiskChanged(unmounted)
+        await card.loadPreview(unmounted)
+        #expect(flash.source == .cached(.rk3326))
+
+        let mounted = makeCard("disk24", bootVolume: a133Boot)
+        flash.disksChanged([mounted])
+        card.resetUpdateBoardIfDiskChanged(mounted)
+        await card.loadPreview(mounted)
+        #expect(flash.source == .cached(.a133))
+        #expect(flash.cardBoard == .a133)
     }
 }

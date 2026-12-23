@@ -7,6 +7,7 @@ public struct OSBoard: Hashable, Sendable {
     public static let r36s = OSBoard(vendor: "gameconsole", model: "r36s")!
     public static let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
     public static let rk3326 = OSBoard(vendor: "rockchip", model: "rk3326")!
+    public static let rk3566 = OSBoard(vendor: "rockchip", model: "rk3566")!
     public static let h700 = OSBoard(vendor: "allwinner", model: "h700")!
     public static let a133 = OSBoard(vendor: "allwinner", model: "a133")!
 

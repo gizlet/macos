@@ -291,6 +291,17 @@ public final class CardModel {
     /// the target image's default on cross-SoC updates).
     public var updateBoardSelection: BoardSelection?
     private var lastUpdateBoardDisk: DiskIdentity?
+    /// The disk whose default OS image (SoC) has already been applied once its boot partition or
+    /// MBR layout was inspected, so subsequent switches by the user are never overwritten.
+    private var lastDefaultedImageDisk: DiskIdentity?
+    /// When a card's detected SoC wasn't cached locally and `releases` was still empty, keep it
+    /// pending so `loadRelease()` can apply it once the release manifest loads (unless the user
+    /// already changed `flash.source` or switched cards).
+    private var deferredDefaultBoard: (disk: DiskIdentity, board: OSBoard, sourceAtDefer: FlashModel.Source)?
+    /// Guard flag while `CardModel` itself applies a card-matched default to `flash.source`.
+    private var applyingCardDefaultSource = false
+    /// Whether the user explicitly changed `eraseBoardSelection` for the current disk.
+    private var userChoseEraseBoard = false
 
     // Files
     public private(set) var profileID: String?
@@ -391,10 +402,124 @@ public final class CardModel {
         return choices
     }
 
+    /// Canonical SoC board detected for `disk` (from an opened card's MBR signature, its
+    /// `GIZLETBOOT/dtbs/boards.json`, `boot.scr`, DTBs, or `gizlet.log`). Used only as a default;
+    /// never locks or blocks cross-SoC writes.
+    public func detectedCardBoard(for disk: DiskInfo) -> OSBoard? {
+        if let session, session.identity == disk.identity {
+            if let board = session.layout.board ?? session.boot.board { return board }
+        }
+        if let catalogBoard = boardConfigs[disk.identity]?.catalog?.detectedBoard {
+            return catalogBoard
+        }
+        if let previewBoard = previews[disk.identity]?.board {
+            return previewBoard
+        }
+        if let config = boardConfigs[disk.identity] {
+            return BootInfo.board(fromDTBNames: config.availableDTBs)
+        }
+        return nil
+    }
+
+    /// Whether `loadPreview(_:)` has already inspected `disk`'s mounted `GIZLETBOOT` volume.
+    func hasLoadedPreview(_ disk: DiskInfo) -> Bool {
+        guard isGizletCard(disk),
+              disk.volumes.contains(where: { $0.name == "GIZLETBOOT" && $0.mountPoint != nil }) else {
+            return true
+        }
+        return previews[disk.identity] != nil
+    }
+
     func resetUpdateBoardIfDiskChanged(_ disk: DiskInfo) {
         if lastUpdateBoardDisk != disk.identity {
             lastUpdateBoardDisk = disk.identity
             updateBoardSelection = nil
+            userChoseEraseBoard = false
+            eraseBoardSelection = eraseBoardCatalog?.defaultSelection ?? .auto
+            if deferredDefaultBoard?.disk != disk.identity {
+                deferredDefaultBoard = nil
+            }
+            if !isGizletCard(disk) {
+                lastDefaultedImageDisk = disk.identity
+            }
+        }
+    }
+
+    /// Records an explicit Start board choice from the Erase and Write picker so card defaults
+    /// do not overwrite it while staying on the same disk.
+    public func selectEraseBoard(_ selection: BoardSelection) {
+        userChoseEraseBoard = true
+        eraseBoardSelection = selection
+    }
+
+    func sourceDidChange() {
+        if !applyingCardDefaultSource {
+            deferredDefaultBoard = nil
+        }
+    }
+
+    private func setDefaultImageSource(_ board: OSBoard) {
+        applyingCardDefaultSource = true
+        defer { applyingCardDefaultSource = false }
+        flash.source = .cached(board)
+    }
+
+    /// Applies `disk`'s detected SoC and Start board as the initial default once per card,
+    /// without locking or overriding choices the user makes afterwards.
+    func applyCardDefaultsIfNeeded(for disk: DiskInfo, detectedBoard explicitBoard: OSBoard? = nil) {
+        guard lastDefaultedImageDisk != disk.identity else { return }
+        guard !isWriting, !preparingSystem, change(for: CardChange.systemKey) == nil else { return }
+        let detected = explicitBoard ?? detectedCardBoard(for: disk)
+        let hasInspected = explicitBoard != nil || previews[disk.identity] != nil || boardConfigs[disk.identity] != nil
+        guard hasInspected else { return }
+
+        lastDefaultedImageDisk = disk.identity
+        if !userChoseEraseBoard, let catalog = eraseBoardCatalog,
+           let matched = cardBoardSelection(for: disk, in: catalog) {
+            eraseBoardSelection = matched
+        }
+        guard let detected else {
+            deferredDefaultBoard = nil
+            return
+        }
+        let canSwitchSource: Bool = switch flash.source {
+        case .cached: true
+        case .file: mode == .pick
+        }
+        guard canSwitchSource else {
+            deferredDefaultBoard = nil
+            return
+        }
+        let resolved = flash.resolveBoard(for: detected)
+        if flash.releases[resolved] != nil || flash.installedImage(for: resolved) != nil {
+            deferredDefaultBoard = nil
+            if flash.source != .cached(resolved) {
+                setDefaultImageSource(resolved)
+            }
+        } else if flash.releases.isEmpty {
+            deferredDefaultBoard = (disk: disk.identity, board: detected, sourceAtDefer: flash.source)
+        } else {
+            deferredDefaultBoard = nil
+        }
+    }
+
+    /// Called by `FlashModel.loadRelease()` right after `releases` is populated so a card whose
+    /// detected SoC was not cached locally still becomes the default once the release list arrives.
+    func applyDeferredDefaultBoardIfAvailable() {
+        guard let pending = deferredDefaultBoard else { return }
+        deferredDefaultBoard = nil
+        guard !isWriting, !preparingSystem, change(for: CardChange.systemKey) == nil else { return }
+        let activeIdentity = session?.identity ?? flash.selectedDisk?.identity
+        guard activeIdentity == pending.disk else { return }
+        guard flash.source == pending.sourceAtDefer else { return }
+        let canSwitchSource: Bool = switch flash.source {
+        case .cached: true
+        case .file: mode == .pick
+        }
+        guard canSwitchSource else { return }
+        let resolved = flash.resolveBoard(for: pending.board)
+        if flash.releases[resolved] != nil || flash.installedImage(for: resolved) != nil, flash.source != .cached(resolved) {
+            setDefaultImageSource(resolved)
         }
     }
 
@@ -409,6 +534,9 @@ public final class CardModel {
         boardConfigs[disk.identity] = config
         if boardSelectionSavedDisk != disk.identity {
             boardSelectionError = nil
+        }
+        if session?.identity == disk.identity || flash.selectedDisk?.identity == disk.identity {
+            applyCardDefaultsIfNeeded(for: disk)
         }
     }
 
@@ -435,6 +563,10 @@ public final class CardModel {
             }.value
             boardConfigs[disk.identity] = reloaded
             boardSelectionSavedDisk = disk.identity
+            if !userChoseEraseBoard, let catalog = eraseBoardCatalog,
+               let matched = cardBoardSelection(for: disk, in: catalog) {
+                eraseBoardSelection = matched
+            }
             app.log.record("Card: set dtbs/selection.txt on \(disk.bsdName) to \(selection.rawValue).")
         } catch {
             boardSelectionError = app.l.describe(error)
@@ -546,6 +678,7 @@ public final class CardModel {
             // since the preview changes its features. Only the preview knows when it last started.
             var boot = (try? await Task.detached { try BootInfo.read(layout: layout) { try readBytes(fd, at: $0, count: $1) } }.value) ?? preview
             if boot != nil, boot?.lastBoot == nil { boot?.lastBoot = preview?.lastBoot }
+            if boot != nil, boot?.board == nil { boot?.board = layout.board ?? preview?.board }
             let process = try CardToolProcess(tool: tool, device: .descriptor(fd), offset: layout.dataStart)
             let client = CardToolClient(transport: process)
             self.process = process
@@ -555,6 +688,7 @@ public final class CardModel {
             session = Session(disk: disk, layout: layout, boot: boot ?? BootInfo(), contents: contents, health: CardHealth(state: state))
             sessionGeneration += 1
             loadPending()
+            applyCardDefaultsIfNeeded(for: disk, detectedBoard: layout.board ?? boot?.board)
             let layoutNote = layout.isFourPartition ? ", 4-partition (GIZLETDATA \(layout.userDataBytes ?? 0) bytes)" : ""
             app.log.record("Card: opened \(disk.bsdName): data partition \(state.state)\(state.writable ? "" : ", read-only")\(layoutNote), \(contents.packages.count) packages, \(contents.freeBytes) bytes free, features \(boot?.features.sorted().joined(separator: ",") ?? "unknown").")
         } catch {
@@ -695,6 +829,11 @@ public final class CardModel {
     /// only the eject failed, done all the same, saying why it was not ejected,
     /// with Eject Again. What was written is on the card and checked either way.
     private func showDone(_ done: Done, target: DiskIdentity, ejectFailure: Error?, written: Bool = true) {
+        if written {
+            if lastDefaultedImageDisk == target { lastDefaultedImageDisk = nil }
+            if deferredDefaultBoard?.disk == target { deferredDefaultBoard = nil }
+            if lastUpdateBoardDisk == target { userChoseEraseBoard = false }
+        }
         var done = done
         if let ejectFailure {
             app.log.record("Card: \(written ? "written" : "closed and checked"); eject failed: \(english(ejectFailure))")
@@ -1596,6 +1735,53 @@ public final class CardModel {
             let valid = catalog.boards.contains { $0.dtb.caseInsensitiveCompare(selected) == .orderedSame }
             return valid ? .dtb(selected.lowercased()) : nil
         }
+    }
+
+    /// The card's current Start board selection if it belongs to `catalog`'s SoC and is valid
+    /// in `catalog` (or a custom DTB on a same-SoC card when `allowCustom` is true).
+    public func cardBoardSelection(for disk: DiskInfo?, in catalog: BoardCatalog, allowCustom: Bool = false) -> BoardSelection? {
+        guard let disk, let config = boardConfigs[disk.identity], config.invalidToken == nil else { return nil }
+        let cardSoC = detectedCardBoard(for: disk)?.canonical
+        let targetSoC: OSBoard? = {
+            if let catalogBoard = catalog.detectedBoard { return catalogBoard.canonical }
+            if mode == .erase, case .file = flash.source { return nil }
+            return flash.cardBoard?.canonical
+        }()
+        if let cardSoC, let targetSoC, cardSoC != targetSoC {
+            return nil
+        }
+        switch config.selection {
+        case .auto:
+            return catalog.supportsAuto ? .auto : nil
+        case .dtb(let selected):
+            if catalog.boards.contains(where: { $0.dtb.caseInsensitiveCompare(selected) == .orderedSame }) {
+                return .dtb(selected.lowercased())
+            }
+            return (allowCustom && config.hasSelectionFile) ? .dtb(selected.lowercased()) : nil
+        }
+    }
+
+    /// Label for the `nil` ("Keep card setting") option in the Update System Start board picker.
+    /// Shows the card's actual Start board when updating the same SoC; otherwise shows the target image's default.
+    public func keepCardBoardLabel(for catalog: BoardCatalog, _ l: Localizer) -> String {
+        let activeDisk = session?.disk ?? flash.selectedDisk
+        if let activeDisk, let cardSel = cardBoardSelection(for: activeDisk, in: catalog, allowCustom: true) {
+            let name: String = switch cardSel {
+            case .auto:
+                l("Auto-detect", "自动识别", "自動判定", "自動偵測")
+            case .dtb(let dtb):
+                catalog.boards.first(where: { $0.dtb.caseInsensitiveCompare(dtb) == .orderedSame })?.name ?? dtb
+            }
+            return l("Keep card setting (\(name))",
+                     "保留卡片当前设置（\(name)）",
+                     "カードの現在の設定を保持（\(name)）",
+                     "保留卡片目前設定（\(name)）")
+        }
+        let defaultName = defaultBoardDisplayName(for: catalog, l)
+        return l("Keep card setting (default: \(defaultName))",
+                 "保留卡片当前设置（默认：\(defaultName)）",
+                 "カードの現在の設定を保持（既定：\(defaultName)）",
+                 "保留卡片目前設定（預設：\(defaultName)）")
     }
 
     /// Display name for a catalog's default board selection (e.g. "Auto-detect" or "Anbernic RG35XX Plus").
@@ -2831,7 +3017,12 @@ public final class CardModel {
             eraseBoardCatalog = nil
         }
         if let catalog = eraseBoardCatalog {
-            eraseBoardSelection = resolvedBoardSelection(for: catalog) ?? catalog.defaultSelection
+            let activeDisk = session?.disk ?? flash.selectedDisk
+            if !userChoseEraseBoard, let cardSel = cardBoardSelection(for: activeDisk, in: catalog) {
+                eraseBoardSelection = cardSel
+            } else {
+                eraseBoardSelection = resolvedBoardSelection(for: catalog) ?? catalog.defaultSelection
+            }
             updateBoardSelection = resolvedUpdateBoardSelection(for: catalog)
         } else {
             eraseBoardSelection = .auto

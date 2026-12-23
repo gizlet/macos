@@ -1072,14 +1072,82 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
     }
 
     @Test func parsesMultiSoCAndFutureCardLayouts() throws {
-        for signature in [CardLayout.diskSignature, CardLayout.h700DiskSignature, CardLayout.a133DiskSignature, 0x5256_3634] {
+        for (signature, expected) in [
+            (CardLayout.diskSignature, OSBoard.rk3326),
+            (CardLayout.rk3566DiskSignature, OSBoard.rk3566),
+            (CardLayout.h700DiskSignature, OSBoard.h700),
+            (CardLayout.a133DiskSignature, OSBoard.a133),
+            (0x5256_3634, nil),
+        ] as [(UInt32, OSBoard?)] {
             var disk = Self.card()
             for i in 0..<4 {
                 disk[440 + i] = UInt8((signature >> (8 * UInt32(i))) & 0xFF)
             }
             let layout = try CardLayout.parse(mbr: disk.prefix(512))
             #expect(layout.diskSignature == signature)
+            #expect(layout.board == expected)
         }
+    }
+
+    @Test func detectsCardSoCFromBootPartitionSignalsAndIgnoresSymlinks() throws {
+        // 1. dtbs/boards.json PARTUUID root (including mixed /dev/mmcblk1p2 + PARTUUID on RK3326).
+        let a133Dir = try temporaryDirectory()
+        let a133Dtbs = a133Dir.appendingPathComponent("dtbs", isDirectory: true)
+        try FileManager.default.createDirectory(at: a133Dtbs, withIntermediateDirectories: true)
+        try Data(#"{"schema_version":1,"supports_auto":false,"default_dtb":"sun50i-a133-trimui-brick-pro.dtb","boards":[{"id":"trimui-brick-pro","dtb":"sun50i-a133-trimui-brick-pro.dtb","name":"TRIMUI Brick Pro","hint":{},"root":"PARTUUID=41313333-02"}]}"#.utf8)
+            .write(to: a133Dtbs.appendingPathComponent("boards.json"))
+        #expect(BootInfo.read(volume: a133Dir).board == .a133)
+
+        let rkCatalog = BoardCatalog(
+            supportsAuto: true,
+            defaultDTB: "r36s-v30.dtb",
+            boards: [
+                BoardOption(id: "r36-max2", dtb: "r36max-1024.dtb", name: "R36MAX2", root: "/dev/mmcblk1p2"),
+                BoardOption(id: "r36s-v30", dtb: "r36s-v30.dtb", name: "R36S V30", root: "PARTUUID=36335030-02"),
+            ]
+        )
+        #expect(rkCatalog.detectedBoard == .rk3326)
+
+        let rk3566Catalog = BoardCatalog(
+            supportsAuto: false,
+            defaultDTB: "rg353v.dtb",
+            boards: [
+                BoardOption(id: "rg353v", dtb: "rg353v.dtb", name: "Anbernic RG353V", root: "PARTUUID=33353636-02"),
+            ]
+        )
+        #expect(rk3566Catalog.detectedBoard == .rk3566)
+
+        // 2. Binary U-Boot header + ASCII PARTUUID in boot.scr.
+        let bootScrDir = try temporaryDirectory()
+        var scr = Data([0x27, 0x05, 0x19, 0x56, 0xFF, 0xFE, 0x00, 0x80])
+        scr.append(Data("setenv gizlet_root PARTUUID=48373030-02\n".utf8))
+        try scr.write(to: bootScrDir.appendingPathComponent("boot.scr"))
+        #expect(BootInfo.read(volume: bootScrDir).board == .h700)
+
+        // 3. DTB filenames: dtbs/ takes precedence over root, conflicting SoCs yield nil.
+        let dtbDir = try temporaryDirectory()
+        let nested = dtbDir.appendingPathComponent("dtbs", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data([0]).write(to: nested.appendingPathComponent("sun50i-a133-trimui-brick-pro.dtb"))
+        try Data([0]).write(to: dtbDir.appendingPathComponent("rk3326-r35s-linux.dtb"))
+        #expect(BootInfo.read(volume: dtbDir).board == .a133)
+        #expect(BootInfo.board(fromDTBNames: ["sun50i-a133-trimui-brick-pro.dtb", "sun50i-h700-anbernic-rg35xx-plus.dtb"]) == nil)
+
+        // 4. Machine model fallback from gizlet.log.
+        let logDir = try temporaryDirectory()
+        try Data("[    0.000000] Machine model: TRIMUI Brick Pro\n".utf8).write(to: logDir.appendingPathComponent("gizlet.log"))
+        #expect(BootInfo.read(volume: logDir).board == .a133)
+        #expect(BootInfo.board(fromMachineModel: "Anbernic RG35XX Plus") == .h700)
+        #expect(BootInfo.board(fromMachineModel: "Anbernic RG353V") == .rk3566)
+        #expect(BootInfo.board(fromMachineModel: "Game Console R36S V30") == .rk3326)
+
+        // 5. Symlinks on the boot volume are ignored (O_NOFOLLOW).
+        let outside = try temporaryDirectory()
+        let realScr = outside.appendingPathComponent("real-boot.scr")
+        try Data("setenv gizlet_root PARTUUID=41313333-02\n".utf8).write(to: realScr)
+        let symDir = try temporaryDirectory()
+        try FileManager.default.createSymbolicLink(at: symDir.appendingPathComponent("boot.scr"), withDestinationURL: realScr)
+        #expect(BootInfo.read(volume: symDir).board == nil)
     }
 
     @Test func decodesBoardCatalogSupportsAutoFlag() throws {

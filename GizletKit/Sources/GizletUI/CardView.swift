@@ -513,7 +513,8 @@ struct CardPickView: View {
             await flash.refreshCardImage(reason: "\(disk.bsdName) selected")
         }
         .task(id: flash.pickRefreshTaskKey) {
-            guard disk != nil else { return }
+            guard let disk else { return }
+            if card.isGizletCard(disk), !card.hasLoadedPreview(disk) { return }
             await flash.refreshCardImage(reason: "\(flash.pickRefreshTaskKey) selected")
         }
         .task(id: card.eraseImageTaskKey) {
@@ -658,15 +659,11 @@ struct CardBoardSelectionPicker: View {
             let flash = model.flashModel!
             if forUpdate {
                 let current = card.resolvedUpdateBoardSelection(for: catalog)
-                let defaultName = card.defaultBoardDisplayName(for: catalog, l)
                 Picker(l("Start board", "启动主板", "起動ボード", "啟動主機板"), selection: Binding<BoardSelection?>(
                     get: { current },
                     set: { card.updateBoardSelection = $0 }
                 )) {
-                    Text(l("Keep card setting (default: \(defaultName))",
-                           "保留卡片当前设置（默认：\(defaultName)）",
-                           "カードの現在の設定を保持（既定：\(defaultName)）",
-                           "保留卡片目前設定（預設：\(defaultName)）"))
+                    Text(card.keepCardBoardLabel(for: catalog, l))
                         .tag(Optional<BoardSelection>.none)
                     if catalog.supportsAuto {
                         Text(l("Auto-detect (recommended)", "自动识别（推荐）", "自動判定（推奨）", "自動偵測（推薦）"))
@@ -686,7 +683,7 @@ struct CardBoardSelectionPicker: View {
                 let current = card.resolvedBoardSelection(for: catalog) ?? catalog.defaultSelection
                 Picker(l("Start board", "启动主板", "起動ボード", "啟動主機板"), selection: Binding<BoardSelection>(
                     get: { current },
-                    set: { card.eraseBoardSelection = $0 }
+                    set: { card.selectEraseBoard($0) }
                 )) {
                     if catalog.supportsAuto {
                         Text(l("Auto-detect (recommended)", "自动识别（推荐）", "自動判定（推奨）", "自動偵測（推薦）"))
