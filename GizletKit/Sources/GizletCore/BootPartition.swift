@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Where a Gizlet OS card's partitions are, from its MBR: partition 1 the FAT16
@@ -15,6 +16,8 @@ public struct CardLayout: Equatable, Sendable {
     public static let userDataPartitionType: UInt8 = 0x07
     /// RK3326 (R36S / R36MAX2 / K36) MBR disk signature.
     public static let diskSignature: UInt32 = 0x3633_5030
+    /// Rockchip RK3566 (Anbernic RG353 family) MBR disk signature.
+    public static let rk3566DiskSignature: UInt32 = 0x3335_3636
     /// Allwinner H700 MBR disk signature.
     public static let h700DiskSignature: UInt32 = 0x4837_3030
     /// Allwinner A133 / A133P MBR disk signature.
@@ -23,6 +26,7 @@ public struct CardLayout: Equatable, Sendable {
     /// Every supported Gizlet OS SoC MBR disk signature mapped to its canonical `OSBoard`.
     public static let knownDiskSignatures: [UInt32: OSBoard] = [
         diskSignature: .rk3326,
+        rk3566DiskSignature: .rk3566,
         h700DiskSignature: .h700,
         a133DiskSignature: .a133,
     ]
@@ -187,6 +191,21 @@ public struct BoardCatalog: Equatable, Sendable, Codable {
         if !defaultDTB.isEmpty { return .dtb(defaultDTB.lowercased()) }
         if let first = boards.first { return .dtb(first.dtb.lowercased()) }
         return .auto
+    }
+
+    /// Canonical SoC board inferred from `boards[].root` (`PARTUUID=<sig>-...`) or board DTB filenames.
+    public var detectedBoard: OSBoard? {
+        var matched = Set<OSBoard>()
+        for board in boards {
+            if let found = BootInfo.board(fromPARTUUIDText: board.root) {
+                matched.insert(found)
+            }
+        }
+        if matched.count == 1, let only = matched.first { return only }
+        if matched.count > 1 { return nil }
+        var dtbs = boards.map(\.dtb)
+        if !defaultDTB.isEmpty { dtbs.append(defaultDTB) }
+        return BootInfo.board(fromDTBNames: dtbs)
     }
 }
 
@@ -596,13 +615,17 @@ public struct BootInfo: Equatable, Sendable {
     public var machineModel: String?
     public var lastBoot: Date?
     public var features: Set<String>
+    /// Canonical SoC board detected from the card's boot partition or MBR disk signature.
+    /// Used only as the initial default selection when selecting a card; never locks or blocks cross-SoC writes.
+    public var board: OSBoard?
 
     public init(model: String? = nil, machineModel: String? = nil, lastBoot: Date? = nil,
-                features: Set<String> = []) {
+                features: Set<String> = [], board: OSBoard? = nil) {
         self.model = model
         self.machineModel = machineModel
         self.lastBoot = lastBoot
         self.features = features
+        self.board = board
     }
 
     /// Whether the system applies changes left in `device/inbox/` (Gizlet OS 0.5.0 and later).
@@ -616,16 +639,146 @@ public struct BootInfo: Equatable, Sendable {
         let log = volume.appendingPathComponent("gizlet.log")
         let date = (try? FileManager.default.attributesOfItem(atPath: log.path)[.modificationDate]) as? Date
         let text = readHead(log, limit: 1 << 20)
-        return BootInfo(model: model(fromLog: text), machineModel: machineModel(fromLog: text), lastBoot: date,
-                        features: features(readHead(volume.appendingPathComponent("features"), limit: 64 << 10)))
+        let machine = machineModel(fromLog: text)
+        let detected = detectBoard(volume: volume, machineModel: machine)
+        return BootInfo(model: model(fromLog: text), machineModel: machine, lastBoot: date,
+                        features: features(readHead(volume.appendingPathComponent("features"), limit: 64 << 10)),
+                        board: detected)
     }
 
     /// Reads the boot partition of a card or image through `read(offset, count)`.
     public static func read(layout: CardLayout, _ read: (UInt64, Int) throws -> Data) throws -> BootInfo {
         let log = try FATRootReader.file("gizlet.log", partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, limit: 1 << 20, read: read)
         let features = try FATRootReader.file("features", partitionStart: layout.bootStart, partitionBytes: layout.bootBytes, limit: 64 << 10, read: read)
-        return BootInfo(model: model(fromLog: log), machineModel: machineModel(fromLog: log),
-                        features: self.features(features))
+        let machine = machineModel(fromLog: log)
+        let detected = layout.board ?? board(fromMachineModel: machine)
+        return BootInfo(model: model(fromLog: log), machineModel: machine,
+                        features: self.features(features), board: detected)
+    }
+
+    /// Detects the canonical SoC board of a mounted `GIZLETBOOT` volume from `dtbs/boards.json`,
+    /// `boot.scr` `PARTUUID=`, DTB filenames, or `gizlet.log` `Machine model:`.
+    public static func detectBoard(volume: URL, machineModel: String? = nil) -> OSBoard? {
+        if let boardsData = readHead(inSubdirectory: "dtbs", fileName: "boards.json", under: volume, limit: 256 << 10),
+           let catalog = try? JSONDecoder().decode(BoardCatalog.self, from: boardsData),
+           let fromCatalog = catalog.detectedBoard {
+            return fromCatalog
+        }
+        if let bootScr = readHead(volume.appendingPathComponent("boot.scr"), limit: 64 << 10),
+           let fromBootScr = board(fromPARTUUIDData: bootScr) {
+            return fromBootScr
+        }
+        let dtbsDir = volume.appendingPathComponent("dtbs", isDirectory: true)
+        if let dtbEntries = listRegularDTBNames(in: dtbsDir),
+           let fromDTBs = board(fromDTBNames: dtbEntries) {
+            return fromDTBs
+        }
+        if let rootEntries = listRegularDTBNames(in: volume),
+           let fromRootDTBs = board(fromDTBNames: rootEntries) {
+            return fromRootDTBs
+        }
+        return board(fromMachineModel: machineModel)
+    }
+
+    /// Parses known Gizlet OS `PARTUUID=<8-hex>-...` disk signatures from UTF-8 text.
+    public static func board(fromPARTUUIDText text: String) -> OSBoard? {
+        board(fromPARTUUIDData: Data(text.utf8))
+    }
+
+    /// Scans raw bytes (such as `boot.scr` with its binary U-Boot header) for known
+    /// `PARTUUID=<8-hex>` disk signatures. Returns `nil` if none match or multiple SoCs conflict.
+    public static func board(fromPARTUUIDData data: Data) -> OSBoard? {
+        let prefix: [UInt8] = Array("partuuid=".utf8)
+        let bytes = Array(data)
+        guard bytes.count >= prefix.count + 8 else { return nil }
+        var matched = Set<OSBoard>()
+        var i = 0
+        let limit = bytes.count - prefix.count - 8
+        while i <= limit {
+            var isMatch = true
+            for j in 0..<prefix.count {
+                let b = bytes[i + j]
+                let lower = (b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z")) ? (b + 32) : b
+                if lower != prefix[j] {
+                    isMatch = false
+                    break
+                }
+            }
+            if isMatch {
+                let hexStart = i + prefix.count
+                var sig: UInt32 = 0
+                var validHex = true
+                for k in 0..<8 {
+                    guard let nibble = hexValue(bytes[hexStart + k]) else {
+                        validHex = false
+                        break
+                    }
+                    sig = (sig << 4) | nibble
+                }
+                let nextIndex = hexStart + 8
+                let boundaryOK = nextIndex == bytes.count || hexValue(bytes[nextIndex]) == nil
+                if validHex && boundaryOK, let found = CardLayout.board(forDiskSignature: sig) {
+                    matched.insert(found)
+                }
+                i = nextIndex
+            } else {
+                i += 1
+            }
+        }
+        return matched.count == 1 ? matched.first : nil
+    }
+
+    /// Infers a canonical SoC board from `*.dtb` filenames (`dtbs/` or boot root).
+    /// Returns `nil` when unrecognized or when names from multiple distinct SoCs are mixed.
+    public static func board(fromDTBNames names: [String]) -> OSBoard? {
+        var matched = Set<OSBoard>()
+        for raw in names {
+            let name = (raw as NSString).lastPathComponent.lowercased()
+            guard name.hasSuffix(".dtb") else { continue }
+            if name.hasPrefix("sun50i-a133-") {
+                matched.insert(.a133)
+            } else if name.hasPrefix("sun50i-h700-") {
+                matched.insert(.h700)
+            } else if name.hasPrefix("rk3566-") || name.hasPrefix("rg353") {
+                matched.insert(.rk3566)
+            } else if name.hasPrefix("rk3326-")
+                        || name.hasPrefix("r36s-")
+                        || name.hasPrefix("r36max-")
+                        || name.hasPrefix("rg351")
+                        || name == "k36.dtb"
+                        || name == "g80c.dtb"
+                        || name == "rgb10x.dtb"
+                        || name == "rgb20s.dtb" {
+                matched.insert(.rk3326)
+            }
+        }
+        return matched.count == 1 ? matched.first : nil
+    }
+
+    /// Fallback canonical SoC board inference from the kernel `Machine model:` string.
+    public static func board(fromMachineModel model: String?) -> OSBoard? {
+        guard let lower = model?.lowercased(), !lower.isEmpty else { return nil }
+        if lower.contains("a133") || lower.contains("trimui brick") { return .a133 }
+        if lower.contains("h700") || lower.contains("rg35xx") || lower.contains("rg40xx")
+            || lower.contains("rg28xx") || lower.contains("rgcubexx") || lower.contains("rg34xx") {
+            return .h700
+        }
+        if lower.contains("rk3566") || lower.contains("rg353") { return .rk3566 }
+        if lower.contains("rk3326") || lower.contains("r36s") || lower.contains("r36max")
+            || lower.contains("k36") || lower.contains("g80c") || lower.contains("rg351")
+            || lower.contains("rgb10x") || lower.contains("rgb20s") {
+            return .rk3326
+        }
+        return nil
+    }
+
+    private static func hexValue(_ byte: UInt8) -> UInt32? {
+        switch byte {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"): UInt32(byte - UInt8(ascii: "0"))
+        case UInt8(ascii: "a")...UInt8(ascii: "f"): UInt32(byte - UInt8(ascii: "a") + 10)
+        case UInt8(ascii: "A")...UInt8(ascii: "F"): UInt32(byte - UInt8(ascii: "A") + 10)
+        default: nil
+        }
     }
 
     /// The device tree's model, from the kernel's `Machine model:` line, without a
@@ -655,9 +808,65 @@ public struct BootInfo: Equatable, Sendable {
     }
 
     private static func readHead(_ url: URL, limit: Int) -> Data? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        return try? handle.read(upToCount: limit)
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        return readRegularDescriptor(fd, limit: limit)
+    }
+
+    private static func readHead(inSubdirectory dirName: String, fileName: String, under volume: URL, limit: Int) -> Data? {
+        let dirFD = open(volume.appendingPathComponent(dirName).path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else { return nil }
+        defer { close(dirFD) }
+        let fd = openat(dirFD, fileName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        return readRegularDescriptor(fd, limit: limit)
+    }
+
+    private static func readRegularDescriptor(_ fd: Int32, limit: Int) -> Data? {
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, limit > 0 else { return nil }
+        let toRead = min(limit, Int(min(Int64(limit), st.st_size)))
+        guard toRead > 0 else { return Data() }
+        var buffer = Data(count: toRead)
+        var offset = 0
+        while offset < toRead {
+            let n = buffer.withUnsafeMutableBytes { raw in
+                Darwin.read(fd, raw.baseAddress! + offset, toRead - offset)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { break }
+            offset += n
+        }
+        return offset == toRead ? buffer : buffer.prefix(offset)
+    }
+
+    private static func listRegularDTBNames(in directory: URL) -> [String]? {
+        let dirFD = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else { return nil }
+        guard let dir = fdopendir(dirFD) else {
+            close(dirFD)
+            return nil
+        }
+        defer { closedir(dir) }
+        var result: [String] = []
+        while let entry = readdir(dir) {
+            if result.count >= 256 { break }
+            let name = withUnsafePointer(to: entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: entry.pointee.d_name)) {
+                    String(cString: $0)
+                }
+            }
+            guard name.lowercased().hasSuffix(".dtb") else { continue }
+            var st = stat()
+            if fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0, (st.st_mode & S_IFMT) == S_IFREG {
+                result.append(name)
+            }
+        }
+        return result
     }
 }
 

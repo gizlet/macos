@@ -513,7 +513,8 @@ struct CardPickView: View {
             await flash.refreshCardImage(reason: "\(disk.bsdName) selected")
         }
         .task(id: flash.pickRefreshTaskKey) {
-            guard disk != nil else { return }
+            guard let disk else { return }
+            if card.isGizletCard(disk), !card.hasLoadedPreview(disk) { return }
             await flash.refreshCardImage(reason: "\(flash.pickRefreshTaskKey) selected")
         }
         .task(id: card.eraseImageTaskKey) {
@@ -534,6 +535,11 @@ struct CardEraseView: View {
         @Bindable var card = model.cardModel!
         let flash = model.flashModel!
         let disk = flash.selectedDisk.flatMap { flash.problem($0) == nil ? $0 : nil }
+        let cardTaskKey: String = {
+            guard let disk else { return "none" }
+            let mount = disk.volumes.first(where: { $0.name == "GIZLETBOOT" })?.mountPoint?.path ?? ""
+            return "\(disk.bsdName):\(disk.appearanceTime):\(disk.size):\(mount)"
+        }()
         Form {
             CardImageSection(choosingFile: $choosingFile)
             CardList()
@@ -559,6 +565,13 @@ struct CardEraseView: View {
             if case .success(let urls) = result, let url = urls.first {
                 _ = url.startAccessingSecurityScopedResource()
                 flash.source = .file(url)
+            }
+        }
+        .task(id: cardTaskKey) {
+            guard let disk else { return }
+            card.resetUpdateBoardIfDiskChanged(disk)
+            if card.isGizletCard(disk) {
+                await card.loadPreview(disk)
             }
         }
         .task(id: card.eraseImageTaskKey) { await card.loadEraseImageFeatures() }
@@ -658,15 +671,11 @@ struct CardBoardSelectionPicker: View {
             let flash = model.flashModel!
             if forUpdate {
                 let current = card.resolvedUpdateBoardSelection(for: catalog)
-                let defaultName = card.defaultBoardDisplayName(for: catalog, l)
                 Picker(l("Start board", "启动主板", "起動ボード", "啟動主機板"), selection: Binding<BoardSelection?>(
                     get: { current },
                     set: { card.updateBoardSelection = $0 }
                 )) {
-                    Text(l("Keep card setting (default: \(defaultName))",
-                           "保留卡片当前设置（默认：\(defaultName)）",
-                           "カードの現在の設定を保持（既定：\(defaultName)）",
-                           "保留卡片目前設定（預設：\(defaultName)）"))
+                    Text(card.keepCardBoardLabel(for: catalog, l))
                         .tag(Optional<BoardSelection>.none)
                     if catalog.supportsAuto {
                         Text(l("Auto-detect (recommended)", "自动识别（推荐）", "自動判定（推奨）", "自動偵測（推薦）"))
@@ -686,7 +695,7 @@ struct CardBoardSelectionPicker: View {
                 let current = card.resolvedBoardSelection(for: catalog) ?? catalog.defaultSelection
                 Picker(l("Start board", "启动主板", "起動ボード", "啟動主機板"), selection: Binding<BoardSelection>(
                     get: { current },
-                    set: { card.eraseBoardSelection = $0 }
+                    set: { card.selectEraseBoard($0) }
                 )) {
                     if catalog.supportsAuto {
                         Text(l("Auto-detect (recommended)", "自动识别（推荐）", "自動判定（推奨）", "自動偵測（推薦）"))
