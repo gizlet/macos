@@ -1281,11 +1281,31 @@ private struct MultiSoCFakeRelease {
         card.resetUpdateBoardIfDiskChanged(blankCard)
         #expect(card.eraseBoardSelection == .dtb("sun50i-h700-anbernic-rg35xx-plus.dtb"))
 
-        // Switch back to Card A, then override explicitly with selectEraseBoard: reload keeps user choice.
+        // Switch back to Card A, then to an unmounted Gizlet card, then back to Card A:
+        // returning from an unmounted card must still restore Card A's non-default Start board.
         flash.selection = cardA.bsdName
         card.resetUpdateBoardIfDiskChanged(cardA)
         await card.loadPreview(cardA)
         #expect(card.eraseBoardSelection == .dtb("sun50i-h700-anbernic-rg40xx-h.dtb"))
+
+        let unmountedCard = DiskInfo(
+            bsdName: "disk35", mediaName: "SD Card", size: 32_000_000_000, blockSize: 512,
+            isRemovable: true, isEjectable: true, isInternal: false, isWritable: true,
+            isVirtual: false, isSynthesized: false, appearanceTime: 1,
+            volumes: [VolumeInfo(bsdName: "disk35s1", name: "GIZLETBOOT", kind: "msdos", mountPoint: nil)]
+        )
+        flash.disksChanged([cardA, cardB, blankCard, unmountedCard])
+        flash.selection = unmountedCard.bsdName
+        card.resetUpdateBoardIfDiskChanged(unmountedCard)
+        await card.loadPreview(unmountedCard)
+        #expect(card.eraseBoardSelection == .dtb("sun50i-h700-anbernic-rg35xx-plus.dtb"))
+
+        flash.selection = cardA.bsdName
+        card.resetUpdateBoardIfDiskChanged(cardA)
+        await card.loadPreview(cardA)
+        #expect(card.eraseBoardSelection == .dtb("sun50i-h700-anbernic-rg40xx-h.dtb"))
+
+        // Override explicitly with selectEraseBoard: reload keeps user choice.
         card.selectEraseBoard(.dtb("sun50i-h700-anbernic-rg35xx-plus.dtb"))
         await card.loadEraseImageFeatures()
         #expect(card.eraseBoardSelection == .dtb("sun50i-h700-anbernic-rg35xx-plus.dtb"))

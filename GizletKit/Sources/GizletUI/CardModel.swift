@@ -437,12 +437,10 @@ public final class CardModel {
             updateBoardSelection = nil
             userChoseEraseBoard = false
             userChoseImageDisk = nil
+            lastDefaultedImageDisk = nil
             eraseBoardSelection = eraseBoardCatalog?.defaultSelection ?? .auto
             if deferredDefaultBoard?.disk != disk.identity {
                 deferredDefaultBoard = nil
-            }
-            if !isGizletCard(disk) {
-                lastDefaultedImageDisk = disk.identity
             }
         }
     }
