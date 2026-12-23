@@ -83,6 +83,7 @@ public struct OSBundleCache: Sendable {
             try? fm.removeItem(at: staging.appendingPathComponent(file.path + ".part"))
         }
         let folder = root.appendingPathComponent(bundle.tag, isDirectory: true)
+        try Task.checkCancellation()
         try? fm.removeItem(at: receipt(bundle.tag))
         try? fm.removeItem(at: folder)
         try fm.moveItem(at: staging, to: folder)

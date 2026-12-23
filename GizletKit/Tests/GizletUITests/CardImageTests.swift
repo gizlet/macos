@@ -152,10 +152,11 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
         return (model, release)
     }
 
-    /// The user's case: v0.5.0 and its system update on this Mac, v0.5.1 on the
-    /// site. Selecting a card downloads v0.5.1 with its Runtime and Launcher,
-    /// and Update System… then writes v0.5.1, with no visit to Updates.
-    @Test func aSelectedCardGetsTheNewestImageAndItsSystemUpdate() async throws {
+    /// Local-first behavior: with v0.5.0 on this Mac and v0.5.1 on the site,
+    /// selecting a card checks metadata only, keeps v0.5.0 usable immediately,
+    /// and advertises v0.5.1. Clicking Update downloads v0.5.1 in place with its
+    /// Runtime and Launcher, after which Update System… writes v0.5.1.
+    @Test func aSelectedCardKeepsLocalImageAndUpdatesInPlaceWhenRequested() async throws {
         let root = try scratchRoot()
         try cacheImage(in: root, board: "gameconsole/r36", tag: "v0.5.0")
         try cacheBundle(in: root, tag: "v0.5.0")
@@ -164,6 +165,21 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
         #expect(model.cardModel.systemSource?.tag == "v0.5.0")
 
         await flash.refreshCardImage(reason: "disk9 selected")
+        #expect(flash.installed[r36]?.releaseTag == "v0.5.0")
+        #expect(flash.bundles.installed("v0.5.0") != nil)
+        #expect(flash.cardImageStatus == .updateAvailable(tag: "v0.5.1", cached: "v0.5.0"))
+        #expect(flash.cardImageWork == nil)
+        #expect(flash.sourceReady)
+        #expect(model.cardModel.systemSource?.tag == "v0.5.0")
+
+        // User can update a card immediately with the local v0.5.0 image.
+        model.cardModel.requestSystemUpdate(card())
+        #expect(model.cardModel.notice == nil)
+        #expect(model.cardModel.confirming == .updateSystem(card()))
+        model.cardModel.confirming = nil
+
+        // Explicit in-place update replaces v0.5.0 with v0.5.1 and its bundle.
+        await flash.download(r36)
         #expect(flash.installed[r36]?.releaseTag == "v0.5.1")
         #expect(flash.bundles.installed("v0.5.1") != nil)
         #expect(flash.bundles.installed("v0.5.0") == nil)
@@ -173,49 +189,62 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
         model.cardModel.requestSystemUpdate(card())
         #expect(model.cardModel.notice == nil)
         #expect(model.cardModel.confirming == .updateSystem(card()))
-        let log = launcherLog(root)
-        #expect(log.contains("Card: downloading Gizlet OS v0.5.1 for gameconsole/r36 (disk9 selected); this Mac has v0.5.0."))
-        #expect(log.contains("Card: Gizlet OS v0.5.1 is downloaded."))
-        #expect(log.contains("Card: asking to confirm the update of disk9 to Gizlet OS v0.5.1."))
+        #expect(launcherLog(root).contains("Card: asking to confirm the update of disk9 to Gizlet OS v0.5.1."))
     }
 
-    /// Erase and Write with no image on this Mac gets the newest one.
-    @Test func eraseAndWriteGetsAnImageWhenNoneIsHere() async throws {
+    /// Erase and Write with no image on this Mac advertises the release without auto-downloading
+    /// until the user explicitly clicks Download.
+    @Test func eraseAndWriteDownloadsOnlyWhenRequested() async throws {
         let root = try scratchRoot()
         let (model, _) = try siteModel(root, release: "v0.5.1")
         let flash = model.flashModel!
         #expect(!flash.sourceReady)
         await flash.refreshCardImage(reason: "Erase and Write")
+        #expect(!flash.sourceReady)
+        #expect(flash.installed[r36] == nil)
+        #expect(flash.cardImageStatus == .updateAvailable(tag: "v0.5.1", cached: nil))
+
+        await flash.download(r36)
         #expect(flash.sourceReady)
         #expect(flash.cachedImage?.releaseTag == "v0.5.1")
         #expect(flash.cachedImage?.isGizletR36S == true)
         #expect(flash.bundles.installed("v0.5.1") != nil)
     }
 
-    /// An image kept under a board the release no longer lists is replaced by the release's.
-    @Test func anImageOfAnEarlierBoardNameGivesWayToTheRelease() async throws {
+    /// A legacy board name stays usable locally and switches to the release's renamed board
+    /// once the user explicitly downloads the update.
+    @Test func anImageOfAnEarlierBoardNameGivesWayToTheReleaseOnUpdate() async throws {
         let root = try scratchRoot()
         try cacheImage(in: root, board: "gameconsole/r36s", tag: "v0.4.62")
         let (model, _) = try siteModel(root, release: "v0.5.1")
         await model.flashModel.refreshCardImage(reason: "disk9 selected")
         #expect(model.flashModel.cardBoard == r36)
+        #expect(model.cardModel.systemSource?.tag == "v0.4.62")
+        #expect(model.flashModel.cardImageStatus == .updateAvailable(tag: "v0.5.1", cached: "v0.4.62"))
+
+        await model.flashModel.download(r36)
+        #expect(model.flashModel.cardBoard == r36)
         #expect(model.cardModel.systemSource?.tag == "v0.5.1")
     }
 
-    /// The newest image here, its system update missing: only that downloads.
-    @Test func aMissingSystemUpdateDownloadsAlone() async throws {
+    /// Metadata refresh does not auto-download a missing system update; explicit retry downloads only the bundle.
+    @Test func aMissingSystemUpdateDownloadsOnlyOnRetry() async throws {
         let root = try scratchRoot()
         let (model, release) = try siteModel(root, release: "v0.5.1")
         let origin = try #require(release).origin
         await model.flashModel.refreshCardImage(reason: "first")
+        await model.flashModel.download(r36)
         let bundles = model.flashModel.bundles
         try FileManager.default.removeItem(at: bundles.root.appendingPathComponent("v0.5.1.json"))
         #expect(bundles.installed("v0.5.1") == nil)
         let images = FakeSiteProtocol.requests(to: origin).filter { $0.hasSuffix(".img.gz") }.count
         await model.flashModel.refreshCardImage(reason: "disk9 opened")
+        #expect(bundles.installed("v0.5.1") == nil)
+
+        await model.flashModel.retryCardImageDownload(for: r36)
         #expect(bundles.installed("v0.5.1") != nil)
         #expect(FakeSiteProtocol.requests(to: origin).filter { $0.hasSuffix(".img.gz") }.count == images)
-        #expect(launcherLog(root).contains("Card: downloading the Runtime and Launcher of Gizlet OS v0.5.1 (disk9 opened)."))
+        #expect(launcherLog(root).contains("Card: the Runtime and Launcher of Gizlet OS v0.5.1 are downloaded."))
     }
 
     /// Offline, the image on this Mac is used, and the page says so.
@@ -255,9 +284,9 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
 }
 
 @Suite(.serialized) @MainActor struct CardImageWaitTests {
-    /// Offline with no image, then the site answers again (here, as the
-    /// check every two minutes does): the image downloads without another click.
-    @Test func theImageDownloadsOnceTheSiteAnswersAgain() async throws {
+    /// Offline with no image, then the site answers again: metadata updates so the release
+    /// is offered without auto-downloading.
+    @Test func metadataUpdatesWhenSiteAnswersAgainWithoutAutoDownload() async throws {
         let root = try scratchRoot()
         let (model, release) = try CardImageTests().siteModel(root, release: "v0.5.1", online: false)
         let flash = model.flashModel!
@@ -268,18 +297,12 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
         }
         FakeSiteProtocol.serve(try #require(release).responses)
         await flash.loadRelease()
-        // The download runs on its own: wait for it, image and Runtime and Launcher, to finish.
-        for _ in 0..<400 where flash.cardImageStatus != .current("v0.5.1") {
-            try await Task.sleep(nanoseconds: 25_000_000)
-        }
-        #expect(flash.cardImageStatus == .current("v0.5.1"))
-        #expect(flash.installed[r36]?.releaseTag == "v0.5.1")
-        #expect(launcherLog(root).contains("Card: downloading Gizlet OS v0.5.1 for gameconsole/r36 (the Gizlet site answered again); this Mac has no image."))
+        #expect(flash.cardImageStatus == .updateAvailable(tag: "v0.5.1", cached: nil))
+        #expect(flash.installed[r36] == nil)
     }
 
-    /// While the newest release is looked for, Erase and Write waits rather
-    /// than write the older image here, and a confirmation says why.
-    @Test func eraseWaitsForTheNewestRelease() async throws {
+    /// While metadata is being checked, a cached image remains ready and Erase and Write is not blocked.
+    @Test func metadataCheckDoesNotBlockWritingACachedImage() async throws {
         let root = try scratchRoot()
         try cacheImage(in: root, board: "gameconsole/r36", tag: "v0.5.0")
         try cacheBundle(in: root, tag: "v0.5.0")
@@ -289,38 +312,80 @@ let r36 = OSBoard(vendor: "gameconsole", model: "r36")!
         let latest = "\(try #require(release).origin)/api/v1/os/releases/latest"
         FakeSiteProtocol.hold(latest)
         let refresh = Task { await flash.refreshCardImage(reason: "Erase and Write") }
-        for _ in 0..<1000 where flash.cardImageWork == nil { await Task.yield() }
-        #expect(flash.cardImageWork == .checking)
-        #expect(!flash.sourceReady)
-        await model.cardModel.confirm(.erase(card()))
-        #expect(model.cardModel.notice?.title == "Erase and Write cannot start yet")
-        #expect(model.cardModel.phase == .idle)
-        #expect(launcherLog(root).contains("Card: Erase and Write of disk9 waits for the image: The Gizlet site is being asked for the newest Gizlet OS."))
+        for _ in 0..<1000 where flash.cardImageStatus != .checking { await Task.yield() }
+        #expect(flash.cardImageStatus == .checking)
+        #expect(flash.cardImageWork == nil)
+        #expect(flash.sourceReady)
         FakeSiteProtocol.release(latest)
         await refresh.value
         #expect(flash.sourceReady)
-        #expect(flash.cachedImage?.releaseTag == "v0.5.1")
+        #expect(flash.cachedImage?.releaseTag == "v0.5.0")
+        #expect(flash.cardImageStatus == .updateAvailable(tag: "v0.5.1", cached: "v0.5.0"))
     }
 
-    /// A confirmed system update waits the same way, whichever way it would write.
-    @Test func aConfirmedUpdateWaitsForTheNewestRelease() async throws {
+    /// An explicit user-started download blocks Erase and Write and Update System for that board
+    /// until it finishes or is cancelled; cancelling keeps the existing cached image intact.
+    @Test func explicitDownloadBlocksWritesAndCancelPreservesExistingImage() async throws {
         let root = try scratchRoot()
         try cacheImage(in: root, board: "gameconsole/r36", tag: "v0.5.0")
         try cacheBundle(in: root, tag: "v0.5.0")
         let (model, release) = try CardImageTests().siteModel(root, release: "v0.5.1")
         let flash = model.flashModel!
-        let latest = "\(try #require(release).origin)/api/v1/os/releases/latest"
-        FakeSiteProtocol.hold(latest)
-        let refresh = Task { await flash.refreshCardImage(reason: "disk9 selected") }
-        for _ in 0..<1000 where flash.cardImageWork == nil { await Task.yield() }
-        #expect(flash.cardImageWork == .checking)
+        await flash.loadRelease()
+        let imageURL = "\(try #require(release).origin)/assets/releases/v0.5.1/boards/gameconsole/r36/gizlet-os-r36.img.gz"
+        FakeSiteProtocol.hold(imageURL)
+        defer { FakeSiteProtocol.release(imageURL) }
+
+        let downloadTask = Task { await flash.download(r36) }
+        for _ in 0..<400 {
+            if case .downloading("v0.5.1", false, _) = flash.cardImageStatus(for: r36) { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(flash.cardImageWork(for: r36) == .downloading("v0.5.1"))
+        #expect(!flash.sourceReady)
+        #expect(!flash.canDelete(r36))
+        await model.cardModel.confirm(.erase(card()))
+        #expect(model.cardModel.notice?.title == "Erase and Write cannot start yet")
         await model.cardModel.confirm(.updateSystem(card()))
         #expect(model.cardModel.notice?.title == "The system cannot be updated now")
-        #expect(model.cardModel.phase == .idle)
-        #expect(launcherLog(root).contains("Card: Update System for disk9 refused: Checking the Gizlet site for the newest Gizlet OS."))
-        FakeSiteProtocol.release(latest)
-        await refresh.value
-        #expect(model.cardModel.systemSource?.tag == "v0.5.1")
+
+        flash.cancelDownload(r36)
+        FakeSiteProtocol.release(imageURL)
+        await downloadTask.value
+        #expect(flash.installed[r36]?.releaseTag == "v0.5.0")
+        #expect(flash.downloadErrors[r36] == nil)
+        #expect(flash.cardImageWork(for: r36) == nil)
+        #expect(flash.sourceReady)
+        #expect(flash.canDelete(r36))
+    }
+
+    /// Deleting a cached board removes it, keeps other cached boards, and respects pending update protection.
+    @Test func deleteImageRemovesCachedBoardAndRespectsPendingUpdateProtection() async throws {
+        let root = try scratchRoot()
+        try cacheImage(in: root, board: "gameconsole/r36", tag: "v0.5.0")
+        try cacheBundle(in: root, tag: "v0.5.0")
+        try cacheImage(in: root, board: "allwinner/h700", tag: "v0.5.0")
+        let (model, _) = try CardImageTests().siteModel(root, release: "v0.5.1")
+        let flash = model.flashModel!
+        #expect(flash.canDelete(r36))
+        #expect(flash.canDelete(.h700))
+
+        // Protect r36 by staging it for a pending system update.
+        flash.source = .cached(r36)
+        #expect(await model.cardModel.toggleSystem())
+        #expect(flash.isProtectedForPendingUpdate(r36))
+        #expect(!flash.canDelete(r36))
+        #expect(flash.canDelete(.h700))
+
+        try flash.deleteImage(.h700)
+        #expect(flash.installed[.h700] == nil)
+        #expect(flash.installed[r36] != nil)
+
+        // Undo the pending update, then delete r36 too.
+        _ = await model.cardModel.toggleSystem()
+        #expect(flash.canDelete(r36))
+        try flash.deleteImage(r36)
+        #expect(flash.installed[r36] == nil)
     }
 }
 
@@ -470,8 +535,9 @@ private struct MultiSoCFakeRelease {
         #expect(flash.eraseBoards == [.rk3326, .a133, .h700])
     }
 
-    /// Selecting H700 or A133 when only RK3326 is cached downloads that image automatically.
-    @Test func downloadsSelectedSoCImageOnDemand() async throws {
+    /// Selecting H700 or A133 when only RK3326 is cached checks metadata only and waits
+    /// until the user explicitly clicks Download.
+    @Test func downloadsSelectedSoCImageOnlyWhenRequested() async throws {
         let root = try scratchRoot()
         try cacheSoCImage(in: root, board: .rk3326, signature: CardLayout.diskSignature, tag: "v0.17.1")
         try cacheBundle(in: root, tag: "v0.17.1")
@@ -483,6 +549,10 @@ private struct MultiSoCFakeRelease {
         #expect(flash.installed[.a133] == nil)
         await flash.refreshCardImage(reason: "allwinner/a133 selected")
         #expect(flash.cardBoard == .a133)
+        #expect(flash.installed[.a133] == nil)
+        #expect(flash.cardImageStatus == .updateAvailable(tag: "v0.17.1", cached: nil))
+
+        await flash.download(.a133)
         #expect(flash.installed[.a133]?.releaseTag == "v0.17.1")
         #expect(flash.installed[.a133]?.isGizletR36S == true)
         #expect(flash.cardImageStatus == .current("v0.17.1"))
@@ -574,6 +644,8 @@ private struct MultiSoCFakeRelease {
 
         await flash.refreshCardImage(reason: "disk8 selected")
         #expect(flash.cardBoard == .rk3326)
+        #expect(flash.cardImageStatus == .updateAvailable(tag: "v0.17.1", cached: "v0.7.3"))
+        await flash.download(.rk3326)
         guard case .failed(let tag, let cached, let reason) = flash.cardImageStatus else {
             Issue.record("expected failed with legacy fallback, got \(String(describing: flash.cardImageStatus))")
             return
@@ -623,11 +695,10 @@ private struct MultiSoCFakeRelease {
         #expect(flash.eraseRefreshTaskKey != fileKey)
     }
 
-    /// Regression test: if RK3326 is actively downloading and the user switches the image picker
-    /// to A133 (with an older cached A133 image), the queued A133 refresh must keep
-    /// `cardImageStatus` and `cardImageWork` in `.checking` so Update System cannot confirm or
-    /// write the older A133 image before its own refresh runs.
-    @Test func queuedSoCRefreshBlocksOutdatedUpdateWhileAnotherSoCDownloads() async throws {
+    /// Regression test: if RK3326 is actively downloading (user-started) and the user switches
+    /// to A133 (with an older cached A133 image), A133 remains immediately usable and is not
+    /// blocked or auto-downloaded behind RK3326.
+    @Test func switchingSoCDoesNotBlockCachedImageWhileAnotherSoCDownloads() async throws {
         let root = try scratchRoot()
         try cacheSoCImage(in: root, board: .a133, signature: CardLayout.a133DiskSignature, tag: "v0.16.0")
         try cacheBundle(in: root, tag: "v0.16.0")
@@ -638,15 +709,16 @@ private struct MultiSoCFakeRelease {
         defer { FakeSiteProtocol.release(rkImageURL) }
 
         let flash = model.flashModel!
+        await flash.loadRelease()
         let a133Boot = root.url.appendingPathComponent("boot-a133", isDirectory: true)
         try FileManager.default.createDirectory(at: a133Boot, withIntermediateDirectories: true)
         let a133Disk = makeCard("disk11", bootVolume: a133Boot)
         flash.disksChanged([a133Disk])
         flash.selection = a133Disk.bsdName
 
-        // Start refreshing RK3326 (the default chosen board).
+        // Start downloading RK3326 explicitly.
         flash.source = .cached(.rk3326)
-        let rkRefresh = Task { await flash.refreshCardImage(reason: "rockchip/rk3326 selected") }
+        let rkDownload = Task { await flash.download(.rk3326) }
         for _ in 0..<400 {
             if case .downloading("v0.17.1", false, _) = flash.cardImageStatus(for: .rk3326) { break }
             try await Task.sleep(nanoseconds: 25_000_000)
@@ -658,24 +730,20 @@ private struct MultiSoCFakeRelease {
 
         // User switches the image picker to A133 while RK3326 is still downloading.
         flash.source = .cached(.a133)
-        let a133Refresh = Task { await flash.refreshCardImage(reason: "allwinner/a133 selected") }
-        for _ in 0..<400 where flash.cardImageStatus(for: .a133) != .checking {
-            try await Task.sleep(nanoseconds: 25_000_000)
-        }
-        #expect(flash.cardImageStatus(for: .a133) == .checking)
-        #expect(flash.cardImageWork(for: .a133) == .checking)
+        await flash.refreshCardImage(reason: "allwinner/a133 selected")
+        #expect(flash.cardImageStatus(for: .a133) == .updateAvailable(tag: "v0.17.1", cached: "v0.16.0"))
+        #expect(flash.cardImageWork(for: .a133) == nil)
+        #expect(flash.sourceReady)
 
-        // Update System must stay blocked rather than confirming the stale v0.16.0 A133 image.
+        // Update System can confirm the local v0.16.0 A133 image immediately.
         model.cardModel.requestSystemUpdate(a133Disk)
-        #expect(model.cardModel.confirming == nil)
-        #expect(model.cardModel.notice != nil)
+        #expect(model.cardModel.confirming == .updateSystem(a133Disk))
+        #expect(model.cardModel.notice == nil)
 
-        // Once RK3326 finishes, the queued A133 refresh downloads v0.17.1 and unblocks cleanly.
         FakeSiteProtocol.release(rkImageURL)
-        await rkRefresh.value
-        await a133Refresh.value
+        await rkDownload.value
         #expect(flash.installed[.rk3326]?.releaseTag == "v0.17.1")
-        #expect(flash.installed[.a133]?.releaseTag == "v0.17.1")
+        #expect(flash.installed[.a133]?.releaseTag == "v0.16.0")
         #expect(flash.cardImageWork(for: .a133) == nil)
     }
 
@@ -746,9 +814,9 @@ private struct MultiSoCFakeRelease {
         #expect(card.change(for: CardChange.systemKey) == nil)
     }
 
-    /// Regression test (Codex P2): with an initially empty cache, starting the automatic
+    /// Regression test (Codex P2): with an initially empty cache, starting an explicit
     /// RK3326 download and switching the picker to A133 while it runs must NOT let RK3326's
-    /// completion overwrite `flash.source` back to RK3326; the queued refresh must download A133.
+    /// completion overwrite `flash.source` back to RK3326 or auto-download A133.
     @Test func emptyCacheDownloadPreservesBoardSelectedWhileDownloading() async throws {
         let root = try scratchRoot()
         let (model, release) = try multiSoCModel(root, release: "v0.17.1")
@@ -758,9 +826,10 @@ private struct MultiSoCFakeRelease {
         defer { FakeSiteProtocol.release(rkImageURL) }
 
         let flash = model.flashModel!
+        await flash.loadRelease()
         #expect(flash.installed.isEmpty)
         flash.source = .cached(.rk3326)
-        let rkRefresh = Task { await flash.refreshCardImage(reason: "initial empty cache") }
+        let rkDownload = Task { await flash.download(.rk3326) }
         for _ in 0..<400 {
             if case .downloading("v0.17.1", false, _) = flash.cardImageStatus(for: .rk3326) { break }
             try await Task.sleep(nanoseconds: 25_000_000)
@@ -772,23 +841,20 @@ private struct MultiSoCFakeRelease {
 
         // User selects A133 while RK3326 is still downloading.
         flash.source = .cached(.a133)
-        let a133Refresh = Task { await flash.refreshCardImage(reason: "allwinner/a133 selected") }
-        for _ in 0..<400 where flash.cardImageStatus(for: .a133) != .checking {
-            try await Task.sleep(nanoseconds: 25_000_000)
-        }
+        await flash.refreshCardImage(reason: "allwinner/a133 selected")
+        #expect(flash.cardImageStatus(for: .a133) == .updateAvailable(tag: "v0.17.1", cached: nil))
 
         FakeSiteProtocol.release(rkImageURL)
-        await rkRefresh.value
-        await a133Refresh.value
+        await rkDownload.value
 
         #expect(flash.source == .cached(.a133))
         #expect(flash.cardBoard == .a133)
         #expect(flash.installed[.rk3326]?.releaseTag == "v0.17.1")
-        #expect(flash.installed[.a133]?.releaseTag == "v0.17.1")
+        #expect(flash.installed[.a133] == nil)
     }
 
     /// Regression test (Codex P1): starting with only a cached legacy `gameconsole/r36` image,
-    /// downloading its renamed `rockchip/rk3326` replacement must switch `flash.source` to
+    /// explicitly downloading its renamed `rockchip/rk3326` replacement switches `flash.source` to
     /// `.cached(.rk3326)` so Erase and Write writes the newly downloaded image rather than the
     /// stale legacy cache.
     @Test func legacyBoardRenameSwitchesSourceAfterDownload() async throws {
@@ -802,7 +868,10 @@ private struct MultiSoCFakeRelease {
         #expect(flash.cachedImage?.releaseTag == "v0.7.3")
 
         await flash.refreshCardImage(reason: "board rename")
+        #expect(flash.installed[.rk3326] == nil)
+        #expect(flash.cachedImage?.releaseTag == "v0.7.3")
 
+        await flash.download(.rk3326)
         #expect(flash.installed[.rk3326]?.releaseTag == "v0.17.1")
         #expect(flash.source == .cached(.rk3326))
         #expect(flash.cardBoard == .rk3326)

@@ -112,6 +112,10 @@ public struct OSImageCache: Sendable {
             }
         }
         let prepared = try await ImagePreparer(cache: staging, session: session).prepare(.release(release), progress: progress)
+        if Task.isCancelled {
+            try? files.removeItem(at: prepared.url)
+            throw CancellationError()
+        }
         let next = Receipt(file: identifier, tag: release.tag, size: prepared.size, sha256: prepared.sha256, isGizletR36S: prepared.isGizletR36S)
         let image = next.image(in: folder)
         let previous = receipt(in: folder)?.image(in: folder)
