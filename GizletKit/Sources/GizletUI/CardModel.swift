@@ -474,12 +474,12 @@ public final class CardModel {
         let hasInspected = explicitBoard != nil || previews[disk.identity] != nil || boardConfigs[disk.identity] != nil
         guard hasInspected else { return }
 
-        lastDefaultedImageDisk = disk.identity
         if !userChoseEraseBoard, let catalog = eraseBoardCatalog,
            let matched = cardBoardSelection(for: disk, in: catalog) {
             eraseBoardSelection = matched
         }
         guard userChoseImageDisk != disk.identity else {
+            lastDefaultedImageDisk = disk.identity
             deferredDefaultBoard = nil
             return
         }
@@ -487,6 +487,7 @@ public final class CardModel {
             deferredDefaultBoard = nil
             return
         }
+        lastDefaultedImageDisk = disk.identity
         let canSwitchSource: Bool = switch flash.source {
         case .cached: true
         case .file: mode == .pick

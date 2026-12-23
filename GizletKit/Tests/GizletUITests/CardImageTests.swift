@@ -1290,4 +1290,45 @@ private struct MultiSoCFakeRelease {
         await card.loadEraseImageFeatures()
         #expect(card.eraseBoardSelection == .dtb("sun50i-h700-anbernic-rg35xx-plus.dtb"))
     }
+
+    /// Regression test (Codex P2): if mounted boot files are inconclusive (`detected == nil`),
+    /// later MBR detection on open still supplies the default unless the user already chose an image.
+    @Test func inconclusivePreviewAllowsMBRDetectionToSupplyDefault() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .rk3326, signature: CardLayout.diskSignature, tag: "v0.17.1")
+        try cacheSoCImage(in: root, board: .h700, signature: CardLayout.h700DiskSignature, tag: "v0.17.1")
+        try cacheSoCImage(in: root, board: .a133, signature: CardLayout.a133DiskSignature, tag: "v0.17.1")
+        try cacheBundle(in: root, tag: "v0.17.1")
+
+        let emptyBoot = root.url.appendingPathComponent("boot-empty", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyBoot, withIntermediateDirectories: true)
+        let disk = makeCard("disk34", bootVolume: emptyBoot)
+
+        // Case 1: inconclusive preview followed by MBR detection defaults to A133.
+        let (model1, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash1 = model1.flashModel!
+        let card1 = model1.cardModel!
+        flash1.disksChanged([disk])
+        flash1.selection = disk.bsdName
+        card1.resetUpdateBoardIfDiskChanged(disk)
+        await card1.loadPreview(disk)
+        #expect(card1.detectedCardBoard(for: disk) == nil)
+        #expect(flash1.source == .cached(.rk3326))
+        card1.applyCardDefaultsIfNeeded(for: disk, detectedBoard: .a133)
+        #expect(flash1.source == .cached(.a133))
+        #expect(flash1.cardBoard == .a133)
+
+        // Case 2: inconclusive preview + manual user switch to H700 -> later MBR detection preserves H700.
+        let (model2, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash2 = model2.flashModel!
+        let card2 = model2.cardModel!
+        flash2.disksChanged([disk])
+        flash2.selection = disk.bsdName
+        card2.resetUpdateBoardIfDiskChanged(disk)
+        await card2.loadPreview(disk)
+        flash2.source = .cached(.h700)
+        card2.applyCardDefaultsIfNeeded(for: disk, detectedBoard: .a133)
+        #expect(flash2.source == .cached(.h700))
+        #expect(flash2.cardBoard == .h700)
+    }
 }
