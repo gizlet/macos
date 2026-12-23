@@ -105,13 +105,16 @@ private struct SystemUpdateItem<Icon: View, Content: View>: View {
 }
 
 private struct OSImageUpdateRow: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
+    @State private var confirmingDelete = false
     let board: OSBoard?
     let flash: FlashModel
 
     var body: some View {
         let available = board.flatMap(flash.availableImage)
-        let cached = board.flatMap { flash.installed[$0]?.releaseTag }
+        let cachedImage = board.flatMap { flash.installed[$0] }
+        let cached = cachedImage?.releaseTag
         let transfer = board.flatMap { flash.transfers[$0] }
         let name = board.map { board in
             let model = board.model.uppercased()
@@ -120,7 +123,7 @@ private struct OSImageUpdateRow: View {
         SystemUpdateItem {
             Image(systemName: "sdcard").font(.title).foregroundStyle(.secondary)
         } content: {
-            UpdateStatusRow(detail: detail(cached: cached, available: available)) {
+            UpdateStatusRow(detail: detail(cached: cached, cachedSize: cachedImage?.size, available: available)) {
                 if let transfer {
                     Text(transfer.phase == .downloading
                          ? l("Downloading \(name)…", "正在下载\(name)…", "\(name)をダウンロード中…", "正在下載\(name)…")
@@ -135,26 +138,80 @@ private struct OSImageUpdateRow: View {
                     Text([name, cached].compactMap { $0 }.joined(separator: " "))
                 }
             } action: {
-                if let transfer {
-                    ProgressView(value: transfer.fraction).progressViewStyle(.linear).frame(width: 100)
-                } else if let board, available != nil, !flash.isCheckingRelease, flash.releaseError == nil {
-                    Button(l("Download", "下载", "ダウンロード", "下載")) { Task { await flash.download(board) } }
-                        .disabled(!flash.canDownload(board))
-                } else {
-                    Button(l("Check Now", "立即检查", "今すぐ確認", "立即檢查")) { Task { await flash.loadRelease(manual: true) } }
-                        .disabled(flash.isCheckingRelease)
+                HStack(spacing: 8) {
+                    if let transfer, let board {
+                        ProgressView(value: transfer.fraction).progressViewStyle(.linear).frame(width: 100)
+                        Button(l("Cancel", "取消", "キャンセル", "取消")) { flash.cancelDownload(board) }
+                    } else {
+                        if let board, available != nil, !flash.isCheckingRelease, flash.releaseError == nil {
+                            Button(cached != nil
+                                   ? l("Update", "更新", "更新", "更新")
+                                   : l("Download", "下载", "ダウンロード", "下載")) {
+                                Task { await flash.download(board) }
+                            }
+                            .disabled(!flash.canDownload(board))
+                        } else if board == nil || cached == nil {
+                            Button(l("Check Now", "立即检查", "今すぐ確認", "立即檢查")) { Task { await flash.loadRelease(manual: true) } }
+                                .disabled(flash.isCheckingRelease)
+                        }
+                        if let board, cached != nil {
+                            Button(l("Delete…", "删除…", "削除…", "刪除…"), role: .destructive) {
+                                confirmingDelete = true
+                            }
+                            .disabled(!flash.canDelete(board))
+                            .help(deleteHelp(for: board))
+                        }
+                    }
                 }
             }
         }
+        .alert(l("Delete \(name) \(cached ?? "")?",
+                 "删除 \(name) \(cached ?? "")？",
+                 "\(name) \(cached ?? "") を削除しますか？",
+                 "刪除 \(name) \(cached ?? "")？"),
+               isPresented: $confirmingDelete) {
+            Button(l("Delete", "删除", "削除", "刪除"), role: .destructive) {
+                guard let board else { return }
+                do {
+                    try flash.deleteImage(board)
+                } catch {
+                    model.report(error, l("Could not delete \(name)", "无法删除\(name)", "\(name)を削除できませんでした", "無法刪除\(name)"))
+                }
+            }
+            Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) {}
+        } message: {
+            let sizeText = cachedImage.map { l.bytes($0.size) } ?? ""
+            Text(l("Removes the downloaded image (\(sizeText)) from this Mac. You can download it again anytime.",
+                   "将从这台 Mac 删除已下载的镜像（\(sizeText)）。之后可以随时重新下载。",
+                   "ダウンロード済みのイメージ（\(sizeText)）をこの Mac から削除します。いつでも再ダウンロードできます。",
+                   "將從這台 Mac 刪除已下載的映像檔（\(sizeText)）。之後可以隨時重新下載。"))
+        }
     }
 
-    private func detail(cached: String?, available: OSImageRelease?) -> String? {
+    private func deleteHelp(for board: OSBoard) -> String {
+        if flash.isProtectedForPendingUpdate(board) {
+            return l("In use by a pending card system update.", "正被卡上待执行的系统更新使用。", "カードで待機中のシステム更新が使用中です。", "正被卡上待執行的系統更新使用。")
+        }
+        if flash.isBusy {
+            return l("Wait until the card operation finishes.", "请等待卡片操作完成。", "カードの操作が終わるまでお待ちください。", "請等待卡片操作完成。")
+        }
+        return ""
+    }
+
+    private func detail(cached: String?, cachedSize: UInt64?, available: OSImageRelease?) -> String? {
         if let error = flash.releaseError { return error }
         if let board, let error = flash.downloadErrors[board] { return error }
         let checked = flash.lastReleaseCheck.map(l.updateCheckTime)
-        guard available != nil else { return checked }
-        let local = cached.map { l("On this Mac \($0)", "本机版本 \($0)", "保存済み \($0)", "本機版本 \($0)") }
-            ?? l("Not downloaded", "尚未下载", "未ダウンロード", "尚未下載")
-        return [local, checked].compactMap { $0 }.joined(separator: " · ")
+        let size = cachedSize.map(l.bytes)
+        if available != nil {
+            let local = cached.map { l("On this Mac \($0)", "本机版本 \($0)", "保存済み \($0)", "本機版本 \($0)") }
+                ?? l("Not downloaded", "尚未下载", "未ダウンロード", "尚未下載")
+            return [local, size, checked].compactMap { $0 }.joined(separator: " · ")
+        }
+        return [size, checked].compactMap { $0 }.joined(separator: " · ").nilIfEmpty
     }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }

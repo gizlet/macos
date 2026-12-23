@@ -162,6 +162,64 @@ import Testing
         #expect(cache.installed()[.a133] == nil)
         #expect(cache.installed()[.h700] != nil)
     }
+
+    @Test func removesCachedBoardImageAndOrphansWithoutAffectingOtherBoards() async throws {
+        let directory = try temporaryDirectory()
+        let raw = image(4096)
+        let archive = try runTool("/usr/bin/gzip", ["-c"], input: raw)
+        let url = URL(string: "https://images.test/remove/handheld.img.gz")!
+        let session = StubProtocol.session([url.absoluteString: .init(status: 200, body: archive)])
+        let cache = OSImageCache(root: directory, session: session)
+        let release = OSImageRelease(tag: "v1.0.0", image: url, sha256: sha256(of: archive), bytes: UInt64(archive.count))
+        _ = try await cache.install(release, for: .rk3326) { _, _, _ in }
+        let kept = try await cache.install(release, for: .h700) { _, _, _ in }
+
+        let rkFolder = directory.appendingPathComponent(OSBoard.rk3326.id, isDirectory: true)
+        let orphan = rkFolder.appendingPathComponent("\(UUID().uuidString).img")
+        let incoming = rkFolder.appendingPathComponent(".incoming", isDirectory: true)
+        try FileManager.default.createDirectory(at: incoming, withIntermediateDirectories: true)
+        try Data("partial".utf8).write(to: incoming.appendingPathComponent("part"))
+        try Data("orphan".utf8).write(to: orphan)
+
+        // While `.install.lock` is held, remove refuses with EBUSY and deletes nothing.
+        let lock = open(rkFolder.appendingPathComponent(".install.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(lock >= 0)
+        #expect(flock(lock, LOCK_EX | LOCK_NB) == 0)
+        #expect(throws: POSIXError.self) { try cache.remove(.rk3326) }
+        #expect(cache.installed()[.rk3326] != nil)
+        close(lock)
+
+        try cache.remove(.rk3326)
+        #expect(cache.installed()[.rk3326] == nil)
+        #expect(!FileManager.default.fileExists(atPath: rkFolder.appendingPathComponent("current.json").path))
+        #expect(!FileManager.default.fileExists(atPath: orphan.path))
+        #expect(!FileManager.default.fileExists(atPath: incoming.path))
+        #expect(cache.installed()[.h700] == kept)
+    }
+
+    @Test func prunesUnusedBundlesWithoutBlocking() throws {
+        let directory = try temporaryDirectory()
+        let fm = FileManager.default
+        let bundles = OSBundleCache(root: directory)
+        for tag in ["v1.0.0", "v1.1.0"] {
+            let folder = directory.appendingPathComponent(tag, isDirectory: true)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: folder.appendingPathComponent("manifest.json"))
+            try Data(#"{"tag":"\#(tag)","bytes":4096}"#.utf8).write(to: directory.appendingPathComponent("\(tag).json"))
+        }
+
+        // Held lock skips pruning without throwing or removing files.
+        let lock = open(directory.appendingPathComponent(OSBundleCache.lockName).path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(lock >= 0)
+        #expect(flock(lock, LOCK_EX | LOCK_NB) == 0)
+        bundles.pruneUnused(keeping: ["v1.1.0"])
+        #expect(bundles.installed("v1.0.0") != nil)
+        close(lock)
+
+        bundles.pruneUnused(keeping: ["v1.1.0"])
+        #expect(bundles.installed("v1.0.0") == nil)
+        #expect(bundles.installed("v1.1.0") != nil)
+    }
 }
 
 @Suite struct DiskTests {

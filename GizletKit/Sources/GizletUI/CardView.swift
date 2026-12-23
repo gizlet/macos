@@ -483,7 +483,7 @@ struct CardPickView: View {
                     if let disk, card.isGizletCard(disk) {
                         Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(disk) }
                             .help(card.systemSource(for: disk).map { l("Writes Gizlet OS \($0.tag) and keeps the apps, saves and settings.", "写入质子 OS \($0.tag)，保留应用、存档和设置。", "Gizlet OS \($0.tag) を書き込み、アプリ、セーブデータ、設定は保持します。", "寫入質子 OS \($0.tag)，保留應用、存檔和設定。") }
-                                  ?? l("No Gizlet OS image is on this Mac yet; this page downloads the newest one while this Mac is online.", "这台 Mac 上还没有质子 OS 镜像；联网时这个页面会下载最新的镜像。", "この Mac にはまだ Gizlet OS イメージがありません。オンラインのとき、このページが最新のイメージをダウンロードします。", "這台 Mac 上還沒有質子 OS 映像檔；連網時這個頁面會下載最新的映像檔。"))
+                                  ?? l("No Gizlet OS image is on this Mac yet. Download it first under Gizlet OS or in Updates.", "这台 Mac 上还没有质子 OS 镜像。请先在「质子 OS」或「更新」中下载。", "この Mac にはまだ Gizlet OS イメージがありません。先に「Gizlet OS」または「更新」からダウンロードしてください。", "這台 Mac 上還沒有質子 OS 映像檔。請先在「質子 OS」或「更新」中下載。"))
                     }
                     Button(l("Erase and Write…", "清空并写入…", "消去して書き込む…", "清空並寫入…")) {
                         card.mode = .erase
@@ -616,19 +616,24 @@ struct CardCachedBoardPicker: View {
     @Environment(\.l) private var l
     var disabled: Bool = false
 
+    private func label(for option: OSBoard, flash: FlashModel) -> String {
+        if let tag = flash.installed[option]?.releaseTag ?? flash.installedImage(for: option)?.releaseTag {
+            return "\(option.displayName) · \(tag)"
+        }
+        return "\(option.displayName) · " + l("Not downloaded", "未下载", "未ダウンロード", "未下載")
+    }
+
     var body: some View {
         let flash = model.flashModel!
         let boards = flash.eraseBoards
         let current = flash.cardBoard
         let selected = current.flatMap { boards.contains($0) ? $0 : nil } ?? boards.first
         if boards.count == 1, let only = boards.first {
-            let tag = flash.installed[only]?.releaseTag ?? flash.releases[only]?.tag ?? flash.installedImage(for: only)?.releaseTag ?? ""
-            LabeledContent(l("Image", "镜像", "イメージ", "映像檔"), value: tag.isEmpty ? only.displayName : "\(only.displayName) · \(tag)")
+            LabeledContent(l("Image", "镜像", "イメージ", "映像檔"), value: label(for: only, flash: flash))
         } else if let selected, !boards.isEmpty {
             Picker(l("Image", "镜像", "イメージ", "映像檔"), selection: Binding(get: { selected }, set: { flash.source = .cached($0) })) {
                 ForEach(boards, id: \.self) { option in
-                    let tag = flash.installed[option]?.releaseTag ?? flash.releases[option]?.tag ?? flash.installedImage(for: option)?.releaseTag ?? ""
-                    Text(tag.isEmpty ? option.displayName : "\(option.displayName) · \(tag)").tag(option)
+                    Text(label(for: option, flash: flash)).tag(option)
                 }
             }
             .disabled(disabled || flash.isBusy)
@@ -729,17 +734,17 @@ struct CardBoardSelectionPicker: View {
     }
 }
 
-/// The TF Card page's Gizlet OS image: the newest being looked for or
-/// downloaded, or which one is used and why. The page gets it by itself;
-/// offline it says so and offers to try again.
+/// The TF Card page's Gizlet OS image: uses what is already on this Mac and offers
+/// an explicit in-place update or download button when a newer release is available.
 struct CardImageStatusView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
 
     var body: some View {
         let flash = model.flashModel!
+        let board = flash.cardBoard
         let osName: String = {
-            guard let board = flash.cardBoard else {
+            guard let board else {
                 return l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")
             }
             let model = board.displayName
@@ -753,28 +758,64 @@ struct CardImageStatusView: View {
             }
         case .downloading(let tag, let system, let fraction):
             VStack(alignment: .leading, spacing: 4) {
-                Text(system ? l("Downloading the Runtime and Launcher of \(osName) \(tag)…", "正在下载\(osName) \(tag) 的 Runtime 和 Launcher…", "\(osName) \(tag) の Runtime と Launcher をダウンロード中…", "正在下載\(osName) \(tag) 的 Runtime 和 Launcher…")
-                            : l("Downloading \(osName) \(tag), the newest…", "正在下载最新的\(osName) \(tag)…", "最新の \(osName) \(tag) をダウンロード中…", "正在下載最新的\(osName) \(tag)…"))
+                HStack {
+                    Text(system ? l("Downloading the Runtime and Launcher of \(osName) \(tag)…", "正在下载\(osName) \(tag) 的 Runtime 和 Launcher…", "\(osName) \(tag) の Runtime と Launcher をダウンロード中…", "正在下載\(osName) \(tag) 的 Runtime 和 Launcher…")
+                                : l("Downloading \(osName) \(tag)…", "正在下载\(osName) \(tag)…", "\(osName) \(tag) をダウンロード中…", "正在下載\(osName) \(tag)…"))
+                    Spacer()
+                    if let board {
+                        Button(l("Cancel", "取消", "キャンセル", "取消")) {
+                            flash.cancelDownload(board)
+                        }
+                        .controlSize(.small)
+                    }
+                }
                 ProgressView(value: fraction).progressViewStyle(.linear)
             }
         case .current(let tag):
             Label(l("\(osName) \(tag), the newest, is on this Mac.", "这台 Mac 上已有最新的\(osName) \(tag)。", "最新の \(osName) \(tag) がこの Mac にあります。", "這台 Mac 上已有最新的\(osName) \(tag)。"), systemImage: "checkmark.circle")
                 .foregroundStyle(.secondary)
+        case .updateAvailable(let tag, let cached):
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                if let cached {
+                    Label(l("Using \(osName) \(cached) on this Mac · \(tag) is available",
+                            "使用本机已有的\(osName) \(cached) · 可更新到 \(tag)",
+                            "この Mac の \(osName) \(cached) を使用します · \(tag) に更新できます",
+                            "使用本機已有的\(osName) \(cached) · 可更新到 \(tag)"),
+                          systemImage: "arrow.down.circle")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Label(l("\(osName) \(tag) is not downloaded yet.",
+                            "尚未下载\(osName) \(tag)。",
+                            "\(osName) \(tag) はまだダウンロードされていません。",
+                            "尚未下載\(osName) \(tag)。"),
+                          systemImage: "arrow.down.circle")
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let board {
+                    Button(cached != nil
+                           ? l("Update to \(tag)", "更新到 \(tag)", "\(tag) に更新", "更新到 \(tag)")
+                           : l("Download \(tag)", "下载 \(tag)", "\(tag) をダウンロード", "下載 \(tag)")) {
+                        Task { await flash.download(board) }
+                    }
+                    .disabled(!flash.canDownload(board))
+                }
+            }
         case .offline(let cached, let reason):
             problem(cached.map { l("Offline: \(osName) \($0), downloaded earlier, is used. A newer one is looked for once the Gizlet site can be reached.", "离线：使用之前下载的\(osName) \($0)。能连上 Gizlet 网站时会再查询更新的版本。", "オフライン：以前ダウンロードした \(osName) \($0) を使います。Gizlet サイトに接続できるようになると、新しいものを確認します。", "離線：使用之前下載的\(osName) \($0)。能連上 Gizlet 網站時會再查詢更新的版本。") }
                     ?? l("No \(osName) image is on this Mac, and the Gizlet site cannot be reached to download one. Connect to the internet, then try again.", "这台 Mac 上没有\(osName)镜像，也连不上 Gizlet 网站下载。请连上网络后再试。", "この Mac に \(osName) イメージがなく、Gizlet サイトに接続できないためダウンロードもできません。インターネットに接続してから、もう一度お試しください。", "這台 Mac 上沒有\(osName)映像檔，也連不上 Gizlet 網站下載。請連上網路後再試。"),
-                    reason: reason)
+                    reason: reason, board: board, retryCheckOnly: true)
         case .failed(let tag, let cached, let reason):
             let newest = tag.map { "\(osName) \($0)" } ?? l("The newest \(osName)", "最新的\(osName)", "最新の \(osName)", "最新的\(osName)")
             problem(cached.map { l("\(newest) could not be downloaded, so \(osName) \($0), downloaded earlier, is used.", "\(newest) 没能下载，所以使用之前下载的\(osName) \($0)。", "\(newest) をダウンロードできなかったため、以前ダウンロードした \(osName) \($0) を使います。", "\(newest) 沒能下載，所以使用之前下載的\(osName) \($0)。") }
                     ?? l("\(newest) could not be downloaded.", "\(newest) 没能下载。", "\(newest) をダウンロードできませんでした。", "\(newest) 沒能下載。"),
-                    reason: reason)
+                    reason: reason, board: board, retryCheckOnly: false)
         case nil:
             EmptyView()
         }
     }
 
-    private func problem(_ message: String, reason: String) -> some View {
+    private func problem(_ message: String, reason: String, board: OSBoard?, retryCheckOnly: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Label(message, systemImage: "wifi.exclamationmark")
@@ -782,7 +823,13 @@ struct CardImageStatusView: View {
             }
             Spacer()
             Button(l("Try Again", "重试", "再試行", "重試")) {
-                Task { await model.flashModel.refreshCardImage(reason: "Try Again") }
+                Task {
+                    if !retryCheckOnly, let board {
+                        await model.flashModel.retryCardImageDownload(for: board)
+                    } else {
+                        await model.flashModel.refreshCardImage(reason: "Try Again")
+                    }
+                }
             }
             .disabled(model.cardModel.isBusy)
         }
@@ -1090,7 +1137,11 @@ struct CardAppsView: View {
                             CardTag(text: cardChangeText(tag, l), color: cardChangeColor(tag))
                         }
                         if card.preparingSystem { ProgressView().controlSize(.small) }
-                        if !card.supportsInbox {
+                        if pending == nil, case .downloading = model.flashModel.cardImageStatus, let board = model.flashModel.cardBoard {
+                            Button(l("Cancel", "取消", "キャンセル", "取消")) {
+                                model.flashModel.cancelDownload(board)
+                            }
+                        } else if !card.supportsInbox {
                             Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(session.disk) }
                                 .buttonStyle(.borderedProminent)
                         } else {
@@ -1101,8 +1152,15 @@ struct CardAppsView: View {
                             .help(undoHelp(systemState, l))
                         }
                     }
-                    // A newer release that did not download says why under the row, with Try Again.
-                    if pending == nil, case .failed = model.flashModel.cardImageStatus { CardImageStatusView() }
+                    // Show an in-place update/download button, failure retry, or offline notice under the row.
+                    if pending == nil {
+                        switch model.flashModel.cardImageStatus {
+                        case .updateAvailable, .failed, .offline:
+                            CardImageStatusView()
+                        default:
+                            EmptyView()
+                        }
+                    }
                 } else {
                     // No release to offer yet: it is being looked for, or why it cannot be had.
                     CardImageStatusView()

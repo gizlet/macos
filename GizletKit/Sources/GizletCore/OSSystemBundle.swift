@@ -117,6 +117,13 @@ public struct OSBundleCache: Sendable {
         }
     }
 
+    /// Removes cached bundles not in `keeping` without waiting if another install holds the lock.
+    public func pruneUnused(keeping: Set<String>) {
+        guard let descriptor = tryAcquireLock() else { return }
+        defer { releaseLock(descriptor) }
+        prune(keeping: keeping)
+    }
+
     /// Removes the bundles not in `kept`, receipt first, and what an install cut short left. Called with the lock held.
     private func prune(keeping kept: Set<String>) {
         let fm = FileManager.default
@@ -129,6 +136,17 @@ public struct OSBundleCache: Sendable {
     }
 
     static let lockName = ".lock"
+
+    private func tryAcquireLock() -> Int32? {
+        guard FileManager.default.fileExists(atPath: root.path) else { return nil }
+        let descriptor = open(root.appendingPathComponent(Self.lockName).path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { return nil }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            close(descriptor)
+            return nil
+        }
+        return descriptor
+    }
 
     /// Takes the cache's lock, waiting for another install without blocking a thread.
     private func acquireLock() async throws -> Int32 {

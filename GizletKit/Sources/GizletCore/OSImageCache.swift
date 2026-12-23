@@ -63,6 +63,31 @@ public struct OSImageCache: Sendable {
         try? FileManager.default.removeItem(at: image.url)
     }
 
+    /// Removes the board's cached image, receipt, orphaned `.img` files, and any staged `.incoming` download.
+    /// Acquires `.install.lock` non-blocking so deletion never races an active install.
+    public func remove(_ board: OSBoard) throws {
+        let files = FileManager.default
+        let folder = root.appendingPathComponent(board.id, isDirectory: true)
+        guard files.fileExists(atPath: folder.path) else { return }
+        let lock = open(folder.appendingPathComponent(".install.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard lock >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(lock) }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EBUSY) }
+        var firstError: Error?
+        let entries = try files.contentsOfDirectory(atPath: folder.path)
+        for name in entries where name != ".install.lock" {
+            let item = folder.appendingPathComponent(name)
+            do {
+                if name == "current.json" || name == ".incoming" || name.hasSuffix(".img") {
+                    try files.removeItem(at: item)
+                }
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError { throw firstError }
+    }
+
     public func install(_ release: OSImageRelease, for board: OSBoard, previousDownloads: URL? = nil,
                         progress: @escaping @Sendable (PreparePhase, UInt64, UInt64?) -> Void) async throws -> PreparedImage {
         let files = FileManager.default
