@@ -75,10 +75,11 @@ struct LogsView: View {
 /// full 128 KiB log lays out only the visible viewport, supports incremental tail
 /// appends and built-in Find (⌘F), and stays anchored to the latest lines unless
 /// the user scrolled up to read earlier history.
-private struct LogTextView: NSViewRepresentable {
+struct LogTextView: NSViewRepresentable {
     let text: String
     let revision: UInt64
     let resetCount: UInt64
+    var followOnReset: Bool = false
     let accessibilityLabel: String
 
     private static var textAttributes: [NSAttributedString.Key: Any] {
@@ -124,7 +125,7 @@ private struct LogTextView: NSViewRepresentable {
         if textView.accessibilityLabel() != accessibilityLabel {
             textView.setAccessibilityLabel(accessibilityLabel)
         }
-        context.coordinator.applyUpdate(text: text, revision: revision, resetCount: resetCount, in: scrollView)
+        context.coordinator.applyUpdate(text: text, revision: revision, resetCount: resetCount, followOnReset: followOnReset, in: scrollView)
     }
 
     @MainActor
@@ -147,7 +148,7 @@ private struct LogTextView: NSViewRepresentable {
             scheduleScrollToBottom(textView)
         }
 
-        func applyUpdate(text: String, revision: UInt64, resetCount: UInt64, in scrollView: NSScrollView) {
+        func applyUpdate(text: String, revision: UInt64, resetCount: UInt64, followOnReset: Bool, in scrollView: NSScrollView) {
             guard let textView else { return }
             if pendingInitialScroll, scrollView.bounds.height > 0 {
                 pendingInitialScroll = false
@@ -155,7 +156,7 @@ private struct LogTextView: NSViewRepresentable {
             }
             guard !hasLoaded || self.revision != revision else { return }
 
-            let shouldFollow = !hasLoaded || isNearBottom(scrollView)
+            let shouldFollow = !hasLoaded || (followOnReset && self.resetCount != resetCount) || isNearBottom(scrollView)
             let newUTF16Length = text.utf16.count
 
             if hasLoaded,

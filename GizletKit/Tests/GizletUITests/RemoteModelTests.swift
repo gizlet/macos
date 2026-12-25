@@ -928,6 +928,106 @@ final class FakeLAN: @unchecked Sendable {
         #expect(remote.transfers["sa"] == nil)
         #expect(remote.notes["sa"]?.kind == .success)
     }
+
+    @Test func silentInfoPollingUpdatesBatteryAndStorageWithoutSurfacingTransientErrors() async throws {
+        let network = FakeLAN()
+        network["10.0.8.23"] = keyA
+        let state = FakePublishServer()
+        state["battery"] = "80"
+        state["charging"] = "false"
+        state["free"] = "5000"
+        let (model, _) = try model(network) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/lan/v1/challenge"): return (200, #"{"nonce": "nonce-abcdefghijklmnop"}"#)
+            case ("POST", "/lan/v1/session"): return (200, #"{"token": "lan-token", "expires_in": 43200}"#)
+            case ("DELETE", "/lan/v1/session"): return (204, "")
+            case ("GET", "/api/apps"): return (200, #"{"programs": []}"#)
+            case ("GET", "/api/info"):
+                if state["failInfo"] == "1" {
+                    return (503, #"{"code": "unavailable", "message": "busy"}"#)
+                }
+                let battery = state["battery"] ?? "80"
+                let charging = state["charging"] ?? "false"
+                let free = state["free"] ?? "5000"
+                return (200, #"{"device": "gizlet-a1b2", "places": [], "uploads": "/u", "system": {"gizlet_os": true, "storage": [{"id": "data", "path": "/data", "fs": "ext4", "free": \#(free), "total": 8000}], "battery": {"percent": \#(battery), "charging": \#(charging)}}}"#)
+            default:
+                return (404, #"{"code": "not_found", "message": "no"}"#)
+            }
+        }
+        let remote = model.remoteModel!
+        try await eventually(10, "found") { remote.loaded && remote.found["sa"] != nil }
+        remote.open("sa")
+        try await eventually(10, "connected") { remote.connections["sa"] == .connected }
+        #expect(remote.infos["sa"]?.system?.battery == HandheldInfo.Battery(percent: 80, charging: false))
+        #expect(remote.infos["sa"]?.system?.storage.first?.free == 5000)
+
+        state["battery"] = "87"
+        state["charging"] = "true"
+        state["free"] = "4200"
+        await remote.refreshInfoSilently("sa")
+        #expect(remote.infos["sa"]?.system?.battery == HandheldInfo.Battery(percent: 87, charging: true))
+        #expect(remote.infos["sa"]?.system?.storage.first?.free == 4200)
+        #expect(remote.notes["sa"] == nil)
+
+        // Transient failure during background polling keeps the connection and previous info intact.
+        state["failInfo"] = "1"
+        await remote.refreshInfoSilently("sa")
+        #expect(remote.connections["sa"] == .connected)
+        #expect(remote.infos["sa"]?.system?.battery == HandheldInfo.Battery(percent: 87, charging: true))
+        #expect(remote.notes["sa"] == nil)
+    }
+
+    @Test func handheldLogsSupportClearCheckpointAndSourceSwitching() async throws {
+        let network = FakeLAN()
+        network["10.0.8.23"] = keyA
+        let state = FakePublishServer()
+        state["journal"] = "line 1\nline 2\n"
+        state["session"] = "[launcher] ready\n"
+        let (model, _) = try model(network) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/lan/v1/challenge"): return (200, #"{"nonce": "nonce-abcdefghijklmnop"}"#)
+            case ("POST", "/lan/v1/session"): return (200, #"{"token": "lan-token", "expires_in": 43200}"#)
+            case ("DELETE", "/lan/v1/session"): return (204, "")
+            case ("GET", "/api/info"): return (200, #"{"device": "gizlet-a1b2", "places": [], "uploads": "/u"}"#)
+            case ("GET", "/api/apps"): return (200, #"{"programs": []}"#)
+            case ("GET", "/api/logs"):
+                let unit = request.url
+                    .flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "unit" }?.value }
+                    ?? "*"
+                state["lastUnit"] = unit
+                return (200, unit == HandheldLogs.sessionUnit ? (state["session"] ?? "") : (state["journal"] ?? ""))
+            default:
+                return (404, #"{"code": "not_found", "message": "no"}"#)
+            }
+        }
+        let remote = model.remoteModel!
+        try await eventually(10, "found") { remote.loaded && remote.found["sa"] != nil }
+        remote.open("sa")
+        try await eventually(10, "connected") { remote.connections["sa"] == .connected }
+
+        await remote.loadLogs(on: "sa")
+        #expect(state["lastUnit"] == "*")
+        #expect(remote.handheldLogState(for: "sa").text == "line 1\nline 2")
+
+        // Clearing hides old lines; refreshing without new entries stays empty.
+        remote.clearLogs(on: "sa")
+        #expect(remote.handheldLogState(for: "sa").text == "")
+        await remote.loadLogs(on: "sa")
+        #expect(remote.handheldLogState(for: "sa").text == "")
+
+        // New lines emitted after clear appear alone on refresh.
+        state["journal"] = "line 1\nline 2\nline 3\nline 4\n"
+        await remote.loadLogs(on: "sa")
+        #expect(remote.handheldLogState(for: "sa").text == "line 3\nline 4")
+
+        // Switching source to `session` resets the checkpoint and loads launcher/app console output.
+        remote.setLogUnit(HandheldLogs.sessionUnit, for: "sa")
+        try await eventually(10, "session logs loaded") {
+            remote.handheldLogState(for: "sa").text == "[launcher] ready"
+        }
+        #expect(state["lastUnit"] == "session")
+        #expect(remote.handheldLogState(for: "sa").clearedSnapshot == nil)
+    }
 }
 
 private final class BinaryStoreProtocol: URLProtocol {
