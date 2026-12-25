@@ -431,11 +431,13 @@ public struct HandheldProgram: Decodable, Equatable, Identifiable, Sendable {
     /// The Store repository it came from.
     public var source: String?
     public var running: Bool?
+    /// The systemd unit name for a service, when reported by `/api/apps`.
+    public var unit: String?
     /// Installed hosted asset slot names when reported by the handheld (`installed_assets`).
     public var installedAssets: [String]?
 
     public init(id: String, name: String, version: String, kind: String = "app", color: String? = nil, size: UInt64? = nil, source: String? = nil,
-                running: Bool? = nil, installedAssets: [String]? = nil) {
+                running: Bool? = nil, unit: String? = nil, installedAssets: [String]? = nil) {
         self.id = id
         self.name = name
         self.version = version
@@ -444,11 +446,12 @@ public struct HandheldProgram: Decodable, Equatable, Identifiable, Sendable {
         self.size = size
         self.source = source
         self.running = running
+        self.unit = unit
         self.installedAssets = installedAssets
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, version, kind, color, size, source, running
+        case id, name, version, kind, color, size, source, running, unit
         case installedAssets = "installed_assets"
     }
 
@@ -462,6 +465,7 @@ public struct HandheldProgram: Decodable, Equatable, Identifiable, Sendable {
         size = try container.decodeIfPresent(UInt64.self, forKey: .size)
         source = try container.decodeIfPresent(String.self, forKey: .source)
         running = try container.decodeIfPresent(Bool.self, forKey: .running)
+        unit = try container.decodeIfPresent(String.self, forKey: .unit)
         installedAssets = try? container.decodeIfPresent([String].self, forKey: .installedAssets)
     }
 
@@ -947,9 +951,23 @@ public actor HandheldLink {
         try await read("/api/file", query: [URLQueryItem(name: "path", value: path)], limit: limit)
     }
 
-    /// Saves this boot's system journal, as text, into `destination`.
-    public func saveLog(to destination: URL) async throws {
-        try await save("/api/logs", query: [URLQueryItem(name: "unit", value: "*"), URLQueryItem(name: "download", value: "1")], to: destination, timeout: 120)
+    /// Reads the last `lines` lines of this boot's log (all units, `session`, or one unit), as text.
+    public func logs(unit: String = HandheldLogs.allUnit, lines: Int = HandheldLogs.defaultLines) async throws -> String {
+        let clamped = min(max(lines, 1), 20_000)
+        let (data, _) = try await perform("GET", "/api/logs", query: [
+            URLQueryItem(name: "unit", value: HandheldLogs.normalizeUnit(unit)),
+            URLQueryItem(name: "download", value: "1"),
+            URLQueryItem(name: "lines", value: String(clamped)),
+        ], timeout: 60)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Saves this boot's log (all units, `session`, or one unit), as text, into `destination`.
+    public func saveLog(unit: String = HandheldLogs.allUnit, to destination: URL) async throws {
+        try await save("/api/logs", query: [
+            URLQueryItem(name: "unit", value: HandheldLogs.normalizeUnit(unit)),
+            URLQueryItem(name: "download", value: "1"),
+        ], to: destination, timeout: 120)
     }
 
     /// Sends a file to `remotePath` on the handheld in parts, and returns where it went.

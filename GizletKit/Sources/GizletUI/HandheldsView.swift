@@ -187,6 +187,25 @@ extension Localizer {
         default: place.path
         }
     }
+
+    var handheldLogSourceAll: String {
+        self("All (this boot)", "全部（本次开机）", "すべて（今回の起動）", "全部（本次開機）")
+    }
+    var handheldLogSourceSession: String {
+        self("Launcher and apps (console)", "Launcher 和应用（控制台）", "Launcher とアプリ（コンソール）", "Launcher 與應用（主控台）")
+    }
+    var handheldLogSourcePower: String {
+        self("Power & sleep", "电源与休眠", "電源とスリープ", "電源與休眠")
+    }
+    var handheldLogSourceRemote: String {
+        self("Remote Connection", "远程连接", "リモート接続", "遠端連線")
+    }
+    var handheldLogSourceAi: String {
+        self("AI gateway", "AI 网关", "AI ゲートウェイ", "AI 閘道")
+    }
+    func handheldLogSourceService(_ name: String) -> String {
+        self("Service · \(name)", "服务 · \(name)", "サービス · \(name)", "服務 · \(name)")
+    }
 }
 
 extension HandheldStatus {
@@ -687,6 +706,11 @@ private struct AddressSheet: View {
 
 // MARK: One handheld
 
+private struct StatusPollKey: Equatable {
+    let id: String
+    let connected: Bool
+}
+
 private struct HandheldPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
@@ -735,6 +759,18 @@ private struct HandheldPage: View {
         }
         .task(id: device.id) {
             if remote.connections[device.id] == nil, status.isOnNetwork { remote.connect(device.id) }
+        }
+        .task(id: StatusPollKey(id: device.id, connected: remote.connections[device.id] == .connected)) {
+            guard remote.connections[device.id] == .connected else { return }
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: remote.statusPollInterval)
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled, remote.connections[device.id] == .connected else { break }
+                await remote.refreshInfoSilently(device.id)
+            }
         }
     }
 
@@ -1255,11 +1291,15 @@ private struct HandheldSystem: View {
     let device: AccountDevice
     @State private var pickingUpdate = false
     @State private var confirmingReboot = false
+    @State private var copiedLogs = false
 
     var body: some View {
         let remote = model.remoteModel!
         let system = remote.infos[device.id]?.system
         let working = remote.isBusy(device.id, "system")
+        let logState = remote.handheldLogState(for: device.id)
+        let logLoading = remote.loadingLogs.contains(device.id)
+        let logText = logState.text ?? ""
         VStack(alignment: .leading, spacing: 14) {
             Card(padding: 0, spacing: 0) {
                 infoRow(l("Model", "型号", "モデル", "型號"), system?.model ?? device.model)
@@ -1305,14 +1345,85 @@ private struct HandheldSystem: View {
                             "Runtime イメージ（.sqfs）または署名済み Launcher（.gizlet）", "Runtime 映像（.sqfs）或簽名的 Launcher（.gizlet）"))
             }
             Card {
-                Text(l("Restart and Logs", "重启与日志", "再起動とログ", "重新啟動與日誌")).font(.headline)
+                Text(l("Restart", "重启", "再起動", "重新啟動")).font(.headline)
                 HStack {
                     Button(l("Restart Launcher", "重启 Launcher", "Launcher を再起動", "重新啟動 Launcher")) { Task { await remote.power(.restartLauncher, on: device.id) } }
                     Button(l("Restart Handheld…", "重启掌机…", "携帯機を再起動…", "重新啟動掌機…")) { confirmingReboot = true }
-                    Spacer()
-                    Button(l("Save Log…", "保存日志…", "ログを保存…", "儲存日誌…")) { saveLog(remote) }.disabled(remote.isBusy(device.id, "log"))
                 }
                 .disabled(remote.isBusy(device.id, "power"))
+            }
+            Card {
+                Text(l("Log", "日志", "ログ", "日誌")).font(.headline)
+                HStack(spacing: 8) {
+                    Picker(l("Log source", "日志来源", "ログソース", "日誌來源"),
+                           selection: Binding(get: { logState.unit }, set: { copiedLogs = false; remote.setLogUnit($0, for: device.id) })) {
+                        ForEach(logSources(remote: remote, currentUnit: logState.unit), id: \.unit) { source in
+                            Text(source.label).tag(source.unit)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 260)
+                    Button(logState.text == nil
+                           ? l("Show Log", "显示日志", "ログを表示", "顯示日誌")
+                           : l("Refresh", "刷新", "更新", "重新整理")) {
+                        copiedLogs = false
+                        Task { await remote.loadLogs(on: device.id) }
+                    }
+                    .disabled(logLoading)
+                    if logState.text != nil {
+                        Button(l("Clear Logs", "清空日志", "ログを消去", "清除日誌")) {
+                            copiedLogs = false
+                            remote.clearLogs(on: device.id)
+                        }
+                        .disabled(logLoading || logText.isEmpty)
+                        Button(l("Copy Logs", "复制日志", "ログをコピー", "複製日誌")) {
+                            NSPasteboard.general.clearContents()
+                            if NSPasteboard.general.setString(logText, forType: .string) {
+                                copiedLogs = true
+                            }
+                        }
+                        .disabled(logText.isEmpty)
+                    }
+                    Spacer()
+                    if logLoading { ProgressView().controlSize(.small) }
+                    if copiedLogs {
+                        Label(l("Copied", "已复制", "コピーしました", "已複製"), systemImage: "checkmark")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button(l("Save Log…", "保存日志…", "ログを保存…", "儲存日誌…")) { saveLog(remote, unit: logState.unit) }
+                        .disabled(remote.isBusy(device.id, "log"))
+                }
+                if let error = logState.error {
+                    NoticeBox(text: error)
+                }
+                if logState.text != nil {
+                    Group {
+                        if logText.isEmpty {
+                            Text(logState.clearedSnapshot != nil
+                                 ? l("History cleared. Click Refresh to show new log lines only.",
+                                     "已清空历史日志，点击「刷新」仅显示之后的新日志。",
+                                     "履歴を消去しました。「更新」を押すと以降の新しいログのみ表示します。",
+                                     "已清空歷史日誌，點擊「重新整理」僅顯示之後的新日誌。")
+                                 : l("No log lines yet.", "暂无日志。", "ログはまだありません。", "暫無日誌。"))
+                                .font(.system(.body, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                                .padding(12)
+                        } else {
+                            LogTextView(
+                                text: logText,
+                                revision: logState.revision,
+                                resetCount: logState.resetCount,
+                                followOnReset: true,
+                                accessibilityLabel: l("Handheld log", "掌机日志", "携帯機のログ", "掌機日誌")
+                            )
+                        }
+                    }
+                    .frame(height: 320)
+                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
             }
         }
         .task(id: device.id) { await remote.loadLatestSystem() }
@@ -1333,6 +1444,26 @@ private struct HandheldSystem: View {
         }
     }
 
+    private func logSources(remote: RemoteModel, currentUnit: String) -> [(unit: String, label: String)] {
+        var list: [(unit: String, label: String)] = [
+            (HandheldLogs.allUnit, l.handheldLogSourceAll),
+            (HandheldLogs.sessionUnit, l.handheldLogSourceSession),
+            (HandheldLogs.powerUnit, l.handheldLogSourcePower),
+            (HandheldLogs.remoteUnit, l.handheldLogSourceRemote),
+            (HandheldLogs.aiUnit, l.handheldLogSourceAi),
+        ]
+        for program in remote.programs[device.id] ?? [] where program.isService {
+            let unit = HandheldLogs.serviceUnit(for: program)
+            if !list.contains(where: { $0.unit == unit }) {
+                list.append((unit, l.handheldLogSourceService(program.name)))
+            }
+        }
+        if !list.contains(where: { $0.unit == currentUnit }) {
+            list.append((currentUnit, currentUnit))
+        }
+        return list
+    }
+
     private func infoRow(_ label: String, _ value: String?) -> some View {
         HStack {
             Text(label)
@@ -1342,12 +1473,12 @@ private struct HandheldSystem: View {
         .padding(.horizontal, 16).padding(.vertical, 9)
     }
 
-    private func saveLog(_ remote: RemoteModel) {
+    private func saveLog(_ remote: RemoteModel, unit: String) {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "\(device.displayName)-journal.txt"
+        panel.nameFieldStringValue = HandheldLogs.suggestedFilename(deviceName: device.displayName, unit: unit)
         panel.allowedContentTypes = [.plainText]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task { await remote.saveLog(on: device.id, to: url) }
+        Task { await remote.saveLog(on: device.id, unit: unit, to: url) }
     }
 }
 

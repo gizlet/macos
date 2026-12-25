@@ -38,6 +38,28 @@ public final class RemoteModel {
         public var id: String { rawValue }
     }
 
+    /// The inline handheld log viewer state for one device (source unit, clear checkpoint, and rendered lines).
+    public struct HandheldLogState: Equatable, Sendable {
+        public var unit: String = HandheldLogs.allUnit
+        public var rawText: String?
+        public var clearedSnapshot: String?
+        public var text: String?
+        public var revision: UInt64 = 0
+        public var resetCount: UInt64 = 0
+        public var error: String?
+
+        public init(unit: String = HandheldLogs.allUnit, rawText: String? = nil, clearedSnapshot: String? = nil,
+                    text: String? = nil, revision: UInt64 = 0, resetCount: UInt64 = 0, error: String? = nil) {
+            self.unit = unit
+            self.rawText = rawText
+            self.clearedSnapshot = clearedSnapshot
+            self.text = text
+            self.revision = revision
+            self.resetCount = resetCount
+            self.error = error
+        }
+    }
+
     unowned let app: AppModel
     /// Makes the Bonjour browser; tests make none.
     var makeBrowser: (@escaping @Sendable ([HandheldBrowser.Service], HandheldBrowser.State) -> Void) -> HandheldBrowser? = { HandheldBrowser(onChange: $0) }
@@ -87,6 +109,12 @@ public final class RemoteModel {
     public private(set) var busy: Set<String> = []
     public private(set) var transfers: [String: Transfer] = [:]
     public var notes: [String: Note] = [:]
+    /// Per-device inline handheld log state on the System tab.
+    public private(set) var handheldLogs: [String: HandheldLogState] = [:]
+    /// Devices currently fetching inline logs from `/api/logs`.
+    public private(set) var loadingLogs: Set<String> = []
+    /// How often the visible connected Handheld page refreshes battery and storage.
+    var statusPollInterval: Duration = .seconds(15)
     /// The newest Gizlet OS release with a system update, once read.
     public private(set) var latestSystem: OSSystemBundle?
     /// Handhelds currently connected over USB Device mode (CDC-NCM relay).
@@ -100,6 +128,10 @@ public final class RemoteModel {
     private var links: [String: HandheldLink] = [:]
     /// Handhelds whose programs changed while their updates were being asked for.
     private var checkAgain: Set<String> = []
+    /// Devices with a background `/api/info` poll in flight.
+    private var pollingInfo: Set<String> = []
+    /// Monotonic generation per device for inline log fetches.
+    private var logLoads: [String: Int] = [:]
     /// The task connecting to each handheld, cancelled when its link goes.
     private var connectTasks: [String: Task<Void, Never>] = [:]
     /// Goes up for a handheld whenever its link goes, so what the old link brings back is dropped.
@@ -184,6 +216,10 @@ public final class RemoteModel {
         folders = [:]
         transfers = [:]
         notes = [:]
+        handheldLogs = [:]
+        loadingLogs = []
+        pollingInfo = []
+        logLoads = [:]
         busy = []
         selected = nil
         lastRefresh = nil
@@ -620,6 +656,10 @@ public final class RemoteModel {
         updating[id] = nil
         listings[id] = nil
         transfers[id] = nil
+        handheldLogs[id] = nil
+        loadingLogs.remove(id)
+        pollingInfo.remove(id)
+        logLoads[id] = nil
     }
 
     /// What a failed request means for the connection.
@@ -727,9 +767,11 @@ public final class RemoteModel {
         await run(id, "program:\(program.id)") { link, turn in
             try await link.uninstall(program.id)
             let list = try? await link.programs()
+            let freshInfo = try? await link.info()
             guard self.isCurrent(turn) else { return }
             self.say(id, .success, self.l("Uninstalled \(program.name).", "已卸载\(program.name)。", "\(program.name)をアンインストールしました。", "已解除安裝\(program.name)。"))
             if let list { self.show(list, on: id) }
+            if let freshInfo, self.infos[id] != freshInfo { self.infos[id] = freshInfo }
         }
     }
 
@@ -759,11 +801,13 @@ public final class RemoteModel {
             stage: self.stageReporter(turn, tracker: tracker, installingTitle: self.installingTransferTitle(label)),
             progress: self.uploadReporter(turn, tracker: tracker))
         let list = try? await link.programs()
+        let freshInfo = try? await link.info()
         guard self.isCurrent(turn) else { return }
         self.say(id, .success, installed.updated
             ? self.l("Updated \(installed.name) to \(installed.version).", "已把\(installed.name)更新到 \(installed.version)。", "\(installed.name)を \(installed.version) に更新しました。", "已把\(installed.name)更新到 \(installed.version)。")
             : self.l("Installed \(installed.name) \(installed.version).", "已安装\(installed.name) \(installed.version)。", "\(installed.name) \(installed.version) をインストールしました。", "已安裝\(installed.name) \(installed.version)。"))
         if let list { self.show(list, on: id) }
+        if let freshInfo, self.infos[id] != freshInfo { self.infos[id] = freshInfo }
     }
 
     /// Discovers regular sibling `<id>-assets-<name>.gzla` files next to a local Schema 4/5 `.gzl`
@@ -1003,6 +1047,7 @@ public final class RemoteModel {
             }
             self.show(turn, nil)
             self.showListing(try await link.list(folder), asked: folder, turn)
+            if let freshInfo = try? await link.info(), self.isCurrent(turn), self.infos[id] != freshInfo { self.infos[id] = freshInfo }
         }
     }
 
@@ -1018,6 +1063,7 @@ public final class RemoteModel {
         await run(id, "delete") { link, turn in
             try await link.delete(names.map { HandheldPath.join(folder, $0) })
             self.showListing(try await link.list(folder), asked: folder, turn)
+            if let freshInfo = try? await link.info(), self.isCurrent(turn), self.infos[id] != freshInfo { self.infos[id] = freshInfo }
         }
     }
 
@@ -1028,6 +1074,24 @@ public final class RemoteModel {
             let info = try await link.info()
             if self.isCurrent(turn) { self.infos[id] = info }
         }
+    }
+
+    /// Lightweight periodic `/api/info` refresh for the visible Handheld page: updates battery
+    /// and storage quietly without flashing busy indicators, surfacing transient errors, or
+    /// competing with active file transfers or system operations.
+    public func refreshInfoSilently(_ id: String) async {
+        guard connections[id] == .connected,
+              let link = links[id],
+              transfers[id] == nil,
+              !pollingInfo.contains(id),
+              !isBusy(id, "info"),
+              !isBusy(id, "power"),
+              !isBusy(id, "system") else { return }
+        let turn = Turn(id: id, epoch: epochs[id, default: 0], generation: generation)
+        pollingInfo.insert(id)
+        defer { pollingInfo.remove(id) }
+        guard let fresh = try? await link.info(), isCurrent(turn) else { return }
+        if infos[id] != fresh { infos[id] = fresh }
     }
 
     /// The newest Gizlet OS release with a system update, read once a run.
@@ -1132,9 +1196,86 @@ public final class RemoteModel {
         if what == .reboot { disconnect(id); selected = id }
     }
 
-    public func saveLog(on id: String, to destination: URL) async {
+    public func handheldLogState(for id: String) -> HandheldLogState {
+        handheldLogs[id] ?? HandheldLogState()
+    }
+
+    /// Switches the handheld log source (e.g. `*`, `session`, or a systemd unit), clearing any
+    /// previous source's checkpoint and immediately fetching if logs are already shown.
+    public func setLogUnit(_ unit: String, for id: String) {
+        let normalized = HandheldLogs.normalizeUnit(unit)
+        var state = handheldLogState(for: id)
+        guard state.unit != normalized else { return }
+        let wasOpen = state.text != nil
+        logLoads[id, default: 0] += 1
+        loadingLogs.remove(id)
+        state.unit = normalized
+        state.rawText = nil
+        state.clearedSnapshot = nil
+        state.error = nil
+        if wasOpen {
+            state.text = ""
+            state.revision += 1
+            state.resetCount += 1
+        }
+        handheldLogs[id] = state
+        if wasOpen {
+            Task { [weak self] in await self?.loadLogs(on: id) }
+        }
+    }
+
+    /// Fetches the last `lines` lines for the selected handheld log source, applying any
+    /// clear-history checkpoint so only newer lines appear after clearing.
+    public func loadLogs(on id: String, lines: Int = HandheldLogs.defaultLines) async {
+        guard let link = links[id] else { return }
+        let load = logLoads[id, default: 0] + 1
+        logLoads[id] = load
+        let unit = handheldLogState(for: id).unit
+        let turn = Turn(id: id, epoch: epochs[id, default: 0], generation: generation)
+        loadingLogs.insert(id)
+        defer { if logLoads[id] == load { loadingLogs.remove(id) } }
+        do {
+            let fetched = try await link.logs(unit: unit, lines: lines)
+            guard isCurrent(turn), logLoads[id] == load, handheldLogState(for: id).unit == unit else { return }
+            var state = handheldLogState(for: id)
+            state.rawText = fetched
+            state.text = HandheldLogs.afterCheckpoint(state.clearedSnapshot, current: fetched)
+            state.revision += 1
+            state.resetCount += 1
+            state.error = nil
+            handheldLogs[id] = state
+        } catch {
+            guard isCurrent(turn), logLoads[id] == load else { return }
+            if error is CancellationError { return }
+            switch error {
+            case HandheldError.unreachable, HandheldError.mismatch:
+                failed(id, error)
+            default:
+                var state = handheldLogState(for: id)
+                state.error = l.handheldError(error)
+                if state.text == nil { state.text = "" }
+                handheldLogs[id] = state
+            }
+        }
+    }
+
+    /// Clears the visible handheld log and saves the current snapshot as a checkpoint so later
+    /// refreshes only display lines emitted after the clear.
+    public func clearLogs(on id: String) {
+        var state = handheldLogState(for: id)
+        guard state.text != nil else { return }
+        state.clearedSnapshot = state.rawText ?? state.clearedSnapshot ?? ""
+        state.text = ""
+        state.revision += 1
+        state.resetCount += 1
+        state.error = nil
+        handheldLogs[id] = state
+    }
+
+    public func saveLog(on id: String, unit: String? = nil, to destination: URL) async {
+        let resolvedUnit = HandheldLogs.normalizeUnit(unit ?? handheldLogState(for: id).unit)
         await run(id, "log") { link, turn in
-            try await link.saveLog(to: destination)
+            try await link.saveLog(unit: resolvedUnit, to: destination)
             guard self.isCurrent(turn) else { return }
             self.say(id, .success, self.l("Saved the log.", "已保存日志。", "ログを保存しました。", "已儲存日誌。"))
         }

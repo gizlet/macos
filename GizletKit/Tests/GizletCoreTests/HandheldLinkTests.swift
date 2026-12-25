@@ -219,6 +219,14 @@ final class FakeLANHandheld: @unchecked Sendable {
                 let path = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "path" }?.value ?? ""
                 guard let data = files[path] else { return .json(404, #"{"code": "not_found", "message": "no such file"}"#) }
                 return RouteProtocol.Answer(status: 200, body: data)
+            case ("GET", "/api/logs"):
+                let items = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let unit = items.first { $0.name == "unit" }?.value ?? ""
+                let lines = items.first { $0.name == "lines" }?.value ?? ""
+                let download = items.first { $0.name == "download" }?.value ?? ""
+                log.append("logs:unit=\(unit),download=\(download),lines=\(lines)")
+                let text = unit == HandheldLogs.sessionUnit ? "[launcher] boot\n[app] tick\n" : "Dec 25 log line 1\nDec 25 log line 2\n"
+                return RouteProtocol.Answer(status: 200, body: Data(text.utf8))
             default:
                 return .json(404, #"{"code": "not_found", "message": "no such request"}"#)
             }
@@ -610,5 +618,44 @@ private let keyPEM = """
         #expect(legacy.runtimeSHA256 == nil)
         #expect(!legacy.needsRuntimeUpdate(bundleTag: "v0.12.2", bundleRuntimeSHA256: shaB))
         #expect(legacy.needsRuntimeUpdate(bundleTag: "v0.13.0", bundleRuntimeSHA256: shaA))
+    }
+
+    @Test func handheldLogsHelpersAndUnitRequests() async throws {
+        #expect(HandheldLogs.normalizeUnit(nil) == "*")
+        #expect(HandheldLogs.normalizeUnit("  ") == "*")
+        #expect(HandheldLogs.normalizeUnit("session") == "session")
+        #expect(HandheldLogs.serviceUnit(for: HandheldProgram(id: "io.gizlet.tailscale", name: "Tailscale", version: "1.0", kind: "service"))
+                == "gizlet-service-io.gizlet.tailscale.service")
+        #expect(HandheldLogs.serviceUnit(for: HandheldProgram(id: "io.gizlet.tailscale", name: "Tailscale", version: "1.0", kind: "service", unit: "custom.service"))
+                == "custom.service")
+        #expect(HandheldLogs.suggestedFilename(deviceName: "R36S", unit: "*") == "R36S-journal.txt")
+        #expect(HandheldLogs.suggestedFilename(deviceName: "R36S", unit: "session") == "R36S-session.txt")
+
+        #expect(HandheldLogs.afterCheckpoint(nil, current: "a\r\nb\r\n") == "a\nb")
+        #expect(HandheldLogs.afterCheckpoint("a\nb\n", current: "a\nb\n") == "")
+        #expect(HandheldLogs.afterCheckpoint("a\nb\n", current: "a\nb\nc\nd\n") == "c\nd")
+        #expect(HandheldLogs.afterCheckpoint("a\nb\nc\n", current: "b\nc\nd\ne\n") == "d\ne")
+        #expect(HandheldLogs.afterCheckpoint("x\nx\n", current: "x\nx\nx\n") == "x")
+        #expect(HandheldLogs.afterCheckpoint("line 1\nline 2\nline 3\n", current: "boot 2\n") == "boot 2")
+        #expect(HandheldLogs.afterCheckpoint("old 1\nold 2\n", current: "new 1\nnew 2\n") == "new 1\nnew 2")
+
+        let handheld = FakeLANHandheld()
+        let host = testHost()
+        let session = RouteProtocol.session(host: host, handheld.handle)
+        let link = HandheldLink(deviceID: "s1", key: keyA, base: URL(string: "https://\(host)")!, session: session) { nonce in "ticket(\(nonce))" }
+
+        let sessionLog = try await link.logs(unit: HandheldLogs.sessionUnit, lines: 250)
+        #expect(sessionLog == "[launcher] boot\n[app] tick\n")
+        #expect(handheld.hasLogged("logs:unit=session,download=1,lines=250"))
+
+        let allLog = try await link.logs()
+        #expect(allLog.contains("Dec 25 log line 2"))
+        #expect(handheld.hasLogged("logs:unit=*,download=1,lines=500"))
+
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("handheld-log-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        try await link.saveLog(unit: HandheldLogs.sessionUnit, to: temp)
+        #expect(try String(contentsOf: temp, encoding: .utf8) == "[launcher] boot\n[app] tick\n")
+        #expect(handheld.hasLogged("logs:unit=session,download=1,lines="))
     }
 }
