@@ -20,7 +20,7 @@ public enum RirGeoIp {
     }
 
     internal static let embedded: Table = {
-        guard let url = Bundle.module.url(forResource: "rir-geoip", withExtension: "bin"),
+        guard let url = resourceURL(),
               let compressed = try? Data(contentsOf: url),
               let decoded = decodeTable(compressed)
         else {
@@ -28,6 +28,19 @@ public enum RirGeoIp {
         }
         return decoded
     }()
+
+    /// Resolves `rir-geoip.bin` from `Contents/Resources/GizletKit_GizletCore.bundle` first
+    /// (supporting both Xcode archives and `scripts/dev-app.sh` bundles cleanly under codesign),
+    /// then falls back to SwiftPM's `Bundle.module` for `swift test` and bare executables.
+    private static func resourceURL() -> URL? {
+        if let resDir = Bundle.main.resourceURL {
+            let bundled = resDir.appendingPathComponent("GizletKit_GizletCore.bundle")
+            if let url = Bundle(url: bundled)?.url(forResource: "rir-geoip", withExtension: "bin") {
+                return url
+            }
+        }
+        return Bundle.module.url(forResource: "rir-geoip", withExtension: "bin")
+    }
 
     /// Returns the YYYYMMDD snapshot date recorded in the embedded RIR table header.
     public static var snapshotDate: UInt32 { embedded.snapshotDate }

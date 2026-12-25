@@ -77,6 +77,110 @@ public enum StunClient {
         return out
     }
 
+    private final class RaceState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<StunProbeResult?, Never>?
+        private var remaining: Int
+        private var fallback: StunProbeResult?
+        private var finished = false
+        private var timer: DispatchSourceTimer?
+
+        init(total: Int) {
+            self.remaining = total
+        }
+
+        func install(continuation: CheckedContinuation<StunProbeResult?, Never>, timeout: TimeInterval, cancelFlag: CancelFlag) {
+            lock.lock()
+            if finished {
+                let result = fallback
+                lock.unlock()
+                continuation.resume(returning: result)
+                return
+            }
+            self.continuation = continuation
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+            timer.schedule(deadline: .now() + timeout)
+            timer.setEventHandler { [weak self] in
+                cancelFlag.cancel()
+                self?.finishWithFallback()
+            }
+            self.timer = timer
+            lock.unlock()
+            timer.resume()
+        }
+
+        func submit(_ result: StunProbeResult?, preferred: Bool, cancelFlag: CancelFlag) {
+            var toResume: CheckedContinuation<StunProbeResult?, Never>?
+            var value: StunProbeResult?
+            lock.lock()
+            if !finished {
+                if let result {
+                    if preferred {
+                        finished = true
+                        cancelFlag.cancel()
+                        timer?.cancel()
+                        timer = nil
+                        toResume = continuation
+                        continuation = nil
+                        value = result
+                    } else if fallback == nil {
+                        fallback = result
+                    }
+                }
+            }
+            lock.unlock()
+            toResume?.resume(returning: value)
+        }
+
+        func workerFinished() {
+            var toResume: CheckedContinuation<StunProbeResult?, Never>?
+            var value: StunProbeResult?
+            lock.lock()
+            remaining -= 1
+            if !finished && remaining <= 0 {
+                finished = true
+                timer?.cancel()
+                timer = nil
+                toResume = continuation
+                continuation = nil
+                value = fallback
+            }
+            lock.unlock()
+            toResume?.resume(returning: value)
+        }
+
+        func finishWithFallback() {
+            var toResume: CheckedContinuation<StunProbeResult?, Never>?
+            var value: StunProbeResult?
+            lock.lock()
+            if !finished {
+                finished = true
+                timer?.cancel()
+                timer = nil
+                toResume = continuation
+                continuation = nil
+                value = fallback
+            }
+            lock.unlock()
+            toResume?.resume(returning: value)
+        }
+
+        func cancel() {
+            var toResume: CheckedContinuation<StunProbeResult?, Never>?
+            lock.lock()
+            if !finished {
+                finished = true
+                fallback = nil
+                timer?.cancel()
+                timer = nil
+                toResume = continuation
+                continuation = nil
+            }
+            lock.unlock()
+            toResume?.resume(returning: nil)
+        }
+    }
+
     /// Races configured STUN servers in parallel and returns the first response whose IP satisfies
     /// `isPreferred`, or falls back to the first usable public endpoint if none satisfies it.
     public static func probe(
@@ -94,54 +198,86 @@ public enum StunClient {
         timeout: TimeInterval,
         isPreferred: @escaping @Sendable (String) -> Bool
     ) async -> StunProbeResult? {
-        guard !servers.isEmpty, timeout > 0 else { return nil }
+        await probeServers(
+            servers,
+            timeout: timeout,
+            isPreferred: isPreferred,
+            resolve: { Self.resolveHost($0, port: $1) }
+        )
+    }
+
+    internal static func probeServers(
+        _ servers: [String],
+        timeout: TimeInterval,
+        isPreferred: @escaping @Sendable (String) -> Bool,
+        resolve: @escaping @Sendable (String, UInt16) -> [SocketTarget]
+    ) async -> StunProbeResult? {
+        let capped = Array(servers.prefix(maxServers))
+        guard !capped.isEmpty, timeout > 0 else { return nil }
         let deadline = Date().addingTimeInterval(timeout)
         let cancelFlag = CancelFlag()
+        let state = RaceState(total: capped.count)
 
         return await withTaskCancellationHandler {
-            await withTaskGroup(of: StunProbeResult?.self) { group in
-                for server in servers.prefix(maxServers) {
-                    group.addTask {
-                        await withCheckedContinuation { continuation in
-                            DispatchQueue.global(qos: .userInitiated).async {
-                                let result = probeOne(server: server, deadline: deadline, cancelFlag: cancelFlag)
-                                continuation.resume(returning: result)
-                            }
-                        }
+            await withCheckedContinuation { continuation in
+                state.install(continuation: continuation, timeout: timeout, cancelFlag: cancelFlag)
+                for server in capped {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        probeOne(
+                            server: server,
+                            deadline: deadline,
+                            cancelFlag: cancelFlag,
+                            isPreferred: isPreferred,
+                            resolve: resolve,
+                            state: state
+                        )
+                        state.workerFinished()
                     }
                 }
-
-                var fallback: StunProbeResult?
-                for await candidate in group {
-                    guard let result = candidate else { continue }
-                    if isPreferred(result.ip) {
-                        cancelFlag.cancel()
-                        group.cancelAll()
-                        return result
-                    }
-                    if fallback == nil {
-                        fallback = result
-                    }
-                }
-                return fallback
             }
         } onCancel: {
             cancelFlag.cancel()
+            state.cancel()
         }
     }
 
-    private static func probeOne(server: String, deadline: Date, cancelFlag: CancelFlag) -> StunProbeResult? {
-        guard !cancelFlag.isCancelled, Date() < deadline else { return nil }
-        guard let (host, port) = splitHostPort(server) else { return nil }
+    private static func probeOne(
+        server: String,
+        deadline: Date,
+        cancelFlag: CancelFlag,
+        isPreferred: @escaping @Sendable (String) -> Bool,
+        resolve: @escaping @Sendable (String, UInt16) -> [SocketTarget],
+        state: RaceState
+    ) {
+        guard !cancelFlag.isCancelled, Date() < deadline else { return }
+        guard let (host, port) = splitHostPort(server) else { return }
 
-        let targets = selectProbeTargets(resolveHost(host, port: port))
+        let targets = selectProbeTargets(resolve(host, port))
+        guard !targets.isEmpty, !cancelFlag.isCancelled, Date() < deadline else { return }
+        if targets.count == 1 {
+            if let (ip, mappedPort) = queryTarget(targets[0], deadline: deadline, cancelFlag: cancelFlag) {
+                state.submit(StunProbeResult(ip: ip, port: mappedPort, server: server), preferred: isPreferred(ip), cancelFlag: cancelFlag)
+            }
+            return
+        }
+
+        // Race IPv4 and IPv6 targets in parallel so a blackholed IPv4 path cannot starve IPv6.
+        let group = DispatchGroup()
+        let targetCancel = CancelFlag()
         for target in targets {
-            guard !cancelFlag.isCancelled, Date() < deadline else { break }
-            if let (ip, mappedPort) = queryTarget(target, deadline: deadline, cancelFlag: cancelFlag) {
-                return StunProbeResult(ip: ip, port: mappedPort, server: server)
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                if let (ip, mappedPort) = queryTarget(target, deadline: deadline, cancelFlag: cancelFlag, secondaryCancel: targetCancel) {
+                    let preferred = isPreferred(ip)
+                    if preferred { targetCancel.cancel() }
+                    state.submit(StunProbeResult(ip: ip, port: mappedPort, server: server), preferred: preferred, cancelFlag: cancelFlag)
+                }
             }
         }
-        return nil
+        let remaining = max(0, deadline.timeIntervalSinceNow)
+        _ = group.wait(timeout: .now() + remaining)
+        targetCancel.cancel()
     }
 
     private static func resolveHost(_ host: String, port: UInt16) -> [SocketTarget] {
@@ -197,7 +333,13 @@ public enum StunClient {
         return []
     }
 
-    private static func queryTarget(_ target: SocketTarget, deadline: Date, cancelFlag: CancelFlag) -> (String, UInt16)? {
+    private static func queryTarget(
+        _ target: SocketTarget,
+        deadline: Date,
+        cancelFlag: CancelFlag,
+        secondaryCancel: CancelFlag? = nil
+    ) -> (String, UInt16)? {
+        let isStopped = { cancelFlag.isCancelled || (secondaryCancel?.isCancelled ?? false) }
         let fd = socket(target.family, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -214,7 +356,7 @@ public enum StunClient {
 
         for _ in 0..<3 {
             let now = Date()
-            if cancelFlag.isCancelled || now >= deadline { break }
+            if isStopped() || now >= deadline { break }
 
             let sent = req.withUnsafeBytes { raw in
                 Darwin.send(fd, raw.baseAddress, raw.count, 0)
@@ -226,7 +368,7 @@ public enum StunClient {
 
             let stepEnd = min(now.addingTimeInterval(retransmitInterval), deadline)
             while true {
-                if cancelFlag.isCancelled { return nil }
+                if isStopped() { return nil }
                 let remaining = stepEnd.timeIntervalSinceNow
                 if remaining <= 0 { break }
 

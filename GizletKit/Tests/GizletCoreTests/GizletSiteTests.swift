@@ -300,6 +300,63 @@ private final class SiteStubProtocol: URLProtocol {
         let address = await resolver.detectAddress()
         #expect(address == SiteAddress(ip: "202.12.27.33", region: "jp"))
         #expect(Date().timeIntervalSince(started) < 0.6)
+
+        // A stalled DNS resolver on one server must NOT delay returning the winner or exceed the timeout.
+        let (winFD, winPort) = try bindLoopbackUDP()
+        defer { close(winFD) }
+        serveOnce(fd: winFD, ip: "114.114.114.114", port: 50001, delayMs: 0)
+        let dnsStart = Date()
+        let winnerDespiteStalledDNS = await StunClient.probeServers(
+            ["stalled.invalid:3478", "fast.test:\(winPort)"],
+            timeout: 2.0,
+            isPreferred: { RirGeoIp.lookup($0) != nil },
+            resolve: { host, port in
+                if host == "stalled.invalid" {
+                    Thread.sleep(forTimeInterval: 5.0)
+                    return []
+                }
+                return [StunClient.SocketTarget(family: AF_INET, host: "127.0.0.1", port: port)]
+            }
+        )
+        #expect(winnerDespiteStalledDNS?.ip == "114.114.114.114")
+        #expect(Date().timeIntervalSince(dnsStart) < 0.6)
+
+        // When all DNS resolvers stall, probeServers returns nil promptly at the timeout deadline.
+        let timeoutStart = Date()
+        let timedOut = await StunClient.probeServers(
+            ["stalled-only.invalid:3478"],
+            timeout: 0.25,
+            isPreferred: { _ in true },
+            resolve: { _, _ in
+                Thread.sleep(forTimeInterval: 5.0)
+                return []
+            }
+        )
+        #expect(timedOut == nil)
+        #expect(Date().timeIntervalSince(timeoutStart) < 0.8)
+
+        // Dual-target parallel race: an unresponsive first target never starves a working second target.
+        let (silentFD, silentPort) = try bindLoopbackUDP()
+        let (secondFD, secondPort) = try bindLoopbackUDP()
+        defer {
+            close(silentFD)
+            close(secondFD)
+        }
+        serveOnce(fd: secondFD, ip: "202.12.27.33", port: 51235, delayMs: 0)
+        let dualStart = Date()
+        let dualWinner = await StunClient.probeServers(
+            ["dualstack.test:3478"],
+            timeout: 2.0,
+            isPreferred: { RirGeoIp.lookup($0) != nil },
+            resolve: { _, _ in
+                [
+                    StunClient.SocketTarget(family: AF_INET, host: "127.0.0.1", port: silentPort),
+                    StunClient.SocketTarget(family: AF_INET, host: "127.0.0.1", port: secondPort),
+                ]
+            }
+        )
+        #expect(dualWinner?.ip == "202.12.27.33")
+        #expect(Date().timeIntervalSince(dualStart) < 0.6)
     }
 
     @Test func racesIPDoHResolversInParallelWithoutWaitingForSlowPeer() async throws {
