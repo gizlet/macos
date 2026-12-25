@@ -410,11 +410,14 @@ public final class CardModel {
         if let session, session.identity == disk.identity {
             if let board = session.layout.board ?? session.boot.board { return board }
         }
-        if let catalogBoard = boardConfigs[disk.identity]?.catalog?.detectedBoard {
-            return catalogBoard
+        if let catalogPartUUIDBoard = boardConfigs[disk.identity]?.catalog?.detectedPartUUIDBoard {
+            return catalogPartUUIDBoard
         }
         if let previewBoard = previews[disk.identity]?.board {
             return previewBoard
+        }
+        if let catalogBoard = boardConfigs[disk.identity]?.catalog?.detectedBoard {
+            return catalogBoard
         }
         if let config = boardConfigs[disk.identity] {
             return BootInfo.board(fromDTBNames: config.availableDTBs)

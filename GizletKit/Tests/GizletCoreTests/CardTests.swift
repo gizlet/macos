@@ -1149,6 +1149,16 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         try scrLpddr3.write(to: bootScrLpddr3Dir.appendingPathComponent("boot.scr"))
         #expect(BootInfo.read(volume: bootScrLpddr3Dir).board == .h700Lpddr3)
 
+        // 2b. Rootless H700 boards.json must not shadow an explicit LPDDR3 PARTUUID in boot.scr.
+        let rootlessDir = try temporaryDirectory()
+        let rootlessDtbs = rootlessDir.appendingPathComponent("dtbs", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootlessDtbs, withIntermediateDirectories: true)
+        try Data(#"{"schema_version":1,"supports_auto":false,"default_dtb":"sun50i-h700-anbernic-rg35xx-plus.dtb","boards":[{"id":"rg35xx-pro","dtb":"sun50i-h700-anbernic-rg35xx-pro.dtb","name":"Anbernic RG35XX Pro","hint":{},"root":""}]}"#.utf8)
+            .write(to: rootlessDtbs.appendingPathComponent("boards.json"))
+        try Data([0]).write(to: rootlessDtbs.appendingPathComponent("sun50i-h700-anbernic-rg35xx-pro.dtb"))
+        try scrLpddr3.write(to: rootlessDir.appendingPathComponent("boot.scr"))
+        #expect(BootInfo.read(volume: rootlessDir).board == .h700Lpddr3)
+
         // 3. DTB filenames: dtbs/ takes precedence over root, conflicting SoCs yield nil.
         let dtbDir = try temporaryDirectory()
         let nested = dtbDir.appendingPathComponent("dtbs", isDirectory: true)

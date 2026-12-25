@@ -204,16 +204,28 @@ public struct BoardCatalog: Equatable, Sendable, Codable {
         return .auto
     }
 
-    /// Canonical SoC board inferred from `boards[].root` (`PARTUUID=<sig>-...`) or board DTB filenames.
-    public var detectedBoard: OSBoard? {
+    private func scanPartUUIDs() -> (board: OSBoard?, conflict: Bool) {
         var matched = Set<OSBoard>()
         for board in boards {
             if let found = BootInfo.board(fromPARTUUIDText: board.root) {
                 matched.insert(found)
             }
         }
-        if matched.count == 1, let only = matched.first { return only }
-        if matched.count > 1 { return nil }
+        if matched.count == 1, let only = matched.first { return (only, false) }
+        return (nil, matched.count > 1)
+    }
+
+    /// Canonical SoC/memory board explicitly named by `boards[].root` (`PARTUUID=<sig>-...`),
+    /// or `nil` when absent or conflicting.
+    public var detectedPartUUIDBoard: OSBoard? {
+        scanPartUUIDs().board
+    }
+
+    /// Canonical SoC board inferred from `boards[].root` (`PARTUUID=<sig>-...`) or board DTB filenames.
+    public var detectedBoard: OSBoard? {
+        let scanned = scanPartUUIDs()
+        if let only = scanned.board { return only }
+        if scanned.conflict { return nil }
         var dtbs = boards.map(\.dtb)
         if !defaultDTB.isEmpty { dtbs.append(defaultDTB) }
         return BootInfo.board(fromDTBNames: dtbs)
@@ -670,14 +682,23 @@ public struct BootInfo: Equatable, Sendable {
     /// Detects the canonical SoC board of a mounted `GIZLETBOOT` volume from `dtbs/boards.json`,
     /// `boot.scr` `PARTUUID=`, DTB filenames, or `gizlet.log` `Machine model:`.
     public static func detectBoard(volume: URL, machineModel: String? = nil) -> OSBoard? {
-        if let boardsData = readHead(inSubdirectory: "dtbs", fileName: "boards.json", under: volume, limit: 256 << 10),
-           let catalog = try? JSONDecoder().decode(BoardCatalog.self, from: boardsData),
-           let fromCatalog = catalog.detectedBoard {
-            return fromCatalog
+        let catalog: BoardCatalog? = {
+            guard let boardsData = readHead(inSubdirectory: "dtbs", fileName: "boards.json", under: volume, limit: 256 << 10) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(BoardCatalog.self, from: boardsData)
+        }()
+        // Prefer explicit PARTUUID evidence from boards.json and boot.scr before DTB-filename inference
+        // so a rootless H700 boards.json never shadows an explicit LPDDR3 PARTUUID in boot.scr.
+        if let fromCatalogPartUUID = catalog?.detectedPartUUIDBoard {
+            return fromCatalogPartUUID
         }
         if let bootScr = readHead(volume.appendingPathComponent("boot.scr"), limit: 64 << 10),
            let fromBootScr = board(fromPARTUUIDData: bootScr) {
             return fromBootScr
+        }
+        if let fromCatalogDTBs = catalog?.detectedBoard {
+            return fromCatalogDTBs
         }
         let dtbsDir = volume.appendingPathComponent("dtbs", isDirectory: true)
         if let dtbEntries = listRegularDTBNames(in: dtbsDir),
