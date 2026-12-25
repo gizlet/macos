@@ -444,6 +444,7 @@ private struct MultiSoCFakeRelease {
         let specs: [(OSBoard, UInt32)] = [
             (.rk3326, CardLayout.diskSignature),
             (.h700, CardLayout.h700DiskSignature),
+            (.h700Lpddr3, CardLayout.h700Lpddr3DiskSignature),
             (.a133, CardLayout.a133DiskSignature),
         ]
         var boardJSONByVendor: [String: [String: String]] = [:]
@@ -580,7 +581,7 @@ private struct MultiSoCFakeRelease {
         #expect(model.cardModel.confirming == .updateSystem(a133Disk))
 
         // Erase and Write lists all three current release boards without duplicating legacy gameconsole/r36.
-        #expect(flash.eraseBoards == [.rk3326, .a133, .h700])
+        #expect(flash.eraseBoards == [.rk3326, .a133, .h700, .h700Lpddr3])
     }
 
     /// Selecting H700 or A133 when only RK3326 is cached checks metadata only and waits
@@ -1009,6 +1010,74 @@ private struct MultiSoCFakeRelease {
         #expect(flash.source == .cached(.h700))
         #expect(card.cardBoardSelection(for: h700Disk, in: h700Catalog) == .dtb("sun50i-h700-anbernic-rg40xx-h.dtb"))
         #expect(card.keepCardBoardLabel(for: h700Catalog, l) == "Keep card setting (Anbernic RG40XX H)")
+    }
+
+    /// Inserting an H700 LPDDR3 (`0x48373033`) card preserves `.h700Lpddr3` instead of flipping
+    /// to `.h700` (LPDDR4), keeps `.h700` and `.h700Lpddr3` isolated offline, preserves Start board
+    /// labels across H700 variants, and reports a memory-variant mismatch on manual switches.
+    @Test func h700Lpddr3CardPreservesMemoryVariantAndDetectsManualMismatch() async throws {
+        let root = try scratchRoot()
+        try cacheSoCImage(in: root, board: .h700, signature: CardLayout.h700DiskSignature, tag: "v0.35.1")
+        try cacheSoCImage(in: root, board: .h700Lpddr3, signature: CardLayout.h700Lpddr3DiskSignature, tag: "v0.35.1")
+        try cacheBundle(in: root, tag: "v0.35.1")
+        let (model, _) = try multiSoCModel(root, release: "v0.35.1")
+        let flash = model.flashModel!
+        let card = model.cardModel!
+        let l = Localizer(language: .english)
+
+        // Offline before loadRelease(): both H700 LPDDR4 and H700 LPDDR3 remain distinct in eraseBoards.
+        #expect(flash.eraseBoards == [.h700, .h700Lpddr3])
+
+        func makeH700VariantCard(_ bsdName: String, rootPartUUID: String, selectedDtb: String) throws -> (DiskInfo, BoardCatalog) {
+            let bootDir = root.url.appendingPathComponent("boot-\(bsdName)", isDirectory: true)
+            let dtbsDir = bootDir.appendingPathComponent("dtbs", isDirectory: true)
+            try FileManager.default.createDirectory(at: dtbsDir, withIntermediateDirectories: true)
+            let catalog = BoardCatalog(
+                supportsAuto: false,
+                defaultDTB: "sun50i-h700-anbernic-rg35xx-plus.dtb",
+                boards: [
+                    BoardOption(id: "rg35xx-plus", dtb: "sun50i-h700-anbernic-rg35xx-plus.dtb", name: "Anbernic RG35XX Plus", root: rootPartUUID),
+                    BoardOption(id: "rg35xx-pro", dtb: "sun50i-h700-anbernic-rg35xx-pro.dtb", name: "Anbernic RG35XX Pro", root: rootPartUUID),
+                ]
+            )
+            try JSONEncoder().encode(catalog).write(to: dtbsDir.appendingPathComponent("boards.json"))
+            try Data("\(selectedDtb)\n".utf8).write(to: dtbsDir.appendingPathComponent("selection.txt"))
+            try Data([0]).write(to: dtbsDir.appendingPathComponent("sun50i-h700-anbernic-rg35xx-plus.dtb"))
+            try Data([0]).write(to: dtbsDir.appendingPathComponent("sun50i-h700-anbernic-rg35xx-pro.dtb"))
+            return (makeCard(bsdName, bootVolume: bootDir), catalog)
+        }
+
+        let (lpddr4Disk, lpddr4Catalog) = try makeH700VariantCard("disk41", rootPartUUID: "PARTUUID=48373030-02", selectedDtb: "sun50i-h700-anbernic-rg35xx-pro.dtb")
+        let (lpddr3Disk, lpddr3Catalog) = try makeH700VariantCard("disk42", rootPartUUID: "PARTUUID=48373033-02", selectedDtb: "sun50i-h700-anbernic-rg35xx-pro.dtb")
+        flash.disksChanged([lpddr4Disk, lpddr3Disk])
+
+        // 1. Select LPDDR3 card: defaults to .h700Lpddr3, no mismatch.
+        flash.selection = lpddr3Disk.bsdName
+        card.resetUpdateBoardIfDiskChanged(lpddr3Disk)
+        await card.loadPreview(lpddr3Disk)
+        #expect(card.detectedCardBoard(for: lpddr3Disk) == .h700Lpddr3)
+        #expect(flash.source == .cached(.h700Lpddr3))
+        #expect(card.memoryVariantMismatch(for: lpddr3Disk) == nil)
+        #expect(card.keepCardBoardLabel(for: lpddr3Catalog, l) == "Keep card setting (Anbernic RG35XX Pro)")
+
+        // 2. Manual switch to LPDDR4 on the LPDDR3 card is allowed, preserves Start board label, and flags mismatch.
+        flash.source = .cached(.h700)
+        #expect(card.memoryVariantMismatch(for: lpddr3Disk)?.card == .h700Lpddr3)
+        #expect(card.memoryVariantMismatch(for: lpddr3Disk)?.target == .h700)
+        #expect(card.keepCardBoardLabel(for: lpddr4Catalog, l) == "Keep card setting (Anbernic RG35XX Pro)")
+
+        // 3. Switch to LPDDR4 card: defaults to .h700, no mismatch.
+        flash.selection = lpddr4Disk.bsdName
+        card.resetUpdateBoardIfDiskChanged(lpddr4Disk)
+        await card.loadPreview(lpddr4Disk)
+        #expect(card.detectedCardBoard(for: lpddr4Disk) == .h700)
+        #expect(flash.source == .cached(.h700))
+        #expect(card.memoryVariantMismatch(for: lpddr4Disk) == nil)
+
+        // 4. Deleting cached LPDDR3 never falls back to LPDDR4 via installedImage(for:).
+        try flash.deleteImage(.h700Lpddr3)
+        #expect(flash.installedImage(for: .h700Lpddr3) == nil)
+        #expect(flash.installedImage(for: .h700)?.releaseTag == "v0.35.1")
     }
 
     /// When a card's SoC is not cached locally and `releases` has not loaded yet, `loadPreview`

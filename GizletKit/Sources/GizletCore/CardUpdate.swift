@@ -505,13 +505,14 @@ struct CardUpdate {
         let bootLength = Self.sectors(cardMBR, entry: 446) * UInt64(Self.sectorSize)
         preservedBootFiles = try PreservedBootFiles.readFromFAT16(partitionStart: bootOffset, partitionBytes: bootLength, read: readCard)
 
-        // Apply the caller's chosen board selection when given. Otherwise, on same-SoC updates,
-        // preserve existing dtbs/selection.txt (or migrate legacy RK3326 force-* root flags once);
-        // on cross-SoC updates without an explicit selection, leave the target image's default intact.
-        let sameSoC = Self.u32(imageMBR, 440) == Self.u32(cardMBR, 440)
+        // Apply the caller's chosen board selection when given. Otherwise, on same-DTB-family updates
+        // (including H700 LPDDR4 ↔ H700 LPDDR3), preserve existing dtbs/selection.txt (or migrate
+        // legacy RK3326 force-* root flags once); on cross-SoC updates without an explicit selection,
+        // leave the target image's default intact.
+        let sameDTBFamily = CardLayout.sharesStartBoards(Self.u32(imageMBR, 440), Self.u32(cardMBR, 440))
         let effectiveSelection: BoardSelection? = {
             if let boardSelection { return boardSelection }
-            guard sameSoC else { return nil }
+            guard sameDTBFamily else { return nil }
             if let existing = try? FATRootReader.file("dtbs/selection.txt", partitionStart: bootOffset,
                                                       partitionBytes: bootLength, limit: 4096, read: readCard) {
                 let text = String(decoding: existing.prefix(512), as: UTF8.self)

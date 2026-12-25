@@ -595,8 +595,8 @@ import Testing
             return copy
         }
 
-        // Same-SoC updates succeed on A133 and H700 while preserving the data partition.
-        for sig in [CardLayout.a133DiskSignature, CardLayout.h700DiskSignature] {
+        // Same-SoC updates succeed on A133, H700 (LPDDR4), and H700 (LPDDR3) while preserving the data partition.
+        for sig in [CardLayout.a133DiskSignature, CardLayout.h700DiskSignature, CardLayout.h700Lpddr3DiskSignature] {
             var newImage = withSignature(image(), sig)
             var card = newImage
             card.append(Data(repeating: 0xda, count: 1 << 20))
@@ -635,5 +635,19 @@ import Testing
         let layoutCross2 = try CardLayout.read(readCross2)
         let selCross2 = try #require(try FATRootReader.file("dtbs/selection.txt", partitionStart: layoutCross2.bootStart, partitionBytes: layoutCross2.bootBytes, read: readCross2))
         #expect(String(decoding: selCross2, as: UTF8.self) == "sun50i-h700-anbernic-rg40xx-h.dtb\n")
+
+        // Switching between H700 LPDDR4 (0x48373030) and H700 LPDDR3 (0x48373033) without an
+        // explicit boardSelection updates the MBR disk signature while preserving dtbs/selection.txt.
+        var h700Lpddr4Card = withSignature(imageWithDtbs(selection: "sun50i-h700-anbernic-rg35xx-pro.dtb\n"), CardLayout.h700DiskSignature)
+        h700Lpddr4Card.append(Data(repeating: 0x6e, count: 1 << 20))
+        setInteger(4096, at: 490, in: &h700Lpddr4Card, bytes: 4)
+        let h700Lpddr3Image = withSignature(imageWithDtbs(selection: "sun50i-h700-anbernic-rg35xx-plus.dtb\n"), CardLayout.h700Lpddr3DiskSignature)
+        let h700VariantResult = try update(h700Lpddr3Image, card: h700Lpddr4Card, in: directory)
+        #expect(h700VariantResult[440..<444] == h700Lpddr3Image[440..<444])
+        #expect(h700VariantResult[dataOffset...] == h700Lpddr4Card[dataOffset...])
+        let readVariant: (UInt64, Int) throws -> Data = { off, cnt in Data(h700VariantResult[Int(off)..<min(h700VariantResult.count, Int(off) + cnt)]) }
+        let layoutVariant = try CardLayout.read(readVariant)
+        let selVariant = try #require(try FATRootReader.file("dtbs/selection.txt", partitionStart: layoutVariant.bootStart, partitionBytes: layoutVariant.bootBytes, read: readVariant))
+        #expect(String(decoding: selVariant, as: UTF8.self) == "sun50i-h700-anbernic-rg35xx-pro.dtb\n")
     }
 }

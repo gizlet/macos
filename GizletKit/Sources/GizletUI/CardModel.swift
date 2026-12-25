@@ -410,11 +410,14 @@ public final class CardModel {
         if let session, session.identity == disk.identity {
             if let board = session.layout.board ?? session.boot.board { return board }
         }
-        if let catalogBoard = boardConfigs[disk.identity]?.catalog?.detectedBoard {
-            return catalogBoard
+        if let catalogPartUUIDBoard = boardConfigs[disk.identity]?.catalog?.detectedPartUUIDBoard {
+            return catalogPartUUIDBoard
         }
         if let previewBoard = previews[disk.identity]?.board {
             return previewBoard
+        }
+        if let catalogBoard = boardConfigs[disk.identity]?.catalog?.detectedBoard {
+            return catalogBoard
         }
         if let config = boardConfigs[disk.identity] {
             return BootInfo.board(fromDTBNames: config.availableDTBs)
@@ -1742,17 +1745,30 @@ public final class CardModel {
         }
     }
 
-    /// The card's current Start board selection if it belongs to `catalog`'s SoC and is valid
-    /// in `catalog` (or a custom DTB on a same-SoC card when `allowCustom` is true).
+    /// Returns the card's board and the selected target board when updating between two incompatible
+    /// memory variants of the same SoC family (e.g. H700 LPDDR4 ↔ H700 LPDDR3); `nil` otherwise.
+    public func memoryVariantMismatch(for disk: DiskInfo? = nil) -> (card: OSBoard, target: OSBoard)? {
+        guard let activeDisk = disk ?? session?.disk ?? flash.selectedDisk,
+              let cardBoard = detectedCardBoard(for: activeDisk)?.canonical,
+              let targetBoard = systemBoard(for: activeDisk)?.canonical,
+              cardBoard != targetBoard,
+              cardBoard.dtbFamily == targetBoard.dtbFamily else {
+            return nil
+        }
+        return (cardBoard, targetBoard)
+    }
+
+    /// The card's current Start board selection if it belongs to `catalog`'s DTB family and is valid
+    /// in `catalog` (or a custom DTB on a same-DTB-family card when `allowCustom` is true).
     public func cardBoardSelection(for disk: DiskInfo?, in catalog: BoardCatalog, allowCustom: Bool = false) -> BoardSelection? {
         guard let disk, let config = boardConfigs[disk.identity], config.invalidToken == nil else { return nil }
-        let cardSoC = detectedCardBoard(for: disk)?.canonical
-        let targetSoC: OSBoard? = {
-            if let catalogBoard = catalog.detectedBoard { return catalogBoard.canonical }
+        let cardFamily = detectedCardBoard(for: disk)?.dtbFamily
+        let targetFamily: OSBoard? = {
+            if let catalogBoard = catalog.detectedBoard { return catalogBoard.dtbFamily }
             if mode == .erase, case .file = flash.source { return nil }
-            return flash.cardBoard?.canonical
+            return flash.cardBoard?.dtbFamily
         }()
-        if let cardSoC, let targetSoC, cardSoC != targetSoC {
+        if let cardFamily, let targetFamily, cardFamily != targetFamily {
             return nil
         }
         switch config.selection {

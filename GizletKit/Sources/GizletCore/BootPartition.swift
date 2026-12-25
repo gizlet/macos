@@ -18,8 +18,10 @@ public struct CardLayout: Equatable, Sendable {
     public static let diskSignature: UInt32 = 0x3633_5030
     /// Rockchip RK3566 (Anbernic RG353 family) MBR disk signature.
     public static let rk3566DiskSignature: UInt32 = 0x3335_3636
-    /// Allwinner H700 MBR disk signature.
+    /// Allwinner H700 (LPDDR4) MBR disk signature.
     public static let h700DiskSignature: UInt32 = 0x4837_3030
+    /// Allwinner H700 (LPDDR3) MBR disk signature.
+    public static let h700Lpddr3DiskSignature: UInt32 = 0x4837_3033
     /// Allwinner A133 / A133P MBR disk signature.
     public static let a133DiskSignature: UInt32 = 0x4131_3333
 
@@ -28,6 +30,7 @@ public struct CardLayout: Equatable, Sendable {
         diskSignature: .rk3326,
         rk3566DiskSignature: .rk3566,
         h700DiskSignature: .h700,
+        h700Lpddr3DiskSignature: .h700Lpddr3,
         a133DiskSignature: .a133,
     ]
 
@@ -37,6 +40,14 @@ public struct CardLayout: Equatable, Sendable {
 
     public static func isKnownDiskSignature(_ signature: UInt32) -> Bool {
         knownDiskSignatures[signature] != nil
+    }
+
+    /// Whether two MBR disk signatures share the same `dtbs/` board family (so `dtbs/selection.txt`
+    /// stays valid across updates between them, such as H700 LPDDR4 ↔ H700 LPDDR3).
+    public static func sharesStartBoards(_ lhs: UInt32, _ rhs: UInt32) -> Bool {
+        if lhs == rhs { return true }
+        guard let left = board(forDiskSignature: lhs), let right = board(forDiskSignature: rhs) else { return false }
+        return left.dtbFamily == right.dtbFamily
     }
 
     public var diskSignature: UInt32
@@ -193,16 +204,28 @@ public struct BoardCatalog: Equatable, Sendable, Codable {
         return .auto
     }
 
-    /// Canonical SoC board inferred from `boards[].root` (`PARTUUID=<sig>-...`) or board DTB filenames.
-    public var detectedBoard: OSBoard? {
+    private func scanPartUUIDs() -> (board: OSBoard?, conflict: Bool) {
         var matched = Set<OSBoard>()
         for board in boards {
             if let found = BootInfo.board(fromPARTUUIDText: board.root) {
                 matched.insert(found)
             }
         }
-        if matched.count == 1, let only = matched.first { return only }
-        if matched.count > 1 { return nil }
+        if matched.count == 1, let only = matched.first { return (only, false) }
+        return (nil, matched.count > 1)
+    }
+
+    /// Canonical SoC/memory board explicitly named by `boards[].root` (`PARTUUID=<sig>-...`),
+    /// or `nil` when absent or conflicting.
+    public var detectedPartUUIDBoard: OSBoard? {
+        scanPartUUIDs().board
+    }
+
+    /// Canonical SoC board inferred from `boards[].root` (`PARTUUID=<sig>-...`) or board DTB filenames.
+    public var detectedBoard: OSBoard? {
+        let scanned = scanPartUUIDs()
+        if let only = scanned.board { return only }
+        if scanned.conflict { return nil }
         var dtbs = boards.map(\.dtb)
         if !defaultDTB.isEmpty { dtbs.append(defaultDTB) }
         return BootInfo.board(fromDTBNames: dtbs)
@@ -659,14 +682,23 @@ public struct BootInfo: Equatable, Sendable {
     /// Detects the canonical SoC board of a mounted `GIZLETBOOT` volume from `dtbs/boards.json`,
     /// `boot.scr` `PARTUUID=`, DTB filenames, or `gizlet.log` `Machine model:`.
     public static func detectBoard(volume: URL, machineModel: String? = nil) -> OSBoard? {
-        if let boardsData = readHead(inSubdirectory: "dtbs", fileName: "boards.json", under: volume, limit: 256 << 10),
-           let catalog = try? JSONDecoder().decode(BoardCatalog.self, from: boardsData),
-           let fromCatalog = catalog.detectedBoard {
-            return fromCatalog
+        let catalog: BoardCatalog? = {
+            guard let boardsData = readHead(inSubdirectory: "dtbs", fileName: "boards.json", under: volume, limit: 256 << 10) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(BoardCatalog.self, from: boardsData)
+        }()
+        // Prefer explicit PARTUUID evidence from boards.json and boot.scr before DTB-filename inference
+        // so a rootless H700 boards.json never shadows an explicit LPDDR3 PARTUUID in boot.scr.
+        if let fromCatalogPartUUID = catalog?.detectedPartUUIDBoard {
+            return fromCatalogPartUUID
         }
         if let bootScr = readHead(volume.appendingPathComponent("boot.scr"), limit: 64 << 10),
            let fromBootScr = board(fromPARTUUIDData: bootScr) {
             return fromBootScr
+        }
+        if let fromCatalogDTBs = catalog?.detectedBoard {
+            return fromCatalogDTBs
         }
         let dtbsDir = volume.appendingPathComponent("dtbs", isDirectory: true)
         if let dtbEntries = listRegularDTBNames(in: dtbsDir),

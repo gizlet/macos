@@ -1076,6 +1076,7 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
             (CardLayout.diskSignature, OSBoard.rk3326),
             (CardLayout.rk3566DiskSignature, OSBoard.rk3566),
             (CardLayout.h700DiskSignature, OSBoard.h700),
+            (CardLayout.h700Lpddr3DiskSignature, OSBoard.h700Lpddr3),
             (CardLayout.a133DiskSignature, OSBoard.a133),
             (0x5256_3634, nil),
         ] as [(UInt32, OSBoard?)] {
@@ -1087,6 +1088,16 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
             #expect(layout.diskSignature == signature)
             #expect(layout.board == expected)
         }
+        #expect(OSBoard.h700.canonical == .h700)
+        #expect(OSBoard.h700Lpddr3.canonical == .h700Lpddr3)
+        #expect(OSBoard.h700.compatibleBoards == [.h700])
+        #expect(OSBoard.h700Lpddr3.compatibleBoards == [.h700Lpddr3])
+        #expect(OSBoard.h700.dtbFamily == .h700)
+        #expect(OSBoard.h700Lpddr3.dtbFamily == .h700)
+        #expect(OSBoard.h700.displayName == "H700 LPDDR4")
+        #expect(OSBoard.h700Lpddr3.displayName == "H700 LPDDR3")
+        #expect(CardLayout.sharesStartBoards(CardLayout.h700DiskSignature, CardLayout.h700Lpddr3DiskSignature))
+        #expect(!CardLayout.sharesStartBoards(CardLayout.h700DiskSignature, CardLayout.a133DiskSignature))
     }
 
     @Test func detectsCardSoCFromBootPartitionSignalsAndIgnoresSymlinks() throws {
@@ -1117,12 +1128,36 @@ func staged(_ id: String, size: UInt64 = 10 << 20, unpacked: UInt64 = 20 << 20, 
         )
         #expect(rk3566Catalog.detectedBoard == .rk3566)
 
+        let h700Lpddr3Dir = try temporaryDirectory()
+        let h700Lpddr3Dtbs = h700Lpddr3Dir.appendingPathComponent("dtbs", isDirectory: true)
+        try FileManager.default.createDirectory(at: h700Lpddr3Dtbs, withIntermediateDirectories: true)
+        try Data(#"{"schema_version":1,"supports_auto":false,"default_dtb":"sun50i-h700-anbernic-rg35xx-plus.dtb","boards":[{"id":"rg35xx-pro","dtb":"sun50i-h700-anbernic-rg35xx-pro.dtb","name":"Anbernic RG35XX Pro","hint":{},"root":"PARTUUID=48373033-02"}]}"#.utf8)
+            .write(to: h700Lpddr3Dtbs.appendingPathComponent("boards.json"))
+        try Data([0]).write(to: h700Lpddr3Dtbs.appendingPathComponent("sun50i-h700-anbernic-rg35xx-pro.dtb"))
+        #expect(BootInfo.read(volume: h700Lpddr3Dir).board == .h700Lpddr3)
+
         // 2. Binary U-Boot header + ASCII PARTUUID in boot.scr.
         let bootScrDir = try temporaryDirectory()
         var scr = Data([0x27, 0x05, 0x19, 0x56, 0xFF, 0xFE, 0x00, 0x80])
         scr.append(Data("setenv gizlet_root PARTUUID=48373030-02\n".utf8))
         try scr.write(to: bootScrDir.appendingPathComponent("boot.scr"))
         #expect(BootInfo.read(volume: bootScrDir).board == .h700)
+
+        let bootScrLpddr3Dir = try temporaryDirectory()
+        var scrLpddr3 = Data([0x27, 0x05, 0x19, 0x56, 0xFF, 0xFE, 0x00, 0x80])
+        scrLpddr3.append(Data("setenv gizlet_root PARTUUID=48373033-02\n".utf8))
+        try scrLpddr3.write(to: bootScrLpddr3Dir.appendingPathComponent("boot.scr"))
+        #expect(BootInfo.read(volume: bootScrLpddr3Dir).board == .h700Lpddr3)
+
+        // 2b. Rootless H700 boards.json must not shadow an explicit LPDDR3 PARTUUID in boot.scr.
+        let rootlessDir = try temporaryDirectory()
+        let rootlessDtbs = rootlessDir.appendingPathComponent("dtbs", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootlessDtbs, withIntermediateDirectories: true)
+        try Data(#"{"schema_version":1,"supports_auto":false,"default_dtb":"sun50i-h700-anbernic-rg35xx-plus.dtb","boards":[{"id":"rg35xx-pro","dtb":"sun50i-h700-anbernic-rg35xx-pro.dtb","name":"Anbernic RG35XX Pro","hint":{},"root":""}]}"#.utf8)
+            .write(to: rootlessDtbs.appendingPathComponent("boards.json"))
+        try Data([0]).write(to: rootlessDtbs.appendingPathComponent("sun50i-h700-anbernic-rg35xx-pro.dtb"))
+        try scrLpddr3.write(to: rootlessDir.appendingPathComponent("boot.scr"))
+        #expect(BootInfo.read(volume: rootlessDir).board == .h700Lpddr3)
 
         // 3. DTB filenames: dtbs/ takes precedence over root, conflicting SoCs yield nil.
         let dtbDir = try temporaryDirectory()
