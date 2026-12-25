@@ -13,12 +13,15 @@ bash "${root}/scripts/fetch-card-tool.sh"
 bash "${root}/scripts/fetch-lan.sh"
 cd "${root}/GizletKit"
 swift build -c debug --product GizletDev
-binary=$(swift build -c debug --show-bin-path)/GizletDev
+bin_dir=$(swift build -c debug --show-bin-path)
+binary="${bin_dir}/GizletDev"
+resource_bundle="${bin_dir}/GizletKit_GizletCore.bundle"
 
 app="${root}/build/dev/Gizlet Dev.app"
 rm -rf "${app}"
 mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
 cp "${binary}" "${app}/Contents/MacOS/Gizlet"
+ditto "${resource_bundle}" "${app}/Contents/Resources/GizletKit_GizletCore.bundle"
 install -m 755 "${root}/build/game-host/gizlet-game-host" "${app}/Contents/MacOS/gizlet-game-host"
 install -m 755 "${root}/build/card-tool/gizlet-card" "${app}/Contents/MacOS/gizlet-card"
 # Its release is signed only by the linker, for arm64; signed here like the Xcode build does.
