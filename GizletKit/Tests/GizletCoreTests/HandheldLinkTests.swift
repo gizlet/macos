@@ -150,6 +150,7 @@ final class FakeLANHandheld: @unchecked Sendable {
 
     func expireSessions() { lock.withLock { sessions = [] } }
     var challenges: Int { lock.withLock { log.filter { $0 == "challenge" }.count } }
+    func hasLogged(_ entry: String) -> Bool { lock.withLock { log.contains(entry) } }
 
     func handle(_ request: RouteProtocol.Seen) -> RouteProtocol.Answer {
         lock.withLock {
@@ -212,6 +213,8 @@ final class FakeLANHandheld: @unchecked Sendable {
                 // As Gizlet OS does since it takes one: the origin sent is recorded with the install.
                 let recorded = asked["origin"] is [String: Any] ? #", "origin_recorded": true"# : ""
                 return .json(200, #"{"id": "io.gizlet.lights-on", "name": "Lights On", "version": "0.3.3", "kind": "game", "updated": true\#(recorded)}"#)
+            case ("POST", let reqPath) where reqPath.hasPrefix("/api/system/"):
+                return .json(200, #"{"output": "Applied update."}"#)
             case ("GET", "/api/file"):
                 let path = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "path" }?.value ?? ""
                 guard let data = files[path] else { return .json(404, #"{"code": "not_found", "message": "no such file"}"#) }
@@ -403,6 +406,54 @@ final class FakeLANHandheld: @unchecked Sendable {
             )
         }
         #expect(handheld.log.contains("POST /api/delete"))
+    }
+
+    @Test func installAndSystemUpdateReportInstallingStageBeforeApplyRequest() async throws {
+        let handheld = FakeLANHandheld()
+        let (link, _) = link(handheld)
+        let folder = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let package = folder.appendingPathComponent("demo.gzl")
+        let packageBytes = Data("gzl-bytes".utf8)
+        try packageBytes.write(to: package)
+
+        let installEvents = Tickets()
+        _ = try await link.install(
+            package, uploads: "/data/device/remote-uploads",
+            stage: { stage in
+                let prefix = stage == .uploading ? "stage:uploading" : "stage:installing"
+                let applyStarted = handheld.hasLogged("POST /api/install")
+                installEvents.add("\(prefix):apply=\(applyStarted)")
+            },
+            progress: { done, total in installEvents.add("bytes:\(done)/\(total)") }
+        )
+        #expect(installEvents.all.first == "stage:uploading:apply=false")
+        let lastBytesIndex = try #require(installEvents.all.lastIndex(of: "bytes:\(packageBytes.count)/\(packageBytes.count)"))
+        let installingIndex = try #require(installEvents.all.firstIndex(of: "stage:installing:apply=false"))
+        #expect(lastBytesIndex < installingIndex)
+        #expect(handheld.log.last == "POST /api/install")
+
+        let launcher = folder.appendingPathComponent("launcher.gizlet")
+        let launcherBytes = Data("launcher-bytes".utf8)
+        try launcherBytes.write(to: launcher)
+
+        let systemEvents = Tickets()
+        let output = try await link.updateSystem(
+            .launcher, file: launcher, uploads: "/data/device/remote-uploads",
+            stage: { stage in
+                let prefix = stage == .uploading ? "stage:uploading" : "stage:installing"
+                let applyStarted = handheld.hasLogged("POST /api/system/launcher")
+                systemEvents.add("\(prefix):apply=\(applyStarted)")
+            },
+            progress: { done, total in systemEvents.add("bytes:\(done)/\(total)") }
+        )
+        #expect(output == "Applied update.")
+        #expect(systemEvents.all.first == "stage:uploading:apply=false")
+        let sysLastBytes = try #require(systemEvents.all.lastIndex(of: "bytes:\(launcherBytes.count)/\(launcherBytes.count)"))
+        let sysInstalling = try #require(systemEvents.all.firstIndex(of: "stage:installing:apply=false"))
+        #expect(sysLastBytes < sysInstalling)
+        #expect(handheld.log.last == "POST /api/system/launcher")
     }
 
     /// A small file read into memory; one past the limit is refused, not kept.
