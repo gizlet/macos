@@ -8,7 +8,7 @@ public struct PreparedImage: Equatable, Sendable {
     public var size: UInt64
     public var sha256: String
     /// Recognized Gizlet OS card image (valid MBR boot record and a known SoC disk signature:
-    /// RK3326 `36335030`, H700 `48373030`, A133 `41313333`).
+    /// RK3326 `36335030`, RK3566 `33353636`, H700 `48373030`, H700 LPDDR3 `48373033`, A133 `41313333`).
     public var isGizletR36S: Bool
     public var releaseTag: String?
 

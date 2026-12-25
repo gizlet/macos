@@ -18,8 +18,10 @@ public struct CardLayout: Equatable, Sendable {
     public static let diskSignature: UInt32 = 0x3633_5030
     /// Rockchip RK3566 (Anbernic RG353 family) MBR disk signature.
     public static let rk3566DiskSignature: UInt32 = 0x3335_3636
-    /// Allwinner H700 MBR disk signature.
+    /// Allwinner H700 (LPDDR4) MBR disk signature.
     public static let h700DiskSignature: UInt32 = 0x4837_3030
+    /// Allwinner H700 (LPDDR3) MBR disk signature.
+    public static let h700Lpddr3DiskSignature: UInt32 = 0x4837_3033
     /// Allwinner A133 / A133P MBR disk signature.
     public static let a133DiskSignature: UInt32 = 0x4131_3333
 
@@ -28,6 +30,7 @@ public struct CardLayout: Equatable, Sendable {
         diskSignature: .rk3326,
         rk3566DiskSignature: .rk3566,
         h700DiskSignature: .h700,
+        h700Lpddr3DiskSignature: .h700Lpddr3,
         a133DiskSignature: .a133,
     ]
 
@@ -37,6 +40,14 @@ public struct CardLayout: Equatable, Sendable {
 
     public static func isKnownDiskSignature(_ signature: UInt32) -> Bool {
         knownDiskSignatures[signature] != nil
+    }
+
+    /// Whether two MBR disk signatures share the same `dtbs/` board family (so `dtbs/selection.txt`
+    /// stays valid across updates between them, such as H700 LPDDR4 ↔ H700 LPDDR3).
+    public static func sharesStartBoards(_ lhs: UInt32, _ rhs: UInt32) -> Bool {
+        if lhs == rhs { return true }
+        guard let left = board(forDiskSignature: lhs), let right = board(forDiskSignature: rhs) else { return false }
+        return left.dtbFamily == right.dtbFamily
     }
 
     public var diskSignature: UInt32

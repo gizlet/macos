@@ -98,6 +98,12 @@ struct CardConfirmationAlert: View {
                      "把\(osLabel)写入 \(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)，保留已安装的应用、用户、存档、Wi-Fi 网络和设置。打开卡时 macOS 会要求输入管理员密码。",
                      "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)に \(osLabel) を書き込みます。インストール済みのアプリ、プロフィール、セーブデータ、Wi-Fiネットワーク、設定は保持されます。カードを開くときに macOS が管理者パスワードを求めます。",
                      "把\(osLabel)寫入 \(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)，保留已安裝的應用、使用者、存檔、Wi-Fi 網路和設定。打開卡時 macOS 會要求輸入管理員密碼。")
+            if let mismatch = card.memoryVariantMismatch(for: disk) {
+                text += l("\n\nWarning: This card currently uses \(mismatch.card.displayName), while the selected image is \(mismatch.target.displayName). Writing the wrong memory variant will prevent the handheld from booting.",
+                          "\n\n注意：这张卡当前为 \(mismatch.card.displayName)，所选镜像为 \(mismatch.target.displayName)。写入错误的内存版本会导致掌机无法开机。",
+                          "\n\n注意：このカードは現在 \(mismatch.card.displayName) ですが、選択されたイメージは \(mismatch.target.displayName) です。メモリ仕様が異なるイメージを書き込むと携帯機が起動しません。",
+                          "\n\n注意：這張卡目前為 \(mismatch.card.displayName)，所選映像檔為 \(mismatch.target.displayName)。寫入錯誤的記憶體版本會導致掌機無法開機。")
+            }
         case .erase:
             text = l("Everything on \(disk.bsdName), \(l.bytes(disk.size))\(volumes), is erased and cannot be recovered. macOS asks for an administrator password to write it.",
                      "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有数据都会被清除，无法恢复。写入时 macOS 会要求输入管理员密码。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)のデータはすべて消去され、復元できません。書き込み時にmacOSが管理者パスワードを求めます。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有資料都會被清除，無法恢復。寫入時 macOS 會要求輸入管理員密碼。")
@@ -459,6 +465,15 @@ struct CardPickView: View {
             if let disk, card.isGizletCard(disk), (!flash.eraseBoards.isEmpty || flash.cardImageStatus != nil || card.eraseBoardCatalog != nil) {
                 SwiftUI.Section(l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")) {
                     CardCachedBoardPicker()
+                    if let mismatch = card.memoryVariantMismatch(for: disk) {
+                        Label(l("This card currently uses \(mismatch.card.displayName), while \(mismatch.target.displayName) is selected. Writing the wrong memory variant will prevent the handheld from booting.",
+                                "这张卡当前为 \(mismatch.card.displayName)，但当前选中的是 \(mismatch.target.displayName)。写入错误的内存版本会导致掌机无法开机。",
+                                "このカードは現在 \(mismatch.card.displayName) ですが、\(mismatch.target.displayName) が選択されています。メモリ仕様が異なるイメージを書き込むと携帯機が起動しません。",
+                                "這張卡目前為 \(mismatch.card.displayName)，但目前選取的是 \(mismatch.target.displayName)。寫入錯誤的記憶體版本會導致掌機無法開機。"),
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                     CardImageStatusView()
                     CardBoardSelectionPicker(forUpdate: true)
                 }
@@ -1136,6 +1151,15 @@ struct CardAppsView: View {
                 }
                 if pending == nil {
                     CardCachedBoardPicker(disabled: card.isBusy)
+                    if let mismatch = card.memoryVariantMismatch(for: session.disk) {
+                        Label(l("This card currently uses \(mismatch.card.displayName), while \(mismatch.target.displayName) is selected. Writing the wrong memory variant will prevent the handheld from booting.",
+                                "这张卡当前为 \(mismatch.card.displayName)，但当前选中的是 \(mismatch.target.displayName)。写入错误的内存版本会导致掌机无法开机。",
+                                "このカードは現在 \(mismatch.card.displayName) ですが、\(mismatch.target.displayName) が選択されています。メモリ仕様が異なるイメージを書き込むと携帯機が起動しません。",
+                                "這張卡目前為 \(mismatch.card.displayName)，但目前選取的是 \(mismatch.target.displayName)。寫入錯誤的記憶體版本會導致掌機無法開機。"),
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                     CardBoardSelectionPicker(forUpdate: true, disabled: card.isBusy)
                 }
                 if let to = pendingTag(pending) ?? card.offeredSystem, pending != nil || card.offersSystemUpdate {

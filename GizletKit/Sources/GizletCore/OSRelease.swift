@@ -9,11 +9,22 @@ public struct OSBoard: Hashable, Sendable {
     public static let rk3326 = OSBoard(vendor: "rockchip", model: "rk3326")!
     public static let rk3566 = OSBoard(vendor: "rockchip", model: "rk3566")!
     public static let h700 = OSBoard(vendor: "allwinner", model: "h700")!
+    public static let h700Lpddr3 = OSBoard(vendor: "allwinner", model: "h700-lpddr3")!
     public static let a133 = OSBoard(vendor: "allwinner", model: "a133")!
 
     /// Canonical SoC board (maps legacy `gameconsole/r36` and `gameconsole/r36s` to `rockchip/rk3326`).
+    /// `.h700` (LPDDR4) and `.h700Lpddr3` (LPDDR3) stay distinct because their 8 KiB SPLs are incompatible.
     public var canonical: OSBoard {
         (self == .r36 || self == .r36s) ? .rk3326 : self
+    }
+
+    /// SoC DTB family whose `dtbs/` board selection files are interchangeable (`.h700` and `.h700Lpddr3`
+    /// share the exact same kernel and DTBs, while keeping distinct `canonical` OS images).
+    public var dtbFamily: OSBoard {
+        switch canonical {
+        case .h700Lpddr3: .h700
+        default: canonical
+        }
     }
 
     /// Board IDs that share this SoC's disk signature, newest naming first.
@@ -24,8 +35,14 @@ public struct OSBoard: Hashable, Sendable {
         }
     }
 
-    /// Short uppercase SoC/board name shown in UI labels (e.g. `RK3326`, `H700`, `A133`).
-    public var displayName: String { model.uppercased() }
+    /// Short uppercase SoC/board name shown in UI labels (e.g. `RK3326`, `H700 LPDDR4`, `H700 LPDDR3`, `A133`).
+    public var displayName: String {
+        switch self {
+        case .h700: "H700 LPDDR4"
+        case .h700Lpddr3: "H700 LPDDR3"
+        default: model.uppercased()
+        }
+    }
 
     /// Preferred display and fallback order: RK3326 family first, then alphabetical by `id`.
     public static func sort(_ boards: some Sequence<OSBoard>) -> [OSBoard] {
