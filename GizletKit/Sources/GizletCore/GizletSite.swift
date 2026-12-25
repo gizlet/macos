@@ -276,11 +276,10 @@ public struct GizletSite: Equatable, Sendable {
     public static let maxMirrorsBytes = 32_768
 
     public static let dohResolvers: [URL] = [
-        URL(string: "https://doh.pub/dns-query?name=sites.gizlet.io&type=TXT")!,
-        URL(string: "https://cloudflare-dns.com/dns-query?name=sites.gizlet.io&type=TXT")!,
+        URL(string: "https://223.5.5.5/resolve?name=sites.gizlet.io&type=TXT")!,
+        URL(string: "https://1.1.1.1/dns-query?name=sites.gizlet.io&type=TXT")!,
     ]
-    public static let ipipURL = URL(string: "https://myip.ipip.net/json")!
-    public static let myipURL = URL(string: "https://api.myip.la/en?json")!
+    public static let stunTimeout: TimeInterval = 3
 
     /// Normalized `(scheme, host, port)` tuple for exact origin comparisons.
     public struct Origin: Equatable, Hashable, Sendable {
@@ -562,149 +561,6 @@ public struct GizletSite: Equatable, Sendable {
         knownRegionSet.contains(code.lowercased())
     }
 
-    private static let zhHansNameToCode: [String: String] = {
-        let locale = Locale(identifier: "zh-Hans")
-        var map: [String: String] = [:]
-        for code in knownRegionCodes {
-            if let name = locale.localizedString(forRegionCode: code.uppercased()) {
-                map[name] = code
-            }
-        }
-        return map
-    }()
-
-    private static let englishNameToCode: [String: String] = {
-        let locale = Locale(identifier: "en")
-        var map: [String: String] = [:]
-        for code in knownRegionCodes {
-            if let name = locale.localizedString(forRegionCode: code.uppercased()) {
-                map[name.lowercased()] = code
-            }
-        }
-        return map
-    }()
-
-    private static func chinaRegionCode(_ name: String) -> String? {
-        switch name {
-        case "香港", "中国香港", "香港特别行政区", "中国香港特别行政区": "hk"
-        case "澳门", "中国澳门", "澳门特别行政区", "中国澳门特别行政区": "mo"
-        case "台湾", "中国台湾", "台湾省", "中国台湾省": "tw"
-        default: nil
-        }
-    }
-
-    /// Maps an IPIP.NET Chinese or English territory name to a lowercase 2-letter ISO region code.
-    public static func ipipRegionCode(for name: String) -> String? {
-        if let code = chinaRegionCode(name) { return code }
-        switch name {
-        case "中国", "中国大陆": return "cn"
-        case "波黑", "波斯尼亚和黑塞哥维那": return "ba"
-        case "刚果民主共和国", "刚果(金)", "刚果（金）": return "cd"
-        case "刚果共和国", "刚果(布)", "刚果（布）": return "cg"
-        case "多米尼加", "多米尼加共和国": return "do"
-        case "马其顿", "北马其顿": return "mk"
-        case "巴勒斯坦", "巴勒斯坦领土": return "ps"
-        case "英属印度洋领地": return "io"
-        default: break
-        }
-        switch name.lowercased() {
-        case "china", "china mainland": return "cn"
-        case "hong kong sar china", "hong kong": return "hk"
-        case "macao sar china", "macao", "macau": return "mo"
-        case "british indian ocean territory": return "io"
-        case "south georgia & south sandwich islands": return "gs"
-        default: break
-        }
-        return zhHansNameToCode[name] ?? englishNameToCode[name.lowercased()]
-    }
-
-    /// Parses an IPIP.NET JSON response (`https://myip.ipip.net/json`).
-    public static func parseIpipResponse(_ data: Data) -> SiteAddress? {
-        struct Payload: Decodable {
-            var ip: String?
-            var location: [String]
-
-            enum CodingKeys: String, CodingKey { case ip, location }
-            init(from decoder: Decoder) throws {
-                let container = try decoder.container(keyedBy: CodingKeys.self)
-                ip = try container.decodeIfPresent(String.self, forKey: .ip)
-                location = try container.decodeIfPresent([String].self, forKey: .location) ?? []
-            }
-        }
-        struct Response: Decodable {
-            var ret: String
-            var data: Payload?
-        }
-
-        guard let response = try? JSONDecoder().decode(Response.self, from: data),
-              response.ret == "ok",
-              let payload = response.data
-        else { return nil }
-
-        let ip = payload.ip.flatMap { isValidIPAddress($0) ? $0 : nil }
-        let first = payload.location.first.flatMap(cleanCountryName)
-        let region: String?
-        if first == "中国", payload.location.count > 1,
-           let special = chinaRegionCode(payload.location[1].trimmingCharacters(in: .whitespacesAndNewlines)) {
-            region = special
-        } else {
-            region = first.flatMap(ipipRegionCode(for:))
-        }
-        return SiteAddress(ip: ip, region: region)
-    }
-
-    /// Parses a MyIP.LA JSON response (`https://api.myip.la/en?json`).
-    public static func parseMyIpResponse(_ data: Data) -> SiteAddress? {
-        struct Location: Decodable {
-            var country_code: String?
-        }
-        struct Response: Decodable {
-            var ip: String?
-            var location: Location?
-        }
-
-        guard let response = try? JSONDecoder().decode(Response.self, from: data) else { return nil }
-        let ip = response.ip.flatMap { isValidIPAddress($0) ? $0 : nil }
-        let region = response.location?.country_code.flatMap { code -> String? in
-            let lowered = code.lowercased()
-            return (lowered.utf8.count == 2 && lowered.utf8.allSatisfy { (97...122).contains($0) }) ? lowered : nil
-        }
-        return SiteAddress(ip: ip, region: region)
-    }
-
-    private static func cleanCountryName(_ name: String) -> String? {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              trimmed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
-        else { return nil }
-        return trimmed
-    }
-
-    /// Races two IP geolocation lookups in parallel; the first complete answer wins immediately,
-    /// cancelling the slower one, and falls back to the most complete partial answer if neither is complete.
-    public static func raceAddresses(
-        _ first: @escaping @Sendable () async -> SiteAddress?,
-        _ second: @escaping @Sendable () async -> SiteAddress?
-    ) async -> SiteAddress {
-        await withTaskGroup(of: SiteAddress?.self) { group in
-            group.addTask { await first() }
-            group.addTask { await second() }
-
-            var fallback = SiteAddress()
-            for await candidate in group {
-                guard let address = candidate else { continue }
-                if address.isComplete {
-                    group.cancelAll()
-                    return address
-                }
-                if address.completenessRank > fallback.completenessRank {
-                    fallback = address
-                }
-            }
-            return fallback
-        }
-    }
-
     // MARK: Network interface fingerprint
 
     /// Deterministic hash of active non-loopback network interfaces and addresses, used to invalidate
@@ -755,10 +611,11 @@ public struct SiteResolver: Sendable {
     let session: URLSession
     let networkKeyProvider: @Sendable () -> UInt64
     let now: @Sendable () -> Date
+    let addressDetector: (@Sendable () async -> SiteAddress)?
 
     private static let defaultSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 2
+        configuration.timeoutIntervalForRequest = 3
         configuration.timeoutIntervalForResource = 3
         configuration.waitsForConnectivity = false
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -771,24 +628,25 @@ public struct SiteResolver: Sendable {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         session: URLSession? = nil,
         networkKey: @escaping @Sendable () -> UInt64 = { GizletSite.currentNetworkKey() },
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        addressDetector: (@Sendable () async -> SiteAddress)? = nil
     ) {
         self.root = root
         self.environment = environment
         self.session = session ?? Self.defaultSession
         self.networkKeyProvider = networkKey
         self.now = now
+        self.addressDetector = addressDetector
     }
 
     /// Synchronously resolves the best currently cached site without hitting the network.
+    /// Keeps the last known location across network switches or offline boots until `refresh()` completes.
     public func cached() -> GizletSite {
         let preferences = SitePreferences.load(from: root)
         let mirrors = SiteMirrorTable.cached(from: root)
         GizletMirrorIP.shared.registerMirrors(mirrors)
-        let network = networkKeyProvider()
         let saved = SiteLocation.load(from: root)
-        let location = saved?.network == network ? saved : nil
-        return GizletSite.resolve(mirrors: mirrors, preferences: preferences, location: location, environment: environment)
+        return GizletSite.resolve(mirrors: mirrors, preferences: preferences, location: saved, environment: environment)
     }
 
     /// True on first launch or when no cached site/location describes this network yet,
@@ -851,12 +709,12 @@ public struct SiteResolver: Sendable {
         let sameNetworkPrevious = previousLocation?.network == network ? previousLocation : nil
         let ((mirrors, mirrorsCurrent), address) = await (mirrorsTask, addressTask)
         GizletMirrorIP.shared.registerMirrors(mirrors)
-        // When offline on a new or transient network (neither IP nor region resolved), keep the last
-        // known location until connectivity returns so the active site does not flap to the default host.
-        let fallbackPrevious = (address.ip == nil && address.region == nil) ? previousLocation : sameNetworkPrevious
+        // Keep the last known region across transient or cross-network STUN failures so the
+        // active site does not flap to gizlet.io; keep ip only when offline or on the same network.
+        let fallbackIP = (address.ip == nil && address.region == nil) ? previousLocation?.ip : sameNetworkPrevious?.ip
         let location = SiteLocation(
-            ip: address.ip ?? fallbackPrevious?.ip,
-            region: address.region ?? fallbackPrevious?.region,
+            ip: address.ip ?? fallbackIP,
+            region: address.region ?? previousLocation?.region,
             network: network,
             complete: address.ip != nil && address.region != nil && mirrorsCurrent,
             checkedAt: now()
@@ -872,29 +730,40 @@ public struct SiteResolver: Sendable {
         return cached()
     }
 
-    /// Discovers the official mirror table by querying DoH resolvers in order.
+    /// Discovers the official mirror table by racing IP-literal DoH resolvers in parallel.
     public func discoverMirrors() async -> SiteMirrorTable? {
-        for url in GizletSite.dohResolvers {
-            if let data = await fetch(url, accept: "application/dns-json"),
-               let table = SiteMirrorTable.parseDoHResponse(data) {
-                return table
+        let resolvers = GizletSite.dohResolvers
+        guard !resolvers.isEmpty else { return nil }
+        return await withTaskGroup(of: SiteMirrorTable?.self) { group in
+            for url in resolvers {
+                group.addTask {
+                    guard let data = await fetch(url, accept: "application/dns-json") else { return nil }
+                    return SiteMirrorTable.parseDoHResponse(data)
+                }
             }
+            for await candidate in group {
+                if let table = candidate {
+                    group.cancelAll()
+                    return table
+                }
+            }
+            return nil
         }
-        return nil
     }
 
-    /// Races IPIP.NET and MyIP.LA in parallel for the public IP and ISO region code.
+    /// Discovers the public IP via parallel RFC 5389 UDP STUN and maps it offline via `RirGeoIp`.
     public func detectAddress() async -> SiteAddress {
-        await GizletSite.raceAddresses(
-            {
-                guard let data = await fetch(GizletSite.ipipURL, accept: "application/json") else { return nil }
-                return GizletSite.parseIpipResponse(data)
-            },
-            {
-                guard let data = await fetch(GizletSite.myipURL, accept: "application/json") else { return nil }
-                return GizletSite.parseMyIpResponse(data)
-            }
-        )
+        if let detector = addressDetector {
+            return await detector()
+        }
+        guard let result = await StunClient.probe(
+            timeout: GizletSite.stunTimeout,
+            environment: environment,
+            isPreferred: { RirGeoIp.lookup($0) != nil }
+        ) else {
+            return SiteAddress()
+        }
+        return SiteAddress(ip: result.ip, region: RirGeoIp.lookup(result.ip))
     }
 
     private func fetch(_ url: URL, accept: String) async -> Data? {

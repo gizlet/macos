@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 @testable import GizletCore
 import Testing
@@ -7,6 +8,7 @@ private final class SiteStubProtocol: URLProtocol {
     struct Response {
         var status: Int
         var body: Data
+        var delayNs: UInt64 = 0
     }
 
     private static let lock = NSLock()
@@ -36,6 +38,8 @@ private final class SiteStubProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
+    private var cancelled = false
+
     override func startLoading() {
         let key = request.url!.absoluteString
         let stub = Self.lock.withLock { () -> Response? in
@@ -46,13 +50,23 @@ private final class SiteStubProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
             return
         }
-        let response = HTTPURLResponse(url: request.url!, statusCode: stub.status, httpVersion: "HTTP/1.1", headerFields: nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: stub.body)
-        client?.urlProtocolDidFinishLoading(self)
+        let deliver = { [weak self] in
+            guard let self, !self.cancelled else { return }
+            let response = HTTPURLResponse(url: self.request.url!, statusCode: stub.status, httpVersion: "HTTP/1.1", headerFields: nil)!
+            self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocol(self, didLoad: stub.body)
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+        if stub.delayNs > 0 {
+            DispatchQueue.global().asyncAfter(deadline: .now() + .nanoseconds(Int(stub.delayNs)), execute: deliver)
+        } else {
+            deliver()
+        }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        cancelled = true
+    }
 }
 
 @Suite(.serialized) struct GizletSiteTests {
@@ -114,75 +128,198 @@ private final class SiteStubProtocol: URLProtocol {
         }
     }
 
-    @Test func mapsIpipLocationsAndAliasesToISOCodes() {
-        let cases: [(String, String)] = [
-            (#"["中国","北京","北京","","联通"]"#, "cn"),
-            (#"["中国大陆","上海"]"#, "cn"),
-            (#"["中国香港","香港"]"#, "hk"),
-            (#"["中国","香港"]"#, "hk"),
-            (#"["中国","香港特别行政区"]"#, "hk"),
-            (#"["中国","澳门"]"#, "mo"),
-            (#"["中国澳门","澳门"]"#, "mo"),
-            (#"["台湾"]"#, "tw"),
-            (#"["中国","台湾省"]"#, "tw"),
-            (#"["日本","东京"]"#, "jp"),
-            (#"["美国","加利福尼亚"]"#, "us"),
-            (#"["波黑"]"#, "ba"),
-            (#"["刚果(金)"]"#, "cd"),
-            (#"["刚果民主共和国"]"#, "cd"),
-            (#"["刚果(布)"]"#, "cg"),
-            (#"["多米尼加"]"#, "do"),
-            (#"["马其顿"]"#, "mk"),
-            (#"["巴勒斯坦"]"#, "ps"),
-            (#"["China"]"#, "cn"),
-            (#"["United States"]"#, "us"),
-        ]
-        for (location, expected) in cases {
-            let json = #"{"ret":"ok","data":{"ip":"2001:db8::42","location":\#(location)}}"#
-            let address = GizletSite.parseIpipResponse(Data(json.utf8))
-            #expect(address?.ip == "2001:db8::42", "IP for \(location)")
-            #expect(address?.region == expected, "Region for \(location)")
+    @Test func embeddedRirTableIsValidSortedAndMatchesKnownRegions() {
+        let table = RirGeoIp.embedded
+        #expect(RirGeoIp.snapshotDate >= 20_260_101)
+        #expect(table.v4Start.count > 50_000)
+        #expect(table.v6Start.count > 10_000)
+
+        for i in 0..<table.v4Start.count {
+            #expect(table.v4Start[i] <= table.v4End[i])
+            if i > 0 { #expect(table.v4End[i - 1] < table.v4Start[i]) }
+        }
+        for i in 0..<table.v6Start.count {
+            #expect(table.v6Start[i] <= table.v6End[i])
+            if i > 0 { #expect(table.v6End[i - 1] < table.v6Start[i]) }
+        }
+        for code in table.countries {
+            #expect(code.utf8.count == 2 && code.utf8.allSatisfy { (97...122).contains($0) })
         }
 
-        // Non-ok status fails; invalid IP keeps region if valid; control chars reject country.
-        #expect(GizletSite.parseIpipResponse(Data(#"{"ret":"err","data":{"ip":"192.0.2.1","location":["中国"]}}"#.utf8)) == nil)
-        let badCountry = GizletSite.parseIpipResponse(Data(#"{"ret":"ok","data":{"ip":"203.0.113.42","location":["\u0007中国"]}}"#.utf8))
-        #expect(badCountry?.ip == "203.0.113.42")
-        #expect(badCountry?.region == nil)
+        let cases: [(String, String?)] = [
+            ("114.114.114.114", "cn"),
+            ("223.5.5.5", "cn"),
+            ("2400:3200::1", "cn"),
+            ("202.12.27.33", "jp"),
+            ("1.0.16.1", "jp"),
+            ("1.34.0.1", "tw"),
+            ("168.95.1.1", "tw"),
+            ("202.45.84.58", "hk"),
+            ("8.8.8.8", "us"),
+            ("2001:4860:4860::8888", "us"),
+            ("193.99.144.80", "de"),
+            ("::ffff:114.114.114.114", "cn"),
+            ("127.0.0.1", nil),
+            ("10.0.0.1", nil),
+            ("172.16.0.1", nil),
+            ("192.168.1.1", nil),
+            ("192.0.2.1", nil),
+            ("::1", nil),
+            ("fe80::1", nil),
+        ]
+        for (ip, expected) in cases {
+            #expect(RirGeoIp.lookup(ip) == expected, "ip=\(ip)")
+        }
+
+        #expect(RirGeoIp.decodeTable(Data()) == nil)
+        #expect(RirGeoIp.decodeTable(Data("not-zlib".utf8)) == nil)
     }
 
-    @Test func parsesMyIpLaResponses() {
-        let complete = GizletSite.parseMyIpResponse(Data(#"{"ip":"198.51.100.7","location":{"country_code":"JP"}}"#.utf8))
-        #expect(complete == SiteAddress(ip: "198.51.100.7", region: "jp"))
+    @Test func stunRoundTripsRfc5389AndFiltersPublicIPs() throws {
+        let txid: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        let resp4 = StunClient.buildBindingResponse(txid: txid, ip: "114.114.114.114", port: 54321)
+        let parsed4 = try #require(StunClient.parseBindingResponse(resp4, expectedTxid: txid))
+        #expect(parsed4.ip == "114.114.114.114")
+        #expect(parsed4.port == 54321)
 
-        let badIP = GizletSite.parseMyIpResponse(Data(#"{"ip":"not an IP","location":{"country_code":"CN"}}"#.utf8))
-        #expect(badIP == SiteAddress(ip: nil, region: "cn"))
+        let resp6 = StunClient.buildBindingResponse(txid: txid, ip: "2400:3200::1", port: 42310)
+        let parsed6 = try #require(StunClient.parseBindingResponse(resp6, expectedTxid: txid))
+        #expect(parsed6.ip == "2400:3200::1")
+        #expect(parsed6.port == 42310)
 
-        let badCode = GizletSite.parseMyIpResponse(Data(#"{"ip":"203.0.113.42","location":{"country_code":"invalid","country_name":"China"}}"#.utf8))
-        #expect(badCode == SiteAddress(ip: "203.0.113.42", region: nil))
+        // Mismatched txid and truncated packets are rejected.
+        #expect(StunClient.parseBindingResponse(resp4, expectedTxid: [UInt8](repeating: 9, count: 12)) == nil)
+        #expect(StunClient.parseBindingResponse(resp4.prefix(19), expectedTxid: txid) == nil)
+
+        // MAPPED-ADDRESS fallback when XOR-MAPPED-ADDRESS is absent.
+        var mapped: [UInt8] = [
+            0x01, 0x01, 0x00, 0x0c,
+            0x21, 0x12, 0xa4, 0x42,
+        ]
+        mapped.append(contentsOf: txid)
+        mapped.append(contentsOf: [
+            0x00, 0x01, 0x00, 0x08,
+            0x00, 0x01, 0x87, 0x07, // port 34567
+            202, 12, 27, 33,
+        ])
+        let parsedMapped = try #require(StunClient.parseBindingResponse(Data(mapped), expectedTxid: txid))
+        #expect(parsedMapped.ip == "202.12.27.33")
+        #expect(parsedMapped.port == 34567)
+
+        #expect(StunClient.isUsablePublicIP("114.114.114.114"))
+        #expect(StunClient.isUsablePublicIP("2400:3200::1"))
+        #expect(!StunClient.isUsablePublicIP("127.0.0.1"))
+        #expect(!StunClient.isUsablePublicIP("10.0.0.1"))
+        #expect(!StunClient.isUsablePublicIP("100.64.0.1"))
+        #expect(!StunClient.isUsablePublicIP("192.168.1.1"))
+        #expect(!StunClient.isUsablePublicIP("fe80::1"))
+        #expect(!StunClient.isUsablePublicIP("fc00::1"))
+
+        #expect(
+            StunClient.parseServerList("127.0.0.1:3478, [::1]:3478, stun.miwifi.com:3478, bad, :3478, a:0")
+                == ["127.0.0.1:3478", "[::1]:3478", "stun.miwifi.com:3478"]
+        )
+        #expect(StunClient.parseServerList("none").isEmpty)
+
+        let v4a = StunClient.SocketTarget(family: AF_INET, host: "198.51.100.1", port: 3478)
+        let v4b = StunClient.SocketTarget(family: AF_INET, host: "198.51.100.2", port: 3478)
+        let v4c = StunClient.SocketTarget(family: AF_INET, host: "198.51.100.3", port: 3478)
+        let v6a = StunClient.SocketTarget(family: AF_INET6, host: "2001:db8::1", port: 3478)
+        #expect(StunClient.selectProbeTargets([v4a, v4b, v6a]) == [v4a, v6a])
+        #expect(StunClient.selectProbeTargets([v6a, v4a, v4b]) == [v4a, v6a])
+        #expect(StunClient.selectProbeTargets([v4a, v4b, v4c]) == [v4a, v4b])
     }
 
-    @Test func racesAddressLookupsAndFallsBackToPartial() async {
-        // First complete answer wins without waiting for a slow peer.
-        let started = Date()
-        let winner = await GizletSite.raceAddresses(
-            {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                return SiteAddress(ip: "192.0.2.1", region: "cn")
-            },
-            {
-                SiteAddress(ip: "192.0.2.2", region: "jp")
+    @Test func racesMockStunServersAndMapsDiscoveredIPViaRirTable() async throws {
+        func bindLoopbackUDP() throws -> (Int32, UInt16) {
+            let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            #expect(fd >= 0)
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            addr.sin_port = 0
+            let bound = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
             }
-        )
-        #expect(winner == SiteAddress(ip: "192.0.2.2", region: "jp"))
-        #expect(Date().timeIntervalSince(started) < 2)
+            #expect(bound == 0)
+            var actual = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &actual) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &len)
+                }
+            }
+            return (fd, UInt16(bigEndian: actual.sin_port))
+        }
 
-        // Keeps a partial result when the other lookup fails.
-        let partial = await GizletSite.raceAddresses(
-            { SiteAddress(ip: "203.0.113.42", region: nil) },
-            { nil }
+        let (fastFD, fastPort) = try bindLoopbackUDP()
+        let (slowFD, slowPort) = try bindLoopbackUDP()
+        defer {
+            close(fastFD)
+            close(slowFD)
+        }
+
+        func serveOnce(fd: Int32, ip: String, port: UInt16, delayMs: Int) {
+            DispatchQueue.global().async {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                guard poll(&pfd, 1, 3000) > 0 else { return }
+                var buf = [UInt8](repeating: 0, count: 64)
+                var from = sockaddr_storage()
+                var fromLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let n = withUnsafeMutablePointer(to: &from) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        recvfrom(fd, &buf, buf.count, 0, sa, &fromLen)
+                    }
+                }
+                guard n >= 20 else { return }
+                if delayMs > 0 { usleep(useconds_t(delayMs * 1000)) }
+                let resp = StunClient.buildBindingResponse(txid: Array(buf[8..<20]), ip: ip, port: port)
+                _ = resp.withUnsafeBytes { raw in
+                    withUnsafePointer(to: &from) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            sendto(fd, raw.baseAddress, raw.count, 0, sa, fromLen)
+                        }
+                    }
+                }
+            }
+        }
+
+        serveOnce(fd: fastFD, ip: "202.12.27.33", port: 51234, delayMs: 0)
+        serveOnce(fd: slowFD, ip: "114.114.114.114", port: 50000, delayMs: 700)
+
+        let started = Date()
+        let root = DataRoot(url: try temporaryDirectory())
+        let resolver = SiteResolver(
+            root: root,
+            environment: [StunClient.stunServersEnvKey: "127.0.0.1:\(slowPort),127.0.0.1:\(fastPort)"],
+            session: SiteStubProtocol.session([:])
         )
-        #expect(partial == SiteAddress(ip: "203.0.113.42", region: nil))
+        let address = await resolver.detectAddress()
+        #expect(address == SiteAddress(ip: "202.12.27.33", region: "jp"))
+        #expect(Date().timeIntervalSince(started) < 0.6)
+    }
+
+    @Test func racesIPDoHResolversInParallelWithoutWaitingForSlowPeer() async throws {
+        #expect(GizletSite.dohResolvers.map(\.absoluteString) == [
+            "https://223.5.5.5/resolve?name=sites.gizlet.io&type=TXT",
+            "https://1.1.1.1/dns-query?name=sites.gizlet.io&type=TXT",
+        ])
+        let dohAli = GizletSite.dohResolvers[0].absoluteString
+        let dohCF = GizletSite.dohResolvers[1].absoluteString
+
+        let session = SiteStubProtocol.session([
+            dohAli: .init(status: 200, body: Data(#"{"Status":0,"Answer":[{"name":"sites.gizlet.io.","type":16,"data":"cn: slow.example"}]}"#.utf8), delayNs: 2_000_000_000),
+            dohCF: .init(status: 200, body: Data(#"{"Status":0,"Answer":[{"name":"sites.gizlet.io.","type":16,"data":"cn: gizlet.cc"}]}"#.utf8)),
+        ])
+        let root = DataRoot(url: try temporaryDirectory())
+        let resolver = SiteResolver(root: root, environment: [:], session: session)
+        let started = Date()
+        let table = try #require(await resolver.discoverMirrors())
+        #expect(table.host(for: "cn") == "gizlet.cc")
+        #expect(Date().timeIntervalSince(started) < 1.0)
     }
 
     @Test func parsesAndAppliesMirrorOverrideEnvVar() async throws {
@@ -217,7 +354,11 @@ private final class SiteStubProtocol: URLProtocol {
             root: root,
             environment: ["GIZLET_MIRROR": "http://127.0.0.1:8787/"],
             session: session,
-            networkKey: { 1 }
+            networkKey: { 1 },
+            addressDetector: {
+                Issue.record("GIZLET_MIRROR must skip STUN lookup")
+                return SiteAddress()
+            }
         )
         #expect(!resolver.needsInitialDetection())
         let site = await resolver.refresh(force: true)
@@ -262,32 +403,52 @@ private final class SiteStubProtocol: URLProtocol {
 
     @Test func cachesMirrorsAndLocationWithTTLOfflineFallbackAndNetworkChanges() async throws {
         let root = DataRoot(url: try temporaryDirectory())
-        let dohPub = GizletSite.dohResolvers[0].absoluteString
+        let dohAli = GizletSite.dohResolvers[0].absoluteString
         let dohCF = GizletSite.dohResolvers[1].absoluteString
-        let ipip = GizletSite.ipipURL.absoluteString
-        let myip = GizletSite.myipURL.absoluteString
 
-        // doh.pub fails -> falls back to cloudflare-dns.com; myip returns CN.
+        // 223.5.5.5 fails -> 1.1.1.1 wins the parallel DoH race; STUN returns CN.
         let session = SiteStubProtocol.session([
-            dohPub: .init(status: 500, body: Data()),
+            dohAli: .init(status: 500, body: Data()),
             dohCF: .init(status: 200, body: Data(#"{"Status":0,"Answer":[{"name":"sites.gizlet.io.","type":16,"data":"\"cn: gizlet.cc, jp: jp.gizlet.io\""}]}"#.utf8)),
-            ipip: .init(status: 500, body: Data()),
-            myip: .init(status: 200, body: Data(#"{"ip":"192.0.2.10","location":{"country_code":"CN"}}"#.utf8)),
         ])
 
         final class Clock: @unchecked Sendable {
             var now: Date
             var networkKey: UInt64
-            init(now: Date, networkKey: UInt64) { self.now = now; self.networkKey = networkKey }
+            var address: SiteAddress
+            init(now: Date, networkKey: UInt64, address: SiteAddress) {
+                self.now = now
+                self.networkKey = networkKey
+                self.address = address
+            }
         }
         // Whole seconds: a file's modification date set to it reads back exactly, never a moment later.
-        let state = Clock(now: Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down)), networkKey: 100)
+        let state = Clock(
+            now: Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down)),
+            networkKey: 100,
+            address: SiteAddress()
+        )
         let makeResolver = {
-            SiteResolver(root: root, environment: [:], session: session, networkKey: { state.networkKey }, now: { state.now })
+            SiteResolver(
+                root: root,
+                environment: [:],
+                session: session,
+                networkKey: { state.networkKey },
+                now: { state.now },
+                addressDetector: { state.address }
+            )
         }
 
-        // First launch needs initial detection.
+        // Cold start with no prior region and failed STUN cleanly defaults to gizlet.io.
         #expect(makeResolver().needsInitialDetection())
+        let coldFail = await makeResolver().refresh(force: false)
+        #expect(coldFail.host == "gizlet.io")
+        #expect(coldFail.effectiveRegion == nil)
+        #expect(coldFail.location?.complete == false)
+
+        // Once STUN succeeds after retry interval, resolves to cn -> gizlet.cc.
+        state.now = state.now.addingTimeInterval(35)
+        state.address = SiteAddress(ip: "114.114.114.114", region: "cn")
         let first = await makeResolver().refresh(force: false)
         #expect(first.host == "gizlet.cc")
         #expect(first.effectiveRegion == "cn")
@@ -305,24 +466,26 @@ private final class SiteStubProtocol: URLProtocol {
         #expect(cached.host == "gizlet.cc")
         #expect(SiteStubProtocol.requests.isEmpty)
 
-        // Switching network invalidates site-location.json and re-detects region while reusing fresh mirrors.txt.
+        // Switching network keeps the last known region in synchronous cached() before refresh runs,
+        // then re-detects region while reusing fresh mirrors.txt.
         state.networkKey = 200
+        #expect(makeResolver().cached().host == "gizlet.cc")
         #expect(makeResolver().needsInitialDetection())
-        var responses = SiteStubProtocol.responses
-        responses[myip] = .init(status: 200, body: Data(#"{"ip":"198.51.100.20","location":{"country_code":"JP"}}"#.utf8))
-        SiteStubProtocol.responses = responses
+        state.address = SiteAddress(ip: "202.12.27.33", region: "jp")
         let switched = await makeResolver().refresh(force: false)
         #expect(switched.host == "jp.gizlet.io")
         #expect(switched.effectiveRegion == "jp")
 
-        // Offline / refresh failure after expiry keeps the last good mirrors.txt and marks location incomplete (30s retry).
+        // Offline / refresh failure after expiry keeps the last good mirrors.txt and region, marking incomplete (30s retry).
         state.now = state.now.addingTimeInterval(61 * 60)
+        var responses = SiteStubProtocol.responses
         responses[dohCF] = .init(status: 503, body: Data())
-        responses[myip] = .init(status: 503, body: Data())
         SiteStubProtocol.responses = responses
+        state.address = SiteAddress()
         let offline = await makeResolver().refresh(force: false)
         #expect(offline.mirrors.host(for: "cn") == "gizlet.cc")
         #expect(offline.mirrors.host(for: "jp") == "jp.gizlet.io")
+        #expect(offline.effectiveRegion == "jp")
         #expect(offline.location?.complete == false)
 
         // Within 30s retry backoff, does not hit network again; after 30s, retries.
@@ -333,26 +496,23 @@ private final class SiteStubProtocol: URLProtocol {
 
         state.now = state.now.addingTimeInterval(20)
         responses[dohCF] = .init(status: 200, body: Data(#"{"Status":0,"Answer":[{"name":"sites.gizlet.io.","type":16,"data":"cn: cn2.gizlet.io"}]}"#.utf8))
-        responses[myip] = .init(status: 200, body: Data(#"{"ip":"192.0.2.30","location":{"country_code":"CN"}}"#.utf8))
         SiteStubProtocol.responses = responses
+        state.address = SiteAddress(ip: "114.114.114.114", region: "cn")
         let retried = await makeResolver().refresh(force: false)
         #expect(retried.host == "cn2.gizlet.io")
         #expect(retried.location?.complete == true)
 
-        // Switching network while offline keeps the previous region (complete: false) instead of
-        // flapping to the default host, then switches once the new network answers.
+        // Switching network while STUN fails or returns an unclassified IP keeps the previous region (complete: false)
+        // instead of flapping to gizlet.io, then switches once the new network classifies.
         state.networkKey = 300
-        responses[myip] = .init(status: 503, body: Data())
-        responses[ipip] = .init(status: 503, body: Data())
-        SiteStubProtocol.responses = responses
+        state.address = SiteAddress(ip: "192.0.2.50", region: nil)
         let offlineSwitch = await makeResolver().refresh(force: false)
         #expect(offlineSwitch.host == "cn2.gizlet.io")
         #expect(offlineSwitch.effectiveRegion == "cn")
         #expect(offlineSwitch.location?.complete == false)
 
         state.now = state.now.addingTimeInterval(35)
-        responses[myip] = .init(status: 200, body: Data(#"{"ip":"198.51.100.99","location":{"country_code":"JP"}}"#.utf8))
-        SiteStubProtocol.responses = responses
+        state.address = SiteAddress(ip: "202.12.27.33", region: "jp")
         let backOnline = await makeResolver().refresh(force: false)
         #expect(backOnline.host == "gizlet.io")
         #expect(backOnline.effectiveRegion == "jp")

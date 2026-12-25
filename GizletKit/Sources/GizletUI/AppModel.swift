@@ -340,7 +340,7 @@ public final class AppModel {
             environment["GIZLET_LANG"] = l.tag
             environment["GIZLET_SWAP_AB"] = "0"
             environment["GIZLET_PROFILE_ID"] = profile.id
-            for key in ["GIZLET_PREFIX", "GIZLET_MIRROR", "GIZLET_PAGE", "GIZLET_INPUT_CONFIG"] { environment.removeValue(forKey: key) }
+            for key in ["GIZLET_PREFIX", "GIZLET_MIRROR", "GIZLET_STUN_SERVERS", "GIZLET_PAGE", "GIZLET_INPUT_CONFIG"] { environment.removeValue(forKey: key) }
             if let path = profileStore.inputConfigPath { environment["GIZLET_INPUT_CONFIG"] = path }
             let gizletMappings = Gamepads.gizletControllerMappings()
             if !gizletMappings.isEmpty {

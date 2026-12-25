@@ -13,6 +13,9 @@ let package = Package(
     targets: [
         .target(
             name: "GizletCore",
+            resources: [
+                .copy("Resources/rir-geoip.bin"),
+            ],
             linkerSettings: [
                 .linkedFramework("DiskArbitration"),
                 .linkedFramework("IOKit"),
