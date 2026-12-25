@@ -662,7 +662,7 @@ public final class RemoteModel {
 
     /// One operation on a handheld's link: what it brings back counts only while that link is
     /// still the handheld's and the account is the same.
-    struct Turn {
+    struct Turn: Sendable {
         let id: String
         let epoch: Int
         let generation: Int
@@ -747,9 +747,17 @@ public final class RemoteModel {
                                 link: HandheldLink, turn: Turn) async throws {
         let id = turn.id
         let uploads = try await self.uploadsFolder(link, turn)
-        self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
-        defer { self.show(turn, nil) }
-        let installed = try await link.install(file, uploads: uploads, origin: origin, assets: assets, progress: self.reporter(id))
+        let label = file.lastPathComponent
+        let tracker = TransferTracker()
+        self.show(turn, Transfer(title: label, fraction: 0))
+        defer {
+            tracker.finish()
+            self.show(turn, nil)
+        }
+        let installed = try await link.install(
+            file, uploads: uploads, origin: origin, assets: assets,
+            stage: self.stageReporter(turn, tracker: tracker, installingTitle: self.installingTransferTitle(label)),
+            progress: self.uploadReporter(turn, tracker: tracker))
         let list = try? await link.programs()
         guard self.isCurrent(turn) else { return }
         self.say(id, .success, installed.updated
@@ -915,11 +923,31 @@ public final class RemoteModel {
         return info.uploads
     }
 
-    private func reporter(_ id: String) -> @Sendable (UInt64, UInt64) -> Void {
-        { done, total in
+    private func installingTransferTitle(_ name: String) -> String {
+        self.l("Installing \(name) on the handheld…", "正在掌机上安装 \(name)…", "携帯機で \(name) をインストール中…", "正在掌機上安裝 \(name)…")
+    }
+
+    private func applyingTransferTitle(_ name: String) -> String {
+        self.l("Applying \(name) on the handheld…", "正在掌机上应用 \(name)…", "携帯機で \(name) を適用中…", "正在掌機上套用 \(name)…")
+    }
+
+    private func uploadReporter(_ turn: Turn, tracker: TransferTracker) -> @Sendable (UInt64, UInt64) -> Void {
+        let id = turn.id
+        return { done, total in
+            guard tracker.canReportUpload() else { return }
             Task { @MainActor [weak self] in
-                guard self?.transfers[id] != nil else { return }
-                self?.transfers[id]?.fraction = total > 0 ? Double(done) / Double(total) : nil
+                guard let self, tracker.canReportUpload(), self.isCurrent(turn), self.transfers[id] != nil else { return }
+                self.transfers[id]?.fraction = total > 0 ? min(max(Double(done) / Double(total), 0), 1) : nil
+            }
+        }
+    }
+
+    private func stageReporter(_ turn: Turn, tracker: TransferTracker, installingTitle: String) -> @Sendable (HandheldLink.InstallStage) -> Void {
+        { stage in
+            guard stage == .installing, tracker.beginInstalling() else { return }
+            Task { @MainActor [weak self] in
+                guard let self, !tracker.isFinished, self.isCurrent(turn) else { return }
+                self.show(turn, Transfer(title: installingTitle, fraction: nil))
             }
         }
     }
@@ -967,8 +995,11 @@ public final class RemoteModel {
         await run(id, "upload") { link, turn in
             defer { self.show(turn, nil) }
             for file in files where !file.hasDirectoryPath {
+                let tracker = TransferTracker()
+                defer { tracker.finish() }
                 self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
-                _ = try await link.upload(file, to: HandheldPath.join(folder, file.lastPathComponent), progress: self.reporter(id))
+                _ = try await link.upload(file, to: HandheldPath.join(folder, file.lastPathComponent),
+                                          progress: self.uploadReporter(turn, tracker: tracker))
             }
             self.show(turn, nil)
             self.showListing(try await link.list(folder), asked: folder, turn)
@@ -1027,11 +1058,23 @@ public final class RemoteModel {
             let folder = try await self.verifiedSystemBundle(bundle.tag)
             let uploads = try await self.uploadsFolder(link, turn)
             if system?.needsRuntimeUpdate(bundleTag: bundle.tag, bundleRuntimeSHA256: bundle.runtime.sha256) ?? true {
-                self.show(turn, Transfer(title: "Runtime \(bundle.tag)", fraction: 0))
-                _ = try await link.updateSystem(.runtime, file: folder.appendingPathComponent(bundle.runtime.path), uploads: uploads, progress: self.reporter(id))
+                let label = "Runtime \(bundle.tag)"
+                let tracker = TransferTracker()
+                defer { tracker.finish() }
+                self.show(turn, Transfer(title: label, fraction: 0))
+                _ = try await link.updateSystem(
+                    .runtime, file: folder.appendingPathComponent(bundle.runtime.path), uploads: uploads,
+                    stage: self.stageReporter(turn, tracker: tracker, installingTitle: self.applyingTransferTitle(label)),
+                    progress: self.uploadReporter(turn, tracker: tracker))
             }
-            self.show(turn, Transfer(title: "Launcher \(bundle.tag)", fraction: 0))
-            _ = try await link.updateSystem(.launcher, file: folder.appendingPathComponent(bundle.launcher.path), uploads: uploads, progress: self.reporter(id))
+            let launcherLabel = "Launcher \(bundle.tag)"
+            let launcherTracker = TransferTracker()
+            defer { launcherTracker.finish() }
+            self.show(turn, Transfer(title: launcherLabel, fraction: 0))
+            _ = try await link.updateSystem(
+                .launcher, file: folder.appendingPathComponent(bundle.launcher.path), uploads: uploads,
+                stage: self.stageReporter(turn, tracker: launcherTracker, installingTitle: self.applyingTransferTitle(launcherLabel)),
+                progress: self.uploadReporter(turn, tracker: launcherTracker))
             guard self.isCurrent(turn) else { return }
             self.say(id, .success, self.l("Gizlet OS \(bundle.tag) is installed; restart the handheld to use it.", "质子 OS \(bundle.tag) 已装好，重启掌机后使用。",
                                           "Gizlet OS \(bundle.tag) をインストールしました。携帯機を再起動すると使えます。", "質子 OS \(bundle.tag) 已裝好，重新啟動掌機後使用。"))
@@ -1059,9 +1102,17 @@ public final class RemoteModel {
         let part: HandheldLink.SystemPart = file.pathExtension.lowercased() == "sqfs" ? .runtime : .launcher
         await run(id, "system") { link, turn in
             let uploads = try await self.uploadsFolder(link, turn)
-            self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
-            defer { self.show(turn, nil) }
-            let output = try await link.updateSystem(part, file: file, uploads: uploads, progress: self.reporter(id))
+            let label = file.lastPathComponent
+            let tracker = TransferTracker()
+            self.show(turn, Transfer(title: label, fraction: 0))
+            defer {
+                tracker.finish()
+                self.show(turn, nil)
+            }
+            let output = try await link.updateSystem(
+                part, file: file, uploads: uploads,
+                stage: self.stageReporter(turn, tracker: tracker, installingTitle: self.applyingTransferTitle(label)),
+                progress: self.uploadReporter(turn, tracker: tracker))
             let info = try? await link.info()
             guard self.isCurrent(turn) else { return }
             let last = output.split(separator: "\n").last.map(String.init) ?? ""
@@ -1115,15 +1166,20 @@ public final class RemoteModel {
             self.show(turn, Transfer(title: repo, fraction: nil))
             defer { self.show(turn, nil) }
             await self.app.ensureSiteReady()
-            let report = self.reporter(id)
+            let downloadTracker = TransferTracker()
+            let report = self.uploadReporter(turn, tracker: downloadTracker)
             let cache = HandheldCache(directory: temp)
             let progress: @Sendable (UInt64, UInt64?) -> Void = { done, total in report(done, total ?? 0) }
-            let package = if let tag {
-                try await cache.download(repo: repo, tag: tag, channel: channel, site: self.app.site, session: self.storeSession,
-                                         includeOptionalAssets: includeOptionalAssets, progress: progress)
-            } else {
-                try await cache.update(repo: repo, channel: channel, site: self.app.site, session: self.storeSession,
-                                       includeOptionalAssets: includeOptionalAssets, progress: progress)
+            let package: CachedHandheldPackage
+            do {
+                defer { downloadTracker.finish() }
+                package = if let tag {
+                    try await cache.download(repo: repo, tag: tag, channel: channel, site: self.app.site, session: self.storeSession,
+                                             includeOptionalAssets: includeOptionalAssets, progress: progress)
+                } else {
+                    try await cache.update(repo: repo, channel: channel, site: self.app.site, session: self.storeSession,
+                                           includeOptionalAssets: includeOptionalAssets, progress: progress)
+                }
             }
             guard let file = package.url else { throw HandheldCacheError.noHandheldPackage }
             var companionAssets: [HandheldAssetUpload] = []
@@ -1162,10 +1218,16 @@ public final class RemoteModel {
             do {
                 try await check?()
                 let uploads = try await self.uploadsFolder(link, turn)
-                self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
-                result = try await link.install(file, uploads: uploads,
-                                                origin: HandheldOrigin(package, includedOptionalAssets: includeOptionalAssets),
-                                                assets: companionAssets, check: check, progress: self.reporter(id))
+                let label = file.lastPathComponent
+                let installTracker = TransferTracker()
+                defer { installTracker.finish() }
+                self.show(turn, Transfer(title: label, fraction: 0))
+                result = try await link.install(
+                    file, uploads: uploads,
+                    origin: HandheldOrigin(package, includedOptionalAssets: includeOptionalAssets),
+                    assets: companionAssets, check: check,
+                    stage: self.stageReporter(turn, tracker: installTracker, installingTitle: self.installingTransferTitle(label)),
+                    progress: self.uploadReporter(turn, tracker: installTracker))
             } catch let stale as StaleUpdate {
                 guard self.isCurrent(turn), let name = expected?.program.name else { return }
                 self.origins[id] = stale.records
@@ -1192,6 +1254,32 @@ public final class RemoteModel {
 private struct StaleUpdate: Error {
     var programs: [HandheldProgram]
     var records: [String: HandheldOrigins.Record]
+}
+
+/// Tracks one upload/install phase so late async byte-progress updates cannot overwrite the
+/// installing stage, a subsequent transfer, or the cleared transfer state after completion.
+private final class TransferTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var installing = false
+
+    var isFinished: Bool { lock.withLock { finished } }
+
+    func canReportUpload() -> Bool {
+        lock.withLock { !finished && !installing }
+    }
+
+    func beginInstalling() -> Bool {
+        lock.withLock {
+            guard !finished else { return false }
+            installing = true
+            return true
+        }
+    }
+
+    func finish() {
+        lock.withLock { finished = true }
+    }
 }
 
 /// The model, held weakly, for callbacks from other threads.

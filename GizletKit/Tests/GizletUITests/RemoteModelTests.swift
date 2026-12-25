@@ -861,6 +861,73 @@ final class FakeLAN: @unchecked Sendable {
         #expect(remote.selected == nil)
         #expect(remote.devices.isEmpty)
     }
+
+    @Test func remoteInstallAndSystemUpdateSwitchToIndeterminateInstallingStageWhileHandheldApplies() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("remote-stage-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let gzl = dir.appendingPathComponent("wiliwili.gzl")
+        try Data(repeating: 0x42, count: 4096).write(to: gzl)
+        let launcher = dir.appendingPathComponent("launcher.gizlet")
+        try Data(repeating: 0x55, count: 2048).write(to: launcher)
+
+        let network = FakeLAN()
+        network["10.0.8.23"] = keyA
+        let state = FakePublishServer()
+        let installGate = DispatchSemaphore(value: 0)
+        let systemGate = DispatchSemaphore(value: 0)
+
+        let (appModel, _) = try model(network) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/lan/v1/challenge"): return (200, #"{"nonce": "nonce-abcdefghijklmnop"}"#)
+            case ("POST", "/lan/v1/session"): return (200, #"{"token": "lan-token", "expires_in": 43200}"#)
+            case ("DELETE", "/lan/v1/session"): return (204, "")
+            case ("GET", "/api/info"):
+                return (200, #"{"device": "gizlet-a1b2", "places": [{"id": "device", "path": "/data/device"}], "uploads": "/data/device/remote-uploads", "system": {"launcher": "v0.34.0", "gizlet_os": true, "storage": []}}"#)
+            case ("GET", "/api/apps"): return (200, #"{"programs": []}"#)
+            case ("POST", "/api/uploads"):
+                let path = ((try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any])?["path"] as? String ?? "/u/f"
+                return (201, #"{"id": "u1", "path": "\#(path)", "offset": 0}"#)
+            case ("PUT", let path) where path.hasPrefix("/api/uploads/"):
+                return (200, #"{"offset": \#(request.body.count), "done": true}"#)
+            case ("POST", "/api/install"):
+                state["installEntered"] = "1"
+                installGate.wait()
+                return (200, #"{"id": "io.example.wiliwili", "name": "wiliwili", "version": "1.0.0", "kind": "app", "updated": false}"#)
+            case ("POST", "/api/system/launcher"):
+                state["systemEntered"] = "1"
+                systemGate.wait()
+                return (200, #"{"output": "Launcher updated."}"#)
+            default:
+                return (404, #"{"code": "not_found", "message": "no"}"#)
+            }
+        }
+        let remote = appModel.remoteModel!
+        try await eventually(10, "the list") { remote.loaded && remote.found["sa"] != nil }
+        remote.open("sa")
+        try await eventually(10, "connected") { remote.connections["sa"] == .connected }
+
+        let installTask = Task { await remote.install(gzl, on: "sa") }
+        try await eventually(10, "POST /api/install entered") { state["installEntered"] == "1" }
+        try await eventually(10, "transfer switched to installing stage") {
+            remote.transfers["sa"] == RemoteModel.Transfer(title: "Installing wiliwili.gzl on the handheld…", fraction: nil)
+        }
+        installGate.signal()
+        await installTask.value
+        #expect(remote.transfers["sa"] == nil)
+        #expect(remote.notes["sa"]?.kind == .success)
+
+        let systemTask = Task { await remote.updateSystem(from: launcher, on: "sa") }
+        try await eventually(10, "POST /api/system/launcher entered") { state["systemEntered"] == "1" }
+        try await eventually(10, "transfer switched to applying stage") {
+            remote.transfers["sa"] == RemoteModel.Transfer(title: "Applying launcher.gizlet on the handheld…", fraction: nil)
+        }
+        systemGate.signal()
+        await systemTask.value
+        #expect(remote.transfers["sa"] == nil)
+        #expect(remote.notes["sa"]?.kind == .success)
+    }
 }
 
 private final class BinaryStoreProtocol: URLProtocol {

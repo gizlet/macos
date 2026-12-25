@@ -989,6 +989,12 @@ public actor HandheldLink {
         return started.path ?? remotePath
     }
 
+    /// The phase of a remote install or system update: transferring file(s) vs. installing/applying on the handheld.
+    public enum InstallStage: Sendable, Equatable {
+        case uploading
+        case installing
+    }
+
     /// Uploads a `.gzl` (and any companion `.gzla` asset packs for Schema 4) into a folder of its
     /// own under `uploads` and installs it. It replaces whatever the handheld has installed with
     /// its app ID, from another repository or a file too, and every profile keeps its saves. With
@@ -1000,6 +1006,7 @@ public actor HandheldLink {
     /// does whose app changed on the handheld while it was uploading.
     public func install(_ package: URL, uploads: String, origin: HandheldOrigin? = nil, assets: [HandheldAssetUpload] = [],
                         check: (@Sendable () async throws -> Void)? = nil,
+                        stage: (@Sendable (InstallStage) -> Void)? = nil,
                         progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> HandheldInstalled {
         let name = package.pathExtension.lowercased() == "gzl" ? package.lastPathComponent : package.deletingPathExtension().lastPathComponent + ".gzl"
         let folder = HandheldPath.join(uploads, Self.randomName())
@@ -1007,6 +1014,7 @@ public actor HandheldLink {
         let assetSizes = assets.map { (try? FileManager.default.attributesOfItem(atPath: $0.url.path)[.size] as? UInt64) ?? 0 }
         let combinedTotal = packageSize + assetSizes.reduce(UInt64(0), +)
         var uploadedBase: UInt64 = 0
+        stage?(.uploading)
         let path: String
         do {
             if assets.isEmpty {
@@ -1037,6 +1045,7 @@ public actor HandheldLink {
                 throw error
             }
         }
+        stage?(.installing)
         do {
             return try await json("POST", "/api/install", body: InstallRequest(path: path, origin: origin), timeout: 300)
         } catch {
@@ -1056,8 +1065,11 @@ public actor HandheldLink {
 
     /// Uploads a Runtime image (`.sqfs`) or a signed Launcher (`.gizlet`) and applies it; returns what the handheld said.
     public func updateSystem(_ part: SystemPart, file: URL, uploads: String,
+                             stage: (@Sendable (InstallStage) -> Void)? = nil,
                              progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> String {
+        stage?(.uploading)
         let path = try await upload(file, to: HandheldPath.join(HandheldPath.join(uploads, Self.randomName()), file.lastPathComponent), progress: progress)
+        stage?(.installing)
         struct Answer: Decodable { var output: String? }
         let answer: Answer = try await json("POST", "/api/system/\(part.rawValue)", body: ["path": path], timeout: 600)
         return answer.output ?? ""
