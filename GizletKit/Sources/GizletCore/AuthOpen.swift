@@ -5,29 +5,69 @@ import Foundation
 /// passes back only the open file descriptor over a socket. Nothing else
 /// runs with elevated rights, and the right covers that one device.
 public enum AuthOpen {
+    private static let maxStderrBytes = 4096
+
     public static func open(_ path: String, flags: Int32 = O_RDWR) throws -> Int32 {
         var sockets: [Int32] = [0, 0]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else { throw FlashError.authorization("Cannot ask for authorization (\(errno))") }
         defer { close(sockets[0]) }
+        let errorPipe = Pipe()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/libexec/authopen")
         process.arguments = ["-stdoutpipe", "-o", String(flags), path]
         process.standardOutput = FileHandle(fileDescriptor: sockets[1], closeOnDealloc: false)
-        process.standardError = FileHandle.nullDevice
+        process.standardError = errorPipe.fileHandleForWriting
         do {
             try process.run()
         } catch {
             close(sockets[1])
+            try? errorPipe.fileHandleForWriting.close()
+            try? errorPipe.fileHandleForReading.close()
             throw FlashError.authorization("Cannot run authopen: \(error.localizedDescription)")
         }
         close(sockets[1])
+        try? errorPipe.fileHandleForWriting.close()
         let descriptor = receiveDescriptor(sockets[0])
+        let stderrData = (try? errorPipe.fileHandleForReading.read(upToCount: maxStderrBytes)) ?? Data()
+        try? errorPipe.fileHandleForReading.close()
         process.waitUntilExit()
         guard process.terminationStatus == 0, let descriptor else {
             if let descriptor { close(descriptor) }
-            throw FlashError.authorization("Administrator authorization was not given; nothing was written")
+            let stderrText = String(decoding: stderrData, as: UTF8.self)
+            throw classifyFailure(status: process.terminationStatus, stderr: stderrText)
         }
         return descriptor
+    }
+
+    /// Maps an `authopen` failure (exit code + stderr) to the true underlying error so a busy or
+    /// disappeared raw disk is never misreported as denied administrator authorization.
+    static func classifyFailure(status: Int32, stderr: String) -> Error {
+        let detail = stderr
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "; ")
+        let lower = detail.lowercased()
+        if status == EBUSY || lower.contains("resource busy") || lower.contains("ebusy") {
+            return DiskRefusal(status: DiskRefusal.unixBusy, reason: detail.isEmpty ? "Resource busy" : detail)
+        }
+        if status == EROFS || lower.contains("read-only file system") {
+            return FlashError.disk("The card is write-protected (\(detail.isEmpty ? "read-only" : detail))")
+        }
+        if status == ENOENT || status == ENXIO || lower.contains("no such file") || lower.contains("device not configured") {
+            return FlashError.cardChanged
+        }
+        let isAuthFailure = detail.isEmpty
+            || lower.contains("authoriz")
+            || lower.contains("cancel")
+            || lower.contains("-60006")
+            || lower.contains("-60005")
+            || lower.contains("-60007")
+            || lower.contains("authopen: error")
+        if !isAuthFailure {
+            return FlashError.disk("Cannot open the card (\(detail))")
+        }
+        return FlashError.authorization("Administrator authorization was not given; nothing was written")
     }
 
     /// Reads one SCM_RIGHTS message and returns the descriptor it carries.

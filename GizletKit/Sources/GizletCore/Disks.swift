@@ -152,6 +152,11 @@ public struct DiskRefusal: Error, Equatable, LocalizedError, Sendable {
             || status == DAReturn(truncatingIfNeeded: kDAReturnExclusiveAccess)
     }
 
+    /// Already unmounted: Disk Arbitration reports this when no volume is mounted.
+    public var isNotMounted: Bool {
+        status == DAReturn(truncatingIfNeeded: kDAReturnNotMounted)
+    }
+
     public var statusText: String { String(format: "0x%x", UInt32(bitPattern: status)) }
 
     public var errorDescription: String? {
@@ -165,6 +170,12 @@ public struct DiskRefusal: Error, Equatable, LocalizedError, Sendable {
 public enum BusyRetry {
     /// About five seconds in all.
     public static let ejectDelays: [TimeInterval] = [0.5, 1, 1.5, 2]
+    /// Brief polite unmount retries before escalating to forced unmount (~1.5 s).
+    public static let unmountDelays: [TimeInterval] = [0.25, 0.5, 0.75]
+    /// Forced unmount retries if macOS background services are still draining (~3 s).
+    public static let forceUnmountDelays: [TimeInterval] = [0.5, 1, 1.5]
+    /// Short retries while claiming a disk with Disk Arbitration (~1 s).
+    public static let claimDelays: [TimeInterval] = [0.25, 0.5]
 
     /// Runs `attempt`; while it throws an error `isBusy` accepts, waits the next
     /// of `delays` and runs it again. The last error is thrown. On the main
@@ -183,6 +194,74 @@ public enum BusyRetry {
                 onRetry(error, next + 1)
                 try await sleep(delays[next])
                 next += 1
+            }
+        }
+    }
+}
+
+/// Unmounting one confirmed disk: tries polite unmount with brief busy retries
+/// first, then escalates to forced unmount (`kDADiskUnmountOptionForce`) when
+/// macOS background daemons (Spotlight `mds_stores`, `fseventsd`, QuickLook, or
+/// Finder previews) hold idle references on the volume. Every attempt checks
+/// the disk is still `identity` and never touches a swapped or removed card.
+public enum DiskUnmount {
+    /// Unmounts synthesized APFS children (if any) and then the physical disk itself,
+    /// revalidating `current() == identity` before every single unmount call so a card
+    /// swapped during a synthesized unmount never touches a replacement disk.
+    @MainActor
+    public static func unmountTargets(
+        _ identity: DiskIdentity,
+        synthesized: [String],
+        current: () -> DiskIdentity?,
+        unmountOne: (String) async throws -> Void
+    ) async throws {
+        for synth in synthesized {
+            guard current() == identity else { throw FlashError.cardChanged }
+            try await unmountOne(synth)
+        }
+        guard current() == identity else { throw FlashError.cardChanged }
+        try await unmountOne(identity.bsdName)
+    }
+
+    @MainActor
+    public static func run(
+        _ identity: DiskIdentity,
+        current: () -> DiskIdentity?,
+        politeDelays: [TimeInterval] = BusyRetry.unmountDelays,
+        forceDelays: [TimeInterval] = BusyRetry.forceUnmountDelays,
+        allowForce: Bool = true,
+        sleep: (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
+        onRetry: (Error, Int, Bool) -> Void = { _, _, _ in },
+        attempt: (_ force: Bool) async throws -> Void
+    ) async throws {
+        do {
+            try await BusyRetry.run(
+                delays: politeDelays,
+                isBusy: { ($0 as? DiskRefusal)?.isBusy == true },
+                sleep: sleep,
+                onRetry: { error, attemptNum in onRetry(error, attemptNum, false) }
+            ) {
+                guard current() == identity else { throw FlashError.cardChanged }
+                do {
+                    try await attempt(false)
+                } catch let refusal as DiskRefusal where refusal.isNotMounted {
+                    return
+                }
+            }
+        } catch let refusal as DiskRefusal where refusal.isBusy && allowForce {
+            onRetry(refusal, 0, true)
+            try await BusyRetry.run(
+                delays: forceDelays,
+                isBusy: { ($0 as? DiskRefusal)?.isBusy == true },
+                sleep: sleep,
+                onRetry: { error, attemptNum in onRetry(error, attemptNum, true) }
+            ) {
+                guard current() == identity else { throw FlashError.cardChanged }
+                do {
+                    try await attempt(true)
+                } catch let inner as DiskRefusal where inner.isNotMounted {
+                    return
+                }
             }
         }
     }
@@ -236,6 +315,7 @@ public final class DiskMonitor: @unchecked Sendable {
     private var known: [String: DADisk] = [:]
     private var blockedMounts = Set<String>()
     private var allowedMountPartitions = Set<String>()
+    private var claimedDisks: [String: DADisk] = [:]
     private var started = false
 
     public init() {
@@ -243,6 +323,10 @@ public final class DiskMonitor: @unchecked Sendable {
     }
 
     deinit {
+        for disk in claimedDisks.values {
+            DADiskUnclaim(disk)
+        }
+        claimedDisks.removeAll()
         DASessionUnscheduleFromRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
     }
 
@@ -283,6 +367,7 @@ public final class DiskMonitor: @unchecked Sendable {
         if blocked {
             blockedMounts.insert(bsdName)
         } else {
+            unclaim(bsdName)
             blockedMounts.remove(bsdName)
             allowedMountPartitions = allowedMountPartitions.filter { !$0.hasPrefix(bsdName + "s") }
         }
@@ -295,11 +380,115 @@ public final class DiskMonitor: @unchecked Sendable {
 
     public func mountsBlocked(_ bsdName: String) -> Bool { blockedMounts.contains(bsdName) }
 
-    public func unmount(_ bsdName: String) async throws {
-        guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName) else { throw FlashError.cardChanged }
-        try await callback { context, done in
-            DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionWhole), done, context)
+    /// Claims `identity` exclusively with Disk Arbitration (best-effort) so macOS will not
+    /// probe or run `fsck` on it while authorization or raw disk writes are in progress.
+    @MainActor
+    public func claim(_ identity: DiskIdentity) async {
+        let bsdName = identity.bsdName
+        guard claimedDisks[bsdName] == nil else { return }
+        guard describe(bsdName)?.identity == identity,
+              let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName) else { return }
+        let releaseContext = Unmanaged.passUnretained(self).toOpaque()
+        do {
+            try await BusyRetry.run(delays: BusyRetry.claimDelays, isBusy: { ($0 as? DiskRefusal)?.isBusy == true }) {
+                guard describe(bsdName)?.identity == identity else { throw FlashError.cardChanged }
+                try await callback { context, done in
+                    DADiskClaim(disk, DADiskClaimOptions(kDADiskClaimOptionDefault), { claimed, rawContext in
+                        let monitor = Unmanaged<DiskMonitor>.fromOpaque(rawContext!).takeUnretainedValue()
+                        if let name = DADiskGetBSDName(claimed).map({ String(cString: $0) }),
+                           monitor.claimedDisks[name] != nil {
+                            return Unmanaged.passRetained(DADissenterCreate(kCFAllocatorDefault, DAReturn(kDAReturnExclusiveAccess), "Gizlet is using this card" as CFString))
+                        }
+                        return nil
+                    }, releaseContext, done, context)
+                }
+            }
+            if describe(bsdName)?.identity == identity {
+                claimedDisks[bsdName] = disk
+            } else {
+                DADiskUnclaim(disk)
+            }
+        } catch {
+            // Claiming is best-effort defense in depth alongside mount-approval blocking.
         }
+    }
+
+    /// Releases any Disk Arbitration claim held on `bsdName`.
+    public func unclaim(_ bsdName: String) {
+        if let disk = claimedDisks.removeValue(forKey: bsdName) {
+            DADiskUnclaim(disk)
+        }
+    }
+
+    /// Synthesized whole disks (such as an APFS container on a previously Mac-formatted SD card)
+    /// whose physical stores include `physicalBSDName` and never overlap any protected disk.
+    private func synthesizedDisks(on physicalBSDName: String, protected: Set<String>) -> [String] {
+        var result: [String] = []
+        for (name, disk) in known where name != physicalBSDName && !protected.contains(name) {
+            guard name.range(of: #"^disk[0-9]+$"#, options: .regularExpression) != nil,
+                  isSynthesized(disk) else { continue }
+            let stores = physicalStores(of: disk)
+            guard stores.contains(physicalBSDName), stores.isDisjoint(with: protected) else { continue }
+            result.append(name)
+        }
+        return result.sorted()
+    }
+
+    private func unmountWholeDisk(_ bsdName: String, force: Bool) async throws {
+        guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName) else { throw FlashError.cardChanged }
+        let options = DADiskUnmountOptions(kDADiskUnmountOptionWhole) | (force ? DADiskUnmountOptions(kDADiskUnmountOptionForce) : 0)
+        do {
+            try await callback { context, done in
+                DADiskUnmount(disk, options, done, context)
+            }
+        } catch let refusal as DiskRefusal where refusal.isNotMounted {
+            return
+        }
+    }
+
+    /// Unmounts `identity` (and any synthesized APFS container backed by it), retrying while
+    /// busy and escalating to forced unmount if background services still hold the volume.
+    @MainActor
+    public func unmount(
+        _ identity: DiskIdentity,
+        protected: Set<String> = [],
+        allowForce: Bool = true,
+        onRetry: (Error, Int, Bool) -> Void = { _, _, _ in }
+    ) async throws {
+        let bsdName = identity.bsdName
+        unclaim(bsdName)
+        var usedForce = false
+        do {
+            try await DiskUnmount.run(
+                identity,
+                current: { describe(bsdName)?.identity },
+                allowForce: allowForce,
+                onRetry: onRetry
+            ) { force in
+                if force { usedForce = true }
+                try await DiskUnmount.unmountTargets(
+                    identity,
+                    synthesized: synthesizedDisks(on: bsdName, protected: protected),
+                    current: { describe(bsdName)?.identity }
+                ) { target in
+                    try await unmountWholeDisk(target, force: force)
+                }
+            }
+            if usedForce {
+                // Give the kernel a brief moment to finish tearing down evicted vnodes
+                // before opening `/dev/rdiskN` with O_RDWR.
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+        } catch var refusal as DiskRefusal {
+            refusal.users = processesUsing(volumes: describe(bsdName)?.volumes.compactMap(\.mountPoint) ?? [])
+            throw refusal
+        }
+    }
+
+    @MainActor
+    public func unmount(_ bsdName: String) async throws {
+        guard let info = describe(bsdName) else { throw FlashError.cardChanged }
+        try await unmount(info.identity)
     }
 
     /// Mounts one specific partition on `identity`, waiting briefly while macOS re-probes a freshly written MBR.
@@ -343,18 +532,34 @@ public final class DiskMonitor: @unchecked Sendable {
         }
     }
 
-    /// Unmounts one specific partition, retrying while Disk Arbitration reports busy.
+    /// Unmounts one specific partition, retrying while Disk Arbitration reports busy and falling
+    /// back to a forced unmount if background services still hold it.
     @MainActor
     public func unmountPartition(_ partitionBSDName: String,
                                  retryDelays: [TimeInterval] = BusyRetry.ejectDelays) async throws {
-        try await BusyRetry.run(delays: retryDelays, isBusy: { ($0 as? DiskRefusal)?.isBusy == true }) {
-            guard let partDisk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, partitionBSDName) else { return }
-            if let details = DADiskCopyDescription(partDisk) as? [CFString: Any],
-               details[kDADiskDescriptionVolumePathKey] == nil {
-                return
+        do {
+            try await BusyRetry.run(delays: retryDelays, isBusy: { ($0 as? DiskRefusal)?.isBusy == true }) {
+                guard let partDisk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, partitionBSDName) else { return }
+                if let details = DADiskCopyDescription(partDisk) as? [CFString: Any],
+                   details[kDADiskDescriptionVolumePathKey] == nil {
+                    return
+                }
+                do {
+                    try await callback { context, done in
+                        DADiskUnmount(partDisk, DADiskUnmountOptions(kDADiskUnmountOptionDefault), done, context)
+                    }
+                } catch let refusal as DiskRefusal where refusal.isNotMounted {
+                    return
+                }
             }
-            try await callback { context, done in
-                DADiskUnmount(partDisk, DADiskUnmountOptions(kDADiskUnmountOptionDefault), done, context)
+        } catch let refusal as DiskRefusal where refusal.isBusy {
+            guard let partDisk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, partitionBSDName) else { return }
+            do {
+                try await callback { context, done in
+                    DADiskUnmount(partDisk, DADiskUnmountOptions(kDADiskUnmountOptionForce), done, context)
+                }
+            } catch let inner as DiskRefusal where inner.isNotMounted {
+                return
             }
         }
     }
@@ -405,6 +610,7 @@ public final class DiskMonitor: @unchecked Sendable {
     public func eject(_ identity: DiskIdentity, retryDelays: [TimeInterval] = BusyRetry.ejectDelays,
                       onRetry: (Error, Int) -> Void = { _, _ in }) async throws {
         let bsdName = identity.bsdName
+        unclaim(bsdName)
         do {
             try await DiskEject.run(identity, current: { describe(bsdName)?.identity }, delays: retryDelays, onRetry: onRetry) {
                 guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName) else { return }
@@ -412,8 +618,16 @@ public final class DiskMonitor: @unchecked Sendable {
                     try await callback { context, done in
                         DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionWhole), done, context)
                     }
+                } catch let refusal as DiskRefusal where refusal.isNotMounted {
+                    // Already unmounted; proceed to eject.
                 } catch let refusal as DiskRefusal where refusal.isBusy {
-                    throw refusal
+                    do {
+                        try await callback { context, done in
+                            DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionWhole | kDADiskUnmountOptionForce), done, context)
+                        }
+                    } catch let forced as DiskRefusal where forced.isNotMounted {
+                        // Already unmounted; proceed to eject.
+                    }
                 } catch {
                     // Another refusal to unmount: the eject says whether it matters.
                 }
@@ -461,6 +675,7 @@ public final class DiskMonitor: @unchecked Sendable {
     private func disappeared(_ disk: DADisk) {
         guard let name = name(of: disk) else { return }
         known.removeValue(forKey: name)
+        unclaim(name)
         if disks.removeValue(forKey: name) != nil {
             onDisappear?(name)
             onChange?(sortedDisks)

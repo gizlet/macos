@@ -246,6 +246,9 @@ public final class CardModel {
     private var writingFiles: Set<URL> = []
     /// What the boot partitions of the cards in the list said, read while they were mounted.
     private var previews: [DiskIdentity: BootInfo] = [:]
+    /// In-flight `loadPreview` tasks, awaited before unmounting/opening a card so Gizlet itself
+    /// never holds a mounted volume open during `DADiskUnmount`.
+    private var previewTasks: [DiskIdentity: Task<Void, Never>] = [:]
     /// Board selection state read from each card's `GIZLETBOOT/dtbs/`.
     private var boardConfigs: [DiskIdentity: CardBoardConfig] = [:]
     public private(set) var boardSelectionSaving = false
@@ -531,19 +534,36 @@ public final class CardModel {
     }
 
     func loadPreview(_ disk: DiskInfo) async {
+        if let running = previewTasks[disk.identity] {
+            await running.value
+            return
+        }
         guard isGizletCard(disk),
               let volume = disk.volumes.first(where: { $0.name == "GIZLETBOOT" })?.mountPoint else { return }
-        if previews[disk.identity] == nil {
-            let info = await Task.detached(priority: .userInitiated) { BootInfo.read(volume: volume) }.value
-            previews[disk.identity] = info
+        let identity = disk.identity
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.previewTasks[identity] = nil }
+            if self.previews[identity] == nil {
+                let info = await Task.detached(priority: .userInitiated) { BootInfo.read(volume: volume) }.value
+                self.previews[identity] = info
+            }
+            let config = await Task.detached(priority: .userInitiated) { CardBootLogs.readBoardConfig(disk: disk) }.value
+            self.boardConfigs[identity] = config
+            if self.boardSelectionSavedDisk != identity {
+                self.boardSelectionError = nil
+            }
+            if self.session?.identity == identity || self.flash.selectedDisk?.identity == identity {
+                self.applyCardDefaultsIfNeeded(for: disk)
+            }
         }
-        let config = await Task.detached(priority: .userInitiated) { CardBootLogs.readBoardConfig(disk: disk) }.value
-        boardConfigs[disk.identity] = config
-        if boardSelectionSavedDisk != disk.identity {
-            boardSelectionError = nil
-        }
-        if session?.identity == disk.identity || flash.selectedDisk?.identity == disk.identity {
-            applyCardDefaultsIfNeeded(for: disk)
+        previewTasks[identity] = task
+        await task.value
+    }
+
+    private func waitForPreview(_ identity: DiskIdentity) async {
+        if let running = previewTasks[identity] {
+            await running.value
         }
     }
 
@@ -724,7 +744,10 @@ public final class CardModel {
         }
         pendingPreservedBootFiles = []
         pendingBootBackupURL = nil
-        if let openedName, releasingMounts { flash.release(openedName) }
+        if let openedName {
+            flash.monitor.unclaim(openedName)
+            if releasingMounts { flash.release(openedName) }
+        }
         openedName = nil
         session = nil
         sessionGeneration += 1
@@ -3136,6 +3159,7 @@ public final class CardModel {
                                : "\(packages.count) packages for the inbox, as the image's system does not take stars on a card with no profile"
             let layoutTag = createsUserData ? "storage-v2 (4-partition, p3=\(CardGrowth.targetP3MiB(diskBytes: chosen.size)) MiB)" : "3-partition"
             app.log.record("Card: erasing \(chosen.bsdName) with \(image.releaseTag ?? "a local image") (\(image.size) bytes), layout=\(layoutTag), board=\(selectedBoard?.rawValue ?? "default"), \(route).")
+            await waitForPreview(chosen.identity)
             let opened = try await flash.authorize(chosen.identity)
             fd = opened.descriptor
             try stop.checkpoint()
@@ -3198,6 +3222,7 @@ public final class CardModel {
             advance(to: next)
             close(fd)
             fd = -1
+            flash.monitor.unclaim(chosen.bsdName)
             await ejectAndShow(Done(title: l("“\(name)” is written and verified", "「\(name)」已写入并校验", "「\(name)」への書き込みと検証が完了しました", "「\(name)」已寫入並驗證"),
                                     detail: newCardDetail(apps: packages.filter { $0.kind == .app }.count,
                                                           services: packages.filter { $0.kind == .service }.count, direct: direct),
@@ -3443,6 +3468,7 @@ public final class CardModel {
         }
         do {
             try await flash.checkUnchanged(image)
+            if !opened { await waitForPreview(chosen.identity) }
             fd = opened ? descriptor : try await flash.authorize(chosen.identity).descriptor
             try stop.checkpoint()
             advance(to: 1)
@@ -3494,6 +3520,7 @@ public final class CardModel {
             } else {
                 close(fd)
                 fd = -1
+                flash.monitor.unclaim(chosen.bsdName)
                 if !preserved.isEmpty {
                     try await restorePreservedBootFiles(preserved, backupURL: backupURL, on: identity)
                 }

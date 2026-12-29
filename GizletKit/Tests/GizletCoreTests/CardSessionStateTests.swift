@@ -555,5 +555,125 @@ import Testing
         #expect(busy.errorDescription == "The card is in use (0xc010); close any window or app using it")
         #expect(DiskRefusal(status: DiskRefusal.unixBusy, reason: "Photos is importing").errorDescription == "The card is in use (Photos is importing); close any window or app using it")
         #expect(DiskRefusal(status: DiskRefusal.unixBusy, users: ["Finder", "mds"]).errorDescription == "The card is in use by Finder, mds; quit it or close its windows, then try again")
+        #expect(DiskRefusal(status: DAReturn(truncatingIfNeeded: kDAReturnNotMounted)).isNotMounted)
+    }
+
+    @Test func unmountEscalatesToForceAfterPoliteBusyRetries() async throws {
+        let card = DiskIdentity(bsdName: "disk6", appearanceTime: 1, size: 32_000_000_000, mediaName: "SD Card")
+        var calls: [Bool] = []
+        try await DiskUnmount.run(card, current: { card }, politeDelays: [0.1, 0.2], forceDelays: [0.3], sleep: { _ in }) { force in
+            calls.append(force)
+            if !force { throw DiskRefusal(status: DiskRefusal.unixBusy) }
+        }
+        #expect(calls == [false, false, false, true])
+    }
+
+    @Test func unmountStopsWithoutForcingWhenPoliteRetrySucceeds() async throws {
+        let card = DiskIdentity(bsdName: "disk6", appearanceTime: 1, size: 32_000_000_000, mediaName: "SD Card")
+        var calls: [Bool] = []
+        try await DiskUnmount.run(card, current: { card }, politeDelays: [0.1, 0.2], forceDelays: [0.3], sleep: { _ in }) { force in
+            calls.append(force)
+            if calls.count == 1 { throw DiskRefusal(status: DAReturn(truncatingIfNeeded: kDAReturnBusy)) }
+        }
+        #expect(calls == [false, false])
+    }
+
+    @Test func unmountTreatsAlreadyUnmountedAsSuccess() async throws {
+        let card = DiskIdentity(bsdName: "disk6", appearanceTime: 1, size: 32_000_000_000, mediaName: "SD Card")
+        var calls: [Bool] = []
+        try await DiskUnmount.run(card, current: { card }, politeDelays: [0.1], forceDelays: [0.1], sleep: { _ in }) { force in
+            calls.append(force)
+            throw DiskRefusal(status: DAReturn(truncatingIfNeeded: kDAReturnNotMounted))
+        }
+        #expect(calls == [false])
+    }
+
+    @Test func unmountRefusesSwappedCardBeforeForcing() async throws {
+        let card = DiskIdentity(bsdName: "disk6", appearanceTime: 1, size: 32_000_000_000, mediaName: "SD Card")
+        let other = DiskIdentity(bsdName: "disk6", appearanceTime: 2, size: 1_000_000_000_000, mediaName: "Backup")
+        var now: DiskIdentity? = card
+        var forcedCalled = false
+        await #expect(throws: FlashError.cardChanged) {
+            try await DiskUnmount.run(card, current: { now }, politeDelays: [0.1], forceDelays: [0.1], sleep: { _ in now = other }) { force in
+                if force { forcedCalled = true }
+                throw DiskRefusal(status: DiskRefusal.unixBusy)
+            }
+        }
+        #expect(!forcedCalled)
+    }
+
+    @Test func unmountDoesNotForceOnNonBusyRefusal() async throws {
+        let card = DiskIdentity(bsdName: "disk6", appearanceTime: 1, size: 32_000_000_000, mediaName: "SD Card")
+        var calls: [Bool] = []
+        await #expect(throws: DiskRefusal.self) {
+            try await DiskUnmount.run(card, current: { card }, politeDelays: [0.1], forceDelays: [0.1], sleep: { _ in }) { force in
+                calls.append(force)
+                throw DiskRefusal(status: DAReturn(truncatingIfNeeded: kDAReturnNotPermitted))
+            }
+        }
+        #expect(calls == [false])
+    }
+
+    @Test func authOpenClassifiesBusyAndDeviceErrorsSeparatelyFromCancelledAuth() {
+        let busyFromErrno = AuthOpen.classifyFailure(status: EBUSY, stderr: "")
+        #expect((busyFromErrno as? DiskRefusal)?.isBusy == true)
+
+        let busyFromStderr = AuthOpen.classifyFailure(status: 1, stderr: "/dev/rdisk4: Resource busy\n")
+        #expect((busyFromStderr as? DiskRefusal)?.isBusy == true)
+        #expect((busyFromStderr as? DiskRefusal)?.reason == "/dev/rdisk4: Resource busy")
+
+        let roError = AuthOpen.classifyFailure(status: EROFS, stderr: "Read-only file system")
+        if case FlashError.disk(let msg) = roError {
+            #expect(msg.contains("write-protected"))
+        } else {
+            Issue.record("expected FlashError.disk for EROFS, got \(roError)")
+        }
+
+        let goneError = AuthOpen.classifyFailure(status: ENOENT, stderr: "No such file or directory")
+        #expect((goneError as? FlashError) == .cardChanged)
+
+        let canceled = AuthOpen.classifyFailure(status: 1, stderr: "Authorization failed (-60006)")
+        if case FlashError.authorization = canceled {
+        } else {
+            Issue.record("expected FlashError.authorization for canceled auth, got \(canceled)")
+        }
+
+        let emptyAuth = AuthOpen.classifyFailure(status: 1, stderr: "")
+        if case FlashError.authorization = emptyAuth {
+        } else {
+            Issue.record("expected FlashError.authorization for empty stderr, got \(emptyAuth)")
+        }
+    }
+
+    @Test func unmountTargetsAbortsPhysicalUnmountWhenCardSwapsDuringSynthesizedUnmount() async throws {
+        let card = DiskIdentity(bsdName: "disk6", appearanceTime: 1, size: 32_000_000_000, mediaName: "SD Card")
+        let replacement = DiskIdentity(bsdName: "disk6", appearanceTime: 2, size: 1_000_000_000_000, mediaName: "Backup")
+        var now: DiskIdentity? = card
+        var unmounted: [String] = []
+        await #expect(throws: FlashError.cardChanged) {
+            try await DiskUnmount.unmountTargets(card, synthesized: ["disk7"], current: { now }) { target in
+                unmounted.append(target)
+                // Card swapped while synthesized APFS container was unmounting.
+                now = replacement
+            }
+        }
+        #expect(unmounted == ["disk7"])
+    }
+
+    @Test func syncDescriptorSucceedsOnRegularFileAndThrowsOnBadDescriptor() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sync-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("card.img")
+        try Data(repeating: 0, count: 4096).write(to: file)
+        let fd = open(file.path, O_RDWR)
+        #expect(fd >= 0)
+        defer { if fd >= 0 { close(fd) } }
+        try CardWriter.syncDescriptor(fd)
+
+        // Real error (EBADF) must not be swallowed.
+        #expect(throws: FlashError.self) {
+            try CardWriter.syncDescriptor(-1)
+        }
     }
 }
