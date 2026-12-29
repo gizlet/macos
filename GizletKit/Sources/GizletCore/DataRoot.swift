@@ -44,6 +44,7 @@ public struct DataRoot: Sendable, Equatable {
     public var assetBindingsFile: URL { store.appendingPathComponent("asset-bindings.json") }
     public var assetRootsFile: URL { store.appendingPathComponent("asset-roots.json") }
     public var assetRulesFile: URL { store.appendingPathComponent("asset-rules.json") }
+    public var platformsFile: URL { store.appendingPathComponent("platforms.json") }
 
     public func romCacheDirectory(for appID: String) -> URL {
         appCaches.appendingPathComponent(appID, isDirectory: true).appendingPathComponent("rom-cache", isDirectory: true)

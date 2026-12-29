@@ -111,6 +111,7 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
     public var downloads: Int?
     public var visibility: String?
     public var hero: Bool?
+    public var requiresLocalAssets: Bool?
     public var shareURL: URL?
     /// Each channel's newest release; nil from a Store that does not know channels.
     public var channels: StoreChannels?
@@ -121,7 +122,8 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
                 tags: [String]? = nil, color: String? = nil, iconURL: URL? = nil, coverURL: URL? = nil,
                 version: String? = nil, tag: String? = nil, targets: [String]? = nil, tiers: [String]? = nil,
                 downloads: Int? = nil, visibility: String? = nil, hero: Bool? = nil, shareURL: URL? = nil,
-                channels: StoreChannels? = nil, subcategories: [String]? = nil, permissions: [String]? = nil) {
+                channels: StoreChannels? = nil, subcategories: [String]? = nil, permissions: [String]? = nil,
+                requiresLocalAssets: Bool? = nil) {
         self.repo = repo
         self.appID = appID
         self.name = name
@@ -144,6 +146,7 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
         self.downloads = downloads
         self.visibility = visibility
         self.hero = hero
+        self.requiresLocalAssets = requiresLocalAssets
         self.shareURL = shareURL
         self.channels = channels
     }
@@ -154,6 +157,7 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
         case iconURL = "icon_url"
         case coverURL = "cover_url"
         case shareURL = "share_url"
+        case requiresLocalAssets = "requires_local_assets"
     }
 
     public func name(for language: String) -> String { localized(names ?? [:], language) ?? name }
@@ -161,6 +165,10 @@ public struct StoreSummary: Codable, Identifiable, Hashable, Sendable {
 
     /// Whether this gizlet is a shared runtime package (hidden from normal Store browsing).
     public var isRuntime: Bool { kind == "runtime" }
+
+    /// Whether this gizlet requires user-supplied local assets (e.g. ROMs or game files not
+    /// distributed by the Store) and therefore belongs in My ROMs rather than Store discovery.
+    public var isLocalAssetsOnly: Bool { requiresLocalAssets == true }
 
     /// Canonical subcategory IDs reported by the Store (from `subcategories` and/or `tags`), lowercased and deduplicated in order.
     public var effectiveSubcategories: [String] {
@@ -536,18 +544,20 @@ public struct StoreUpdateStatus: Codable, Hashable, Sendable {
     /// replaced by the stable one after switching back to `stable`.
     public var downgrade: Bool?
     public var platform: String?
+    public var requiresLocalAssets: Bool?
     public var runtimes: [StoreRuntimePackage]
 
     enum CodingKeys: String, CodingKey {
         case repo, installed, status, version, tag, kind, package, channel, downgrade, platform, runtimes
         case repositoryID = "repository_id"
         case appID = "id"
+        case requiresLocalAssets = "requires_local_assets"
     }
 
     public init(repo: String, repositoryID: UInt64? = nil, appID: String, installed: String, status: String,
                 version: String? = nil, tag: String? = nil, kind: String? = nil, package: StorePackage? = nil,
                 channel: StoreChannel? = nil, downgrade: Bool? = nil, platform: String? = nil,
-                runtimes: [StoreRuntimePackage] = []) {
+                runtimes: [StoreRuntimePackage] = [], requiresLocalAssets: Bool? = nil) {
         self.repo = repo
         self.repositoryID = repositoryID
         self.appID = appID
@@ -560,6 +570,7 @@ public struct StoreUpdateStatus: Codable, Hashable, Sendable {
         self.channel = channel
         self.downgrade = downgrade
         self.platform = platform
+        self.requiresLocalAssets = requiresLocalAssets
         self.runtimes = runtimes
     }
 
@@ -577,6 +588,7 @@ public struct StoreUpdateStatus: Codable, Hashable, Sendable {
         channel = try container.decodeIfPresent(StoreChannel.self, forKey: .channel)
         downgrade = try container.decodeIfPresent(Bool.self, forKey: .downgrade)
         platform = try container.decodeIfPresent(String.self, forKey: .platform)
+        requiresLocalAssets = try container.decodeIfPresent(Bool.self, forKey: .requiresLocalAssets)
         runtimes = try container.decodeIfPresent([StoreRuntimePackage].self, forKey: .runtimes) ?? []
     }
 
@@ -634,8 +646,57 @@ public struct StoreClient: Sendable {
          URLQueryItem(name: "hosted", value: "1"), URLQueryItem(name: "split", value: "2")]
     }
 
+    /// Fetches DB-configured platforms (`GET /v1/platforms`) with conditional `If-None-Match`.
+    public func platforms(ifNoneMatch: String? = nil) async throws -> StorePlatformFetchResult {
+        struct WirePlatforms: Decodable { var platforms: [StorePlatform] }
+        var request = URLRequest(url: api.appendingPathComponent("/v1/platforms"))
+        guard let url = request.url, site.allows(url) else {
+            throw StoreAPIError(status: 0, code: "bad_url", message: "The Gizlet Store URL is not allowed")
+        }
+        request.timeoutInterval = 15
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let etag = ifNoneMatch?.trimmingCharacters(in: .whitespacesAndNewlines), !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.gizletData(for: request)
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch let error as URLError where [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .timedOut, .dnsLookupFailed].contains(error.code) {
+            throw StoreAPIError.offline
+        }
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        if status == 304 { return .notModified }
+        if status == 404 || status == 405 { return .unsupported }
+        guard (200..<300).contains(status) else {
+            if let failure = try? JSONDecoder().decode(APIFailure.self, from: data) {
+                throw StoreAPIError(status: status, code: failure.error.code, message: failure.error.message)
+            }
+            throw StoreAPIError(status: status, code: "http_\(status)", message: "The Gizlet Store answered \(status)")
+        }
+        let decoded: WirePlatforms
+        do {
+            decoded = try JSONDecoder().decode(WirePlatforms.self, from: data)
+        } catch {
+            throw StoreAPIError(status: status, code: "bad_answer", message: "The Gizlet Store sent an answer this version cannot read")
+        }
+        guard !decoded.platforms.isEmpty else { return .unsupported }
+        let etag = http?.value(forHTTPHeaderField: "ETag")
+        return .updated(StorePlatformCatalog(platforms: decoded.platforms, etag: etag))
+    }
+
     public func featured() async throws -> StoreFeatured {
-        rewrite(try await get("/v1/featured", catalogQuery))
+        var loaded: StoreFeatured = rewrite(try await get("/v1/featured", catalogQuery))
+        loaded.hero = loaded.hero.filter { !$0.isRuntime && !$0.isLocalAssetsOnly }
+        loaded.sections = loaded.sections.compactMap { section in
+            var copy = section
+            copy.gizlets = copy.gizlets.filter { !$0.isRuntime && !$0.isLocalAssetsOnly }
+            return copy.gizlets.isEmpty ? nil : copy
+        }
+        return loaded
     }
 
     /// Listed gizlets, optionally filtered by category (`game` or `app`), game platform, mark (`scanned`), `hero`, and search words.
@@ -652,7 +713,7 @@ public struct StoreClient: Sendable {
             query.append(URLQueryItem(name: "q", value: words))
         }
         let page: Page = try await get("/v1/gizlets", query)
-        return page.gizlets.map(rewrite)
+        return page.gizlets.filter { !$0.isLocalAssetsOnly }.map(rewrite)
     }
 
     /// All marked slides in Store order, including services. A failed page leaves
@@ -678,7 +739,7 @@ public struct StoreClient: Sendable {
                 break
             }
             // Older sites may ignore the hero filter and return the whole catalog.
-            slides += page.gizlets.filter { $0.hero == true && !$0.isRuntime && !$0.isInstaller }.map(rewrite)
+            slides += page.gizlets.filter { $0.hero == true && !$0.isRuntime && !$0.isInstaller && !$0.isLocalAssetsOnly }.map(rewrite)
             guard let next = page.nextCursor, !next.isEmpty, visited.insert(next).inserted else { break }
             query = base + [URLQueryItem(name: "cursor", value: next)]
         }

@@ -12,11 +12,23 @@ public final class StoreModel {
     var client: StoreClient
     public private(set) var siteGeneration = 0
 
+    public private(set) var platformCatalog: StorePlatformCatalog
     public private(set) var featured: StoreFeatured?
     public private(set) var shelves: [Shelf: [StoreSummary]] = [:]
-    public var selectedPlatform: [Shelf: StoreGamePlatform] = [:]
-    public private(set) var platformItems: [Shelf: [StoreGamePlatform: [StoreSummary]]] = [:]
-    public private(set) var loadingPlatform: [Shelf: StoreGamePlatform] = [:]
+    public var selectedPlatformID: [Shelf: String] = [:]
+    public private(set) var platformItemsByID: [Shelf: [String: [StoreSummary]]] = [:]
+    public private(set) var loadingPlatformID: [Shelf: String] = [:]
+
+    /// Legacy typed view over `platformItemsByID` for callers keyed by `StoreGamePlatform`.
+    public var platformItems: [Shelf: [StoreGamePlatform: [StoreSummary]]] {
+        platformItemsByID.mapValues { byID in
+            var typed: [StoreGamePlatform: [StoreSummary]] = [:]
+            for (id, items) in byID {
+                if let plat = StoreGamePlatform(rawValue: id) { typed[plat] = items }
+            }
+            return typed
+        }
+    }
     public private(set) var results: [StoreSummary]?
     public private(set) var loading = false
     public private(set) var error: String?
@@ -42,6 +54,7 @@ public final class StoreModel {
     init(app: AppModel, client: StoreClient) {
         self.app = app
         self.client = client
+        self.platformCatalog = StorePlatformCatalog.load(from: app.root)
     }
 
     func updateClient(_ client: StoreClient, resetCache: Bool) {
@@ -55,10 +68,10 @@ public final class StoreModel {
         for task in platformTasks.values { task.cancel() }
         platformTasks = [:]
         loading = false
-        loadingPlatform = [:]
+        loadingPlatformID = [:]
         featured = nil
         shelves = [:]
-        platformItems = [:]
+        platformItemsByID = [:]
         results = nil
         details = [:]
         detailLoaded = [:]
@@ -102,22 +115,28 @@ public final class StoreModel {
                 }
             }
             do {
+                let currentETag = platformCatalog.etag
+                async let syncedPlatforms: StorePlatformFetchResult? = try? client.platforms(ifNoneMatch: currentETag)
                 async let hero = client.discoverHeroes()
                 async let top = client.browse()
                 async let games = client.browse(category: Shelf.games.rawValue)
                 async let apps = client.browse(category: Shelf.apps.rawValue)
-                let loaded = try await (hero, top, games, apps)
+                let (platformResult, heroItems, topRaw, gamesRaw, appsRaw) = try await (syncedPlatforms, hero, top, games, apps)
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                let topItems = loaded.1.filter { !$0.isRuntime && !$0.isInstaller }
-                let gameItems = loaded.2.filter { !$0.isRuntime && !$0.isInstaller }
-                let appItems = loaded.3.filter { !$0.isRuntime && !$0.isInstaller }
-                self.featured = Self.makeDiscover(hero: loaded.0, featured: topItems, games: gameItems, apps: appItems)
+                if case .updated(let fresh) = platformResult {
+                    self.platformCatalog = fresh
+                    try? fresh.save(to: app.root)
+                }
+                let topItems = topRaw.filter { !$0.isRuntime && !$0.isInstaller && !$0.isLocalAssetsOnly }
+                let gameItems = gamesRaw.filter { !$0.isRuntime && !$0.isInstaller && !$0.isLocalAssetsOnly }
+                let appItems = appsRaw.filter { !$0.isRuntime && !$0.isInstaller && !$0.isLocalAssetsOnly }
+                self.featured = Self.makeDiscover(hero: heroItems, featured: topItems, games: gameItems, apps: appItems)
                 shelves[.games] = gameItems
                 shelves[.apps] = appItems
-                platformItems = [:]
+                platformItemsByID = [:]
                 error = nil
-                for (shelf, active) in selectedPlatform {
-                    selectPlatform(active, on: shelf)
+                for (shelf, active) in selectedPlatformID {
+                    selectPlatformID(active, on: shelf)
                 }
             } catch is CancellationError {
             } catch {
@@ -139,20 +158,47 @@ public final class StoreModel {
         queryChanged()
     }
 
+    public var filterablePlatforms: [StorePlatform] {
+        platformCatalog.filterable
+    }
+
+    public func platformDisplayName(for raw: String, language: String) -> String {
+        platformCatalog.displayName(for: raw, language: language)
+    }
+
+    public func selectedPlatformID(on shelf: Shelf) -> String? {
+        selectedPlatformID[shelf]
+    }
+
+    public func loadingPlatformID(on shelf: Shelf) -> String? {
+        loadingPlatformID[shelf]
+    }
+
     public func selectedPlatform(on shelf: Shelf) -> StoreGamePlatform? {
-        selectedPlatform[shelf]
+        selectedPlatformID[shelf].flatMap(StoreGamePlatform.init(rawValue:))
     }
 
     public func loadingPlatform(on shelf: Shelf) -> StoreGamePlatform? {
-        loadingPlatform[shelf]
+        loadingPlatformID[shelf].flatMap(StoreGamePlatform.init(rawValue:))
     }
 
-    /// Items shown on `shelf` (`.games` or `.apps`) for `platform` (nil = All platforms). Uses server-filtered
+    /// Items shown on `shelf` (`.games` or `.apps`) for `platformID` (nil = All platforms). Uses server-filtered
     /// results when loaded, falling back to local filtering (mapping `platform == nil` foreground apps to `"native"`).
+    public func items(on shelf: Shelf, forPlatformID platformID: String?) -> [StoreSummary] {
+        guard let raw = platformID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return shelves[shelf] ?? []
+        }
+        let key = platformCatalog.canonicalID(for: raw) ?? raw
+        if let loaded = platformItemsByID[shelf]?[key] { return loaded }
+        return (shelves[shelf] ?? []).filter { item in
+            guard let effective = item.effectiveGamePlatform else { return false }
+            let resolved = platformCatalog.canonicalID(for: effective) ?? effective
+            return resolved == key
+        }
+    }
+
     public func items(on shelf: Shelf, for platform: StoreGamePlatform?) -> [StoreSummary] {
-        guard let platform else { return shelves[shelf] ?? [] }
-        if let loaded = platformItems[shelf]?[platform] { return loaded }
-        return (shelves[shelf] ?? []).filter { $0.effectiveGamePlatform == platform.rawValue }
+        items(on: shelf, forPlatformID: platform?.rawValue)
     }
 
     public func games(for platform: StoreGamePlatform?) -> [StoreSummary] {
@@ -163,45 +209,58 @@ public final class StoreModel {
         items(on: .apps, for: platform)
     }
 
-    /// Selects a platform filter for `shelf` (`.games` or `.apps`) and refreshes that slice from the Store API.
-    /// Hidden legacy platforms (such as `.portmaster`) are ignored and clear the filter back to All.
-    public func selectPlatform(_ platform: StoreGamePlatform?, on shelf: Shelf) {
-        let effective = platform.flatMap { $0.isShownInStoreFilter ? $0 : nil }
-        selectedPlatform[shelf] = effective
+    /// Selects a platform filter by ID for `shelf` (`.games` or `.apps`) and refreshes that slice from the Store API.
+    /// Disabled platforms (such as retired `portmaster`) clear the filter back to All.
+    public func selectPlatformID(_ platformID: String?, on shelf: Shelf) {
+        let effective: String? = platformID.flatMap { raw in
+            let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !normalized.isEmpty else { return nil }
+            if let entry = platformCatalog.resolve(normalized) {
+                return entry.enabled ? entry.id : nil
+            }
+            return normalized == StoreGamePlatform.portmaster.rawValue ? nil : normalized
+        }
+        selectedPlatformID[shelf] = effective
         platformTasks[shelf]?.cancel()
         platformTasks[shelf] = nil
-        loadingPlatform[shelf] = nil
+        loadingPlatformID[shelf] = nil
         guard let platform = effective else { return }
         let generation = siteGeneration
-        loadingPlatform[shelf] = platform
+        loadingPlatformID[shelf] = platform
         platformTasks[shelf] = Task {
             await app.ensureSiteReady()
             guard !Task.isCancelled, siteGeneration == generation else { return }
             let client = self.client
             do {
-                let loaded = try await client.browse(category: shelf.rawValue, platform: platform.rawValue)
+                let loaded = try await client.browse(category: shelf.rawValue, platform: platform)
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                platformItems[shelf, default: [:]][platform] = loaded.filter { !$0.isRuntime && !$0.isInstaller }
+                platformItemsByID[shelf, default: [:]][platform] = loaded.filter { !$0.isRuntime && !$0.isInstaller && !$0.isLocalAssetsOnly }
             } catch is CancellationError {
             } catch {
                 // Keep local fallback slice if offline or transient failure.
             }
-            if siteGeneration == generation, loadingPlatform[shelf] == platform {
-                loadingPlatform[shelf] = nil
+            if siteGeneration == generation, loadingPlatformID[shelf] == platform {
+                loadingPlatformID[shelf] = nil
             }
         }
     }
 
+    /// Selects a platform filter for `shelf` (`.games` or `.apps`) and refreshes that slice from the Store API.
+    /// Hidden legacy platforms (such as `.portmaster`) are ignored and clear the filter back to All.
+    public func selectPlatform(_ platform: StoreGamePlatform?, on shelf: Shelf) {
+        selectPlatformID(platform.flatMap { $0.isShownInStoreFilter ? $0.rawValue : nil }, on: shelf)
+    }
+
     static func makeDiscover(hero explicitHero: [StoreSummary] = [], featured: [StoreSummary], games: [StoreSummary], apps: [StoreSummary]) -> StoreFeatured {
-        let games = games.filter { !$0.isRuntime && !$0.isInstaller }
-        let apps = apps.filter { !$0.isRuntime && !$0.isInstaller }
+        let games = games.filter { !$0.isRuntime && !$0.isInstaller && !$0.isLocalAssetsOnly }
+        let apps = apps.filter { !$0.isRuntime && !$0.isInstaller && !$0.isLocalAssetsOnly }
         var hero: [StoreSummary] = []
         var seen = Set<String>()
-        for item in explicitHero where !item.isRuntime && !item.isInstaller && seen.insert(item.repo.lowercased()).inserted {
+        for item in explicitHero where !item.isRuntime && !item.isInstaller && !item.isLocalAssetsOnly && seen.insert(item.repo.lowercased()).inserted {
             hero.append(item)
         }
         if hero.isEmpty {
-            for item in (featured.isEmpty ? games + apps : featured) where !item.isRuntime && !item.isInstaller && seen.insert(item.repo.lowercased()).inserted {
+            for item in (featured.isEmpty ? games + apps : featured) where !item.isRuntime && !item.isInstaller && !item.isLocalAssetsOnly && seen.insert(item.repo.lowercased()).inserted {
                 hero.append(item)
                 if hero.count == 3 { break }
             }
@@ -247,7 +306,7 @@ public final class StoreModel {
             do {
                 let found = try await client.search(words)
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                results = found.filter { !$0.isRuntime }
+                results = found.filter { !$0.isRuntime && !$0.isLocalAssetsOnly }
                 searchError = nil
             } catch is CancellationError {
             } catch {
