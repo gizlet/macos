@@ -749,18 +749,30 @@ public final class FlashModel {
         return disk
     }
 
-    /// Unmounts the card, keeps macOS from mounting it again, and opens the
-    /// whole disk read/write through `authopen`, which asks for an administrator
-    /// password once. The caller closes the descriptor and calls `release`.
+    /// Unmounts the card (escalating to forced unmount when macOS background services hold it),
+    /// claims it against background probing, keeps macOS from mounting it again, and opens the
+    /// whole disk read/write through `authopen`, which asks for an administrator password once.
+    /// The caller closes the descriptor and calls `release`.
     func authorize(_ identity: DiskIdentity) async throws -> (disk: DiskInfo, descriptor: Int32) {
         let bsdName = identity.bsdName
         monitor.setMountsBlocked(true, for: bsdName)
         var descriptor: Int32 = -1
         do {
             let disk = try confirmedDisk(identity)
-            try await monitor.unmount(bsdName)
+            try await monitor.unmount(identity, protected: protected, allowForce: true) { [weak self] error, attempt, forced in
+                let mode = forced ? "forcing unmount" : "retrying unmount"
+                self?.app.log.record("Card: \(bsdName) is busy (\(error.localizedDescription)); \(mode) (try \(attempt + 1)).")
+            }
+            await monitor.claim(identity)
+            // Re-check before prompting so a card swapped during unmount is never opened.
+            _ = try confirmedDisk(identity)
             let path = disk.rawDevicePath
-            descriptor = try await Task.detached { try AuthOpen.open(path) }.value
+            do {
+                descriptor = try await Task.detached { try AuthOpen.open(path) }.value
+            } catch var refusal as DiskRefusal {
+                refusal.users = processesUsing(volumes: monitor.describe(bsdName)?.volumes.compactMap(\.mountPoint) ?? [])
+                throw refusal
+            }
             // The password dialog takes time: the card must still be the confirmed one.
             _ = try confirmedDisk(identity)
             var opened = stat(), named = stat()
@@ -769,6 +781,7 @@ public final class FlashModel {
             return (disk, descriptor)
         } catch {
             if descriptor >= 0 { close(descriptor) }
+            monitor.unclaim(bsdName)
             monitor.setMountsBlocked(false, for: bsdName)
             throw error
         }
@@ -776,6 +789,7 @@ public final class FlashModel {
 
     /// Lets macOS mount the card again.
     func release(_ bsdName: String) {
+        monitor.unclaim(bsdName)
         monitor.setMountsBlocked(false, for: bsdName)
         app.updateModel.finishWhenIdle()
     }

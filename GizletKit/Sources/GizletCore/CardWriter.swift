@@ -182,7 +182,9 @@ public final class CardWriter: @unchecked Sendable {
     }
 
     private func flush(_ descriptor: Int32) throws {
-        guard fsync(descriptor) == 0 else { throw FlashError.write("The card did not finish writing (\(String(cString: strerror(errno))))") }
+        if fsync(descriptor) != 0 && errno != EINVAL && errno != ENOTSUP && errno != ENOTTY {
+            throw FlashError.write("The card did not finish writing (\(String(cString: strerror(errno))))")
+        }
         _ = ioctl(descriptor, 0x2000_6416)
     }
 

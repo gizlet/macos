@@ -820,7 +820,7 @@ public enum ExFATFormatter {
     }
 
     fileprivate static func syncDescriptor(_ descriptor: Int32) throws {
-        guard fsync(descriptor) == 0 else {
+        if fsync(descriptor) != 0 && errno != EINVAL && errno != ENOTSUP && errno != ENOTTY {
             throw FlashError.write("The card did not finish writing (\(String(cString: strerror(errno))))")
         }
         // DKIOCSYNCHRONIZECACHE on raw BSD block/char disk devices (ignored on plain files).
