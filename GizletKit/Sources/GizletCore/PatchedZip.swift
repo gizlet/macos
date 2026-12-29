@@ -194,6 +194,9 @@ public struct PatchedZip: Sendable {
             "download": asset.download,
             "required": asset.required,
         ]
+        if asset.generic {
+            dict["generic"] = true
+        }
         if let title = asset.title, !title.isEmpty {
             dict["title"] = title
         }
