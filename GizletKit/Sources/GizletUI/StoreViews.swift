@@ -94,14 +94,14 @@ struct ShelfPage: View {
     var body: some View {
         let store = model.storeModel!
         let allItems = store.shelves[shelf]
-        let selected = store.selectedPlatform(on: shelf)
-        let items = store.items(on: shelf, for: selected)
+        let selected = store.selectedPlatformID(on: shelf)
+        let items = store.items(on: shelf, forPlatformID: selected)
         StoreLoading(ready: allItems != nil) {
             PageScroll(title: shelf == .games ? l("Games", "游戏", "ゲーム", "遊戲") : l("Apps", "应用", "アプリ", "應用")) {
                 PlatformFilterBar(shelf: shelf)
                 if items.isEmpty {
                     if let selected {
-                        let plat = l.gamePlatform(selected)
+                        let plat = store.platformDisplayName(for: selected, language: l.tag)
                         EmptyState(symbol: shelf == .games ? "gamecontroller" : "square.grid.2x2",
                                    title: shelf == .games
                                        ? l("No \(plat) games yet", "还没有 \(plat) 游戏", "\(plat) ゲームはまだありません", "還沒有 \(plat) 遊戲")
@@ -109,7 +109,7 @@ struct ShelfPage: View {
                                    message: shelf == .games
                                        ? l("Try another platform or view all games.", "切换其他平台，或查看全部游戏。", "別のプラットフォームを選ぶか、すべてのゲームを表示してください。", "切換其他平台，或查看全部遊戲。")
                                        : l("Try another platform or view all apps.", "切换其他平台，或查看全部应用。", "別のプラットフォームを選ぶか、すべてのアプリを表示してください。", "切換其他平台，或查看全部應用。")) {
-                            Button(l("All Platforms", "全部平台", "すべて", "全部平台")) { store.selectPlatform(nil, on: shelf) }
+                            Button(l("All Platforms", "全部平台", "すべて", "全部平台")) { store.selectPlatformID(nil, on: shelf) }
                         }
                     } else {
                         EmptyState(symbol: shelf == .games ? "gamecontroller" : "square.grid.2x2", title: l("Nothing here yet", "这里还没有内容", "まだ何もありません", "這裡還沒有內容"),
@@ -121,7 +121,7 @@ struct ShelfPage: View {
                     }
                     let headerTitle: String = {
                         if let p = selected {
-                            let plat = l.gamePlatform(p)
+                            let plat = store.platformDisplayName(for: p, language: l.tag)
                             return shelf == .games
                                 ? l("\(plat) Games", "\(plat) 游戏", "\(plat) ゲーム", "\(plat) 遊戲")
                                 : l("\(plat) Apps", "\(plat) 应用", "\(plat) アプリ", "\(plat) 應用")
@@ -148,18 +148,18 @@ private struct PlatformFilterBar: View {
 
     var body: some View {
         let store = model.storeModel!
-        let selected = store.selectedPlatform(on: shelf)
+        let selected = store.selectedPlatformID(on: shelf)
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 chip(title: l("All", "全部", "すべて", "全部"), selected: selected == nil) {
-                    store.selectPlatform(nil, on: shelf)
+                    store.selectPlatformID(nil, on: shelf)
                 }
-                ForEach(StoreGamePlatform.storeFilterCases) { platform in
-                    chip(title: l.gamePlatform(platform), selected: selected == platform) {
-                        store.selectPlatform(platform, on: shelf)
+                ForEach(store.filterablePlatforms) { platform in
+                    chip(title: platform.displayName(for: l.tag), selected: selected == platform.id) {
+                        store.selectPlatformID(platform.id, on: shelf)
                     }
                 }
-                if store.loadingPlatform(on: shelf) != nil {
+                if store.loadingPlatformID(on: shelf) != nil {
                     ProgressView().controlSize(.small).padding(.leading, 4)
                 }
             }
@@ -398,7 +398,9 @@ struct GameCard: View {
                     HStack(spacing: 6) {
                         Text(item.name(for: l.tag)).font(.headline).lineLimit(1)
                         if item.isInstaller { GamePlatformPill(text: l.subcategory("installer")) }
-                        if let p = item.gamePlatform, p != .native { GamePlatformPill(text: l.gamePlatform(p)) }
+                        if let p = item.effectiveGamePlatform, p != StoreGamePlatform.native.rawValue {
+                            GamePlatformPill(text: model.storeModel.platformDisplayName(for: p, language: l.tag))
+                        }
                         if item.isDevOnly { DevOnlyLabel() }
                     }
                     Text(item.description(for: l.tag) ?? item.kindLabel(l)).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
@@ -447,7 +449,9 @@ struct ListGrid: View {
                             Text(item.description(for: l.tag) ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
                             HStack(spacing: 6) {
                                 Text(item.kindLabel(l)).font(.caption).foregroundStyle(.tertiary)
-                                if let p = item.gamePlatform, p != .native { GamePlatformPill(text: l.gamePlatform(p)) }
+                                if let p = item.effectiveGamePlatform, p != StoreGamePlatform.native.rawValue {
+                                    GamePlatformPill(text: model.storeModel.platformDisplayName(for: p, language: l.tag))
+                                }
                                 if item.isDevOnly { DevOnlyLabel() }
                             }
                         }
@@ -593,7 +597,9 @@ struct StoreDetailView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 8) {
                                 Text(info.kindLabel(l).uppercased()).font(.caption.weight(.bold)).tracking(0.8).foregroundStyle(.white.opacity(0.75))
-                                if let p = info.gamePlatform { GamePlatformPill(text: l.gamePlatform(p), onDark: true) }
+                                if let p = info.effectiveGamePlatform {
+                                    GamePlatformPill(text: model.storeModel.platformDisplayName(for: p, language: l.tag), onDark: true)
+                                }
                                 if info.isDevOnly { DevOnlyLabel(onDark: true) }
                             }
                             Text(info.name(for: l.tag)).font(.system(size: 38, weight: .bold)).foregroundStyle(.white)
@@ -792,8 +798,8 @@ struct StoreDetailView: View {
         var items: [(String, String)] = [
             (l("Category", "类别", "カテゴリ", "類別"), info.kindLabel(l)),
         ]
-        if let p = info.gamePlatform {
-            items.append((l("Platform", "平台", "プラットフォーム", "平台"), l.gamePlatform(p)))
+        if let p = info.effectiveGamePlatform {
+            items.append((l("Platform", "平台", "プラットフォーム", "平台"), model.storeModel.platformDisplayName(for: p, language: l.tag)))
         }
         items.append(contentsOf: [
             (l("Version", "版本", "バージョン", "版本"), info.version ?? "—"),

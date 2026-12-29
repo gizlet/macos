@@ -17,23 +17,12 @@ extension Localizer {
         }
     }
 
-    /// Localized name of a Games platform (`native`, `port`, `portmaster`, `nes`, `snes`, `gb`, `gba`, `pce`, `wswan`, `psp`, `dc`, `naomi`, `atomiswave`).
-    func gamePlatform(_ key: String) -> String {
-        switch key.lowercased() {
+    /// Localized name of a Games platform, resolving all built-in platforms and aliases.
+    func gamePlatform(_ key: String, catalog: StorePlatformCatalog = .builtIn) -> String {
+        switch key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "native": self("Native", "原生", "ネイティブ", "原生")
         case "port": self("Port", "移植", "移植", "移植")
-        case "portmaster": "PortMaster"
-        case "nes": "NES"
-        case "snes": "SNES"
-        case "gb": "GB"
-        case "gba": "GBA"
-        case "pce": "PCE"
-        case "wswan": "WSwan"
-        case "psp": "PSP"
-        case "dc": "DC"
-        case "naomi": "NAOMI"
-        case "atomiswave": "Atomiswave"
-        default: key
+        default: catalog.displayName(for: key, language: tag)
         }
     }
 

@@ -780,4 +780,81 @@ import Testing
         let manifest = try Manifest.parse(manifestData)
         #expect(manifest.declaredPermissions == ["apps.read", "apps.launch", "assets.scan", "store.install", "future.perm"])
     }
+
+    @Test func syncsPlatformCatalogWithETagAndFiltersLocalAssetsFromStoreListings() async throws {
+        // 1. Built-in fallback covers all 36 platforms, resolves aliases, disables portmaster, and persists cleanly.
+        let builtIn = StorePlatformCatalog.builtIn
+        #expect(builtIn.platforms.count == 36)
+        #expect(builtIn.canonicalID(for: "FC") == "nes")
+        #expect(builtIn.canonicalID(for: "PS1") == "psx")
+        #expect(builtIn.canonicalID(for: "MegaDrive") == "md")
+        #expect(builtIn.resolve("portmaster")?.enabled == false)
+        #expect(!builtIn.filterable.contains { $0.id == "portmaster" })
+
+        // 2. StoreClient.platforms handles 200 + ETag, 304 Not Modified, and 404 Unsupported.
+        let rootURL = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-macos-platforms-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let root = DataRoot(url: rootURL)
+
+        let platBody = Data("""
+            {"platforms":[
+              {"id":"native","name":"Gizlet","names":{"zh-CN":"原生"},"color":"#16a2a0","aliases":[],"folder_hints":[],"sort_order":10,"enabled":true,"system":true},
+              {"id":"coleco","name":"ColecoVision","names":{"zh-CN":"科莱科"},"color":"#336699","aliases":["colecovision"],"folder_hints":["coleco"],"sort_order":410,"enabled":true,"system":false}
+            ]}
+            """.utf8)
+        let session = StubProtocol.session([
+            "https://store.test/v1/platforms": .init(status: 200, body: platBody, headers: ["ETag": "W/\"plat-1\""]),
+            "https://store.test/v1/gizlets": .init(status: 200, body: Data("""
+                {"gizlets":[
+                  {"repo":"github.com/gizlet/self-port","id":"io.gizlet.self-port","name":"Self Port","kind":"app","category":"game","platform":"port","hero":true,"requires_local_assets":false},
+                  {"repo":"github.com/gizlet/rom-shell","id":"io.gizlet.rom-shell","name":"ROM Shell","kind":"app","category":"game","platform":"nes","hero":true,"requires_local_assets":true},
+                  {"repo":"github.com/gizlet/nes-homebrew","id":"io.gizlet.nes-hb","name":"Micro Mages","kind":"app","category":"game","platform":"nes","requires_local_assets":false}
+                ]}
+                """.utf8)),
+            "https://store.test/v1/featured": .init(status: 200, body: Data("""
+                {"hero":[
+                  {"repo":"github.com/gizlet/self-port","id":"io.gizlet.self-port","name":"Self Port","kind":"app","category":"game","platform":"port","requires_local_assets":false},
+                  {"repo":"github.com/gizlet/rom-shell","id":"io.gizlet.rom-shell","name":"ROM Shell","kind":"app","category":"game","platform":"nes","requires_local_assets":true}
+                ],"sections":[
+                  {"id":"games","title":"Games","gizlets":[
+                    {"repo":"github.com/gizlet/nes-homebrew","id":"io.gizlet.nes-hb","name":"Micro Mages","kind":"app","category":"game","platform":"nes","requires_local_assets":false},
+                    {"repo":"github.com/gizlet/rom-shell","id":"io.gizlet.rom-shell","name":"ROM Shell","kind":"app","category":"game","platform":"nes","requires_local_assets":true}
+                  ]}
+                ]}
+                """.utf8)),
+        ])
+        let client = StoreClient(api: api, session: session)
+
+        let first = try await client.platforms()
+        guard case .updated(let catalog) = first else {
+            Issue.record("expected .updated catalog")
+            return
+        }
+        #expect(catalog.etag == "W/\"plat-1\"")
+        #expect(catalog.displayName(for: "colecovision", language: "zh-CN") == "科莱科")
+        #expect(catalog.displayName(for: "coleco", language: "en") == "ColecoVision")
+        try catalog.save(to: root)
+        let reloaded = StorePlatformCatalog.load(from: root)
+        #expect(reloaded.etag == "W/\"plat-1\"")
+        #expect(reloaded.canonicalID(for: "colecovision") == "coleco")
+
+        StubProtocol.responses["https://store.test/v1/platforms"] = .init(status: 304, body: Data(), headers: ["ETag": "W/\"plat-1\""])
+        let second = try await client.platforms(ifNoneMatch: reloaded.etag)
+        #expect(second == .notModified)
+        let lastReq = try #require(StubProtocol.requests.last { $0.url?.path == "/v1/platforms" })
+        #expect(lastReq.value(forHTTPHeaderField: "If-None-Match") == "W/\"plat-1\"")
+
+        StubProtocol.responses["https://store.test/v1/platforms"] = .init(status: 404, body: Data())
+        let third = try await client.platforms(ifNoneMatch: reloaded.etag)
+        #expect(third == .unsupported)
+
+        // 3. browse, discoverHeroes, and featured hide requires_local_assets=true while keeping self-contained port & retro apps.
+        let browsed = try await client.browse(category: "game")
+        #expect(browsed.map(\.repo) == ["github.com/gizlet/self-port", "github.com/gizlet/nes-homebrew"])
+        let heroes = try await client.discoverHeroes()
+        #expect(heroes.map(\.repo) == ["github.com/gizlet/self-port"])
+        let feat = try await client.featured()
+        #expect(feat.hero.map(\.repo) == ["github.com/gizlet/self-port"])
+        #expect(feat.sections.first?.gizlets.map(\.repo) == ["github.com/gizlet/nes-homebrew"])
+    }
 }
