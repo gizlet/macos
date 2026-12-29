@@ -206,7 +206,7 @@ public struct DetectRule: Codable, Equatable, Hashable, Sendable {
         case steamAppID = "steam_app_id"
     }
 
-    public func validate(kind: AssetKind, context: String) throws {
+    public func validate(kind: AssetKind, generic: Bool = false, context: String) throws {
         switch kind {
         case .dir:
             if extensions != nil { throw PackageError.invalid("\(context).extensions is only allowed when kind = \"file\"") }
@@ -243,23 +243,39 @@ public struct DetectRule: Codable, Equatable, Hashable, Sendable {
             }
         case .file:
             if steamAppID != nil { throw PackageError.invalid("\(context).steam_app_id is only allowed when kind = \"dir\"") }
-            if dirs != nil { throw PackageError.invalid("\(context).dirs is only allowed when kind = \"dir\"") }
             if files != nil { throw PackageError.invalid("\(context).files is only allowed when kind = \"dir\"") }
-            if exclude != nil { throw PackageError.invalid("\(context).exclude is only allowed when kind = \"dir\"") }
             if let root, !root.isEmpty { throw PackageError.invalid("\(context).root is only allowed when kind = \"dir\"") }
+            if generic {
+                if sha256 != nil { throw PackageError.invalid("\(context).sha256 is not allowed when generic = true") }
+                if let dirs {
+                    guard dirs.count <= Self.maxDirs else { throw PackageError.invalid("\(context).dirs exceeds \(Self.maxDirs)") }
+                    for dir in dirs where !isValidDetectDirName(dir) {
+                        throw PackageError.invalid("\(context).dirs has invalid name \(dir)")
+                    }
+                }
+                if let exclude {
+                    guard exclude.count <= Self.maxExclude else { throw PackageError.invalid("\(context).exclude exceeds \(Self.maxExclude)") }
+                    for path in exclude where !isValidDetectPath(path) {
+                        throw PackageError.invalid("\(context).exclude has invalid path \(path)")
+                    }
+                }
+            } else {
+                if dirs != nil { throw PackageError.invalid("\(context).dirs is only allowed when kind = \"dir\"") }
+                if exclude != nil { throw PackageError.invalid("\(context).exclude is only allowed when kind = \"dir\"") }
+                if let sha256 {
+                    guard !sha256.isEmpty, sha256.count <= Self.maxSHA256 else {
+                        throw PackageError.invalid("\(context).sha256 must have 1..\(Self.maxSHA256) hashes")
+                    }
+                    for digest in sha256 where !isSHA256Hex(digest) {
+                        throw PackageError.invalid("\(context).sha256 has invalid hash \(digest)")
+                    }
+                }
+            }
             guard let extensions, !extensions.isEmpty, extensions.count <= Self.maxExtensions else {
                 throw PackageError.invalid("\(context).extensions must have 1..\(Self.maxExtensions) extensions")
             }
             for ext in extensions where !isValidDetectExtension(ext) {
                 throw PackageError.invalid("\(context).extensions has invalid extension \(ext)")
-            }
-            if let sha256 {
-                guard !sha256.isEmpty, sha256.count <= Self.maxSHA256 else {
-                    throw PackageError.invalid("\(context).sha256 must have 1..\(Self.maxSHA256) hashes")
-                }
-                for digest in sha256 where !isSHA256Hex(digest) {
-                    throw PackageError.invalid("\(context).sha256 has invalid hash \(digest)")
-                }
             }
             if let checks {
                 guard checks.count <= Self.maxChecks else { throw PackageError.invalid("\(context).checks exceeds \(Self.maxChecks)") }
@@ -280,6 +296,7 @@ public struct ManifestAsset: Codable, Equatable, Hashable, Sendable {
     public var kind: AssetKind
     public var download: Bool
     public var required: Bool
+    public var generic: Bool
     public var title: String?
     public var titles: [String: String]?
     public var detect: [DetectRule]?
@@ -287,13 +304,14 @@ public struct ManifestAsset: Codable, Equatable, Hashable, Sendable {
     public var sha256: String?
 
     public init(name: String, mount: String = "", kind: AssetKind = .dir, download: Bool = true, required: Bool = true,
-                title: String? = nil, titles: [String: String]? = nil, detect: [DetectRule]? = nil,
+                generic: Bool = false, title: String? = nil, titles: [String: String]? = nil, detect: [DetectRule]? = nil,
                 size: UInt64? = nil, sha256: String? = nil) {
         self.name = name
         self.mount = mount
         self.kind = kind
         self.download = download
         self.required = required
+        self.generic = generic
         self.title = title
         self.titles = titles?.isEmpty == true ? nil : titles
         self.detect = detect?.isEmpty == true ? nil : detect
@@ -302,7 +320,7 @@ public struct ManifestAsset: Codable, Equatable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case name, mount, kind, download, required, title, titles, detect, size, sha256
+        case name, mount, kind, download, required, generic, title, titles, detect, size, sha256
     }
 
     public init(from decoder: Decoder) throws {
@@ -312,6 +330,7 @@ public struct ManifestAsset: Codable, Equatable, Hashable, Sendable {
         kind = try c.decodeIfPresent(AssetKind.self, forKey: .kind) ?? .dir
         download = try c.decodeIfPresent(Bool.self, forKey: .download) ?? true
         required = try c.decodeIfPresent(Bool.self, forKey: .required) ?? true
+        generic = try c.decodeIfPresent(Bool.self, forKey: .generic) ?? false
         title = try c.decodeIfPresent(String.self, forKey: .title)
         let decodedTitles = try c.decodeIfPresent([String: String].self, forKey: .titles)
         titles = decodedTitles?.isEmpty == true ? nil : decodedTitles
@@ -336,6 +355,7 @@ public struct ManifestAsset: Codable, Equatable, Hashable, Sendable {
         try c.encode(mount, forKey: .mount)
         try c.encode(download, forKey: .download)
         try c.encode(required, forKey: .required)
+        if generic { try c.encode(true, forKey: .generic) }
         if let detect, !detect.isEmpty { try c.encode(detect, forKey: .detect) }
         if download {
             if let size { try c.encode(size, forKey: .size) }
@@ -345,7 +365,7 @@ public struct ManifestAsset: Codable, Equatable, Hashable, Sendable {
 
     /// Whether this slot uses any Schema 5 feature beyond Schema 4 defaults.
     public var usesSchema5: Bool {
-        kind != .dir || !download || !required || (title != nil && !title!.isEmpty)
+        kind != .dir || !download || !required || generic || (title != nil && !title!.isEmpty)
             || !(titles?.isEmpty ?? true) || !(detect?.isEmpty ?? true)
     }
 
@@ -649,12 +669,40 @@ public struct Manifest: Codable, Equatable, Sendable {
                             throw PackageError.invalid("asset \(asset.name) with download = false must not declare size or sha256")
                         }
                     }
+                    if asset.generic {
+                        let genericCount = assets.filter(\.generic).count
+                        guard genericCount == 1 else {
+                            throw PackageError.invalid("at most one asset slot may set generic = true")
+                        }
+                        guard kind == .app else {
+                            throw PackageError.invalid("asset \(asset.name) generic = true is only allowed for apps")
+                        }
+                        let plat = platform?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        guard !plat.isEmpty, plat.lowercased() != "native" else {
+                            throw PackageError.invalid("asset \(asset.name) generic = true requires a non-native platform")
+                        }
+                        guard asset.kind == .file, !asset.download, asset.required else {
+                            throw PackageError.invalid("asset \(asset.name) generic = true requires kind = \"file\", download = false, required = true")
+                        }
+                        guard let detect = asset.detect, !detect.isEmpty else {
+                            throw PackageError.invalid("asset \(asset.name) generic = true requires at least one detect rule")
+                        }
+                        guard !(runner?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) else {
+                            throw PackageError.invalid("asset \(asset.name) generic = true requires runner")
+                        }
+                        guard entry == asset.mount else {
+                            throw PackageError.invalid("asset \(asset.name) entry must match generic mount \(asset.mount)")
+                        }
+                        guard rootfs == nil, payload == nil else {
+                            throw PackageError.invalid("asset \(asset.name) generic = true must not declare rootfs or payload")
+                        }
+                    }
                     if let detect = asset.detect {
                         guard detect.count <= DetectRule.maxRules else {
                             throw PackageError.invalid("asset \(asset.name) declares more than \(DetectRule.maxRules) detect rules")
                         }
                         for (index, rule) in detect.enumerated() {
-                            try rule.validate(kind: asset.kind, context: "assets[\(asset.name)].detect[\(index)]")
+                            try rule.validate(kind: asset.kind, generic: asset.generic, context: "assets[\(asset.name)].detect[\(index)]")
                         }
                     }
                     if asset.isLocalMountable {

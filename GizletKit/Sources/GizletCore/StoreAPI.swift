@@ -225,6 +225,7 @@ public struct StoreAsset: Codable, Hashable, Sendable {
     public var kind: AssetKind
     public var download: Bool
     public var required: Bool
+    public var generic: Bool
     public var title: String?
     public var titles: [String: String]?
     public var detect: [DetectRule]?
@@ -234,13 +235,14 @@ public struct StoreAsset: Codable, Hashable, Sendable {
     public var url: URL?
 
     public init(name: String, mount: String = "", kind: AssetKind = .dir, download: Bool = true, required: Bool = true,
-                title: String? = nil, titles: [String: String]? = nil, detect: [DetectRule]? = nil,
+                generic: Bool = false, title: String? = nil, titles: [String: String]? = nil, detect: [DetectRule]? = nil,
                 file: String? = nil, size: UInt64? = nil, sha256: String? = nil, url: URL? = nil) {
         self.name = name
         self.mount = mount
         self.kind = kind
         self.download = download
         self.required = required
+        self.generic = generic
         self.title = title
         self.titles = titles?.isEmpty == true ? nil : titles
         self.detect = detect?.isEmpty == true ? nil : detect
@@ -251,7 +253,7 @@ public struct StoreAsset: Codable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case name, mount, kind, download, required, title, titles, detect, file, size, sha256, url
+        case name, mount, kind, download, required, generic, title, titles, detect, file, size, sha256, url
     }
 
     public init(from decoder: Decoder) throws {
@@ -261,6 +263,7 @@ public struct StoreAsset: Codable, Hashable, Sendable {
         kind = try container.decodeIfPresent(AssetKind.self, forKey: .kind) ?? .dir
         download = try container.decodeIfPresent(Bool.self, forKey: .download) ?? true
         required = try container.decodeIfPresent(Bool.self, forKey: .required) ?? true
+        generic = try container.decodeIfPresent(Bool.self, forKey: .generic) ?? false
         title = try container.decodeIfPresent(String.self, forKey: .title)
         let decodedTitles = try container.decodeIfPresent([String: String].self, forKey: .titles)
         titles = decodedTitles?.isEmpty == true ? nil : decodedTitles
@@ -280,7 +283,7 @@ public struct StoreAsset: Codable, Hashable, Sendable {
 
     public var manifestAsset: ManifestAsset {
         ManifestAsset(name: name, mount: mount, kind: kind, download: download, required: required,
-                      title: title, titles: titles, detect: detect,
+                      generic: generic, title: title, titles: titles, detect: detect,
                       size: download ? size : nil, sha256: download ? sha256 : nil)
     }
 }

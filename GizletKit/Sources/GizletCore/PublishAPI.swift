@@ -11,13 +11,14 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
         public var mount: String
         public var download: Bool
         public var required: Bool
+        public var generic: Bool
         public var title: String?
         public var titles: [String: String]?
         public var detect: [DetectRule]?
         public var file: String
 
         public init(name: String, kind: AssetKind = .dir, mount: String = "",
-                    download: Bool = true, required: Bool = true,
+                    download: Bool = true, required: Bool = true, generic: Bool = false,
                     title: String? = nil, titles: [String: String]? = nil,
                     detect: [DetectRule]? = nil, file: String = "") {
             self.name = name
@@ -25,6 +26,7 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
             self.mount = mount
             self.download = download
             self.required = required
+            self.generic = generic
             self.title = title
             self.titles = titles
             self.detect = detect
@@ -32,7 +34,7 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
         }
 
         enum CodingKeys: String, CodingKey {
-            case name, kind, mount, download, required, title, titles, detect, file
+            case name, kind, mount, download, required, generic, title, titles, detect, file
         }
 
         public init(from decoder: Decoder) throws {
@@ -42,6 +44,7 @@ public struct HostedInspect: Decodable, Equatable, Sendable {
             mount = try container.decodeIfPresent(String.self, forKey: .mount) ?? ""
             download = try container.decodeIfPresent(Bool.self, forKey: .download) ?? true
             required = try container.decodeIfPresent(Bool.self, forKey: .required) ?? true
+            generic = try container.decodeIfPresent(Bool.self, forKey: .generic) ?? false
             title = try container.decodeIfPresent(String.self, forKey: .title)
             titles = try container.decodeIfPresent([String: String].self, forKey: .titles)
             detect = try container.decodeIfPresent([DetectRule].self, forKey: .detect)
@@ -735,6 +738,7 @@ public struct ResolvedBuildAsset: Codable, Equatable, Hashable, Sendable {
     public var mount: String
     public var download: Bool
     public var required: Bool
+    public var generic: Bool
     public var title: String?
     public var titles: [String: String]?
     public var detect: [DetectRule]?
@@ -744,7 +748,7 @@ public struct ResolvedBuildAsset: Codable, Equatable, Hashable, Sendable {
     public var reused: Bool
 
     public init(name: String, kind: AssetKind = .dir, mount: String = "",
-                download: Bool = true, required: Bool = true,
+                download: Bool = true, required: Bool = true, generic: Bool = false,
                 title: String? = nil, titles: [String: String]? = nil,
                 detect: [DetectRule]? = nil, file: String = "",
                 size: UInt64? = nil, sha256: String? = nil, reused: Bool = false) {
@@ -753,6 +757,7 @@ public struct ResolvedBuildAsset: Codable, Equatable, Hashable, Sendable {
         self.mount = mount
         self.download = download
         self.required = required
+        self.generic = generic
         self.title = title
         self.titles = titles
         self.detect = detect
@@ -763,7 +768,7 @@ public struct ResolvedBuildAsset: Codable, Equatable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case name, kind, mount, download, required, title, titles, detect, file, size, sha256, reused
+        case name, kind, mount, download, required, generic, title, titles, detect, file, size, sha256, reused
     }
 
     public init(from decoder: Decoder) throws {
@@ -773,6 +778,7 @@ public struct ResolvedBuildAsset: Codable, Equatable, Hashable, Sendable {
         mount = try container.decodeIfPresent(String.self, forKey: .mount) ?? ""
         download = try container.decodeIfPresent(Bool.self, forKey: .download) ?? true
         required = try container.decodeIfPresent(Bool.self, forKey: .required) ?? true
+        generic = try container.decodeIfPresent(Bool.self, forKey: .generic) ?? false
         title = try container.decodeIfPresent(String.self, forKey: .title)
         titles = try container.decodeIfPresent([String: String].self, forKey: .titles)
         detect = try container.decodeIfPresent([DetectRule].self, forKey: .detect)
@@ -784,7 +790,7 @@ public struct ResolvedBuildAsset: Codable, Equatable, Hashable, Sendable {
 
     public var manifestAsset: ManifestAsset {
         ManifestAsset(name: name, mount: mount, kind: kind, download: download, required: required,
-                      title: title, titles: titles, detect: detect,
+                      generic: generic, title: title, titles: titles, detect: detect,
                       size: download ? size : nil, sha256: download ? sha256 : nil)
     }
 }

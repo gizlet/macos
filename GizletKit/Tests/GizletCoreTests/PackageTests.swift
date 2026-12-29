@@ -508,4 +508,105 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: installed.directory.appendingPathComponent(".gizlet/assets/voice.CHECKSUMS").path))
         #expect(FileManager.default.fileExists(atPath: installed.directory.appendingPathComponent("assets/base/tiles.bin").path))
     }
+
+    @Test func genericRomDescriptorManifestValidation() throws {
+        let validJSON = """
+        {
+          "schema": 5,
+          "kind": "app",
+          "runtime": 1,
+          "id": "io.gizlet.platform.nes",
+          "name": "NES ROM Runner",
+          "version": "0.1.0",
+          "platform": "nes",
+          "target": "aarch64-unknown-linux-gnu",
+          "tier": "lite",
+          "runner": "github.com/gizlet/runtime-rag",
+          "args": ["--core", "nestopia"],
+          "entry": "rom/game.nes",
+          "assets": [{
+            "name": "rom",
+            "mount": "rom/game.nes",
+            "kind": "file",
+            "download": false,
+            "required": true,
+            "generic": true,
+            "detect": [{
+              "extensions": [".nes", ".unf"],
+              "dirs": ["nes", "fc"],
+              "exclude": ["bios.nes", "bios/disksys.rom"]
+            }]
+          }]
+        }
+        """
+        let manifest = try Manifest.parse(Data(validJSON.utf8))
+        let slot = try #require(manifest.assets?.first)
+        #expect(slot.generic == true)
+        #expect(slot.usesSchema5 == true)
+        #expect(slot.detect?.first?.dirs == ["nes", "fc"])
+        #expect(slot.detect?.first?.exclude == ["bios.nes", "bios/disksys.rom"])
+
+        // Non-generic file slot rejects dirs/exclude.
+        let badNonGeneric = validJSON.replacingOccurrences(of: #""generic": true,"#, with: #""generic": false,"#)
+        #expect(throws: PackageError.self) {
+            _ = try Manifest.parse(Data(badNonGeneric.utf8))
+        }
+
+        // Native platform rejected for generic descriptor.
+        let badNative = validJSON.replacingOccurrences(of: #""platform": "nes""#, with: #""platform": "native""#)
+        #expect(throws: PackageError.self) {
+            _ = try Manifest.parse(Data(badNative.utf8))
+        }
+
+        // sha256 rejected on generic descriptor.
+        let badSHA = validJSON.replacingOccurrences(
+            of: #""exclude": ["bios.nes", "bios/disksys.rom"]"#,
+            with: #""sha256": ["\#(String(repeating: "a", count: 64))"]"#
+        )
+        #expect(throws: PackageError.self) {
+            _ = try Manifest.parse(Data(badSHA.utf8))
+        }
+
+        // Publish Console ResolvedBuildAsset preserves `generic: true` and PatchedZip stamps it into manifest.json.
+        let resolvedJSON = """
+        {
+          "name": "rom",
+          "kind": "file",
+          "mount": "rom/game.nes",
+          "download": false,
+          "required": true,
+          "generic": true,
+          "detect": [{"extensions": [".nes"], "dirs": ["nes"], "exclude": ["bios.nes"]}]
+        }
+        """
+        let resolved = try JSONDecoder().decode(ResolvedBuildAsset.self, from: Data(resolvedJSON.utf8))
+        #expect(resolved.generic == true)
+        #expect(resolved.manifestAsset.generic == true)
+        #expect(resolved.manifestAsset.detect?.first?.dirs == ["nes"])
+        #expect(resolved.manifestAsset.detect?.first?.exclude == ["bios.nes"])
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-generic-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let baseManifest = """
+        {"schema":5,"kind":"app","runtime":1,"id":"io.gizlet.platform.nes","name":"NES ROM Runner","version":"0.1.0","platform":"nes","target":"aarch64-unknown-linux-gnu","tier":"lite","runner":"github.com/gizlet/runtime-rag","args":["--core","nestopia"],"entry":"rom/game.nes"}
+        """
+        let baseURL = try write(makePackage(manifest: baseManifest, files: []), to: dir, name: "nes.gzl")
+        let patched = try PatchedZip.open(url: baseURL, targetVersion: "0.1.0-dev.1", resolvedAssets: [resolved.manifestAsset])
+        let outURL = dir.appendingPathComponent("nes-patched.gzl")
+        FileManager.default.createFile(atPath: outURL.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: outURL)
+        var offset: UInt64 = 0
+        while offset < patched.size {
+            let chunk = try patched.read(offset: offset, length: Int(min(65_536, patched.size - offset)))
+            if chunk.isEmpty { break }
+            try fh.write(contentsOf: chunk)
+            offset += UInt64(chunk.count)
+        }
+        try fh.close()
+        let patchedManifest = try AppLibrary.readManifest(of: outURL)
+        #expect(patchedManifest.version == "0.1.0-dev.1")
+        #expect(patchedManifest.assets?.first?.generic == true)
+        #expect(patchedManifest.assets?.first?.detect?.first?.dirs == ["nes"])
+    }
 }
