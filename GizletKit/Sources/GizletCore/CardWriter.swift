@@ -182,10 +182,25 @@ public final class CardWriter: @unchecked Sendable {
     }
 
     private func flush(_ descriptor: Int32) throws {
-        if fsync(descriptor) != 0 && errno != EINVAL && errno != ENOTSUP && errno != ENOTTY {
-            throw FlashError.write("The card did not finish writing (\(String(cString: strerror(errno))))")
+        try Self.syncDescriptor(descriptor)
+    }
+
+    static func syncDescriptor(_ descriptor: Int32) throws {
+        if fsync(descriptor) != 0 {
+            let err = errno
+            if err != EINVAL && err != ENOTSUP && err != ENOTTY {
+                throw FlashError.write("The card did not finish writing (\(String(cString: strerror(err))))")
+            }
         }
-        _ = ioctl(descriptor, 0x2000_6416)
+        // DKIOCSYNCHRONIZECACHE on raw BSD block/char disk devices.
+        // Ignore ENOTTY/EINVAL/ENOTSUP (regular files or readers without SYNCHRONIZE CACHE),
+        // but propagate real device I/O errors so volatile-cache writes are never reported durable.
+        if ioctl(descriptor, 0x2000_6416) != 0 {
+            let err = errno
+            if err != ENOTTY && err != EINVAL && err != ENOTSUP {
+                throw FlashError.write("The card did not finish writing (\(String(cString: strerror(err))))")
+            }
+        }
     }
 
     private func fill(_ buffer: UnsafeMutableRawPointer, from source: FileHandle, at offset: UInt64, size: UInt64) throws -> Int {

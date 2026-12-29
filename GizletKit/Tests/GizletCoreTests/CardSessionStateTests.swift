@@ -644,4 +644,36 @@ import Testing
             Issue.record("expected FlashError.authorization for empty stderr, got \(emptyAuth)")
         }
     }
+
+    @Test func unmountTargetsAbortsPhysicalUnmountWhenCardSwapsDuringSynthesizedUnmount() async throws {
+        let card = DiskIdentity(bsdName: "disk6", appearanceTime: 1, size: 32_000_000_000, mediaName: "SD Card")
+        let replacement = DiskIdentity(bsdName: "disk6", appearanceTime: 2, size: 1_000_000_000_000, mediaName: "Backup")
+        var now: DiskIdentity? = card
+        var unmounted: [String] = []
+        await #expect(throws: FlashError.cardChanged) {
+            try await DiskUnmount.unmountTargets(card, synthesized: ["disk7"], current: { now }) { target in
+                unmounted.append(target)
+                // Card swapped while synthesized APFS container was unmounting.
+                now = replacement
+            }
+        }
+        #expect(unmounted == ["disk7"])
+    }
+
+    @Test func syncDescriptorSucceedsOnRegularFileAndThrowsOnBadDescriptor() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sync-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("card.img")
+        try Data(repeating: 0, count: 4096).write(to: file)
+        let fd = open(file.path, O_RDWR)
+        #expect(fd >= 0)
+        defer { if fd >= 0 { close(fd) } }
+        try CardWriter.syncDescriptor(fd)
+
+        // Real error (EBADF) must not be swallowed.
+        #expect(throws: FlashError.self) {
+            try CardWriter.syncDescriptor(-1)
+        }
+    }
 }

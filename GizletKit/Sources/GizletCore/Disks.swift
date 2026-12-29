@@ -205,6 +205,24 @@ public enum BusyRetry {
 /// Finder previews) hold idle references on the volume. Every attempt checks
 /// the disk is still `identity` and never touches a swapped or removed card.
 public enum DiskUnmount {
+    /// Unmounts synthesized APFS children (if any) and then the physical disk itself,
+    /// revalidating `current() == identity` before every single unmount call so a card
+    /// swapped during a synthesized unmount never touches a replacement disk.
+    @MainActor
+    public static func unmountTargets(
+        _ identity: DiskIdentity,
+        synthesized: [String],
+        current: () -> DiskIdentity?,
+        unmountOne: (String) async throws -> Void
+    ) async throws {
+        for synth in synthesized {
+            guard current() == identity else { throw FlashError.cardChanged }
+            try await unmountOne(synth)
+        }
+        guard current() == identity else { throw FlashError.cardChanged }
+        try await unmountOne(identity.bsdName)
+    }
+
     @MainActor
     public static func run(
         _ identity: DiskIdentity,
@@ -448,11 +466,13 @@ public final class DiskMonitor: @unchecked Sendable {
                 onRetry: onRetry
             ) { force in
                 if force { usedForce = true }
-                for synth in synthesizedDisks(on: bsdName, protected: protected) {
-                    guard describe(bsdName)?.identity == identity else { throw FlashError.cardChanged }
-                    try await unmountWholeDisk(synth, force: force)
+                try await DiskUnmount.unmountTargets(
+                    identity,
+                    synthesized: synthesizedDisks(on: bsdName, protected: protected),
+                    current: { describe(bsdName)?.identity }
+                ) { target in
+                    try await unmountWholeDisk(target, force: force)
                 }
-                try await unmountWholeDisk(bsdName, force: force)
             }
             if usedForce {
                 // Give the kernel a brief moment to finish tearing down evicted vnodes
