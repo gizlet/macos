@@ -4,7 +4,7 @@ import GizletCore
 @testable import GizletUI
 import Testing
 
-/// A fake `gizlet-lan serve` 0.3.0: hosts kept in memory, each owned by the connection that
+/// A fake `gizlet-lan serve` 0.3.2: hosts kept in memory, each owned by the connection that
 /// started it and stopped when that connection closes, as the real daemon does.
 final class FakeLanDaemon: @unchecked Sendable {
     let dir: URL
@@ -15,7 +15,7 @@ final class FakeLanDaemon: @unchecked Sendable {
     private var owners: [String: Int] = [:]
     private var seen: [[String: Any]] = []
     private var accepted = 0
-    private var _version = "0.3.0"
+    private var _version = "0.3.2"
     private var _holdStarts: DispatchSemaphore?
     private var _holdHosts: DispatchSemaphore?
     private var _holdStops: DispatchSemaphore?
@@ -627,7 +627,7 @@ struct LanModelTests {
     }
 
     @MainActor
-    @Test("restarts a background service older than 0.3.0 before hosting, and never sends it host_start")
+    @Test("restarts a background service older than 0.3.2 before hosting, and never sends it host_start")
     func restartsAnOutdatedDaemon() async throws {
         let dir = try tempDir("outdated")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -651,7 +651,7 @@ struct LanModelTests {
         lan.unregisterService = { calls.add("unregister") }
         lan.registerService = {
             calls.add("register")
-            daemon.version = "0.3.0"
+            daemon.version = "0.3.2"
         }
         app.section = .lan
         await lan.refreshDaemon()
@@ -661,13 +661,13 @@ struct LanModelTests {
     }
 
     @MainActor
-    @Test("restarts a 0.2.x background service that already supports hosts before hosting")
+    @Test("restarts a 0.3.0 background service that already supports hosts before hosting")
     func restartsAnOutdated02Daemon() async throws {
         let dir = try tempDir("outdated-02")
         defer { try? FileManager.default.removeItem(at: dir) }
         let daemon = try FakeLanDaemon()
         defer { daemon.stop() }
-        daemon.version = "0.2.0"
+        daemon.version = "0.3.0"
         let (app, _) = makeApp(dir, daemon: daemon)
         let lan = app.lanModel!
         await lan.reloadList()
@@ -684,7 +684,7 @@ struct LanModelTests {
         lan.unregisterService = { calls.add("unregister") }
         lan.registerService = {
             calls.add("register")
-            daemon.version = "0.3.0"
+            daemon.version = "0.3.2"
         }
         app.section = .lan
         await lan.refreshDaemon()
