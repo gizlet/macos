@@ -195,8 +195,10 @@ struct LanClientTests {
         #expect(LanControl.isOutdated("0.1.0"))
         #expect(LanControl.isOutdated("0.2.0"))
         #expect(LanControl.isOutdated("0.2.1"))
-        #expect(!LanControl.isOutdated("0.3.0"))
-        #expect(!LanControl.isOutdated("0.3.1-beta.1"))
+        #expect(LanControl.isOutdated("0.3.0"))
+        #expect(LanControl.isOutdated("0.3.1"))
+        #expect(!LanControl.isOutdated("0.3.2"))
+        #expect(!LanControl.isOutdated("0.3.3-beta.1"))
         #expect(!LanControl.isOutdated("0.10.0"))
         #expect(!LanControl.isOutdated("1.0"))
     }

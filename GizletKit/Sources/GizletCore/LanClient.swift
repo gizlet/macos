@@ -307,9 +307,10 @@ public final class LanControl: @unchecked Sendable {
         if fd >= 0 { Darwin.close(fd) }
     }
 
-    /// The oldest daemon this Launcher hosts with (same-socket STUN discovery and zero-relay UDP
-    /// hole-punching). An older daemon left running across a Launcher update is restarted before hosting.
-    public static let minimumDaemonVersion = "0.3.0"
+    /// The oldest daemon this Launcher hosts with (control-plane loopback DNS guard, canonical mirror
+    /// failover, and structured error reporting). An older daemon left running across a Launcher update
+    /// is restarted before hosting.
+    public static let minimumDaemonVersion = "0.3.2"
 
     /// Whether a daemon of `version` is older than `minimumDaemonVersion`.
     public static func isOutdated(_ version: String?) -> Bool {
