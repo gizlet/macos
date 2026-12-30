@@ -5,7 +5,13 @@ import Foundation
 /// process's, so quitting it ends everything it started (a script entry's
 /// game included) and the app counts as running while any of them does.
 public enum ProcessGroup {
-    public static func spawn(_ executable: URL, arguments: [String] = [], environment: [String: String], directory: URL) throws -> Int32 {
+    public static func spawn(
+        _ executable: URL,
+        arguments: [String] = [],
+        environment: [String: String],
+        directory: URL,
+        stdout: Int32? = nil
+    ) throws -> Int32 {
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
         defer { posix_spawnattr_destroy(&attributes) }
@@ -15,7 +21,11 @@ public enum ProcessGroup {
         posix_spawn_file_actions_init(&actions)
         defer { posix_spawn_file_actions_destroy(&actions) }
         posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
-        posix_spawn_file_actions_addinherit_np(&actions, 1)
+        if let stdout {
+            posix_spawn_file_actions_adddup2(&actions, stdout, 1)
+        } else {
+            posix_spawn_file_actions_addinherit_np(&actions, 1)
+        }
         posix_spawn_file_actions_addinherit_np(&actions, 2)
         posix_spawn_file_actions_addchdir_np(&actions, directory.path)
         let argv = ([executable.path] + arguments).map { strdup($0) } + [nil]

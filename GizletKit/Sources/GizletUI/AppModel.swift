@@ -326,53 +326,42 @@ public final class AppModel {
             if runningApps.isReserved(app.id) {
                 throw RunningApps.Refusal.busy(app.id)
             }
-            let shared = try root.prepareSharedDirectory(for: app.id)
-            let saves = profileStore.saveDirectory(for: app.id)
-            try FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
-            var environment = ProcessInfo.processInfo.environment
-            for key in Array(environment.keys) where key == "GIZLET_ASSETS_JSON" || key.hasPrefix("GIZLET_ASSET_") {
-                environment.removeValue(forKey: key)
-            }
-            environment["GIZLET_APP_ID"] = app.id
-            environment["GIZLET_APP_DIR"] = app.directory.path
-            environment["GIZLET_SHARED_DIR"] = shared.path
-            environment["GIZLET_SAVE_DIR"] = saves.path
-            environment["GIZLET_LANG"] = l.tag
-            environment["GIZLET_SWAP_AB"] = "0"
-            environment["GIZLET_PROFILE_ID"] = profile.id
-            for key in ["GIZLET_PREFIX", "GIZLET_MIRROR", "GIZLET_STUN_SERVERS", "GIZLET_PAGE", "GIZLET_INPUT_CONFIG"] { environment.removeValue(forKey: key) }
-            if let path = profileStore.inputConfigPath { environment["GIZLET_INPUT_CONFIG"] = path }
+            let baseEnvironment = ProcessInfo.processInfo.environment
+            var extraEnvironment: [String: String] = [:]
             let gizletMappings = Gamepads.gizletControllerMappings()
             if !gizletMappings.isEmpty {
                 let extra = gizletMappings.joined(separator: "\n")
-                if let existing = environment["SDL_GAMECONTROLLERCONFIG"], !existing.isEmpty {
-                    environment["SDL_GAMECONTROLLERCONFIG"] = existing + "\n" + extra
+                if let existing = baseEnvironment["SDL_GAMECONTROLLERCONFIG"], !existing.isEmpty {
+                    extraEnvironment["SDL_GAMECONTROLLERCONFIG"] = existing + "\n" + extra
                 } else {
-                    environment["SDL_GAMECONTROLLERCONFIG"] = extra
+                    extraEnvironment["SDL_GAMECONTROLLERCONFIG"] = extra
                 }
             }
-            if !app.manifest.splitAssets.isEmpty {
-                let hostedInstalled = Set(library.installedHostedAssets(of: app.id))
-                let assetPlan = try AssetMounter.prepareLaunch(
-                    app: app,
-                    store: assetsModel.store,
-                    installedHostedAssets: hostedInstalled,
-                    language: l.tag
-                )
-                for (key, value) in assetPlan.environment {
-                    environment[key] = value
+            let plan = try AppLaunch.prepare(
+                app: app,
+                profile: profile,
+                library: library,
+                profileStore: profileStore,
+                assetStore: assetsModel.store,
+                languageTag: l.tag,
+                baseEnvironment: baseEnvironment,
+                includeInputConfig: true,
+                extraEnvironment: extraEnvironment
+            ) {
+                guard let host = Bundle.main.url(forAuxiliaryExecutable: "gizlet-game-host") else {
+                    throw PackageError.unsupported("The Gizlet game host is missing")
                 }
+                return host
             }
             // Its own process group, so Quit ends what it starts too; the running
             // list notices the group ending on its next look.
             try runningApps.launch(app.id, profile: profile.id) {
-                if app.usesGameHost {
-                    guard let host = Bundle.main.url(forAuxiliaryExecutable: "gizlet-game-host") else {
-                        throw PackageError.unsupported("The Gizlet game host is missing")
-                    }
-                    return try ProcessGroup.spawn(host, arguments: [app.entry.path], environment: environment, directory: host.deletingLastPathComponent())
-                }
-                return try ProcessGroup.spawn(app.entry, environment: environment, directory: app.directory)
+                try ProcessGroup.spawn(
+                    plan.executable,
+                    arguments: plan.arguments,
+                    environment: plan.environment,
+                    directory: plan.directory
+                )
             }
             refreshRunning()
             try? profileStore.markPlayed(app.id)
