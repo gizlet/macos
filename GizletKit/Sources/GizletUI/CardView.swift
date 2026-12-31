@@ -385,7 +385,32 @@ struct GizletIcon: View {
 
 // MARK: Choosing a card
 
+/// Label for the write entry button on `CardPickView`: existing Gizlet OS cards contrast
+/// "Erase and Write…" against "Update System…", while non-Gizlet cards and the empty state
+/// offer "Write Gizlet OS…" so beginners know the next screen lets them choose chip, image
+/// and start board before anything is erased.
+func pickWriteActionTitle(isGizletCard: Bool, _ l: Localizer) -> String {
+    if isGizletCard {
+        return l("Erase and Write…", "清空并写入…", "消去して書き込む…", "清空並寫入…")
+    }
+    return l("Write Gizlet OS…", "写入质子 OS…", "Gizlet OS を書き込む…", "寫入質子 OS…")
+}
+
+/// Reassurance shown on `CardPickView` when a blank or non-Gizlet card is selected.
+func pickNonGizletHint(_ l: Localizer) -> String {
+    l("Not a Gizlet OS card. Choose Write Gizlet OS… to pick your handheld’s chip, OS image and start board; nothing is erased until you confirm.",
+      "这不是质子 OS 卡。点「写入质子 OS…」选择掌机芯片、系统镜像和启动主板，确认前不会擦除卡片。",
+      "Gizlet OS のカードではありません。「Gizlet OS を書き込む…」から携帯機のチップ、OS イメージ、起動ボードを選べます。確認するまで消去されません。",
+      "這不是質子 OS 卡。點「寫入質子 OS…」選擇掌機晶片、系統映像檔和啟動主機板，確認前不會擦除卡片。")
+}
+
 struct CardPickView: View {
+    private enum PickTarget {
+        case none
+        case gizlet(DiskInfo)
+        case other(DiskInfo)
+    }
+
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
     @State private var bootLogsDisk: DiskInfo?
@@ -394,6 +419,7 @@ struct CardPickView: View {
         let card = model.cardModel!
         let flash = model.flashModel!
         let disk = flash.selectedDisk.flatMap { flash.problem($0) == nil ? $0 : nil }
+        let target: PickTarget = disk.map { card.isGizletCard($0) ? .gizlet($0) : .other($0) } ?? .none
         // Read-only Boot Logs inspection also works when a single write-protected removable card is inserted.
         let bootLogsTarget: DiskInfo? = disk ?? {
             let candidates = flash.listedDisks.filter { flash.canInspectBootLogs($0) }
@@ -406,7 +432,7 @@ struct CardPickView: View {
         }()
         Form {
             CardList(onInspectBootLogs: { bootLogsDisk = $0 })
-            if let disk, card.isGizletCard(disk) {
+            if case .gizlet(let disk) = target {
                 SwiftUI.Section(l("This Card", "这张卡", "このカード", "這張卡")) {
                     let preview = card.preview(disk)
                     LabeledContent(l("Handheld", "型号", "機種", "型號"), value: preview?.model ?? "—")
@@ -462,24 +488,22 @@ struct CardPickView: View {
                          : l("This build has no gizlet-card, so it can only write images to cards.", "这个版本没有带 gizlet-card，只能把镜像写入卡。", "このビルドには gizlet-card がないため、カードにイメージを書き込むことしかできません。", "這個版本沒有帶 gizlet-card，只能把映像檔寫入卡。"))
                         .font(.callout).foregroundStyle(.secondary)
                 }
-            }
-            if let disk, card.isGizletCard(disk), (!flash.eraseBoards.isEmpty || flash.cardImageStatus != nil || card.eraseBoardCatalog != nil) {
-                SwiftUI.Section(l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")) {
-                    CardCachedBoardPicker()
-                    if let mismatch = card.memoryVariantMismatch(for: disk) {
-                        Label(l("This card currently uses \(mismatch.card.displayName), while \(mismatch.target.displayName) is selected. Writing the wrong memory variant will prevent the handheld from booting.",
-                                "这张卡当前为 \(mismatch.card.displayName)，但当前选中的是 \(mismatch.target.displayName)。写入错误的内存版本会导致掌机无法开机。",
-                                "このカードは現在 \(mismatch.card.displayName) ですが、\(mismatch.target.displayName) が選択されています。メモリ仕様が異なるイメージを書き込むと携帯機が起動しません。",
-                                "這張卡目前為 \(mismatch.card.displayName)，但目前選取的是 \(mismatch.target.displayName)。寫入錯誤的記憶體版本會導致掌機無法開機。"),
-                              systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                if card.showsPickSystemSection(for: disk) {
+                    SwiftUI.Section(l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")) {
+                        CardCachedBoardPicker()
+                        if let mismatch = card.memoryVariantMismatch(for: disk) {
+                            Label(l("This card currently uses \(mismatch.card.displayName), while \(mismatch.target.displayName) is selected. Writing the wrong memory variant will prevent the handheld from booting.",
+                                    "这张卡当前为 \(mismatch.card.displayName)，但当前选中的是 \(mismatch.target.displayName)。写入错误的内存版本会导致掌机无法开机。",
+                                    "このカードは現在 \(mismatch.card.displayName) ですが、\(mismatch.target.displayName) が選択されています。メモリ仕様が異なるイメージを書き込むと携帯機が起動しません。",
+                                    "這張卡目前為 \(mismatch.card.displayName)，但目前選取的是 \(mismatch.target.displayName)。寫入錯誤的記憶體版本會導致掌機無法開機。"),
+                                  systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                        CardImageStatusView()
+                        CardBoardSelectionPicker(forUpdate: true)
                     }
-                    CardImageStatusView()
-                    CardBoardSelectionPicker(forUpdate: true)
                 }
-            } else if disk != nil, flash.cardImageStatus != nil {
-                SwiftUI.Section(l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")) { CardImageStatusView() }
             }
             SwiftUI.Section {
                 CardFailure()
@@ -490,26 +514,37 @@ struct CardPickView: View {
                         Text(l("Waiting for administrator authorization", "等待管理员授权", "管理者の承認を待っています", "等待管理員授權")).foregroundStyle(.secondary)
                     }
                 }
+                if case .other = target {
+                    Text(pickNonGizletHint(l))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
                 HStack {
                     Button(l("Diagnostic Logs…", "诊断日志…", "診断ログ…", "診斷日誌…")) {
                         bootLogsDisk = bootLogsTarget
                     }
                     .disabled(card.isBusy || bootLogsTarget == nil)
                     Spacer()
-                    if let disk, card.isGizletCard(disk) {
+                    switch target {
+                    case .gizlet(let disk):
                         Button(l("Update System…", "更新系统…", "システムを更新…", "更新系統…")) { card.requestSystemUpdate(disk) }
                             .help(card.systemSource(for: disk).map { l("Writes Gizlet OS \($0.tag) and keeps the apps, saves and settings.", "写入质子 OS \($0.tag)，保留应用、存档和设置。", "Gizlet OS \($0.tag) を書き込み、アプリ、セーブデータ、設定は保持します。", "寫入質子 OS \($0.tag)，保留應用、存檔和設定。") }
                                   ?? l("No Gizlet OS image is on this Mac yet. Download it first under Gizlet OS or in Updates.", "这台 Mac 上还没有质子 OS 镜像。请先在「质子 OS」或「更新」中下载。", "この Mac にはまだ Gizlet OS イメージがありません。先に「Gizlet OS」または「更新」からダウンロードしてください。", "這台 Mac 上還沒有質子 OS 映像檔。請先在「質子 OS」或「更新」中下載。"))
-                    }
-                    Button(l("Erase and Write…", "清空并写入…", "消去して書き込む…", "清空並寫入…")) {
-                        card.mode = .erase
-                    }
-                        .disabled(card.isBusy || disk == nil)
-                    if let disk, card.isGizletCard(disk) {
+                        Button(pickWriteActionTitle(isGizletCard: true, l)) {
+                            card.mode = .erase
+                        }
+                        .disabled(card.isBusy)
                         Button(l("Open This Card…", "打开这张卡…", "このカードを開く…", "打開這張卡…")) { Task { await card.open(disk) } }
                             .buttonStyle(.borderedProminent)
                             .keyboardShortcut(.defaultAction)
                             .disabled(card.isBusy || !card.hasTool)
+                    case .other, .none:
+                        Button(pickWriteActionTitle(isGizletCard: false, l)) {
+                            card.mode = .erase
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(card.isBusy || disk == nil)
                     }
                 }
             }
@@ -523,18 +558,17 @@ struct CardPickView: View {
         .task(id: cardTaskKey) {
             guard let disk else { return }
             card.resetUpdateBoardIfDiskChanged(disk)
-            if card.isGizletCard(disk) {
-                await card.loadPreview(disk)
-            }
+            guard card.shouldRefreshPickImage(for: disk) else { return }
+            await card.loadPreview(disk)
             await flash.refreshCardImage(reason: "\(disk.bsdName) selected")
         }
         .task(id: flash.pickRefreshTaskKey) {
-            guard let disk else { return }
-            if card.isGizletCard(disk), !card.hasLoadedPreview(disk) { return }
+            guard let disk, card.shouldRefreshPickImage(for: disk) else { return }
+            if !card.hasLoadedPreview(disk) { return }
             await flash.refreshCardImage(reason: "\(flash.pickRefreshTaskKey) selected")
         }
         .task(id: card.eraseImageTaskKey) {
-            guard let disk, card.isGizletCard(disk) else { return }
+            guard let disk, card.shouldRefreshPickImage(for: disk) else { return }
             await card.loadEraseImageFeatures()
         }
     }
@@ -658,9 +692,9 @@ struct CardCachedBoardPicker: View {
         let current = flash.cardBoard
         let selected = current.flatMap { boards.contains($0) ? $0 : nil } ?? boards.first
         if boards.count == 1, let only = boards.first {
-            LabeledContent(l("Image", "镜像", "イメージ", "映像檔"), value: label(for: only, flash: flash))
+            LabeledContent(l("OS image", "系统镜像", "OSイメージ", "系統映像檔"), value: label(for: only, flash: flash))
         } else if let selected, !boards.isEmpty {
-            Picker(l("Image", "镜像", "イメージ", "映像檔"), selection: Binding(get: { selected }, set: { flash.source = .cached($0) })) {
+            Picker(l("OS image", "系统镜像", "OSイメージ", "系統映像檔"), selection: Binding(get: { selected }, set: { flash.source = .cached($0) })) {
                 ForEach(boards, id: \.self) { option in
                     Text(label(for: option, flash: flash)).tag(option)
                 }
