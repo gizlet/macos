@@ -95,6 +95,7 @@ public final class MediaRecorder: @unchecked Sendable {
     private var audioSourceName: String = "none"
     private var startedUnixMs: UInt64 = 0
     private var stopped = false
+    private var setupError: Error?
     private let jsonEncoder: JSONEncoder = {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
@@ -141,7 +142,7 @@ public final class MediaRecorder: @unchecked Sendable {
     /// first frame so the encoded dimensions match the captured surface exactly.
     public func appendVideo(_ frame: CapturedVideoFrame) {
         queue.async { [self] in
-            guard !stopped else { return }
+            guard !stopped, setupError == nil else { return }
             if writer == nil {
                 guard setupWriter(width: frame.width, height: frame.height) else { return }
             }
@@ -239,18 +240,25 @@ public final class MediaRecorder: @unchecked Sendable {
 
     /// Finalizes `video.mp4`, `inputs.jsonl`, and `recording.json`.
     public func finish() async throws -> RecordingSummary {
-        let state: (AVAssetWriter?, AVAssetWriterInput?, AVAssetWriterInput?, Bool) = queue.sync {
+        let state: (AVAssetWriter?, AVAssetWriterInput?, AVAssetWriterInput?, Bool, Error?) = queue.sync {
             if stopped {
-                return (nil, nil, nil, false)
+                return (nil, nil, nil, false, setupError)
             }
             stopped = true
             try? inputsHandle?.synchronize()
             try? inputsHandle?.close()
             inputsHandle = nil
-            return (writer, videoInput, audioInput, sessionStarted)
+            return (writer, videoInput, audioInput, sessionStarted, setupError)
+        }
+
+        if let setupError = state.4 {
+            throw setupError
         }
 
         if let writer = state.0 {
+            if writer.status == .failed {
+                throw RecorderError.writerFailed(writer.error?.localizedDescription ?? "AVAssetWriter failed during recording")
+            }
             if state.3 && writer.status == .writing {
                 state.1?.markAsFinished()
                 state.2?.markAsFinished()
@@ -308,7 +316,11 @@ public final class MediaRecorder: @unchecked Sendable {
         videoWidth = evenW
         videoHeight = evenH
 
-        guard let assetWriter = try? AVAssetWriter(outputURL: videoURL, fileType: .mp4) else {
+        let assetWriter: AVAssetWriter
+        do {
+            assetWriter = try AVAssetWriter(outputURL: videoURL, fileType: .mp4)
+        } catch {
+            setupError = RecorderError.writerFailed("AVAssetWriter init failed: \(error.localizedDescription)")
             return false
         }
         assetWriter.shouldOptimizeForNetworkUse = true
@@ -341,7 +353,10 @@ public final class MediaRecorder: @unchecked Sendable {
             assetWriterInput: vInput,
             sourcePixelBufferAttributes: sourceAttrs
         )
-        guard assetWriter.canAdd(vInput) else { return false }
+        guard assetWriter.canAdd(vInput) else {
+            setupError = RecorderError.writerFailed("AVAssetWriter rejected video input")
+            return false
+        }
         assetWriter.add(vInput)
 
         var aInput: AVAssetWriterInput?
@@ -360,7 +375,10 @@ public final class MediaRecorder: @unchecked Sendable {
             }
         }
 
-        guard assetWriter.startWriting() else { return false }
+        guard assetWriter.startWriting() else {
+            setupError = RecorderError.writerFailed(assetWriter.error?.localizedDescription ?? "AVAssetWriter startWriting failed")
+            return false
+        }
         self.writer = assetWriter
         self.videoInput = vInput
         self.pixelBufferAdaptor = adaptor

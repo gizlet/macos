@@ -175,6 +175,20 @@ import Testing
         textPost.httpBody = Data(#"{"buttons":["a"]}"#.utf8)
         let (_, textResp) = try await URLSession.shared.data(for: textPost)
         #expect((textResp as? HTTPURLResponse)?.statusCode == 415)
+
+        // 8. Malformed empty-key query strings never crash the bridge (before or after auth)
+        for query in ["?=", "?=&a=1", "?===", "?&&="] {
+            let unauthStatus = try rawHTTPStatus(
+                port: port,
+                rawRequest: "GET /health\(query) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n"
+            )
+            #expect(unauthStatus == 401)
+            let authStatus = try rawHTTPStatus(
+                port: port,
+                rawRequest: "GET /health\(query) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer test-secret-token\r\n\r\n"
+            )
+            #expect(authStatus == 200)
+        }
     }
 
     @Test func rejectsDuplicateCaptureAndCollidingOutputDirWithoutDeletingFiles() async throws {

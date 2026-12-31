@@ -532,9 +532,10 @@ public final class BridgeServer: @unchecked Sendable {
         if let qIdx = rawTarget.firstIndex(of: "?") {
             path = String(rawTarget[..<qIdx])
             let qStr = String(rawTarget[rawTarget.index(after: qIdx)...])
-            for item in qStr.split(separator: "&") {
-                let kv = item.split(separator: "=", maxSplits: 1)
-                let k = String(kv[0]).removingPercentEncoding ?? String(kv[0])
+            for item in qStr.split(separator: "&", omittingEmptySubsequences: true) {
+                let kv = item.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                guard let rawKey = kv.first, !rawKey.isEmpty else { continue }
+                let k = String(rawKey).removingPercentEncoding ?? String(rawKey)
                 let v = kv.count > 1 ? (String(kv[1]).removingPercentEncoding ?? String(kv[1])) : ""
                 query[k] = v
             }

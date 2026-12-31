@@ -141,6 +141,7 @@ public final class BridgeController: @unchecked Sendable {
         public let appId: String
         public let profileId: String
         public let pid: Int32
+        public let processStarted: UInt64
         public let mode: String
         public let vpad: VirtualPadChannel
         public let frameHub = FrameHub()
@@ -157,11 +158,20 @@ public final class BridgeController: @unchecked Sendable {
         var headlessReader: HeadlessFrameReader?
         private var recordingSlot: RecordingSlot = .idle
 
-        init(sessionId: String, appId: String, profileId: String, pid: Int32, mode: String, vpad: VirtualPadChannel) {
+        init(
+            sessionId: String,
+            appId: String,
+            profileId: String,
+            pid: Int32,
+            processStarted: UInt64 = 0,
+            mode: String,
+            vpad: VirtualPadChannel
+        ) {
             self.sessionId = sessionId
             self.appId = appId
             self.profileId = profileId
             self.pid = pid
+            self.processStarted = processStarted
             self.mode = mode
             self.vpad = vpad
         }
@@ -207,16 +217,22 @@ public final class BridgeController: @unchecked Sendable {
             return false
         }
 
-        func setWindowCapture(_ capture: WindowCapture?) {
+        @discardableResult
+        func setWindowCapture(_ capture: WindowCapture?) -> Bool {
             lock.lock()
+            defer { lock.unlock() }
+            if case .tornDown = recordingSlot { return false }
             windowCapture = capture
-            lock.unlock()
+            return true
         }
 
-        func setHeadlessReader(_ reader: HeadlessFrameReader?) {
+        @discardableResult
+        func setHeadlessReader(_ reader: HeadlessFrameReader?) -> Bool {
             lock.lock()
+            defer { lock.unlock() }
+            if case .tornDown = recordingSlot { return false }
             headlessReader = reader
-            lock.unlock()
+            return true
         }
 
         /// Atomically reserves the session's recording slot before any recording
@@ -280,10 +296,12 @@ public final class BridgeController: @unchecked Sendable {
                 rec = r
                 tap = t
                 dir = d
-            case .starting(let d):
+            case .starting:
+                // Pending startCapture() owns releasing its outputDir once its
+                // setup finishes/cancels after seeing `.tornDown`.
                 rec = nil
                 tap = nil
-                dir = d
+                dir = nil
             case .idle, .tornDown:
                 rec = nil
                 tap = nil
@@ -467,6 +485,10 @@ public final class BridgeController: @unchecked Sendable {
             vpad.close()
             throw BridgeError.conflict(refusal.localizedDescription)
         } catch {
+            if launchedPID > 0 {
+                _ = kill(-launchedPID, SIGTERM)
+                runningApps.ended(app.id, pid: launchedPID)
+            }
             if useHeadless {
                 Darwin.close(pipeFDs[0])
                 Darwin.close(pipeFDs[1])
@@ -481,11 +503,14 @@ public final class BridgeController: @unchecked Sendable {
         }
 
         let mode = useHeadless ? "headless" : (app.usesGameHost ? "hosted_window" : "native_window")
+        let recordedStarted = runningApps.running
+            .first(where: { $0.id == app.id && $0.pid == launchedPID })?.started ?? 0
         let session = ManagedSession(
             sessionId: sessionId,
             appId: app.id,
             profileId: profile.id,
             pid: launchedPID,
+            processStarted: recordedStarted,
             mode: mode,
             vpad: vpad
         )
@@ -519,7 +544,9 @@ public final class BridgeController: @unchecked Sendable {
                     },
                     onError: { _ in }
                 )
-                session.setWindowCapture(capture)
+                if !session.setWindowCapture(capture) {
+                    await capture.stop()
+                }
             } catch {
                 // Keep the session running (virtual input still works even if
                 // Screen Recording permission has not been granted yet); surface
@@ -595,7 +622,10 @@ public final class BridgeController: @unchecked Sendable {
                     timeout: 3.0,
                     onFrame: { [weak session] frame in session?.handleFrame(frame) }
                 )
-                session.setWindowCapture(capture)
+                if !session.setWindowCapture(capture) {
+                    await capture.stop()
+                    throw BridgeError.notFound("session for \(session.appId) has ended")
+                }
             }
 
             let createdRecorder = try MediaRecorder(
@@ -780,9 +810,10 @@ public final class BridgeController: @unchecked Sendable {
         let summary = try? await recorder?.finish()
         session.frameHub.clear()
         session.vpad.close()
-        runningApps.stop(session.appId, grace: grace)
-        await waitForProcessGroupExit(pgid: session.pid, grace: grace)
-        runningApps.ended(session.appId, pid: session.pid)
+        if session.pid > 0, runningApps.stop(session.appId, pid: session.pid, started: session.processStarted, grace: grace) {
+            await waitForProcessGroupExit(pgid: session.pid, grace: grace)
+            runningApps.ended(session.appId, pid: session.pid, started: session.processStarted)
+        }
         return summary
     }
 
@@ -808,7 +839,9 @@ public final class BridgeController: @unchecked Sendable {
 
     private func pruneDeadSessions() {
         lock.lock()
-        let dead = sessionsByApp.values.filter { !runningApps.isRunning($0.appId) && $0.pid > 0 }
+        let dead = sessionsByApp.values.filter {
+            $0.pid > 0 && !runningApps.isRunning($0.appId, pid: $0.pid, started: $0.processStarted)
+        }
         for s in dead {
             sessionsByApp.removeValue(forKey: s.appId)
             if latestAppId == s.appId { latestAppId = sessionsByApp.keys.sorted().first }

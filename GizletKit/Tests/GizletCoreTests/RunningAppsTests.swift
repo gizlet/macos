@@ -127,4 +127,73 @@ import Testing
         launcher.release("dev.example.updating")
         #expect(!bridge.isReserved("dev.example.updating"))
     }
+
+    @Test func identityScopedStopNeverKillsReplacementProcess() throws {
+        let root = DataRoot(url: try temporaryDirectory())
+        let apps = RunningApps(root: root)
+
+        var firstPID: Int32 = 0
+        try apps.launch("dev.example.replace", profile: "p1") {
+            firstPID = try ProcessGroup.spawn(
+                URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["30"],
+                environment: [:],
+                directory: URL(fileURLWithPath: "/")
+            )
+            return firstPID
+        }
+        let firstRecord = try #require(apps.running.first(where: { $0.id == "dev.example.replace" }))
+        kill(-firstPID, SIGKILL)
+        for _ in 0..<40 where apps.isRunning("dev.example.replace") { Thread.sleep(forTimeInterval: 0.05) }
+
+        var secondPID: Int32 = 0
+        try apps.launch("dev.example.replace", profile: "p1") {
+            secondPID = try ProcessGroup.spawn(
+                URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["30"],
+                environment: [:],
+                directory: URL(fileURLWithPath: "/")
+            )
+            return secondPID
+        }
+        defer { if secondPID > 0 { kill(-secondPID, SIGKILL) } }
+
+        // Stale identity check and stop must ignore the replacement process.
+        #expect(!apps.isRunning("dev.example.replace", pid: firstRecord.pid, started: firstRecord.started))
+        #expect(!apps.stop("dev.example.replace", pid: firstRecord.pid, started: firstRecord.started, grace: 1))
+        #expect(apps.isRunning("dev.example.replace"))
+        #expect(kill(secondPID, 0) == 0)
+    }
+
+    @Test func failedPersistencePropagatesAndRetainsProtectionForSpawnedProcess() throws {
+        let root = DataRoot(url: try temporaryDirectory())
+        let apps = RunningApps(root: root)
+        // Make running.json and running-reservations.json unwritable directories to force persistence errors.
+        try FileManager.default.createDirectory(at: root.device.appendingPathComponent("running.json"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root.device.appendingPathComponent("running-reservations.json"), withIntermediateDirectories: true)
+
+        #expect(throws: Error.self) {
+            try apps.reserve("dev.example.unwritable")
+        }
+        #expect(!apps.isReserved("dev.example.unwritable"))
+
+        var pid: Int32 = 0
+        #expect(throws: Error.self) {
+            try apps.launch("dev.example.unwritable", profile: "p1") {
+                pid = try ProcessGroup.spawn(
+                    URL(fileURLWithPath: "/bin/sleep"),
+                    arguments: ["30"],
+                    environment: [:],
+                    directory: URL(fileURLWithPath: "/")
+                )
+                return pid
+            }
+        }
+        defer { if pid > 0 { kill(-pid, SIGKILL) } }
+        // In-memory protection must remain active for the already-spawned process.
+        #expect(apps.isRunning("dev.example.unwritable"))
+        #expect(throws: RunningApps.Refusal.running("dev.example.unwritable")) {
+            try apps.reserve("dev.example.unwritable")
+        }
+    }
 }
