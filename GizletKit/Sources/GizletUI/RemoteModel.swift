@@ -134,6 +134,8 @@ public final class RemoteModel {
     public var notes: [String: Note] = [:]
     /// Optional conflict resolver hook used by unit tests; defaults to presenting `conflictPrompts`.
     var resolveConflict: (@MainActor (ConflictPrompt) async -> ConflictChoice)?
+    /// Scans local files and folders into a transfer plan; tests can override to test scan-phase cancellation deterministically.
+    var scanLocalFiles: @Sendable ([URL]) throws -> HostTransferPlan = { try HostTransferPlan.build(from: $0) }
     /// Per-device inline handheld log state on the System tab.
     public private(set) var handheldLogs: [String: HandheldLogState] = [:]
     /// Devices currently fetching inline logs from `/api/logs`.
@@ -1201,8 +1203,9 @@ public final class RemoteModel {
 
             let scanningTitle = self.l("Scanning files…", "正在扫描文件…", "ファイルをスキャン中…", "正在掃描檔案…")
             self.show(turn, Transfer(title: scanningTitle, fraction: nil, cancellable: true))
+            let scanner = self.scanLocalFiles
             let scanTask = Task.detached(priority: .userInitiated) {
-                try HostTransferPlan.build(from: urls)
+                try scanner(urls)
             }
             let plan = try await withTaskCancellationHandler {
                 try await scanTask.value

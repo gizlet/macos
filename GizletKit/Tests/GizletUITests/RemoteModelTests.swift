@@ -1229,11 +1229,17 @@ final class FakeLAN: @unchecked Sendable {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("remote-cancel-scan-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        for i in 0..<200 {
-            let sub = dir.appendingPathComponent("sub-\(i)", isDirectory: true)
-            try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
-            try Data("x".utf8).write(to: sub.appendingPathComponent("f.bin"))
+
+        final class ScanProbe: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _started = false
+            private var _sawCancel = false
+            var started: Bool { lock.withLock { _started } }
+            var sawCancel: Bool { lock.withLock { _sawCancel } }
+            func markStarted() { lock.withLock { _started = true } }
+            func markSawCancel() { lock.withLock { _sawCancel = true } }
         }
+        let probe = ScanProbe()
 
         let network = FakeLAN()
         network["10.0.8.23"] = keyA
@@ -1250,14 +1256,27 @@ final class FakeLAN: @unchecked Sendable {
             }
         }
         let remote = appModel.remoteModel!
+        remote.scanLocalFiles = { urls in
+            probe.markStarted()
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline {
+                if Task.isCancelled {
+                    probe.markSawCancel()
+                    throw CancellationError()
+                }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            return try HostTransferPlan.build(from: urls)
+        }
         try await eventually(10, "found") { remote.loaded && remote.found["sa"] != nil }
         remote.open("sa")
         try await eventually(10, "connected") { remote.connections["sa"] == .connected }
 
         let uploadTask = Task { await remote.upload([dir], into: "/media/tf1", on: "sa") }
-        try await eventually(10, "upload started") { remote.isBusy("sa", "upload") }
+        try await eventually(10, "detached scan started") { probe.started && remote.isBusy("sa", "upload") }
         remote.cancelTransfer("sa")
         await uploadTask.value
+        #expect(probe.sawCancel)
         #expect(!remote.isBusy("sa", "upload"))
         #expect(remote.transfers["sa"] == nil)
     }
