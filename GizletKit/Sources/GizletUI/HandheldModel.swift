@@ -36,13 +36,60 @@ private final class RuntimeProgressHub: @unchecked Sendable {
 @MainActor
 private final class SharedRuntimeTask {
     let id = UUID()
-    let task: Task<CachedHandheldPackage, Error>
+    let keys: Set<String>
     let progressHub: RuntimeProgressHub
-    var activeWaiters: Set<UUID> = []
+    var task: Task<CachedHandheldPackage, Error>?
+    private var waiters: [UUID: CheckedContinuation<CachedHandheldPackage, Error>] = [:]
+    private var cancelledWaiters: Set<UUID> = []
+    private var outcome: Result<CachedHandheldPackage, Error>?
 
-    init(task: Task<CachedHandheldPackage, Error>, progressHub: RuntimeProgressHub) {
-        self.task = task
+    init(keys: Set<String>, progressHub: RuntimeProgressHub) {
+        self.keys = keys
         self.progressHub = progressHub
+    }
+
+    func finish(_ result: Result<CachedHandheldPackage, Error>) {
+        guard outcome == nil else { return }
+        outcome = result
+        let pending = waiters
+        waiters.removeAll()
+        cancelledWaiters.removeAll()
+        for continuation in pending.values {
+            continuation.resume(with: result)
+        }
+    }
+
+    func addWaiter(_ waiterID: UUID, continuation: CheckedContinuation<CachedHandheldPackage, Error>) {
+        if cancelledWaiters.remove(waiterID) != nil {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        if let outcome {
+            continuation.resume(with: outcome)
+            return
+        }
+        if Task.isCancelled {
+            progressHub.set(waiterID, nil)
+            continuation.resume(throwing: CancellationError())
+            if waiters.isEmpty {
+                task?.cancel()
+            }
+            return
+        }
+        waiters[waiterID] = continuation
+    }
+
+    func cancelWaiter(_ waiterID: UUID) {
+        progressHub.set(waiterID, nil)
+        guard outcome == nil else { return }
+        if let continuation = waiters.removeValue(forKey: waiterID) {
+            continuation.resume(throwing: CancellationError())
+        } else {
+            cancelledWaiters.insert(waiterID)
+        }
+        if waiters.isEmpty {
+            task?.cancel()
+        }
     }
 }
 
@@ -302,11 +349,11 @@ public final class HandheldModel {
             } catch HandheldCacheError.noHandheldPackage {
                 unavailable.insert(id)
             } catch is CancellationError {
-                if packages[id] == nil && (allFavorites().contains(id) || keptForCards.contains(id)) {
+                if allFavorites().contains(id) || keptForCards.contains(id) {
                     cancelled.insert(id)
                 }
             } catch let error as URLError where error.code == .cancelled {
-                if packages[id] == nil && (allFavorites().contains(id) || keptForCards.contains(id)) {
+                if allFavorites().contains(id) || keptForCards.contains(id) {
                     cancelled.insert(id)
                 }
             } catch {
@@ -534,94 +581,106 @@ public final class HandheldModel {
             keys.insert(offer.repo.lowercased())
         }
         let shared: SharedRuntimeTask
-        let ownsKeys: Bool
         if let inflight = keys.lazy.compactMap({ self.runtimeTasks[$0] }).first {
             shared = inflight
-            ownsKeys = false
         } else {
             let hub = RuntimeProgressHub()
             let urlSession = session
-            let task = Task<CachedHandheldPackage, Error> { [weak self] in
-                guard let self else { throw CancellationError() }
-                await app.ensureSiteReady()
-                try Task.checkCancellation()
-                let package: CachedHandheldPackage
-                if let offer {
-                    package = try await cache.downloadRuntime(
-                        offer,
-                        target: target,
-                        site: app.site,
-                        session: urlSession
-                    ) { done, total in
-                        hub.emit(done, total)
-                    }
-                } else if StoreRepo(spec) != nil {
-                    do {
-                        package = try await cache.update(
-                            repo: spec,
-                            channel: .stable,
-                            site: app.site,
-                            target: target,
-                            session: urlSession,
-                            progress: { done, total in
-                                hub.emit(done, total)
-                            }
-                        )
-                    } catch HandheldCacheError.noHandheldPackage {
-                        let client = StoreClient(site: app.site, platform: target.platform, session: urlSession)
-                        guard let detail = try? await client.detail(spec), detail.summary.isDevOnly else {
-                            throw HandheldCacheError.noHandheldPackage
+            let created = SharedRuntimeTask(keys: keys, progressHub: hub)
+            for key in keys { runtimeTasks[key] = created }
+            created.task = Task<CachedHandheldPackage, Error> { [weak self] in
+                defer {
+                    if let self {
+                        for key in keys where self.runtimeTasks[key]?.id == created.id {
+                            self.runtimeTasks.removeValue(forKey: key)
                         }
-                        package = try await cache.update(
-                            repo: spec,
-                            channel: .dev,
-                            site: app.site,
-                            target: target,
-                            session: urlSession,
-                            progress: { done, total in
-                                hub.emit(done, total)
-                            }
-                        )
                     }
-                } else {
-                    throw HandheldCacheError.badOffer("missing runtime \(spec)")
+                    created.task = nil
                 }
-                guard package.packageKind == .runtime else {
-                    throw HandheldCacheError.badOffer("\(package.id) is \(package.kind), not runtime")
+                do {
+                    guard let self else { throw CancellationError() }
+                    await app.ensureSiteReady()
+                    try Task.checkCancellation()
+                    let package: CachedHandheldPackage
+                    if let offer {
+                        package = try await cache.downloadRuntime(
+                            offer,
+                            target: target,
+                            site: app.site,
+                            session: urlSession
+                        ) { done, total in
+                            hub.emit(done, total)
+                        }
+                    } else if StoreRepo(spec) != nil {
+                        do {
+                            package = try await cache.update(
+                                repo: spec,
+                                channel: .stable,
+                                site: app.site,
+                                target: target,
+                                session: urlSession,
+                                progress: { done, total in
+                                    hub.emit(done, total)
+                                }
+                            )
+                        } catch HandheldCacheError.noHandheldPackage {
+                            let client = StoreClient(site: app.site, platform: target.platform, session: urlSession)
+                            guard let detail = try? await client.detail(spec), detail.summary.isDevOnly else {
+                                throw HandheldCacheError.noHandheldPackage
+                            }
+                            package = try await cache.update(
+                                repo: spec,
+                                channel: .dev,
+                                site: app.site,
+                                target: target,
+                                session: urlSession,
+                                progress: { done, total in
+                                    hub.emit(done, total)
+                                }
+                            )
+                        }
+                    } else {
+                        throw HandheldCacheError.badOffer("missing runtime \(spec)")
+                    }
+                    guard package.packageKind == .runtime else {
+                        throw HandheldCacheError.badOffer("\(package.id) is \(package.kind), not runtime")
+                    }
+                    cache.removeOlderVersions(of: package.id, keeping: package, protecting: protectedFiles)
+                    packages[package.id] = package
+                    let checked = await inspectNow(package)
+                    if prefetchTransitive {
+                        prefetchRuntimesDetached(for: package, manifest: checked?.manifest)
+                    }
+                    for key in keys where self.runtimeTasks[key]?.id == created.id {
+                        self.runtimeTasks.removeValue(forKey: key)
+                    }
+                    created.finish(.success(package))
+                    return package
+                } catch {
+                    if let self {
+                        for key in keys where self.runtimeTasks[key]?.id == created.id {
+                            self.runtimeTasks.removeValue(forKey: key)
+                        }
+                    }
+                    created.finish(.failure(error))
+                    throw error
                 }
-                cache.removeOlderVersions(of: package.id, keeping: package, protecting: protectedFiles)
-                packages[package.id] = package
-                let checked = await inspectNow(package)
-                if prefetchTransitive {
-                    prefetchRuntimesDetached(for: package, manifest: checked?.manifest)
-                }
-                return package
             }
-            shared = SharedRuntimeTask(task: task, progressHub: hub)
-            for key in keys { runtimeTasks[key] = shared }
-            ownsKeys = true
+            shared = created
         }
 
         let waiterID = UUID()
-        shared.activeWaiters.insert(waiterID)
         shared.progressHub.set(waiterID, progress)
         defer {
             shared.progressHub.set(waiterID, nil)
-            shared.activeWaiters.remove(waiterID)
-            if ownsKeys {
-                for key in keys where runtimeTasks[key]?.id == shared.id {
-                    runtimeTasks.removeValue(forKey: key)
-                }
-            }
         }
         let package = try await withTaskCancellationHandler {
-            try await shared.task.value
+            try await withCheckedThrowingContinuation { continuation in
+                shared.addWaiter(waiterID, continuation: continuation)
+            }
         } onCancel: {
             Task { @MainActor in
-                shared.activeWaiters.remove(waiterID)
-                if shared.activeWaiters.isEmpty {
-                    shared.task.cancel()
-                }
+                shared.cancelWaiter(waiterID)
             }
         }
         if keepForCard { keptForCards.insert(package.id) }
