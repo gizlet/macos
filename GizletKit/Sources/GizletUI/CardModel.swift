@@ -344,6 +344,21 @@ public final class CardModel {
     /// A Gizlet OS card has the `GIZLETBOOT` boot partition.
     public func isGizletCard(_ disk: DiskInfo) -> Bool { disk.volumeNames.contains("GIZLETBOOT") }
 
+    /// Whether `CardPickView` should show its "Gizlet OS" section for `disk`.
+    /// Only Gizlet OS cards offer in-place Update System… directly on Pick; non-Gizlet cards
+    /// choose their chip/image, start board and apps inside `CardEraseView` instead.
+    public func showsPickSystemSection(for disk: DiskInfo?) -> Bool {
+        guard let disk, isGizletCard(disk) else { return false }
+        return !flash.eraseBoards.isEmpty || flash.cardImageStatus != nil || eraseBoardCatalog != nil
+    }
+
+    /// Whether `CardPickView` should refresh OS image metadata and board catalog when `disk`
+    /// is selected. Matches Windows `CardPage` by skipping Pick-level refreshes on non-Gizlet cards.
+    public func shouldRefreshPickImage(for disk: DiskInfo?) -> Bool {
+        guard let disk else { return false }
+        return isGizletCard(disk)
+    }
+
     /// One option shown in the card's Start board picker (catalog entry, custom `.dtb`, or missing target).
     public struct BoardChoice: Equatable, Hashable, Identifiable {
         public var selection: BoardSelection
@@ -2873,10 +2888,10 @@ public final class CardModel {
         case .diskProblem(let problem):
             return l("This disk cannot be written: \(problem).", "不能写入这个磁盘：\(problem)。", "このディスクには書き込めません：\(problem)。", "不能寫入這個磁碟：\(problem)。")
         case .notGizletCard:
-            return l("This is not a Gizlet OS card, so it has no system to update. Use Erase and Write… to put Gizlet OS on it.",
-                     "这不是质子 OS 卡，没有可更新的系统。可以用「清空并写入…」把质子 OS 写进去。",
-                     "Gizlet OS のカードではないため、更新するシステムがありません。「消去して書き込む…」で Gizlet OS を書き込めます。",
-                     "這不是質子 OS 卡，沒有可更新的系統。可以用「清空並寫入…」把質子 OS 寫進去。")
+            return l("This is not a Gizlet OS card, so it has no system to update. Use Write Gizlet OS… to put Gizlet OS on it.",
+                     "这不是质子 OS 卡，没有可更新的系统。可以用「写入质子 OS…」把质子 OS 写进去。",
+                     "Gizlet OS のカードではないため、更新するシステムがありません。「Gizlet OS を書き込む…」で Gizlet OS を書き込めます。",
+                     "這不是質子 OS 卡，沒有可更新的系統。可以用「寫入質子 OS…」把質子 OS 寫進去。")
         case .imageComing(.checking):
             return l("Checking the Gizlet site for the newest Gizlet OS. Try again in a moment.",
                      "正在向 Gizlet 网站查询最新的质子 OS，请稍后再试。",

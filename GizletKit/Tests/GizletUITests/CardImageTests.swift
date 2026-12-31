@@ -1,6 +1,8 @@
+import AppKit
 import Foundation
 @testable import GizletCore
 @testable import GizletUI
+import SwiftUI
 import Testing
 
 /// A Gizlet site for one test's model, by URL; anything it does not serve
@@ -1419,5 +1421,129 @@ private struct MultiSoCFakeRelease {
         card2.applyCardDefaultsIfNeeded(for: disk, detectedBoard: .a133)
         #expect(flash2.source == .cached(.h700))
         #expect(flash2.cardBoard == .h700)
+    }
+
+    /// Regression test (Topic #131): blank and non-Gizlet cards never show the Pick-level
+    /// "Gizlet OS" image status bar or trigger Pick-level RK3326 refreshes; entering Write
+    /// Gizlet OS… (`mode = .erase`) exposes every release SoC so non-RK3326 users can pick
+    /// and download H700 / H700 LPDDR3 / A133 directly.
+    @Test func nonGizletCardPickHidesImageSectionAndRoutesToFullMultiSoCEraseView() async throws {
+        let root = try scratchRoot()
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        let card = model.cardModel!
+        await flash.loadRelease()
+        #expect(flash.eraseBoards == [.rk3326, .a133, .h700, .h700Lpddr3])
+        #expect(flash.cardImageStatus == .updateAvailable(tag: "v0.17.1", cached: nil))
+
+        let blankCard = DiskInfo(
+            bsdName: "disk40", mediaName: "SD Card", size: 64_000_000_000, blockSize: 512,
+            isRemovable: true, isEjectable: true, isInternal: false, isWritable: true,
+            protocolName: "Secure Digital", isVirtual: false, isSynthesized: false, appearanceTime: 1,
+            volumes: [VolumeInfo(bsdName: "disk40s1", name: "NO NAME", kind: "exfat", mountPoint: nil)]
+        )
+        let stockCard = DiskInfo(
+            bsdName: "disk41", mediaName: "SD Card", size: 64_000_000_000, blockSize: 512,
+            isRemovable: true, isEjectable: true, isInternal: false, isWritable: true,
+            protocolName: "Secure Digital", isVirtual: false, isSynthesized: false, appearanceTime: 2,
+            volumes: [VolumeInfo(bsdName: "disk41s1", name: "ROMS", kind: "exfat", mountPoint: nil)]
+        )
+        let unformattedCard = DiskInfo(
+            bsdName: "disk42", mediaName: "SD Card", size: 64_000_000_000, blockSize: 512,
+            isRemovable: true, isEjectable: true, isInternal: false, isWritable: true,
+            protocolName: "Secure Digital", isVirtual: false, isSynthesized: false, appearanceTime: 3,
+            volumes: []
+        )
+        let gizletBoot = root.url.appendingPathComponent("boot-gizlet-pick", isDirectory: true)
+        try FileManager.default.createDirectory(at: gizletBoot, withIntermediateDirectories: true)
+        let gizletCard = makeCard("disk43", bootVolume: gizletBoot)
+
+        // None and every non-Gizlet card hide the Pick-level Gizlet OS section and skip Pick image refresh,
+        // even when the multi-SoC release is loaded and `cardImageStatus != nil`.
+        #expect(!card.showsPickSystemSection(for: nil))
+        #expect(!card.shouldRefreshPickImage(for: nil))
+        for nonGizlet in [blankCard, stockCard, unformattedCard] {
+            #expect(!card.isGizletCard(nonGizlet))
+            #expect(!card.showsPickSystemSection(for: nonGizlet))
+            #expect(!card.shouldRefreshPickImage(for: nonGizlet))
+        }
+
+        // An existing Gizlet OS card keeps the Pick-level Gizlet OS section (for in-place Update System…).
+        #expect(card.isGizletCard(gizletCard))
+        #expect(card.showsPickSystemSection(for: gizletCard))
+        #expect(card.shouldRefreshPickImage(for: gizletCard))
+
+        // Entering Write Gizlet OS… (`mode = .erase`) for a blank card lets an H700 user pick
+        // H700 LPDDR4 and download it directly without ever seeing a hardcoded RK3326-only screen.
+        flash.disksChanged([blankCard])
+        flash.selection = blankCard.bsdName
+        card.mode = .erase
+        await flash.refreshCardImage(reason: "Erase and Write")
+        #expect(flash.eraseBoards == [.rk3326, .a133, .h700, .h700Lpddr3])
+
+        flash.source = .cached(.h700)
+        #expect(flash.cardBoard == .h700)
+        #expect(flash.cardImageStatus == .updateAvailable(tag: "v0.17.1", cached: nil))
+        await flash.download(.h700)
+        #expect(flash.installed[.h700]?.releaseTag == "v0.17.1")
+        #expect(flash.sourceReady)
+        #expect(flash.cardImageStatus == .current("v0.17.1"))
+    }
+
+    /// Four-language copy alignment for non-Gizlet Pick entry button, reassurance hint,
+    /// and `.notGizletCard` refusal text.
+    @Test func pickWriteCopyAndNotGizletRefusalStayAlignedAcrossLocales() throws {
+        let root = try scratchRoot()
+        let model = englishModel(root)
+        let card = model.cardModel!
+
+        for language in [ProfileSettings.Language.english, .chinese, .japanese, .traditionalChinese] {
+            let l = Localizer(language: language)
+            let gizletTitle = pickWriteActionTitle(isGizletCard: true, l)
+            let otherTitle = pickWriteActionTitle(isGizletCard: false, l)
+            let hint = pickNonGizletHint(l)
+            let refusal = card.systemUpdateRefusalText(.notGizletCard, l)
+
+            #expect(!gizletTitle.isEmpty)
+            #expect(!otherTitle.isEmpty)
+            #expect(gizletTitle != otherTitle)
+            #expect(hint.contains(otherTitle))
+            #expect(refusal.contains(otherTitle))
+        }
+    }
+
+    /// View smoke test: `CardPickView` renders cleanly across no-card, non-Gizlet card,
+    /// and Gizlet OS card states, and `CardEraseView` renders cleanly for a non-Gizlet card.
+    @Test func cardPickAndEraseViewsRenderCleanlyAcrossCardStates() async throws {
+        let root = try scratchRoot()
+        let (model, _) = try multiSoCModel(root, release: "v0.17.1")
+        let flash = model.flashModel!
+        await flash.loadRelease()
+
+        let blankCard = DiskInfo(
+            bsdName: "disk44", mediaName: "SD Card", size: 64_000_000_000, blockSize: 512,
+            isRemovable: true, isEjectable: true, isInternal: false, isWritable: true,
+            protocolName: "Secure Digital", isVirtual: false, isSynthesized: false, appearanceTime: 1,
+            volumes: [VolumeInfo(bsdName: "disk44s1", name: "NO NAME", kind: "exfat", mountPoint: nil)]
+        )
+        let gizletBoot = root.url.appendingPathComponent("boot-gizlet-render", isDirectory: true)
+        try FileManager.default.createDirectory(at: gizletBoot, withIntermediateDirectories: true)
+        let gizletCard = makeCard("disk45", bootVolume: gizletBoot)
+
+        let bounds = CGSize(width: 680, height: 560)
+        for stateDisks: [DiskInfo] in [[], [blankCard], [gizletCard]] {
+            flash.disksChanged(stateDisks)
+            flash.selection = stateDisks.first?.bsdName
+            let host = NSHostingController(rootView: CardPickView().environment(model))
+            let fitted = host.sizeThatFits(in: bounds)
+            #expect(fitted.width > 0 && fitted.height > 0)
+        }
+
+        flash.disksChanged([blankCard])
+        flash.selection = blankCard.bsdName
+        model.cardModel.mode = .erase
+        let eraseHost = NSHostingController(rootView: CardEraseView().environment(model))
+        let eraseFitted = eraseHost.sizeThatFits(in: bounds)
+        #expect(eraseFitted.width > 0 && eraseFitted.height > 0)
     }
 }
