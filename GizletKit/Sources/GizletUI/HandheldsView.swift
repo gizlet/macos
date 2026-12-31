@@ -749,6 +749,23 @@ private struct HandheldPage: View {
             .frame(maxWidth: 900, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let transfer = remote.transfers[device.id] {
+                TransferProgressBar(
+                    progress: transfer,
+                    onCancel: transfer.cancellable ? { remote.cancelTransfer(device.id) } : nil
+                )
+            }
+        }
+        .sheet(item: Binding(
+            get: { remote.conflictPrompts[device.id] },
+            set: { if $0 == nil { remote.answerConflict(.cancel, for: device.id) } }
+        )) { prompt in
+            HandheldConflictSheet(prompt: prompt) { choice in
+                remote.answerConflict(choice, for: device.id)
+            }
+            .environment(\.l, l)
+        }
         .confirmationDialog(l.removeHandheldTitle(device.displayName), isPresented: $confirmingRemove, titleVisibility: .visible) {
             Button(l.removeHandheldFromAccount, role: .destructive) {
                 Task { await remote.removeDevice(device.id) }
@@ -1005,13 +1022,6 @@ private struct HandheldTabs: View {
                 Text(l("System", "系统", "システム", "系統")).tag(RemoteModel.Tab.system)
             }
             .pickerStyle(.segmented).labelsHidden().frame(width: 300)
-            if let transfer = remote.transfers[device.id] {
-                HStack(spacing: 10) {
-                    Text(transfer.title).lineLimit(1).truncationMode(.middle)
-                    if let fraction = transfer.fraction { ProgressView(value: fraction).frame(maxWidth: 240) } else { ProgressView().controlSize(.small) }
-                }
-                .font(.callout)
-            }
             switch tab.wrappedValue {
             case .apps: HandheldApps(device: device)
             case .files: HandheldFiles(device: device)
@@ -1170,16 +1180,52 @@ private struct HandheldFavoriteDLCSheet: View {
     }
 }
 
+private struct HandheldConflictSheet: View {
+    @Environment(\.l) private var l
+    let prompt: RemoteModel.ConflictPrompt
+    let onAnswer: (RemoteModel.ConflictChoice) -> Void
+    @State private var applyToAll = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(l("“\(prompt.fileName)” already exists", "已经有「\(prompt.fileName)」", "「\(prompt.fileName)」はすでにあります", "已經有「\(prompt.fileName)」"))
+                .font(.title3.bold())
+            Text(l("\(prompt.remotePath) already exists on the handheld. Replace it with the file from this Mac?",
+                   "掌机上已存在「\(prompt.remotePath)」。要用这台 Mac 上的文件替换它吗？",
+                   "携帯機上に「\(prompt.remotePath)」がすでにあります。この Mac のファイルで置き換えますか？",
+                   "掌機上已存在「\(prompt.remotePath)」。要用這台 Mac 上的檔案取代它嗎？"))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if prompt.hasRemaining {
+                Toggle(l("Apply to all remaining conflicts", "对后续所有同名冲突应用此操作", "残りの競合すべてに適用", "對後續所有同名衝突套用此操作"), isOn: $applyToAll)
+                    .toggleStyle(.checkbox)
+            }
+            HStack {
+                Button(l("Cancel", "取消", "キャンセル", "取消")) { onAnswer(.cancel) }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(l("Skip", "跳过", "スキップ", "略過")) { onAnswer(applyToAll ? .skipAll : .skip) }
+                Button(l("Replace", "替换", "置き換える", "取代")) { onAnswer(applyToAll ? .replaceAll : .replace) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
+}
+
 private struct HandheldFiles: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
     let device: AccountDevice
-    @State private var uploading = false
     /// The folder of the listing shown when an action was chosen: where it acts.
     @State private var target = "/"
     @State private var naming = false
     @State private var newName = ""
     @State private var deleting: HandheldListing.Entry?
+    @State private var dropTargeted = false
 
     var body: some View {
         let remote = model.remoteModel!
@@ -1187,6 +1233,8 @@ private struct HandheldFiles: View {
         let listing = remote.listings[device.id]
         // Entries and their actions belong to the listing they came from, even while another folder loads.
         let shown = listing?.path ?? folder
+        let writable = !(listing?.readonly ?? true)
+        let canUpload = writable && !remote.isBusy(device.id, "upload")
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Menu {
@@ -1202,33 +1250,68 @@ private struct HandheldFiles: View {
                 Spacer()
                 if listing?.path != folder { ProgressView().controlSize(.small) }
                 Button(l("New Folder", "新建文件夹", "新規フォルダ", "新增檔案夾")) { target = shown; newName = ""; naming = true }
-                    .disabled(listing?.readonly ?? true)
-                Button(l("Upload…", "上传…", "アップロード…", "上傳…")) { target = shown; uploading = true }
-                    .disabled((listing?.readonly ?? true) || remote.isBusy(device.id, "upload"))
+                    .disabled(!writable)
+                Menu {
+                    Button(l("Upload Files…", "上传文件…", "ファイルをアップロード…", "上傳檔案…")) {
+                        chooseUpload(folders: false, into: shown, remote: remote)
+                    }
+                    Button(l("Upload Folder…", "上传文件夹…", "フォルダーをアップロード…", "上傳資料夾…")) {
+                        chooseUpload(folders: true, into: shown, remote: remote)
+                    }
+                } label: {
+                    Label(l("Upload…", "上传…", "アップロード…", "上傳…"), systemImage: "arrow.up.doc")
+                }
+                .fixedSize()
+                .disabled(!canUpload)
             }
             Card(padding: 0, spacing: 0) {
                 let entries = listing?.sorted ?? []
                 if listing != nil && entries.isEmpty {
-                    Text(l("This folder is empty.", "这个文件夹是空的。", "このフォルダは空です。", "這個檔案夾是空的。")).foregroundStyle(.secondary).padding(16)
+                    Text(writable
+                         ? l("This folder is empty. Drag files or folders here to upload.",
+                             "这个文件夹是空的。直接拖入文件或文件夹即可上传。",
+                             "このフォルダは空です。ファイルやフォルダをここにドラッグしてアップロードできます。",
+                             "這個資料夾是空的。直接拖入檔案或資料夾即可上傳。")
+                         : l("This folder is empty.", "这个文件夹是空的。", "このフォルダは空です。", "這個檔案夾是空的。"))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 140)
+                        .padding(16)
                 }
                 ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                     if index > 0 { Divider().padding(.leading, 44) }
                     row(entry, remote: remote, folder: shown)
                 }
             }
-            if let free = listing?.free {
-                Text(l("\(l.bytes(free)) free", "剩余 \(l.bytes(free))", "空き \(l.bytes(free))", "剩餘 \(l.bytes(free))")).font(.caption).foregroundStyle(.secondary)
+            .overlay {
+                if dropTargeted && canUpload {
+                    FileDropOverlay(caption: l("Drop files or folders to upload to \(shown)",
+                                               "松开鼠标，将文件或文件夹上传到 \(shown)",
+                                               "ドロップして \(shown) にアップロード",
+                                               "放開滑鼠，將檔案或資料夾上傳到 \(shown)"))
+                }
             }
+            .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
+                guard canUpload else { return false }
+                let destination = shown
+                Task {
+                    let urls = await loadDroppedFileURLs(from: providers)
+                    guard !urls.isEmpty else { return }
+                    await remote.upload(urls, into: destination, on: device.id)
+                }
+                return true
+            }
+            HStack {
+                if writable {
+                    Text(l("Drag files or folders here to upload.", "可将文件或文件夹直接拖入此处上传。", "ファイルやフォルダをここにドラッグしてアップロードできます。", "可將檔案或資料夾直接拖入此處上傳。"))
+                }
+                Spacer()
+                if let free = listing?.free {
+                    Text(l("\(l.bytes(free)) free", "剩余 \(l.bytes(free))", "空き \(l.bytes(free))", "剩餘 \(l.bytes(free))"))
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
         }
         .task(id: device.id) { if remote.listings[device.id] == nil { await remote.list(device.id) } }
-        .fileImporter(isPresented: $uploading, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            guard case .success(let urls) = result else { return }
-            Task {
-                let accessing = urls.map { $0.startAccessingSecurityScopedResource() }
-                defer { for (url, on) in zip(urls, accessing) where on { url.stopAccessingSecurityScopedResource() } }
-                await remote.upload(urls, into: target, on: device.id)
-            }
-        }
         .alert(l("New Folder", "新建文件夹", "新規フォルダ", "新增檔案夾"), isPresented: $naming) {
             TextField(l("Name", "名称", "名前", "名稱"), text: $newName)
             Button(l("Create", "创建", "作成", "建立")) {
@@ -1242,6 +1325,24 @@ private struct HandheldFiles: View {
             Button(l("Delete", "删除", "削除", "刪除"), role: .destructive) { Task { await remote.delete([entry.name], in: target, on: device.id) } }
         } message: { _ in
             Text(l("It is deleted on the handheld and can't be undone.", "在掌机上删除，无法撤销。", "携帯機上で削除され、元に戻せません。", "在掌機上刪除，無法復原。"))
+        }
+    }
+
+    private func chooseUpload(folders: Bool, into destination: String, remote: RemoteModel) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = !folders
+        panel.canChooseDirectories = folders
+        panel.allowsMultipleSelection = true
+        panel.treatsFilePackagesAsDirectories = false
+        panel.prompt = l("Upload", "上传", "アップロード", "上傳")
+        panel.message = folders
+            ? l("Choose folders to upload to \(destination).", "选择要上传到 \(destination) 的文件夹。", "\(destination) にアップロードするフォルダを選んでください。", "選擇要上傳到 \(destination) 的資料夾。")
+            : l("Choose files to upload to \(destination).", "选择要上传到 \(destination) 的文件。", "\(destination) にアップロードするファイルを選んでください。", "選擇要上傳到 \(destination) 的檔案。")
+        panel.begin { response in
+            guard response == .OK else { return }
+            let urls = panel.urls
+            guard !urls.isEmpty else { return }
+            Task { @MainActor in await remote.upload(urls, into: destination, on: device.id) }
         }
     }
 

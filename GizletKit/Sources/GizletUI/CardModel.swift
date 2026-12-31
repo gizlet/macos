@@ -175,10 +175,7 @@ public final class CardModel {
         }
     }
 
-    public struct FileProgress: Equatable {
-        public var title: String
-        public var fraction: Double?
-    }
+    public typealias FileProgress = TransferProgress
 
     /// An available update of an app on the card.
     public struct UpdateOffer: Equatable {
@@ -3639,19 +3636,35 @@ public final class CardModel {
         try await requireCheck()
     }
 
-    /// "Add Files…": copies files and folders into the folder shown, each file
+    private static func rootExpectedBytes(in plan: HostTransferPlan, root: URL) -> UInt64 {
+        let rootPath = root.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        var sum: UInt64 = 0
+        for file in plan.files where file.localURL.path == rootPath || file.localURL.path.hasPrefix(prefix) {
+            sum &+= file.size
+        }
+        return sum
+    }
+
+    /// "Add Files…" or drag-and-drop: copies files and folders into the folder shown, each file
     /// written aside and renamed when complete. Links and special files are skipped.
     public func addFiles(_ urls: [URL]) async {
         guard filesWritable, let client, listing.isReady, let path = listing.listedPath, !isBusy, !urls.isEmpty else { return }
+        let accessing = urls.map { $0.startAccessingSecurityScopedResource() }
         fileProgress = FileProgress(title: l("Checking the data partition", "正在检查数据分区", "データパーティションを確認中", "正在檢查資料分割區"))
         defer {
+            for (url, on) in zip(urls, accessing) where on { url.stopAccessingSecurityScopedResource() }
             fileProgress = nil
             finishRun()
         }
         do {
             try await checkBeforeFileWrite()
             await refreshFree()
-            let needed = await Task.detached(priority: .userInitiated) { hostBytes(urls) }.value
+            fileProgress = FileProgress(title: l("Scanning files…", "正在扫描文件…", "ファイルをスキャン中…", "正在掃描檔案…"))
+            let plan = try await Task.detached(priority: .userInitiated) { try HostTransferPlan.build(from: urls) }.value
+            let roots = plan.roots
+            guard !roots.isEmpty else { return }
+            let needed = await Task.detached(priority: .userInitiated) { hostBytes(roots) }.value
             let free = session?.contents.freeBytes ?? 0
             if needed + CardSpace.reserve > free {
                 let missing = needed + CardSpace.reserve - free
@@ -3662,22 +3675,69 @@ public final class CardModel {
                                            "這些檔案需要 \(l.bytes(needed))，卡上剩餘 \(l.bytes(free))，還差 \(l.bytes(missing))。沒有拷入任何檔案。"))
                 return
             }
+
+            let itemTotal = plan.files.isEmpty ? roots.count : plan.files.count
+            let meter = TransferMeter(totalBytes: plan.totalBytes, itemCount: itemTotal)
+            var completedBeforeRoot: UInt64 = 0
+            var currentItem = 0
             var files = 0
             var skipped: [CardPutResult.Skipped] = []
-            for url in urls {
-                fileProgress = FileProgress(title: l("Copying “\(url.lastPathComponent)” to the card", "正在把「\(url.lastPathComponent)」拷进卡", "「\(url.lastPathComponent)」をカードにコピー中", "正在把「\(url.lastPathComponent)」拷進卡"))
-                let accessing = url.startAccessingSecurityScopedResource()
-                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+
+            for (rootIndex, url) in roots.enumerated() {
+                let rootName = url.lastPathComponent
+                let expectedBytes = Self.rootExpectedBytes(in: plan, root: url)
+                let rootState = CardPutRootState()
+                let titleFor: @Sendable (String) -> String = { [l] name in
+                    l("Copying “\(name)” to the card", "正在写入「\(name)」", "「\(name)」をカードにコピー中", "正在寫入「\(name)」")
+                }
+                if plan.files.isEmpty {
+                    meter.beginItem(index: rootIndex + 1, name: rootName, totalItems: roots.count)
+                } else {
+                    meter.beginItem(index: min(plan.files.count, max(1, currentItem + 1)), name: rootName)
+                }
+                fileProgress = meter.snapshot(title: titleFor(rootName), cancellable: false)
+
+                let baseBytes = completedBeforeRoot
+                let initialItem = currentItem
+                let fileCount = plan.files.count
+                let rootCount = roots.count
                 let result = try await client.put(url, into: path) { progress in
+                    let activeName: String = if let name = progress.name, !name.isEmpty, name != "preparing", name != "copying" {
+                        name
+                    } else {
+                        rootName
+                    }
+                    let update = rootState.record(done: progress.done, total: progress.total, activeName: activeName)
+                    if update.nameChanged {
+                        if fileCount > 0 {
+                            let nextIndex = min(fileCount, initialItem + update.distinctNames)
+                            meter.beginItem(index: nextIndex, name: activeName)
+                        } else {
+                            meter.beginItem(index: rootIndex + 1, name: activeName, totalItems: rootCount)
+                        }
+                    }
+                    meter.setBytesDone(baseBytes &+ update.rootDone)
+                    guard update.shouldEmit else { return }
+                    let snap = meter.snapshot(title: titleFor(activeName), cancellable: false)
                     Task { @MainActor [weak self] in
-                        guard let self, var current = self.fileProgress else { return }
-                        current.fraction = progress.fraction
-                        self.fileProgress = current
+                        guard let self, self.fileProgress != nil else { return }
+                        self.fileProgress = snap
                     }
                 }
+                let finalState = rootState.summary()
+                if fileCount > 0 {
+                    currentItem = min(fileCount, initialItem + max(finalState.distinctNames, result.files))
+                }
+                let rootBytes = max(finalState.rootDone, max(finalState.rootTotal, expectedBytes))
+                completedBeforeRoot &+= rootBytes
+                meter.setBytesDone(completedBeforeRoot)
+                if fileCount == 0 { meter.completeItem() }
+                fileProgress = meter.snapshot(title: titleFor(rootName), cancellable: false)
+
                 files += result.files
                 skipped += result.skipped
             }
+            meter.setBytesDone(plan.totalBytes)
             app.log.record("Card: copied \(files) files into \(path), skipped \(skipped.count).")
             if !skipped.isEmpty { notice = skippedNotice(copied: files, skipped: skipped) }
         } catch {
@@ -3708,6 +3768,12 @@ public final class CardModel {
         guard let client, !isBusy, let targets = listing.targets(selectedFiles) else { return }
         let path = targets.folder
         let names = targets.paths.map { String($0.dropFirst(path.count + 1)) }
+        let entryByName = Dictionary(uniqueKeysWithValues: entries.map { ($0.name, $0) })
+        let chosenEntries = names.compactMap { entryByName[$0] }
+        let knownTotal: UInt64? = (!chosenEntries.isEmpty && chosenEntries.count == names.count && chosenEntries.allSatisfy { !$0.isDirectory })
+            ? chosenEntries.reduce(UInt64(0)) { $0 &+ $1.bytes }
+            : nil
+        let meter = TransferMeter(totalBytes: knownTotal, itemCount: names.count)
         fileProgress = FileProgress(title: l("Exporting", "正在导出", "書き出し中", "正在匯出"))
         defer {
             fileProgress = nil
@@ -3715,18 +3781,44 @@ public final class CardModel {
         }
         let accessing = directory.startAccessingSecurityScopedResource()
         defer { if accessing { directory.stopAccessingSecurityScopedResource() } }
+        var completedBeforeEntry: UInt64 = 0
         var files = 0, skipped = 0
         do {
-            for name in names {
-                fileProgress = FileProgress(title: l("Exporting “\(name)”", "正在导出「\(name)」", "「\(name)」を書き出し中", "正在匯出「\(name)」"))
+            for (index, name) in names.enumerated() {
+                let entry = entryByName[name]
+                let isSingleDirectory = names.count == 1 && entry?.isDirectory == true
+                let expectedBytes: UInt64 = (entry?.isDirectory == false) ? (entry?.bytes ?? 0) : 0
+                let entryState = CardPutRootState()
+                let titleFor: @Sendable (String) -> String = { [l] item in
+                    l("Exporting “\(item)”", "正在导出「\(item)」", "「\(item)」を書き出し中", "正在匯出「\(item)」")
+                }
+                meter.beginItem(index: index + 1, name: name)
+                fileProgress = meter.snapshot(title: titleFor(name), cancellable: false)
                 let destination = availableName(name, in: directory)
+                let baseBytes = completedBeforeEntry
                 let result = try await client.get("\(path)/\(name)", to: destination) { progress in
+                    let activeName: String = if let active = progress.name, !active.isEmpty, active != "preparing", active != "copying" {
+                        active
+                    } else {
+                        name
+                    }
+                    let update = entryState.record(done: progress.done, total: progress.total, activeName: activeName)
+                    if isSingleDirectory, update.rootTotal > 0 {
+                        meter.setTotalBytes(update.rootTotal)
+                    }
+                    meter.setBytesDone(baseBytes &+ update.rootDone)
+                    guard update.shouldEmit else { return }
+                    let snap = meter.snapshot(title: titleFor(activeName), cancellable: false)
                     Task { @MainActor [weak self] in
-                        guard let self, var current = self.fileProgress else { return }
-                        current.fraction = progress.fraction
-                        self.fileProgress = current
+                        guard let self, self.fileProgress != nil else { return }
+                        self.fileProgress = snap
                     }
                 }
+                let finalState = entryState.summary()
+                completedBeforeEntry &+= max(finalState.rootDone, max(finalState.rootTotal, expectedBytes))
+                meter.setBytesDone(completedBeforeEntry)
+                meter.completeItem()
+                fileProgress = meter.snapshot(title: titleFor(name), cancellable: false)
                 files += result.files
                 skipped += result.skipped
             }
@@ -3786,5 +3878,45 @@ public enum CardPageError: Error, Equatable, LocalizedError {
         case .inboxUpgradeRequiredV3: "This card's Gizlet OS does not support individual expansion pack changes in the inbox yet; update Gizlet OS first"
         case .notEnoughSpace(let missing): "The chosen apps do not fit on this card: \(missing) bytes short"
         }
+    }
+}
+
+/// Thread-safe progress accumulator for a single `gizlet-card` `put` or `get` call, tracking
+/// high-water bytes, filename transitions, and a 100 ms UI throttle.
+private final class CardPutRootState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rootDone: UInt64 = 0
+    private var rootTotal: UInt64 = 0
+    private var lastName: String?
+    private var distinctNames = 0
+    private var lastEmit: TimeInterval = 0
+
+    struct Update {
+        var rootDone: UInt64
+        var rootTotal: UInt64
+        var nameChanged: Bool
+        var distinctNames: Int
+        var shouldEmit: Bool
+    }
+
+    func record(done: UInt64, total: UInt64, activeName: String) -> Update {
+        lock.withLock {
+            if done > rootDone { rootDone = done }
+            if total > rootTotal { rootTotal = total }
+            let changed = lastName != activeName
+            if changed {
+                lastName = activeName
+                distinctNames += 1
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            let force = changed || (rootTotal > 0 && rootDone >= rootTotal)
+            let emit = force || lastEmit == 0 || now - lastEmit >= 0.1
+            if emit { lastEmit = now }
+            return Update(rootDone: rootDone, rootTotal: rootTotal, nameChanged: changed, distinctNames: distinctNames, shouldEmit: emit)
+        }
+    }
+
+    func summary() -> (rootDone: UInt64, rootTotal: UInt64, distinctNames: Int) {
+        lock.withLock { (rootDone, rootTotal, distinctNames) }
     }
 }
