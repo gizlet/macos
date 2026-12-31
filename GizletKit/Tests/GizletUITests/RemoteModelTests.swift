@@ -1028,6 +1028,123 @@ final class FakeLAN: @unchecked Sendable {
         #expect(state["lastUnit"] == "session")
         #expect(remote.handheldLogState(for: "sa").clearedSnapshot == nil)
     }
+
+    @Test func recursiveFolderUploadCreatesEmptyDirsSkipsJunkAndResolvesConflictsInBatch() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("remote-upload-\(UUID().uuidString)", isDirectory: true)
+        let pack = dir.appendingPathComponent("Games", isDirectory: true)
+        try FileManager.default.createDirectory(at: pack.appendingPathComponent("Saves"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: pack.appendingPathComponent("EmptyDir"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileA = pack.appendingPathComponent("a.bin")
+        let fileB = pack.appendingPathComponent("b.bin")
+        let fileC = pack.appendingPathComponent("Saves/c.sav")
+        let junk = pack.appendingPathComponent(".DS_Store")
+        try Data("new-a".utf8).write(to: fileA)
+        try Data("new-b".utf8).write(to: fileB)
+        try Data("new-c".utf8).write(to: fileC)
+        try Data("junk".utf8).write(to: junk)
+
+        final class UploadMockState: @unchecked Sendable {
+            private let lock = NSLock()
+            var existingFiles: [String: Data] = [
+                "/media/tf1/Games/a.bin": Data("old-a".utf8),
+                "/media/tf1/Games/b.bin": Data("old-b".utf8),
+            ]
+            var createdDirs: Set<String> = ["/", "/media", "/media/tf1"]
+            var uploadTargets: [String: String] = [:]
+            var uploadBuffers: [String: Data] = [:]
+            var uploadCounter = 0
+
+            func withLock<T>(_ body: (UploadMockState) -> T) -> T {
+                lock.withLock { body(self) }
+            }
+        }
+        let mock = UploadMockState()
+
+        let network = FakeLAN()
+        network["10.0.8.23"] = keyA
+
+        let (appModel, _) = try model(network) { request in
+            mock.withLock { s in
+                switch (request.method, request.path) {
+                case ("GET", "/lan/v1/challenge"): return (200, #"{"nonce": "nonce-abcdefghijklmnop"}"#)
+                case ("POST", "/lan/v1/session"): return (200, #"{"token": "lan-token", "expires_in": 43200}"#)
+                case ("DELETE", "/lan/v1/session"): return (204, "")
+                case ("GET", "/api/info"):
+                    return (200, #"{"device": "gizlet-a1b2", "places": [{"id": "tf1", "path": "/media/tf1"}], "uploads": "/data/device/remote-uploads", "system": {"launcher": "v0.40.0", "gizlet_os": true, "storage": []}}"#)
+                case ("GET", "/api/apps"): return (200, #"{"programs": []}"#)
+                case ("GET", "/api/list"):
+                    let path = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "path" }?.value } ?? "/media/tf1"
+                    return (200, #"{"path": "\#(path)", "entries": []}"#)
+                case ("POST", "/api/mkdir"):
+                    let json = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any]
+                    let path = json?["path"] as? String ?? ""
+                    if s.createdDirs.contains(path) || s.existingFiles[path] != nil {
+                        return (409, #"{"code": "exists", "message": "already exists"}"#)
+                    }
+                    s.createdDirs.insert(path)
+                    return (200, "{}")
+                case ("POST", "/api/uploads"):
+                    let json = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any]
+                    let path = json?["path"] as? String ?? ""
+                    let replace = json?["replace"] as? Bool ?? false
+                    if s.existingFiles[path] != nil && !replace {
+                        return (409, #"{"code": "exists", "message": "already exists"}"#)
+                    }
+                    s.uploadCounter += 1
+                    let uid = "u\(s.uploadCounter)"
+                    s.uploadTargets[uid] = path
+                    s.uploadBuffers[uid] = Data()
+                    return (201, #"{"id": "\#(uid)", "path": "\#(path)", "offset": 0}"#)
+                case ("PUT", let p) where p.hasPrefix("/api/uploads/"):
+                    let uid = String(p.dropFirst("/api/uploads/".count))
+                    guard let target = s.uploadTargets[uid] else { return (404, #"{"code": "not_found"}"#) }
+                    s.uploadBuffers[uid, default: Data()].append(request.body)
+                    let data = s.uploadBuffers[uid]!
+                    s.existingFiles[target] = data
+                    return (200, #"{"offset": \#(data.count), "done": true}"#)
+                default:
+                    return (404, #"{"code": "not_found", "message": "no"}"#)
+                }
+            }
+        }
+
+        let remote = appModel.remoteModel!
+        try await eventually(10, "found") { remote.loaded && remote.found["sa"] != nil }
+        remote.open("sa")
+        try await eventually(10, "connected") { remote.connections["sa"] == .connected }
+
+        // First conflict (`a.bin`) returns `.skip`; second (`b.bin`) returns `.replaceAll`.
+        var promptedPaths: [String] = []
+        remote.resolveConflict = { prompt in
+            promptedPaths.append(prompt.remotePath)
+            if prompt.fileName == "a.bin" { return .skip }
+            return .replaceAll
+        }
+
+        await remote.upload([pack], into: "/media/tf1", on: "sa")
+
+        #expect(remote.transfers["sa"] == nil)
+        #expect(promptedPaths == ["/media/tf1/Games/a.bin", "/media/tf1/Games/b.bin"])
+        let finalFiles = mock.withLock { $0.existingFiles }
+        let finalDirs = mock.withLock { $0.createdDirs }
+        #expect(finalFiles["/media/tf1/Games/a.bin"] == Data("old-a".utf8))
+        #expect(finalFiles["/media/tf1/Games/b.bin"] == Data("new-b".utf8))
+        #expect(finalFiles["/media/tf1/Games/Saves/c.sav"] == Data("new-c".utf8))
+        #expect(finalFiles["/media/tf1/Games/.DS_Store"] == nil)
+        #expect(finalDirs.contains("/media/tf1/Games/EmptyDir"))
+        #expect(remote.notes["sa"]?.kind == .success)
+
+        // Now test `.skipAll`: should prompt only ONCE for the first conflict and skip the remaining conflict silently.
+        promptedPaths.removeAll()
+        remote.resolveConflict = { prompt in
+            promptedPaths.append(prompt.remotePath)
+            return .skipAll
+        }
+        await remote.upload([pack], into: "/media/tf1", on: "sa")
+        #expect(promptedPaths.count == 1)
+    }
 }
 
 private final class BinaryStoreProtocol: URLProtocol {

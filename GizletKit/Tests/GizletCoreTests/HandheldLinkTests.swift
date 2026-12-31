@@ -147,6 +147,10 @@ final class FakeLANHandheld: @unchecked Sendable {
     var installs: [[String: Any]] = []
     /// Files `GET /api/file` serves, by path.
     var files: [String: Data] = [:]
+    /// Existing directories for `/api/mkdir` and `/api/list`.
+    var dirs: Set<String> = ["/", "/home"]
+    var mkdirCalls: [String] = []
+    var listCalls: [String] = []
 
     func expireSessions() { lock.withLock { sessions = [] } }
     var challenges: Int { lock.withLock { log.filter { $0 == "challenge" }.count } }
@@ -205,6 +209,21 @@ final class FakeLANHandheld: @unchecked Sendable {
                 uploads[path]!.append(request.body)
                 offsets[path]! += UInt64(request.body.count)
                 return offsets[path] == total ? .json(200, #"{"offset": \#(total), "done": true}"#) : .json(200, #"{"offset": \#(offsets[path]!)}"#)
+            case ("POST", "/api/mkdir"):
+                let path = request.json["path"] as? String ?? ""
+                mkdirCalls.append(path)
+                if dirs.contains(path) || files[path] != nil {
+                    return .json(409, #"{"code": "exists", "message": "already exists"}"#)
+                }
+                dirs.insert(path)
+                return .json(200, "{}")
+            case ("GET", "/api/list"):
+                let path = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "path" }?.value ?? ""
+                listCalls.append(path)
+                if dirs.contains(path) {
+                    return .json(200, #"{"path": "\#(path)", "entries": []}"#)
+                }
+                return .json(400, #"{"code": "not_dir", "message": "not a directory"}"#)
             case ("POST", "/api/delete"):
                 return .json(200, #"{"deleted": 1}"#)
             case ("POST", "/api/install"):
@@ -513,6 +532,50 @@ final class FakeLANHandheld: @unchecked Sendable {
         try Data("fresh".utf8).write(to: fresh)
         try HandheldLink.replace(folder.appendingPathComponent("other.txt"), with: fresh)
         #expect(try Data(contentsOf: folder.appendingPathComponent("other.txt")) == Data("fresh".utf8))
+    }
+
+    @Test func ensureDirectoryCreatesMissingSegmentsChecksExistingDirsAndRejectsFileConflicts() async throws {
+        let handheld = FakeLANHandheld()
+        handheld.dirs.insert("/home/existing")
+        handheld.files["/home/file.txt"] = Data("hello".utf8)
+        let (link, _) = link(handheld)
+
+        let seeded: Set<String> = ["/", "/home"]
+        let updated = try await link.ensureDirectory("/home/existing/sub/leaf", knownDirs: seeded)
+        #expect(handheld.mkdirCalls == ["/home/existing", "/home/existing/sub", "/home/existing/sub/leaf"])
+        #expect(handheld.listCalls == ["/home/existing"])
+        #expect(updated.contains("/home/existing/sub/leaf"))
+
+        // Subsequent call using cached knownDirs performs zero RPCs.
+        handheld.mkdirCalls.removeAll()
+        handheld.listCalls.removeAll()
+        _ = try await link.ensureDirectory("/home/existing/sub/leaf", knownDirs: updated)
+        #expect(handheld.mkdirCalls.isEmpty)
+        #expect(handheld.listCalls.isEmpty)
+
+        // Regular file occupying a segment path must fail with 409 exists.
+        await #expect(throws: HandheldError.refused(status: 409, code: "exists", message: "already exists")) {
+            _ = try await link.ensureDirectory("/home/file.txt/sub", knownDirs: seeded)
+        }
+    }
+
+    @Test func downloadReportsProgressAndSavesFile() async throws {
+        let handheld = FakeLANHandheld()
+        let payload = Data(repeating: 0x5A, count: 65_536)
+        handheld.files["/home/save.bin"] = payload
+        let (link, _) = link(handheld)
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let dest = folder.appendingPathComponent("save.bin")
+
+        let seen = Tickets()
+        try await link.download("/home/save.bin", to: dest) { done, total in
+            seen.add("\(done)/\(total.map(String.init) ?? "nil")")
+        }
+        #expect(try Data(contentsOf: dest) == payload)
+        #expect(!seen.all.isEmpty)
     }
 
     @Test func addressesBecomeHTTPSURLs() {

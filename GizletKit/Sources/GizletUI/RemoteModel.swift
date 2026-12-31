@@ -27,10 +27,32 @@ public final class RemoteModel {
         public var text: String
     }
 
-    /// A file on its way to a handheld.
-    public struct Transfer: Equatable {
-        public var title: String
-        public var fraction: Double?
+    /// A file transfer in progress on a handheld.
+    public typealias Transfer = TransferProgress
+
+    /// User choice when a remote upload encounters an existing file on the handheld.
+    public enum ConflictChoice: Equatable, Sendable {
+        case replace
+        case replaceAll
+        case skip
+        case skipAll
+        case cancel
+    }
+
+    /// Pending filename conflict awaiting user choice during a remote upload batch.
+    public struct ConflictPrompt: Identifiable, Equatable, Sendable {
+        public let id = UUID()
+        public var deviceID: String
+        public var remotePath: String
+        public var fileName: String
+        public var hasRemaining: Bool
+
+        public init(deviceID: String, remotePath: String, fileName: String, hasRemaining: Bool) {
+            self.deviceID = deviceID
+            self.remotePath = remotePath
+            self.fileName = fileName
+            self.hasRemaining = hasRemaining
+        }
     }
 
     public enum Tab: String, CaseIterable, Identifiable {
@@ -108,7 +130,10 @@ public final class RemoteModel {
     public var tabs: [String: Tab] = [:]
     public private(set) var busy: Set<String> = []
     public private(set) var transfers: [String: Transfer] = [:]
+    public private(set) var conflictPrompts: [String: ConflictPrompt] = [:]
     public var notes: [String: Note] = [:]
+    /// Optional conflict resolver hook used by unit tests; defaults to presenting `conflictPrompts`.
+    var resolveConflict: (@MainActor (ConflictPrompt) async -> ConflictChoice)?
     /// Per-device inline handheld log state on the System tab.
     public private(set) var handheldLogs: [String: HandheldLogState] = [:]
     /// Devices currently fetching inline logs from `/api/logs`.
@@ -138,6 +163,10 @@ public final class RemoteModel {
     private var epochs: [String: Int] = [:]
     /// The operations running on each handheld's link, by what they do.
     private var operations: [String: [String: Task<Void, Error>]] = [:]
+    /// Continuations awaiting user resolution of a batch upload conflict per handheld.
+    private var conflictContinuations: [String: CheckedContinuation<ConflictChoice, Never>] = [:]
+    /// Transfer operations explicitly cancelled by the user via `cancelTransfer(_:)`.
+    private var userCancelledTransfers: Set<String> = []
     /// Bonjour found something while a search ran: it searches once more when done.
     private var searchAgain = false
     private var browser: HandheldBrowser?
@@ -215,6 +244,8 @@ public final class RemoteModel {
         listings = [:]
         folders = [:]
         transfers = [:]
+        cancelAllConflicts()
+        userCancelledTransfers = []
         notes = [:]
         handheldLogs = [:]
         loadingLogs = []
@@ -656,6 +687,8 @@ public final class RemoteModel {
         updating[id] = nil
         listings[id] = nil
         transfers[id] = nil
+        answerConflict(.cancel, for: id)
+        userCancelledTransfers.remove(id)
         handheldLogs[id] = nil
         loadingLogs.remove(id)
         pollingInfo.remove(id)
@@ -696,6 +729,8 @@ public final class RemoteModel {
     private func forget(_ id: String) {
         epochs[id, default: 0] += 1
         cancelOperations(id)
+        answerConflict(.cancel, for: id)
+        userCancelledTransfers.remove(id)
         if let link = links[id] { Task { await link.disconnect() } }
         links[id] = nil
     }
@@ -747,6 +782,70 @@ public final class RemoteModel {
         notes[id] = Note(kind: kind, text: text)
     }
 
+    /// Cancels the active cancellable transfer (upload, download, install, or system update) on `id`.
+    public func cancelTransfer(_ id: String) {
+        let transferOps = ["upload", "download", "install", "system"]
+        var cancelledAny = false
+        for op in transferOps {
+            let key = "\(id):\(op)"
+            if let task = operations[id]?[key] {
+                cancelledAny = true
+                userCancelledTransfers.insert(id)
+                task.cancel()
+            }
+        }
+        if conflictPrompts[id] != nil || conflictContinuations[id] != nil {
+            cancelledAny = true
+            userCancelledTransfers.insert(id)
+            answerConflict(.cancel, for: id)
+        }
+        if cancelledAny {
+            transfers[id] = nil
+            say(id, .failure, l("Cancelled. What was copied before stays.", "已取消。已经拷贝的部分会保留。", "キャンセルしました。コピー済みの分はそのまま残ります。", "已取消。已經拷貝的部分會保留。"))
+        }
+    }
+
+    /// Resolves a pending filename conflict prompt for handheld `id`.
+    public func answerConflict(_ choice: ConflictChoice, for id: String) {
+        conflictPrompts[id] = nil
+        if let continuation = conflictContinuations.removeValue(forKey: id) {
+            continuation.resume(returning: choice)
+        }
+    }
+
+    private func cancelAllConflicts() {
+        conflictPrompts = [:]
+        let pending = conflictContinuations
+        conflictContinuations = [:]
+        for continuation in pending.values {
+            continuation.resume(returning: .cancel)
+        }
+    }
+
+    private func promptConflict(remotePath: String, hasRemaining: Bool, turn: Turn) async -> ConflictChoice {
+        let fileName = (remotePath as NSString).lastPathComponent
+        let prompt = ConflictPrompt(deviceID: turn.id, remotePath: remotePath, fileName: fileName, hasRemaining: hasRemaining)
+        if let resolveConflict {
+            return await resolveConflict(prompt)
+        }
+        guard isCurrent(turn) else { return .cancel }
+        let id = turn.id
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || !isCurrent(turn) {
+                    continuation.resume(returning: .cancel)
+                    return
+                }
+                conflictPrompts[id] = prompt
+                conflictContinuations[id] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.answerConflict(.cancel, for: id)
+            }
+        }
+    }
+
     /// Shows a transfer, while the operation is current.
     private func show(_ turn: Turn, _ transfer: Transfer?) {
         guard isCurrent(turn) else { return }
@@ -790,8 +889,14 @@ public final class RemoteModel {
         let id = turn.id
         let uploads = try await self.uploadsFolder(link, turn)
         let label = file.lastPathComponent
+        let packageSize = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? UInt64) ?? 0
+        let assetTotal = assets.reduce(UInt64(0)) { sum, asset in
+            sum &+ ((try? FileManager.default.attributesOfItem(atPath: asset.url.path)[.size] as? UInt64) ?? 0)
+        }
+        let meter = TransferMeter(totalBytes: packageSize &+ assetTotal, itemCount: 1 + assets.count)
+        meter.beginItem(index: 1, name: label)
         let tracker = TransferTracker()
-        self.show(turn, Transfer(title: label, fraction: 0))
+        self.show(turn, meter.snapshot(title: label, cancellable: true))
         defer {
             tracker.finish()
             self.show(turn, nil)
@@ -799,7 +904,7 @@ public final class RemoteModel {
         let installed = try await link.install(
             file, uploads: uploads, origin: origin, assets: assets,
             stage: self.stageReporter(turn, tracker: tracker, installingTitle: self.installingTransferTitle(label)),
-            progress: self.uploadReporter(turn, tracker: tracker))
+            progress: self.meterUploadReporter(turn, tracker: tracker, meter: meter, title: label, cancellable: true))
         let list = try? await link.programs()
         let freshInfo = try? await link.info()
         guard self.isCurrent(turn) else { return }
@@ -975,13 +1080,20 @@ public final class RemoteModel {
         self.l("Applying \(name) on the handheld…", "正在掌机上应用 \(name)…", "携帯機で \(name) を適用中…", "正在掌機上套用 \(name)…")
     }
 
-    private func uploadReporter(_ turn: Turn, tracker: TransferTracker) -> @Sendable (UInt64, UInt64) -> Void {
+    private func meterUploadReporter(_ turn: Turn, tracker: TransferTracker, meter: TransferMeter,
+                                     title: String, cancellable: Bool) -> @Sendable (UInt64, UInt64) -> Void {
         let id = turn.id
+        let throttle = UIProgressThrottle()
         return { done, total in
             guard tracker.canReportUpload() else { return }
+            if total > 0 { meter.setTotalBytes(total) }
+            meter.setBytesDone(done)
+            let force = total > 0 && done >= total
+            guard throttle.shouldEmit(force: force) else { return }
+            let snap = meter.snapshot(title: title, cancellable: cancellable)
             Task { @MainActor [weak self] in
                 guard let self, tracker.canReportUpload(), self.isCurrent(turn), self.transfers[id] != nil else { return }
-                self.transfers[id]?.fraction = total > 0 ? min(max(Double(done) / Double(total), 0), 1) : nil
+                self.transfers[id] = snap
             }
         }
     }
@@ -1025,30 +1137,250 @@ public final class RemoteModel {
     /// Downloads `name` from `folder`, the folder of the listing it was chosen in.
     public func download(_ name: String, in folder: String, on id: String, to destination: URL) async {
         let path = HandheldPath.join(folder, name)
+        let knownSize = listings[id]?.entries.first(where: { $0.name == name && !$0.dir })?.size
         await run(id, "download") { link, turn in
-            self.show(turn, Transfer(title: name, fraction: nil))
-            defer { self.show(turn, nil) }
-            try await link.download(path, to: destination)
+            self.userCancelledTransfers.remove(id)
+            let meter = TransferMeter(totalBytes: knownSize, itemCount: 1)
+            meter.beginItem(index: 1, name: name)
+            let title = self.l("Downloading \(name)", "正在下载 \(name)", "\(name) をダウンロード中", "正在下載 \(name)")
+            self.show(turn, meter.snapshot(title: title, cancellable: true))
+            let tracker = TransferTracker()
+            let throttle = UIProgressThrottle()
+            defer {
+                tracker.finish()
+                self.show(turn, nil)
+            }
+            try await link.download(path, to: destination) { done, total in
+                guard tracker.canReportUpload() else { return }
+                if let total, total > 0 { meter.setTotalBytes(total) }
+                meter.setBytesDone(done)
+                let force = total.map { $0 > 0 && done >= $0 } ?? false
+                guard throttle.shouldEmit(force: force) else { return }
+                let snap = meter.snapshot(title: title, cancellable: true)
+                Task { @MainActor [weak self] in
+                    guard let self, tracker.canReportUpload(), self.isCurrent(turn), self.transfers[id] != nil else { return }
+                    self.transfers[id] = snap
+                }
+            }
             guard self.isCurrent(turn) else { return }
             self.say(id, .success, self.l("Saved \(name).", "已保存\(name)。", "\(name)を保存しました。", "已儲存\(name)。"))
         }
     }
 
-    /// Sends files into `folder`, the folder of the listing shown when they were chosen.
-    public func upload(_ files: [URL], into folder: String, on id: String) async {
-        await run(id, "upload") { link, turn in
-            defer { self.show(turn, nil) }
-            for file in files where !file.hasDirectoryPath {
-                let tracker = TransferTracker()
-                defer { tracker.finish() }
-                self.show(turn, Transfer(title: file.lastPathComponent, fraction: 0))
-                _ = try await link.upload(file, to: HandheldPath.join(folder, file.lastPathComponent),
-                                          progress: self.uploadReporter(turn, tracker: tracker))
-            }
-            self.show(turn, nil)
-            self.showListing(try await link.list(folder), asked: folder, turn)
-            if let freshInfo = try? await link.info(), self.isCurrent(turn), self.infos[id] != freshInfo { self.infos[id] = freshInfo }
+    private enum ConflictPolicy { case ask, replaceAll, skipAll }
+
+    private static func seedAncestors(_ known: inout Set<String>, path: String) {
+        var current = "/" + HandheldPath.components(path).joined(separator: "/")
+        while true {
+            known.insert(current)
+            if current == "/" { break }
+            current = HandheldPath.parent(current)
         }
+    }
+
+    private static func isExistsError(_ error: Error) -> Bool {
+        if case HandheldError.refused(let status, let code, _) = error {
+            return status == 409 && code == "exists"
+        }
+        return false
+    }
+
+    /// Sends files and/or folders recursively into `folder`, creating empty directories,
+    /// prompting on filename conflicts with batch apply-to-all options, and reporting
+    /// fine-grained transfer progress, speed, and ETA.
+    public func upload(_ urls: [URL], into folder: String, on id: String) async {
+        guard !urls.isEmpty else { return }
+        await run(id, "upload") { link, turn in
+            self.userCancelledTransfers.remove(id)
+            let accessing = urls.map { $0.startAccessingSecurityScopedResource() }
+            defer {
+                for (url, on) in zip(urls, accessing) where on { url.stopAccessingSecurityScopedResource() }
+                self.answerConflict(.cancel, for: id)
+                self.show(turn, nil)
+            }
+
+            let scanningTitle = self.l("Scanning files…", "正在扫描文件…", "ファイルをスキャン中…", "正在掃描檔案…")
+            self.show(turn, Transfer(title: scanningTitle, fraction: nil, cancellable: true))
+            let plan = try await Task.detached(priority: .userInitiated) {
+                try HostTransferPlan.build(from: urls)
+            }.value
+            try Task.checkCancellation()
+
+            let skippedLinks = plan.skipped.filter { $0.reason == HostTransferPlan.reasonLink || $0.reason == HostTransferPlan.reasonSpecial }.count
+            let skippedOther = plan.skipped.count - skippedLinks
+            if plan.isEmpty {
+                guard self.isCurrent(turn) else { return }
+                let msg = self.uploadSummary(files: 0, folders: 0, skippedConflicts: 0, skippedLinks: skippedLinks, skippedOther: skippedOther)
+                self.say(id, skippedLinks + skippedOther > 0 ? .failure : .success, msg)
+                return
+            }
+
+            let meter = TransferMeter(totalBytes: plan.totalBytes, itemCount: plan.files.count)
+            var knownDirs = Set<String>()
+            Self.seedAncestors(&knownDirs, path: folder)
+            var policy = ConflictPolicy.ask
+            var uploadedFiles = 0
+            var createdFolders = 0
+            var skippedConflicts = 0
+            defer {
+                if Task.isCancelled && (uploadedFiles > 0 || createdFolders > 0) && self.isCurrent(turn) {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isCurrent(turn) else { return }
+                        if let listing = try? await link.list(folder) {
+                            self.showListing(listing, asked: folder, turn)
+                        }
+                        if let freshInfo = try? await link.info(), self.isCurrent(turn), self.infos[id] != freshInfo {
+                            self.infos[id] = freshInfo
+                        }
+                    }
+                }
+            }
+
+            for (index, item) in plan.files.enumerated() {
+                try Task.checkCancellation()
+                let remote = HandheldPath.join(folder, item.relativePath)
+                let title = self.l("Uploading \(item.relativePath)", "正在上传 \(item.relativePath)", "\(item.relativePath) をアップロード中", "正在上傳 \(item.relativePath)")
+                meter.beginItem(index: index + 1, name: item.relativePath)
+                self.show(turn, meter.snapshot(title: title, cancellable: true))
+
+                func uploadOnce(replace: Bool) async throws {
+                    let tracker = TransferTracker()
+                    let throttle = UIProgressThrottle()
+                    let fileProgress = MonotonicDelta()
+                    defer { tracker.finish() }
+                    _ = try await link.upload(item.localURL, to: remote, replace: replace) { done, total in
+                        guard tracker.canReportUpload() else { return }
+                        let delta = fileProgress.advance(to: done)
+                        if delta > 0 { meter.advance(by: delta) }
+                        let force = total > 0 && done >= total
+                        guard throttle.shouldEmit(force: force) else { return }
+                        let snap = meter.snapshot(title: title, cancellable: true)
+                        Task { @MainActor [weak self] in
+                            guard let self, tracker.canReportUpload(), self.isCurrent(turn), self.transfers[id] != nil else { return }
+                            self.transfers[id] = snap
+                        }
+                    }
+                    let remainder = fileProgress.advance(to: item.size)
+                    if remainder > 0 { meter.advance(by: remainder) }
+                }
+
+                let replace = (policy == .replaceAll)
+                do {
+                    try await uploadOnce(replace: replace)
+                } catch where !replace && Self.isExistsError(error) {
+                    if policy == .skipAll {
+                        meter.adjustTotalBytes(-Int64(clamping: item.size))
+                        meter.completeItem()
+                        skippedConflicts += 1
+                        self.show(turn, meter.snapshot(title: title, cancellable: true))
+                        continue
+                    }
+                    meter.pause()
+                    let choice = await self.promptConflict(
+                        remotePath: remote,
+                        hasRemaining: plan.files.count > 1 && index < plan.files.count - 1,
+                        turn: turn
+                    )
+                    meter.resume()
+                    try Task.checkCancellation()
+                    switch choice {
+                    case .cancel:
+                        self.userCancelledTransfers.insert(id)
+                        self.say(id, .failure, self.l("Cancelled. What was copied before stays.", "已取消。已经拷贝的部分会保留。", "キャンセルしました。コピー済みの分はそのまま残ります。", "已取消。已經拷貝的部分會保留。"))
+                        throw CancellationError()
+                    case .skip, .skipAll:
+                        if choice == .skipAll { policy = .skipAll }
+                        meter.adjustTotalBytes(-Int64(clamping: item.size))
+                        meter.completeItem()
+                        skippedConflicts += 1
+                        self.show(turn, meter.snapshot(title: title, cancellable: true))
+                        continue
+                    case .replace, .replaceAll:
+                        if choice == .replaceAll { policy = .replaceAll }
+                        try await uploadOnce(replace: true)
+                    }
+                }
+
+                meter.completeItem()
+                uploadedFiles += 1
+                Self.seedAncestors(&knownDirs, path: HandheldPath.parent(remote))
+                self.show(turn, meter.snapshot(title: title, cancellable: true))
+            }
+
+            for (index, emptyDir) in plan.emptyDirectories.enumerated() {
+                try Task.checkCancellation()
+                let remoteDir = HandheldPath.join(folder, emptyDir)
+                let title = self.l("Uploading \(emptyDir)", "正在上传 \(emptyDir)", "\(emptyDir) をアップロード中", "正在上傳 \(emptyDir)")
+                if plan.files.isEmpty {
+                    meter.beginItem(index: index + 1, name: emptyDir, totalItems: plan.emptyDirectories.count)
+                }
+                self.show(turn, meter.snapshot(title: title, cancellable: true))
+                knownDirs = try await link.ensureDirectory(remoteDir, knownDirs: knownDirs)
+                if plan.files.isEmpty { meter.completeItem() }
+                createdFolders += 1
+            }
+
+            self.show(turn, nil)
+            if let listing = try? await link.list(folder) {
+                self.showListing(listing, asked: folder, turn)
+            }
+            if let freshInfo = try? await link.info(), self.isCurrent(turn), self.infos[id] != freshInfo {
+                self.infos[id] = freshInfo
+            }
+            guard self.isCurrent(turn) else { return }
+            let summary = self.uploadSummary(
+                files: uploadedFiles,
+                folders: createdFolders,
+                skippedConflicts: skippedConflicts,
+                skippedLinks: skippedLinks,
+                skippedOther: skippedOther
+            )
+            self.say(id, .success, summary)
+        }
+    }
+
+    private func uploadSummary(files: Int, folders: Int, skippedConflicts: Int, skippedLinks: Int, skippedOther: Int) -> String {
+        var parts: [String] = []
+        if files > 0 && folders > 0 {
+            parts.append(l("\(files) \(files == 1 ? "file" : "files") copied and \(folders) empty \(folders == 1 ? "folder" : "folders") created.",
+                           "已拷贝 \(files) 个文件、创建 \(folders) 个空文件夹。",
+                           "\(files) 個のファイルをコピーし、\(folders) 個の空フォルダーを作成しました。",
+                           "已拷貝 \(files) 個檔案、建立 \(folders) 個空資料夾。"))
+        } else if files > 0 {
+            parts.append(l(files == 1 ? "1 file copied." : "\(files) files copied.",
+                           "已拷贝 \(files) 个文件。",
+                           "\(files) 個のファイルをコピーしました。",
+                           "已拷貝 \(files) 個檔案。"))
+        } else if folders > 0 {
+            parts.append(l(folders == 1 ? "1 empty folder created." : "\(folders) empty folders created.",
+                           "已创建 \(folders) 个空文件夹。",
+                           "\(folders) 個の空フォルダーを作成しました。",
+                           "已建立 \(folders) 個空資料夾。"))
+        }
+        if skippedConflicts > 0 {
+            parts.append(l(skippedConflicts == 1 ? "1 conflicting file skipped." : "\(skippedConflicts) conflicting files skipped.",
+                           "已跳过 \(skippedConflicts) 个同名文件。",
+                           "\(skippedConflicts) 個の同名ファイルをスキップしました。",
+                           "已略過 \(skippedConflicts) 個同名檔案。"))
+        }
+        if skippedLinks + skippedOther > 0 {
+            let total = skippedLinks + skippedOther
+            if skippedOther == 0 {
+                parts.append(l("\(skippedLinks) links or special files skipped.",
+                               "跳过了 \(skippedLinks) 个符号链接或特殊文件。",
+                               "\(skippedLinks) 個のリンクまたは特殊ファイルをスキップしました。",
+                               "跳過了 \(skippedLinks) 個符號連結或特殊檔案。"))
+            } else {
+                parts.append(l("\(total) items skipped (links, special files, system files or names over 255 bytes).",
+                               "跳过了 \(total) 个项目（符号链接、特殊文件、系统文件或超过 255 字节的名字）。",
+                               "\(total) 項目をスキップしました（リンク・特殊ファイル・システムファイル・255 バイト超の名前）。",
+                               "跳過了 \(total) 個項目（符號連結、特殊檔案、系統檔案或超過 255 位元組的名字）。"))
+            }
+        }
+        if parts.isEmpty {
+            return l("Nothing was copied.", "没有拷贝任何文件。", "何もコピーしませんでした。", "沒有拷貝任何檔案。")
+        }
+        return parts.joined(separator: " ")
     }
 
     public func makeFolder(_ name: String, in folder: String, on id: String) async {
@@ -1123,22 +1455,30 @@ public final class RemoteModel {
             let uploads = try await self.uploadsFolder(link, turn)
             if system?.needsRuntimeUpdate(bundleTag: bundle.tag, bundleRuntimeSHA256: bundle.runtime.sha256) ?? true {
                 let label = "Runtime \(bundle.tag)"
+                let runtimeURL = folder.appendingPathComponent(bundle.runtime.path)
+                let runtimeSize = (try? FileManager.default.attributesOfItem(atPath: runtimeURL.path)[.size] as? UInt64) ?? 0
+                let runtimeMeter = TransferMeter(totalBytes: runtimeSize, itemCount: 1)
+                runtimeMeter.beginItem(index: 1, name: label)
                 let tracker = TransferTracker()
                 defer { tracker.finish() }
-                self.show(turn, Transfer(title: label, fraction: 0))
+                self.show(turn, runtimeMeter.snapshot(title: label, cancellable: true))
                 _ = try await link.updateSystem(
-                    .runtime, file: folder.appendingPathComponent(bundle.runtime.path), uploads: uploads,
+                    .runtime, file: runtimeURL, uploads: uploads,
                     stage: self.stageReporter(turn, tracker: tracker, installingTitle: self.applyingTransferTitle(label)),
-                    progress: self.uploadReporter(turn, tracker: tracker))
+                    progress: self.meterUploadReporter(turn, tracker: tracker, meter: runtimeMeter, title: label, cancellable: true))
             }
             let launcherLabel = "Launcher \(bundle.tag)"
+            let launcherURL = folder.appendingPathComponent(bundle.launcher.path)
+            let launcherSize = (try? FileManager.default.attributesOfItem(atPath: launcherURL.path)[.size] as? UInt64) ?? 0
+            let launcherMeter = TransferMeter(totalBytes: launcherSize, itemCount: 1)
+            launcherMeter.beginItem(index: 1, name: launcherLabel)
             let launcherTracker = TransferTracker()
             defer { launcherTracker.finish() }
-            self.show(turn, Transfer(title: launcherLabel, fraction: 0))
+            self.show(turn, launcherMeter.snapshot(title: launcherLabel, cancellable: true))
             _ = try await link.updateSystem(
-                .launcher, file: folder.appendingPathComponent(bundle.launcher.path), uploads: uploads,
+                .launcher, file: launcherURL, uploads: uploads,
                 stage: self.stageReporter(turn, tracker: launcherTracker, installingTitle: self.applyingTransferTitle(launcherLabel)),
-                progress: self.uploadReporter(turn, tracker: launcherTracker))
+                progress: self.meterUploadReporter(turn, tracker: launcherTracker, meter: launcherMeter, title: launcherLabel, cancellable: true))
             guard self.isCurrent(turn) else { return }
             self.say(id, .success, self.l("Gizlet OS \(bundle.tag) is installed; restart the handheld to use it.", "质子 OS \(bundle.tag) 已装好，重启掌机后使用。",
                                           "Gizlet OS \(bundle.tag) をインストールしました。携帯機を再起動すると使えます。", "質子 OS \(bundle.tag) 已裝好，重新啟動掌機後使用。"))
@@ -1167,8 +1507,11 @@ public final class RemoteModel {
         await run(id, "system") { link, turn in
             let uploads = try await self.uploadsFolder(link, turn)
             let label = file.lastPathComponent
+            let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? UInt64) ?? 0
+            let meter = TransferMeter(totalBytes: size, itemCount: 1)
+            meter.beginItem(index: 1, name: label)
             let tracker = TransferTracker()
-            self.show(turn, Transfer(title: label, fraction: 0))
+            self.show(turn, meter.snapshot(title: label, cancellable: true))
             defer {
                 tracker.finish()
                 self.show(turn, nil)
@@ -1176,7 +1519,7 @@ public final class RemoteModel {
             let output = try await link.updateSystem(
                 part, file: file, uploads: uploads,
                 stage: self.stageReporter(turn, tracker: tracker, installingTitle: self.applyingTransferTitle(label)),
-                progress: self.uploadReporter(turn, tracker: tracker))
+                progress: self.meterUploadReporter(turn, tracker: tracker, meter: meter, title: label, cancellable: true))
             let info = try? await link.info()
             guard self.isCurrent(turn) else { return }
             let last = output.split(separator: "\n").last.map(String.init) ?? ""
@@ -1304,11 +1647,13 @@ public final class RemoteModel {
         defer { try? FileManager.default.removeItem(at: temp) }
         var installed = false
         await run(id, "install") { link, turn in
-            self.show(turn, Transfer(title: repo, fraction: nil))
+            let downloadMeter = TransferMeter(totalBytes: nil, itemCount: 1)
+            downloadMeter.beginItem(index: 1, name: repo)
+            self.show(turn, downloadMeter.snapshot(title: repo, cancellable: true))
             defer { self.show(turn, nil) }
             await self.app.ensureSiteReady()
             let downloadTracker = TransferTracker()
-            let report = self.uploadReporter(turn, tracker: downloadTracker)
+            let report = self.meterUploadReporter(turn, tracker: downloadTracker, meter: downloadMeter, title: repo, cancellable: true)
             let cache = HandheldCache(directory: temp)
             let progress: @Sendable (UInt64, UInt64?) -> Void = { done, total in report(done, total ?? 0) }
             let package: CachedHandheldPackage
@@ -1360,15 +1705,21 @@ public final class RemoteModel {
                 try await check?()
                 let uploads = try await self.uploadsFolder(link, turn)
                 let label = file.lastPathComponent
+                let fileSize = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? UInt64) ?? 0
+                let assetBytes = companionAssets.reduce(UInt64(0)) { sum, asset in
+                    sum &+ ((try? FileManager.default.attributesOfItem(atPath: asset.url.path)[.size] as? UInt64) ?? 0)
+                }
+                let installMeter = TransferMeter(totalBytes: fileSize &+ assetBytes, itemCount: 1 + companionAssets.count)
+                installMeter.beginItem(index: 1, name: label)
                 let installTracker = TransferTracker()
                 defer { installTracker.finish() }
-                self.show(turn, Transfer(title: label, fraction: 0))
+                self.show(turn, installMeter.snapshot(title: label, cancellable: true))
                 result = try await link.install(
                     file, uploads: uploads,
                     origin: HandheldOrigin(package, includedOptionalAssets: includeOptionalAssets),
                     assets: companionAssets, check: check,
                     stage: self.stageReporter(turn, tracker: installTracker, installingTitle: self.installingTransferTitle(label)),
-                    progress: self.uploadReporter(turn, tracker: installTracker))
+                    progress: self.meterUploadReporter(turn, tracker: installTracker, meter: installMeter, title: label, cancellable: true))
             } catch let stale as StaleUpdate {
                 guard self.isCurrent(turn), let name = expected?.program.name else { return }
                 self.origins[id] = stale.records
@@ -1420,6 +1771,41 @@ private final class TransferTracker: @unchecked Sendable {
 
     func finish() {
         lock.withLock { finished = true }
+    }
+}
+
+/// Converts per-file cumulative byte updates into strictly non-negative deltas.
+private final class MonotonicDelta: @unchecked Sendable {
+    private let lock = NSLock()
+    private var highWater: UInt64 = 0
+
+    func advance(to bytes: UInt64) -> UInt64 {
+        lock.withLock {
+            guard bytes > highWater else { return 0 }
+            let delta = bytes - highWater
+            highWater = bytes
+            return delta
+        }
+    }
+}
+
+/// Throttles high-frequency UI progress bar updates to at most ~10 Hz (100 ms interval).
+private final class UIProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastEmit: TimeInterval = 0
+    private let interval: TimeInterval
+
+    init(interval: TimeInterval = 0.1) { self.interval = interval }
+
+    func shouldEmit(force: Bool = false) -> Bool {
+        lock.withLock {
+            let now = ProcessInfo.processInfo.systemUptime
+            if force || lastEmit == 0 || now - lastEmit >= interval {
+                lastEmit = now
+                return true
+            }
+            return false
+        }
     }
 }
 

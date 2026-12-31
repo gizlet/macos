@@ -1,6 +1,7 @@
 import AppKit
 import GizletCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The TF Card page: the card list, an opened card's apps and files, a new
 /// card with favorite apps, and the steps of a write.
@@ -1656,9 +1657,17 @@ struct CardFilesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
     @State private var deleting = false
+    @State private var dropTargeted = false
+
+    private var currentDisplayPath: String {
+        let card = model.cardModel!
+        let profileName = card.profile.map { $0.name.isEmpty ? l("Default", "默认", "デフォルト", "預設") : $0.name } ?? ""
+        return ([profileName] + card.folder).filter { !$0.isEmpty }.joined(separator: "/")
+    }
 
     var body: some View {
         @Bindable var card = model.cardModel!
+        let canDrop = card.addFilesBlock == nil
         VStack(spacing: 0) {
             if let session = card.session, !card.supportsInbox {
                 // An older system first: why nothing can be copied in, and what to do about it.
@@ -1690,9 +1699,32 @@ struct CardFilesView: View {
                     toolbar
                     Divider()
                     table
+                        .overlay {
+                            if dropTargeted && canDrop {
+                                FileDropOverlay(caption: l("Drop files or folders to copy to \(currentDisplayPath)",
+                                                           "松开鼠标，将文件或文件夹拷贝到 \(currentDisplayPath)",
+                                                           "ドロップして \(currentDisplayPath) にコピー",
+                                                           "放開滑鼠，將檔案或資料夾拷貝到 \(currentDisplayPath)"))
+                                    .padding(8)
+                            }
+                        }
+                        .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
+                            guard card.addFilesBlock == nil else { return false }
+                            Task {
+                                let urls = await loadDroppedFileURLs(from: providers)
+                                guard !urls.isEmpty else { return }
+                                await card.addFiles(urls)
+                            }
+                            return true
+                        }
                     Divider()
                     HStack {
-                        Text(l("Double-click a folder to open it", "双击文件夹进入", "フォルダをダブルクリックして開く", "按兩下資料夾進入"))
+                        Text(card.filesWritable
+                             ? l("Double-click a folder to open it. Drag files or folders here to copy.",
+                                 "双击文件夹进入，或直接拖入文件、文件夹拷贝到卡上。",
+                                 "フォルダをダブルクリックして開くか、ファイル・フォルダをここにドラッグしてコピーします。",
+                                 "按兩下資料夾進入，或直接拖入檔案、資料夾拷貝到卡上。")
+                             : l("Double-click a folder to open it", "双击文件夹进入", "フォルダをダブルクリックして開く", "按兩下資料夾進入"))
                         Spacer()
                         Text(l("Data partition: \(l.bytes(card.session?.contents.freeBytes ?? 0)) free", "数据分区剩余 \(l.bytes(card.session?.contents.freeBytes ?? 0))", "データパーティションの空き \(l.bytes(card.session?.contents.freeBytes ?? 0))", "資料分割區剩餘 \(l.bytes(card.session?.contents.freeBytes ?? 0))"))
                     }
@@ -1704,7 +1736,9 @@ struct CardFilesView: View {
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator))
             .padding(16)
-            .overlay { if let progress = card.fileProgress { progressOverlay(progress) } }
+            if let progress = card.fileProgress {
+                TransferProgressBar(progress: progress)
+            }
             if let message = readOnlyMessage(card, l) {
                 Label(message, systemImage: "lock.fill").foregroundStyle(.orange).padding(.horizontal, 16)
             }
@@ -1714,7 +1748,7 @@ struct CardFilesView: View {
                 Spacer()
                 CardClosingLabel()
             }
-            .padding(.horizontal, 16).padding(.bottom, 12)
+            .padding(.horizontal, 16).padding(.vertical, 12)
         }
         // The first profile is shown when the tab appears, not only when the card opens.
         .task(id: card.profiles.map(\.id)) { await card.showFiles() }
@@ -1809,21 +1843,6 @@ struct CardFilesView: View {
         case .nothingSelected:
             return l("Select files or folders first.", "先选中文件或文件夹。", "先にファイルまたはフォルダを選んでください。", "先選取檔案或資料夾。")
         }
-    }
-
-    private func progressOverlay(_ progress: CardModel.FileProgress) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(progress.title).font(.headline).lineLimit(2)
-            if let fraction = progress.fraction {
-                ProgressView(value: fraction) { EmptyView() } currentValueLabel: { Text(fraction.formatted(.percent.precision(.fractionLength(0)))) }
-            } else {
-                ProgressView().progressViewStyle(.linear)
-            }
-        }
-        .padding(18)
-        .frame(width: 360)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .shadow(radius: 12)
     }
 
     private func chooseFiles() {

@@ -935,13 +935,54 @@ public actor HandheldLink {
         _ = try await perform("POST", "/api/mkdir", body: try JSONEncoder().encode(["path": path]))
     }
 
+    /// Ensures POSIX directory `remotePath` and any missing parent segments exist on the handheld.
+    /// Segments already present in `knownDirs` are skipped; on `409 exists`, verifies via `list(_:)`
+    /// that the existing path is a directory and rethrows if a regular file occupies that path.
+    @discardableResult
+    public func ensureDirectory(_ remotePath: String, knownDirs: Set<String> = []) async throws -> Set<String> {
+        var known = knownDirs
+        let parts = HandheldPath.components(remotePath)
+        guard !parts.isEmpty else {
+            known.insert("/")
+            return known
+        }
+        let normalized = "/" + parts.joined(separator: "/")
+        if known.contains(normalized) { return known }
+
+        var current = ""
+        for part in parts {
+            current += "/" + part
+            if known.contains(current) { continue }
+            do {
+                try await makeFolder(current)
+                known.insert(current)
+            } catch let error as HandheldError where isExistsConflict(error) {
+                do {
+                    _ = try await list(current)
+                    known.insert(current)
+                } catch let listError as HandheldError where !listError.isUnauthorized && listError != .unreachable {
+                    throw error
+                }
+            }
+        }
+        return known
+    }
+
+    private func isExistsConflict(_ error: HandheldError) -> Bool {
+        if case .refused(let status, let code, _) = error {
+            return status == 409 && code == "exists"
+        }
+        return false
+    }
+
     public func delete(_ paths: [String]) async throws {
         _ = try await perform("POST", "/api/delete", body: try JSONEncoder().encode(["paths": paths]))
     }
 
     /// Downloads a file from the handheld into `destination`, replacing what is there.
-    public func download(_ path: String, to destination: URL) async throws {
-        try await save("/api/file", query: [URLQueryItem(name: "path", value: path)], to: destination)
+    public func download(_ path: String, to destination: URL,
+                         progress: (@Sendable (UInt64, UInt64?) -> Void)? = nil) async throws {
+        try await save("/api/file", query: [URLQueryItem(name: "path", value: path)], to: destination, progress: progress)
     }
 
     /// Reads a small file from the handheld into memory. One longer than `limit` bytes is refused
@@ -982,6 +1023,7 @@ public actor HandheldLink {
         let id = try segment(started.id)
         var offset = started.offset ?? 0
         var done = started.done ?? (size == 0)
+        let highWater = MonotonicProgress(initial: done ? size : offset)
         progress(done ? size : offset, size)
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
@@ -993,12 +1035,27 @@ public actor HandheldLink {
                 try handle.seek(toOffset: offset)
                 let data = try handle.read(upToCount: Int(length)) ?? Data()
                 guard UInt64(data.count) == length else { throw HandheldError.fileChanged }
-                let (body, _) = try await perform("PUT", "/api/uploads/\(id)", body: data, contentType: "application/octet-stream",
-                                                  headers: ["Content-Range": "bytes \(offset)-\(offset + length - 1)/\(size)"], accepting: [409], timeout: 180)
+                let chunkStart = offset
+                let (body, _) = try await perform(
+                    "PUT", "/api/uploads/\(id)", body: data, contentType: "application/octet-stream",
+                    headers: ["Content-Range": "bytes \(offset)-\(offset + length - 1)/\(size)"],
+                    accepting: [409], timeout: 180,
+                    uploadProgress: { sent in
+                        let candidate = min(chunkStart &+ UInt64(max(0, sent)), size)
+                        if let advanced = highWater.advance(to: candidate) {
+                            progress(advanced, size)
+                        }
+                    }
+                )
                 guard let moved = try? JSONDecoder().decode(Moved.self, from: body), moved.offset <= size else { throw HandheldError.badAnswer }
                 offset = moved.offset
                 done = moved.done ?? false
-                progress(offset, size)
+                let confirmed = done ? size : offset
+                if let advanced = highWater.advance(to: confirmed) {
+                    progress(advanced, size)
+                } else if done {
+                    progress(size, size)
+                }
             }
         } catch {
             _ = try? await perform("DELETE", "/api/uploads/\(id)", retry: false)
@@ -1166,7 +1223,8 @@ public actor HandheldLink {
     @discardableResult
     private func perform(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil, contentType: String? = nil,
                          headers: [String: String] = [:], authorized: Bool = true, accepting: Set<Int> = [], timeout: TimeInterval = 30,
-                         retry: Bool = true, ending: Bool = false) async throws -> (Data, HTTPURLResponse) {
+                         retry: Bool = true, ending: Bool = false,
+                         uploadProgress: (@Sendable (Int64) -> Void)? = nil) async throws -> (Data, HTTPURLResponse) {
         guard !closed || ending else { throw CancellationError() }
         let request = try await request(method, path, query: query, contentType: contentType ?? (body == nil ? nil : "application/json"),
                                         headers: headers, authorized: authorized, timeout: timeout)
@@ -1174,7 +1232,11 @@ public actor HandheldLink {
         let response: URLResponse
         do {
             if let body {
-                (data, response) = try await session.upload(for: request, from: body)
+                if let uploadProgress {
+                    (data, response) = try await session.upload(for: request, from: body, delegate: HandheldUploadProgress(uploadProgress))
+                } else {
+                    (data, response) = try await session.upload(for: request, from: body)
+                }
             } else {
                 (data, response) = try await session.data(for: request)
             }
@@ -1185,7 +1247,7 @@ public actor HandheldLink {
         if http.statusCode == 401, authorized, retry, !closed {
             token = nil
             return try await perform(method, path, query: query, body: body, contentType: contentType, headers: headers, authorized: true,
-                                     accepting: accepting, timeout: timeout, retry: false)
+                                     accepting: accepting, timeout: timeout, retry: false, uploadProgress: uploadProgress)
         }
         guard (200..<300).contains(http.statusCode) || accepting.contains(http.statusCode) else { throw refusal(data, status: http.statusCode) }
         return (data, http)
@@ -1206,13 +1268,18 @@ public actor HandheldLink {
         return value
     }
 
-    private func save(_ path: String, query: [URLQueryItem], to destination: URL, timeout: TimeInterval = 60, retry: Bool = true) async throws {
+    private func save(_ path: String, query: [URLQueryItem], to destination: URL, timeout: TimeInterval = 60, retry: Bool = true,
+                      progress: (@Sendable (UInt64, UInt64?) -> Void)? = nil) async throws {
         guard !closed else { throw CancellationError() }
         let request = try await request("GET", path, query: query, contentType: nil, headers: [:], authorized: true, timeout: timeout)
         let file: URL
         let response: URLResponse
         do {
-            (file, response) = try await session.download(for: request)
+            if let progress {
+                (file, response) = try await session.download(for: request, delegate: HandheldDownloadProgress(progress))
+            } else {
+                (file, response) = try await session.download(for: request)
+            }
         } catch {
             throw failure(error)
         }
@@ -1220,10 +1287,14 @@ public actor HandheldLink {
         guard let http = response as? HTTPURLResponse else { throw HandheldError.badAnswer }
         if http.statusCode == 401, retry, !closed {
             token = nil
-            return try await save(path, query: query, to: destination, timeout: timeout, retry: false)
+            return try await save(path, query: query, to: destination, timeout: timeout, retry: false, progress: progress)
         }
         guard (200..<300).contains(http.statusCode) else {
             throw refusal((try? Data(contentsOf: file)) ?? Data(), status: http.statusCode)
+        }
+        if let progress, let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+           let size = attrs[.size] as? UInt64 {
+            progress(size, size)
         }
         try Self.replace(destination, with: file)
     }
@@ -1276,6 +1347,64 @@ public actor HandheldLink {
             try? fm.removeItem(at: staged)
             throw error
         }
+    }
+}
+
+/// Thread-safe monotonic byte high-water mark so 401 retries or 409 offset rewinds never regress upload progress.
+private final class MonotonicProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var highWater: UInt64
+
+    init(initial: UInt64) { self.highWater = initial }
+
+    func advance(to candidate: UInt64) -> UInt64? {
+        lock.withLock {
+            guard candidate > highWater else { return nil }
+            highWater = candidate
+            return highWater
+        }
+    }
+}
+
+/// Task-level upload delegate reporting body bytes sent without implementing TLS authentication callbacks,
+/// so the session's `LANPinning` delegate continues enforcing certificate pinning.
+private final class HandheldUploadProgress: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    let report: @Sendable (Int64) -> Void
+
+    init(_ report: @escaping @Sendable (Int64) -> Void) { self.report = report }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
+                    totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+        report(totalBytesSent)
+    }
+}
+
+/// Task-level download delegate observing `URLSessionTask.countOfBytesReceived` at full native
+/// CFNetwork speed while leaving TLS certificate pinning on the session's `LANPinning` delegate.
+private final class HandheldDownloadProgress: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    let report: @Sendable (UInt64, UInt64?) -> Void
+    private let lock = NSLock()
+    private var observation: NSKeyValueObservation?
+
+    init(_ report: @escaping @Sendable (UInt64, UInt64?) -> Void) { self.report = report }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        let obs = task.observe(\.countOfBytesReceived, options: [.new]) { [report] task, _ in
+            let done = UInt64(max(0, task.countOfBytesReceived))
+            guard done > 0 else { return }
+            let total: UInt64? = task.countOfBytesExpectedToReceive > 0 ? UInt64(task.countOfBytesExpectedToReceive) : nil
+            report(done, total)
+        }
+        lock.withLock { observation = obs }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let obs = lock.withLock { () -> NSKeyValueObservation? in
+            let old = observation
+            observation = nil
+            return old
+        }
+        obs?.invalidate()
     }
 }
 
