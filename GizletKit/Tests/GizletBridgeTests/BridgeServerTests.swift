@@ -1,3 +1,4 @@
+import CoreAudio
 import CoreMedia
 import CoreVideo
 import Darwin
@@ -479,6 +480,139 @@ import Testing
         let start = Date()
         session.frameHub.clear()
         #expect(Date().timeIntervalSince(start) < 0.5)
+    }
+
+    @Test func tokenFileLeasePreventsSecondStartupFromClobberingToken() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-bridge-lease-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tokenFile = dir.appendingPathComponent("bridge.token")
+        let first = try BridgeCLI.TokenFileLease.acquire(for: tokenFile)
+        try first.publish("first-secret-token")
+        #expect((try String(contentsOf: tokenFile, encoding: .utf8)) == "first-secret-token\n")
+
+        // A second startup targeting the same token file must fail without modifying or removing it.
+        var secondRejected = false
+        do {
+            _ = try BridgeCLI.TokenFileLease.acquire(for: tokenFile)
+        } catch BridgeError.conflict {
+            secondRejected = true
+        }
+        #expect(secondRejected)
+        #expect(FileManager.default.fileExists(atPath: tokenFile.path))
+        #expect((try String(contentsOf: tokenFile, encoding: .utf8)) == "first-secret-token\n")
+
+        // Once the first lease releases, the token file is removed and a new startup can acquire it.
+        first.release()
+        #expect(!FileManager.default.fileExists(atPath: tokenFile.path))
+        let replacement = try BridgeCLI.TokenFileLease.acquire(for: tokenFile)
+        try replacement.publish("second-secret-token")
+        #expect((try String(contentsOf: tokenFile, encoding: .utf8)) == "second-secret-token\n")
+        replacement.release()
+        #expect(!FileManager.default.fileExists(atPath: tokenFile.path))
+    }
+
+    @Test func coreAudioSampleBufferIsMarkedDataReady() throws {
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var fmtDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &fmtDesc
+        )
+        #expect(fmtStatus == noErr)
+        let unwrappedFmt = try #require(fmtDesc)
+
+        let frames = 128
+        var pcm = [Float](repeating: 0.25, count: frames * 2)
+        var ts = AudioTimeStamp()
+        ts.mFlags = []
+        let sb: CMSampleBuffer? = pcm.withUnsafeMutableBytes { raw in
+            var abl = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(
+                    mNumberChannels: 2,
+                    mDataByteSize: UInt32(raw.count),
+                    mData: raw.baseAddress
+                )
+            )
+            return ProcessAudioTap.makeAudioSampleBuffer(
+                bufferList: &abl,
+                inputTime: &ts,
+                formatDescription: unwrappedFmt,
+                bytesPerFrame: asbd.mBytesPerFrame,
+                sampleRate: asbd.mSampleRate
+            )
+        }
+        let sampleBuffer = try #require(sb)
+        #expect(CMSampleBufferDataIsReady(sampleBuffer))
+        #expect(CMSampleBufferGetNumSamples(sampleBuffer) == frames)
+    }
+
+    @Test func launchRefusesReservedAppBeforePreparingAssetMounts() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-bridge-reserve-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let root = DataRoot(url: dir.appendingPathComponent("data", isDirectory: true))
+        let runtimeDir = dir.appendingPathComponent("run", isDirectory: true)
+        try FileManager.default.createDirectory(at: runtimeDir, withIntermediateDirectories: true)
+
+        let appId = "dev.example.reserved"
+        let appDir = root.apps.appendingPathComponent(appId, isDirectory: true)
+        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        let manifestJSON = """
+        {
+          "schema": 2,
+          "kind": "app",
+          "id": "\(appId)",
+          "name": "Reserved Test",
+          "version": "1.0.0",
+          "target": "aarch64-apple-darwin",
+          "tier": "full",
+          "entry": "run.sh"
+        }
+        """
+        try Data(manifestJSON.utf8).write(to: appDir.appendingPathComponent("manifest.json"))
+        let scriptURL = appDir.appendingPathComponent("run.sh")
+        try Data("#!/bin/sh\nsleep 10\n".utf8).write(to: scriptURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+        let controller = BridgeController(root: root, runtimeDirectory: runtimeDir)
+        let profile = try controller.profiles.current()
+        let profileStore = ProfileStore(directory: controller.profiles.directory(profile.id))
+
+        // Simulate Gizlet.app reserving the app for an update.
+        try controller.runningApps.reserve(appId)
+        defer { controller.runningApps.release(appId) }
+
+        var conflicted = false
+        do {
+            _ = try await controller.launch(BridgeLaunchRequest(appId: appId))
+        } catch BridgeError.conflict {
+            conflicted = true
+        }
+        #expect(conflicted)
+        // AppLaunch.prepare must NOT have run before the reservation check.
+        let sharedDir = root.device.appendingPathComponent("shared", isDirectory: true).appendingPathComponent(appId, isDirectory: true)
+        #expect(!FileManager.default.fileExists(atPath: sharedDir.path))
+        #expect(!FileManager.default.fileExists(atPath: profileStore.saveDirectory(for: appId).path))
     }
 
     private func fileInode(_ url: URL) throws -> UInt64 {

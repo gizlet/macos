@@ -85,16 +85,34 @@ public final class BridgeServer: @unchecked Sendable {
                 at: URL(fileURLWithPath: path).deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            unlink(path)
-            fd = socket(AF_UNIX, SOCK_STREAM, 0)
-            guard fd >= 0 else {
-                throw BridgeError.internalError("socket(AF_UNIX) failed: \(String(cString: strerror(errno)))")
-            }
             addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
             addr.sun_family = sa_family_t(AF_UNIX)
             withUnsafeMutableBytes(of: &addr.sun_path) { dst in
                 for (i, byte) in utf8.enumerated() { dst[i] = byte }
                 dst[utf8.count] = 0
+            }
+            var st = stat()
+            if lstat(path, &st) == 0 {
+                guard (st.st_mode & S_IFMT) == S_IFSOCK else {
+                    throw BridgeError.conflict("refusing to replace non-socket path \(path)")
+                }
+                let probe = socket(AF_UNIX, SOCK_STREAM, 0)
+                if probe >= 0 {
+                    let live = withUnsafePointer(to: &addr) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            Darwin.connect(probe, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+                        }
+                    }
+                    Darwin.close(probe)
+                    if live == 0 {
+                        throw BridgeError.conflict("unix socket \(path) is already in use")
+                    }
+                }
+                unlink(path)
+            }
+            fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else {
+                throw BridgeError.internalError("socket(AF_UNIX) failed: \(String(cString: strerror(errno)))")
             }
             let bindResult = withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in

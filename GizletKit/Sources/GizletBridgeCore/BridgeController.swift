@@ -390,9 +390,6 @@ public final class BridgeController: @unchecked Sendable {
 
     public func launch(_ request: BridgeLaunchRequest) async throws -> BridgeSessionInfo {
         pruneDeadSessions()
-        guard let app = library.app(request.appId) else {
-            throw BridgeError.notFound("app \(request.appId) is not installed")
-        }
         let profile: Profile
         if let profileId = request.profileId, !profileId.isEmpty {
             guard let found = profiles.list().first(where: { $0.id == profileId }) else {
@@ -409,105 +406,150 @@ public final class BridgeController: @unchecked Sendable {
 
         let sessionId = UUID().uuidString.lowercased()
         let vpadURL = runtimeDirectory.appendingPathComponent("vpad-\(sessionId).bin")
-        let vpad = try VirtualPadChannel(path: vpadURL)
-
-        let useHeadless = app.usesGameHost && (request.headless ?? false)
         let targetFPS = max(1, min(120, request.targetFps ?? 60))
 
-        var extraEnv: [String: String] = [
-            "GIZLET_VIRTUAL_INPUT": vpad.path.path,
+        var baseExtraEnv: [String: String] = [
             "GIZLET_BACKGROUND_MODE": "1",
         ]
         if let scale = request.timeScale, scale.isFinite, scale > 0 {
-            extraEnv["GIZLET_TIME_SCALE"] = String(scale)
+            baseExtraEnv["GIZLET_TIME_SCALE"] = String(scale)
         }
         if let fps = request.targetFps, fps > 0 {
-            extraEnv["GIZLET_TARGET_FPS"] = String(fps)
+            baseExtraEnv["GIZLET_TARGET_FPS"] = String(fps)
         }
         if request.stepMode == true {
-            extraEnv["GIZLET_STEP_MODE"] = "1"
+            baseExtraEnv["GIZLET_STEP_MODE"] = "1"
         }
         if let win = request.windowSize, !win.isEmpty {
-            extraEnv["GIZLET_WINDOW"] = win
-        }
-
-        var pipeFDs: [Int32] = [-1, -1]
-        if useHeadless {
-            extraEnv["GIZLET_HEADLESS"] = "1"
-            extraEnv["GIZLET_FRAME_OUT"] = "-"
-            guard Darwin.pipe(&pipeFDs) == 0 else {
-                vpad.close()
-                throw BridgeError.internalError("pipe() failed: \(String(cString: strerror(errno)))")
-            }
-            _ = fcntl(pipeFDs[0], F_SETFD, FD_CLOEXEC)
-            _ = fcntl(pipeFDs[1], F_SETFD, FD_CLOEXEC)
-        }
-
-        let plan: PreparedAppLaunch
-        do {
-            plan = try AppLaunch.prepare(
-                app: app,
-                profile: profile,
-                library: library,
-                profileStore: profileStore,
-                assetStore: assetStore,
-                languageTag: langTag,
-                includeInputConfig: false,
-                extraEnvironment: extraEnv,
-                gameHostURL: { try self.resolveGameHost() }
-            )
-        } catch {
-            if useHeadless {
-                Darwin.close(pipeFDs[0])
-                Darwin.close(pipeFDs[1])
-            }
-            vpad.close()
-            throw BridgeError.internalError(error.localizedDescription)
+            baseExtraEnv["GIZLET_WINDOW"] = win
         }
 
         var launchedPID: Int32 = 0
+        var createdVpad: VirtualPadChannel?
+        var resolvedAppId = request.appId
+        var resolvedUsesGameHost = false
+        var useHeadless = false
+        var headlessReadFD: Int32 = -1
+
         do {
-            try runningApps.launch(app.id, profile: profile.id) {
-                launchedPID = try ProcessGroup.spawn(
-                    plan.executable,
-                    arguments: plan.arguments,
-                    environment: plan.environment,
-                    directory: plan.directory,
-                    stdout: useHeadless ? pipeFDs[1] : nil
-                )
+            try runningApps.launch(request.appId, profile: profile.id) {
+                // Resolve the installed package and prepare its asset mounts INSIDE
+                // the coordinated launch lock so a rejected request never mutates
+                // an already-running or update-reserved app package.
+                guard let app = library.app(request.appId) else {
+                    throw BridgeError.notFound("app \(request.appId) is not installed")
+                }
+                resolvedAppId = app.id
+                resolvedUsesGameHost = app.usesGameHost
+                let headless = app.usesGameHost && (request.headless ?? false)
+                useHeadless = headless
+
+                let vpad = try VirtualPadChannel(path: vpadURL)
+                createdVpad = vpad
+
+                var extraEnv = baseExtraEnv
+                extraEnv["GIZLET_VIRTUAL_INPUT"] = vpad.path.path
+
+                var pipeFDs: [Int32] = [-1, -1]
+                if headless {
+                    extraEnv["GIZLET_HEADLESS"] = "1"
+                    extraEnv["GIZLET_FRAME_OUT"] = "-"
+                    guard Darwin.pipe(&pipeFDs) == 0 else {
+                        throw BridgeError.internalError("pipe() failed: \(String(cString: strerror(errno)))")
+                    }
+                    _ = fcntl(pipeFDs[0], F_SETFD, FD_CLOEXEC)
+                    _ = fcntl(pipeFDs[1], F_SETFD, FD_CLOEXEC)
+                }
+
+                let plan: PreparedAppLaunch
+                do {
+                    plan = try AppLaunch.prepare(
+                        app: app,
+                        profile: profile,
+                        library: library,
+                        profileStore: profileStore,
+                        assetStore: assetStore,
+                        languageTag: langTag,
+                        includeInputConfig: false,
+                        extraEnvironment: extraEnv,
+                        gameHostURL: { try self.resolveGameHost() }
+                    )
+                } catch {
+                    if headless {
+                        Darwin.close(pipeFDs[0])
+                        Darwin.close(pipeFDs[1])
+                    }
+                    throw error
+                }
+
+                do {
+                    launchedPID = try ProcessGroup.spawn(
+                        plan.executable,
+                        arguments: plan.arguments,
+                        environment: plan.environment,
+                        directory: plan.directory,
+                        stdout: headless ? pipeFDs[1] : nil
+                    )
+                } catch {
+                    if headless {
+                        Darwin.close(pipeFDs[0])
+                        Darwin.close(pipeFDs[1])
+                    }
+                    throw error
+                }
+
+                if headless {
+                    // Parent no longer needs the write end.
+                    Darwin.close(pipeFDs[1])
+                    headlessReadFD = pipeFDs[0]
+                }
                 return launchedPID
             }
-        } catch let refusal as RunningApps.Refusal {
-            if useHeadless {
-                Darwin.close(pipeFDs[0])
-                Darwin.close(pipeFDs[1])
+        } catch let bridgeErr as BridgeError {
+            if launchedPID > 0 {
+                _ = kill(-launchedPID, SIGTERM)
+                runningApps.ended(resolvedAppId, pid: launchedPID)
             }
-            vpad.close()
+            if headlessReadFD >= 0 {
+                Darwin.close(headlessReadFD)
+            }
+            createdVpad?.close()
+            throw bridgeErr
+        } catch let refusal as RunningApps.Refusal {
+            if headlessReadFD >= 0 {
+                Darwin.close(headlessReadFD)
+            }
+            createdVpad?.close()
             throw BridgeError.conflict(refusal.localizedDescription)
         } catch {
             if launchedPID > 0 {
                 _ = kill(-launchedPID, SIGTERM)
-                runningApps.ended(app.id, pid: launchedPID)
+                runningApps.ended(resolvedAppId, pid: launchedPID)
             }
-            if useHeadless {
-                Darwin.close(pipeFDs[0])
-                Darwin.close(pipeFDs[1])
+            if headlessReadFD >= 0 {
+                Darwin.close(headlessReadFD)
             }
-            vpad.close()
+            createdVpad?.close()
             throw BridgeError.internalError(error.localizedDescription)
         }
 
-        if useHeadless {
-            // Parent no longer needs the write end.
-            Darwin.close(pipeFDs[1])
+        guard let vpad = createdVpad else {
+            if launchedPID > 0 {
+                _ = kill(-launchedPID, SIGTERM)
+                runningApps.ended(resolvedAppId, pid: launchedPID)
+            }
+            if headlessReadFD >= 0 {
+                Darwin.close(headlessReadFD)
+            }
+            throw BridgeError.internalError("virtual gamepad channel was not initialized")
         }
 
-        let mode = useHeadless ? "headless" : (app.usesGameHost ? "hosted_window" : "native_window")
+        let mode = useHeadless ? "headless" : (resolvedUsesGameHost ? "hosted_window" : "native_window")
         let recordedStarted = runningApps.running
-            .first(where: { $0.id == app.id && $0.pid == launchedPID })?.started ?? 0
+            .first(where: { $0.id == resolvedAppId && $0.pid == launchedPID })?.started ?? 0
         let session = ManagedSession(
             sessionId: sessionId,
-            appId: app.id,
+            appId: resolvedAppId,
             profileId: profile.id,
             pid: launchedPID,
             processStarted: recordedStarted,
@@ -519,12 +561,12 @@ public final class BridgeController: @unchecked Sendable {
         }
 
         lock.withLock {
-            sessionsByApp[app.id] = session
-            latestAppId = app.id
+            sessionsByApp[resolvedAppId] = session
+            latestAppId = resolvedAppId
         }
 
         if useHeadless {
-            let reader = HeadlessFrameReader(fd: pipeFDs[0])
+            let reader = HeadlessFrameReader(fd: headlessReadFD)
             session.setHeadlessReader(reader)
             reader.start(
                 onFrame: { [weak session] frame in
@@ -551,11 +593,11 @@ public final class BridgeController: @unchecked Sendable {
                 // Keep the session running (virtual input still works even if
                 // Screen Recording permission has not been granted yet); surface
                 // the error cleanly when capture/stream is requested, or log it.
-                fputs("GizletBridge: window capture warning for \(app.id) (pid \(launchedPID)): \(error.localizedDescription)\n", stderr)
+                fputs("GizletBridge: window capture warning for \(resolvedAppId) (pid \(launchedPID)): \(error.localizedDescription)\n", stderr)
             }
         }
 
-        try? profileStore.markPlayed(app.id)
+        try? profileStore.markPlayed(resolvedAppId)
         return session.info()
     }
 

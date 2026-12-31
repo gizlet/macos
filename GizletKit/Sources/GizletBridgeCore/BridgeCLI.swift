@@ -111,10 +111,13 @@ public enum BridgeCLI {
             let server = BridgeServer(bindAddress: options.bindAddress, controller: controller, authToken: chosenToken)
 
             let tokenFile = options.tokenFile ?? runtimeDir.appendingPathComponent("bridge.token")
-            try writePrivateTokenFile(server.authToken, to: tokenFile)
-            defer { try? FileManager.default.removeItem(at: tokenFile) }
+            let tokenLease = try TokenFileLease.acquire(for: tokenFile)
+            defer { tokenLease.release() }
 
             try server.start()
+            defer { server.stop() }
+
+            try tokenLease.publish(server.authToken)
 
             switch options.bindAddress {
             case .loopback:
@@ -148,6 +151,67 @@ public enum BridgeCLI {
         } catch {
             fputs("GizletBridge error: \(error.localizedDescription)\n", stderr)
             exit(EXIT_FAILURE)
+        }
+    }
+
+    /// Exclusive advisory-locked ownership of a bridge token file so a failed or
+    /// duplicate startup never overwrites or removes a running bridge's token.
+    final class TokenFileLease: @unchecked Sendable {
+        let tokenFile: URL
+        private let lockURL: URL
+        private var lockFD: Int32
+        private var published = false
+
+        private init(tokenFile: URL, lockURL: URL, lockFD: Int32) {
+            self.tokenFile = tokenFile
+            self.lockURL = lockURL
+            self.lockFD = lockFD
+        }
+
+        deinit {
+            release()
+        }
+
+        static func acquire(for tokenFile: URL) throws -> TokenFileLease {
+            let dir = tokenFile.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let lockURL = dir.appendingPathComponent(".\(tokenFile.lastPathComponent).lock")
+            let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {
+                throw BridgeError.internalError("cannot open token lock \(lockURL.path): \(String(cString: strerror(errno)))")
+            }
+            var status: Int32
+            repeat {
+                status = flock(fd, LOCK_EX | LOCK_NB)
+            } while status != 0 && errno == EINTR
+            if status != 0 {
+                let err = errno
+                Darwin.close(fd)
+                if err == EWOULDBLOCK || err == EAGAIN {
+                    throw BridgeError.conflict("another GizletBridge already owns token file \(tokenFile.path); pass --token-file to use a separate path")
+                }
+                throw BridgeError.internalError("cannot lock token file \(tokenFile.path): \(String(cString: strerror(err)))")
+            }
+            return TokenFileLease(tokenFile: tokenFile, lockURL: lockURL, lockFD: fd)
+        }
+
+        func publish(_ token: String) throws {
+            guard lockFD >= 0 else {
+                throw BridgeError.internalError("token file lease has already been released")
+            }
+            try BridgeCLI.writePrivateTokenFile(token, to: tokenFile)
+            published = true
+        }
+
+        func release() {
+            guard lockFD >= 0 else { return }
+            if published {
+                try? FileManager.default.removeItem(at: tokenFile)
+                published = false
+            }
+            _ = flock(lockFD, LOCK_UN)
+            Darwin.close(lockFD)
+            lockFD = -1
         }
     }
 

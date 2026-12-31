@@ -285,9 +285,32 @@ public final class ProcessAudioTap: NSObject, SCStreamOutput, @unchecked Sendabl
         bytesPerFrame: UInt32,
         sampleRate: Double
     ) {
+        guard let sb = Self.makeAudioSampleBuffer(
+            bufferList: bufferList,
+            inputTime: inputTime,
+            formatDescription: formatDescription,
+            bytesPerFrame: bytesPerFrame,
+            sampleRate: sampleRate
+        ) else { return }
+
+        lock.lock()
+        let handler = onSample
+        lock.unlock()
+        handler?(sb)
+    }
+
+    /// Converts a Core Audio `AudioBufferList` callback payload into a ready
+    /// `CMSampleBuffer` suitable for `AVAssetWriterInput.append(_:)`.
+    static func makeAudioSampleBuffer(
+        bufferList: UnsafePointer<AudioBufferList>,
+        inputTime: UnsafePointer<AudioTimeStamp>,
+        formatDescription: CMAudioFormatDescription,
+        bytesPerFrame: UInt32,
+        sampleRate: Double
+    ) -> CMSampleBuffer? {
         let firstBuffer = bufferList.pointee.mBuffers
-        let frameCount = CMItemCount(firstBuffer.mDataByteSize / bytesPerFrame)
-        guard frameCount > 0 else { return }
+        let frameCount = CMItemCount(firstBuffer.mDataByteSize / max(UInt32(1), bytesPerFrame))
+        guard frameCount > 0 else { return nil }
 
         let pts: CMTime
         if (inputTime.pointee.mFlags.rawValue & AudioTimeStampFlags.hostTimeValid.rawValue) != 0 {
@@ -315,7 +338,7 @@ public final class ProcessAudioTap: NSObject, SCStreamOutput, @unchecked Sendabl
             sampleSizeArray: nil,
             sampleBufferOut: &sampleBuffer
         )
-        guard createErr == noErr, let sb = sampleBuffer else { return }
+        guard createErr == noErr, let sb = sampleBuffer else { return nil }
         let fillErr = CMSampleBufferSetDataBufferFromAudioBufferList(
             sb,
             blockBufferAllocator: kCFAllocatorDefault,
@@ -323,12 +346,9 @@ public final class ProcessAudioTap: NSObject, SCStreamOutput, @unchecked Sendabl
             flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
             bufferList: bufferList
         )
-        guard fillErr == noErr else { return }
-
-        lock.lock()
-        let handler = onSample
-        lock.unlock()
-        handler?(sb)
+        guard fillErr == noErr else { return nil }
+        guard CMSampleBufferSetDataReady(sb) == noErr else { return nil }
+        return sb
     }
 
     private func matchingAudioProcessObjects() -> [AudioObjectID] {

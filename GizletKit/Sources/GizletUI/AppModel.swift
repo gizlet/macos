@@ -337,26 +337,31 @@ public final class AppModel {
                     extraEnvironment["SDL_GAMECONTROLLERCONFIG"] = extra
                 }
             }
-            let plan = try AppLaunch.prepare(
-                app: app,
-                profile: profile,
-                library: library,
-                profileStore: profileStore,
-                assetStore: assetsModel.store,
-                languageTag: l.tag,
-                baseEnvironment: baseEnvironment,
-                includeInputConfig: true,
-                extraEnvironment: extraEnvironment
-            ) {
-                guard let host = Bundle.main.url(forAuxiliaryExecutable: "gizlet-game-host") else {
-                    throw PackageError.unsupported("The Gizlet game host is missing")
-                }
-                return host
-            }
             // Its own process group, so Quit ends what it starts too; the running
-            // list notices the group ending on its next look.
+            // list notices the group ending on its next look. Prepare asset mounts
+            // inside `runningApps.launch` so a rejected launch never mutates a
+            // running or update-reserved package.
             try runningApps.launch(app.id, profile: profile.id) {
-                try ProcessGroup.spawn(
+                guard let currentApp = library.app(app.id) else {
+                    throw PackageError.io("\(app.id) is not installed")
+                }
+                let plan = try AppLaunch.prepare(
+                    app: currentApp,
+                    profile: profile,
+                    library: library,
+                    profileStore: profileStore,
+                    assetStore: assetsModel.store,
+                    languageTag: l.tag,
+                    baseEnvironment: baseEnvironment,
+                    includeInputConfig: true,
+                    extraEnvironment: extraEnvironment
+                ) {
+                    guard let host = Bundle.main.url(forAuxiliaryExecutable: "gizlet-game-host") else {
+                        throw PackageError.unsupported("The Gizlet game host is missing")
+                    }
+                    return host
+                }
+                return try ProcessGroup.spawn(
                     plan.executable,
                     arguments: plan.arguments,
                     environment: plan.environment,

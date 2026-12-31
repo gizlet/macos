@@ -113,4 +113,42 @@ import Testing
         Darwin.close(fds[0])
         #expect(String(decoding: data, as: UTF8.self) == "GZFR-PIPE-OK")
     }
+
+    @Test func spawnResetsIgnoredTerminationSignals() throws {
+        let dir = try temporaryDirectory()
+        let marker = dir.appendingPathComponent("term-caught")
+        let ready = dir.appendingPathComponent("ready")
+
+        // Mimic GizletBridge ignoring SIGTERM for DispatchSource signal handling.
+        let previous = signal(SIGTERM, SIG_IGN)
+        defer { _ = signal(SIGTERM, previous) }
+
+        let script = """
+        trap 'echo CAUGHT > "\(marker.path)"; exit 0' TERM
+        echo READY > "\(ready.path)"
+        while true; do sleep 0.1; done
+        """
+        let pid = try ProcessGroup.spawn(
+            URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", script],
+            environment: ["PATH": "/bin:/usr/bin"],
+            directory: dir
+        )
+        defer { _ = kill(-pid, SIGKILL) }
+
+        let readyDeadline = Date().addingTimeInterval(2.0)
+        while !FileManager.default.fileExists(atPath: ready.path), Date() < readyDeadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        #expect(FileManager.default.fileExists(atPath: ready.path))
+
+        #expect(kill(-pid, SIGTERM) == 0)
+
+        let caughtDeadline = Date().addingTimeInterval(2.0)
+        while !FileManager.default.fileExists(atPath: marker.path), Date() < caughtDeadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        let text = try? String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(text == "CAUGHT")
+    }
 }
