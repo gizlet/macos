@@ -110,8 +110,84 @@ import Testing
         #expect(httpFrame.value(forHTTPHeaderField: "X-Gizlet-Frame-Seq") == "12")
         #expect(httpFrame.value(forHTTPHeaderField: "X-Gizlet-Width") == "32")
         #expect(httpFrame.value(forHTTPHeaderField: "X-Gizlet-Height") == "24")
-        // JPEG SOI marker 0xFF 0xD8
         #expect(jpegData.count > 100 && jpegData[0] == 0xFF && jpegData[1] == 0xD8)
+        // GET /stream/frame with oversized width clamps safely instead of trapping on CGFloat->Int conversion
+        var hugeReq = URLRequest(url: URL(string: "\(base)/stream/frame?app_id=dev.example.mock&width=9223372036854775807")!)
+        hugeReq.setValue(bearer, forHTTPHeaderField: "Authorization")
+        let (hugeData, hugeResp) = try await URLSession.shared.data(for: hugeReq)
+        let hugeHTTP = try #require(hugeResp as? HTTPURLResponse)
+        #expect(hugeHTTP.statusCode == 200)
+        #expect(hugeHTTP.value(forHTTPHeaderField: "X-Gizlet-Width") == "4096")
+        #expect(hugeData.count > 100 && hugeData[0] == 0xFF && hugeData[1] == 0xD8)
+    }
+
+    @Test func echoesNonEmptyMaskedWebSocketPingPayloadInPong() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-bridge-ping-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let runtimeDir = dir.appendingPathComponent("run", isDirectory: true)
+        let controller = BridgeController(
+            root: DataRoot(url: dir.appendingPathComponent("data", isDirectory: true)),
+            runtimeDirectory: runtimeDir
+        )
+        let vpad = try VirtualPadChannel(path: runtimeDir.appendingPathComponent("ping.vpad"))
+        defer { vpad.close() }
+        controller.registerSessionForTesting(BridgeController.ManagedSession(
+            sessionId: "ping",
+            appId: "dev.example.ping",
+            profileId: "p1",
+            pid: 0,
+            mode: "headless",
+            vpad: vpad
+        ))
+
+        let server = BridgeServer(bindAddress: .loopback(port: 0), controller: controller, authToken: "ping-token")
+        try server.start()
+        defer { server.stop() }
+
+        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        #expect(sock >= 0)
+        defer { Darwin.close(sock) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = server.boundPort.bigEndian
+        addr.sin_addr = in_addr(s_addr: UInt32(0x7F00_0001).bigEndian)
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(sock, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        #expect(connected == 0)
+
+        let upgrade = "GET /stream/video?app_id=dev.example.ping HTTP/1.1\r\n"
+            + "Host: 127.0.0.1:\(server.boundPort)\r\n"
+            + "Upgrade: websocket\r\n"
+            + "Connection: Upgrade\r\n"
+            + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            + "Authorization: Bearer ping-token\r\n\r\n"
+        _ = upgrade.withCString { Darwin.write(sock, $0, strlen($0)) }
+
+        var hs = [UInt8](repeating: 0, count: 512)
+        let hn = Darwin.read(sock, &hs, hs.count)
+        #expect(hn > 0 && String(decoding: hs[0..<hn], as: UTF8.self).contains("101 Switching Protocols"))
+
+        // Send masked RFC 6455 Ping frame with payload "keepalive"
+        let pingText = Array("keepalive".utf8)
+        let mask: [UInt8] = [0x37, 0xFA, 0x21, 0x3D]
+        var pingFrame: [UInt8] = [0x89, UInt8(0x80 | pingText.count)] + mask
+        for (i, b) in pingText.enumerated() {
+            pingFrame.append(b ^ mask[i & 3])
+        }
+        _ = pingFrame.withUnsafeBytes { Darwin.write(sock, $0.baseAddress!, $0.count) }
+
+        var resp = [UInt8](repeating: 0, count: 64)
+        let rn = Darwin.read(sock, &resp, resp.count)
+        #expect(rn == 2 + pingText.count)
+        #expect(resp[0] == 0x8A) // FIN + Pong opcode
+        #expect(resp[1] == UInt8(pingText.count))
+        #expect(Array(resp[2..<(2 + pingText.count)]) == pingText)
     }
 
     @Test func enforcesBearerAuthRejectsBrowserOriginsAndNonJSONPosts() async throws {

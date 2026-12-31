@@ -384,20 +384,39 @@ public final class BridgeServer: @unchecked Sendable {
             connection.enqueue(frame: wsFrame)
         }
 
-        // Keep reading client frames until disconnect, close frame, or shutdown.
-        var buf = [UInt8](repeating: 0, count: 1024)
+        // Keep reading and decoding RFC 6455 client frames until disconnect, close, or shutdown.
+        var readBuffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
         while !connection.isClosed {
-            let n = Darwin.read(fd, &buf, buf.count)
+            let n = Darwin.read(fd, &chunk, chunk.count)
             if n <= 0 {
                 if n < 0 && errno == EINTR { continue }
                 break
             }
-            let opcode = buf[0] & 0x0F
-            if opcode == 0x08 {
-                connection.enqueueControl(Self.encodeWebSocketFrame(opcode: 0x08, payload: Data()))
+            readBuffer.append(contentsOf: chunk[0..<n])
+            var shouldClose = false
+            while true {
+                switch Self.decodeClientWebSocketFrame(from: &readBuffer) {
+                case .incomplete:
+                    break
+                case .invalid:
+                    shouldClose = true
+                case .frame(let opcode, let payload):
+                    if opcode == 0x08 {
+                        let closePayload = payload.count >= 2 ? Data(payload.prefix(2)) : Data()
+                        connection.enqueueControl(Self.encodeWebSocketFrame(opcode: 0x08, payload: closePayload))
+                        shouldClose = true
+                        break
+                    } else if opcode == 0x09 {
+                        connection.enqueueControl(Self.encodeWebSocketFrame(opcode: 0x0A, payload: payload))
+                    }
+                    continue
+                }
                 break
-            } else if opcode == 0x09 {
-                connection.enqueueControl(Self.encodeWebSocketFrame(opcode: 0x0A, payload: Data()))
+            }
+            if shouldClose { break }
+            if readBuffer.count > Self.maxClientWebSocketBufferBytes {
+                break
             }
         }
 
@@ -441,6 +460,84 @@ public final class BridgeServer: @unchecked Sendable {
             diff |= a[i] ^ b[i]
         }
         return diff == 0 && lhs.utf8.count == rhs.utf8.count
+    }
+
+    enum DecodedClientWSFrame: Equatable {
+        case incomplete
+        case invalid
+        case frame(opcode: UInt8, payload: Data)
+    }
+
+    private static let maxClientWebSocketFrameBytes = 64 * 1024
+    private static let maxClientWebSocketBufferBytes = 128 * 1024
+
+    /// Decodes one complete RFC 6455 client frame from `buffer`, unmasking its
+    /// payload and removing consumed bytes.
+    static func decodeClientWebSocketFrame(from buffer: inout Data) -> DecodedClientWSFrame {
+        guard buffer.count >= 2 else { return .incomplete }
+        let b0 = buffer[buffer.startIndex]
+        let b1 = buffer[buffer.startIndex + 1]
+        let fin = (b0 & 0x80) != 0
+        let opcode = b0 & 0x0F
+        let masked = (b1 & 0x80) != 0
+        let len7 = UInt64(b1 & 0x7F)
+        let isControl = (opcode & 0x08) != 0
+        if isControl && (!fin || len7 > 125) {
+            return .invalid
+        }
+
+        var offset = 2
+        let payloadLength: Int
+        if len7 < 126 {
+            payloadLength = Int(len7)
+        } else if len7 == 126 {
+            guard buffer.count >= offset + 2 else { return .incomplete }
+            let hi = UInt16(buffer[buffer.startIndex + offset])
+            let lo = UInt16(buffer[buffer.startIndex + offset + 1])
+            payloadLength = Int((hi << 8) | lo)
+            offset += 2
+        } else {
+            guard buffer.count >= offset + 8 else { return .incomplete }
+            var len64: UInt64 = 0
+            for i in 0..<8 {
+                len64 = (len64 << 8) | UInt64(buffer[buffer.startIndex + offset + i])
+            }
+            guard len64 <= UInt64(maxClientWebSocketFrameBytes) else { return .invalid }
+            payloadLength = Int(len64)
+            offset += 8
+        }
+
+        guard payloadLength <= maxClientWebSocketFrameBytes else { return .invalid }
+        let maskLength = masked ? 4 : 0
+        let totalLength = offset + maskLength + payloadLength
+        guard buffer.count >= totalLength else { return .incomplete }
+
+        var maskKey: [UInt8] = [0, 0, 0, 0]
+        if masked {
+            for i in 0..<4 {
+                maskKey[i] = buffer[buffer.startIndex + offset + i]
+            }
+            offset += 4
+        }
+
+        var payload = Data(count: payloadLength)
+        if payloadLength > 0 {
+            let srcStart = buffer.startIndex + offset
+            payload.withUnsafeMutableBytes { dstRaw in
+                guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                if masked {
+                    for i in 0..<payloadLength {
+                        dst[i] = buffer[srcStart + i] ^ maskKey[i & 3]
+                    }
+                } else {
+                    for i in 0..<payloadLength {
+                        dst[i] = buffer[srcStart + i]
+                    }
+                }
+            }
+        }
+        buffer.removeFirst(totalLength)
+        return .frame(opcode: opcode, payload: payload)
     }
 
     /// Computes RFC 6455 `Sec-WebSocket-Accept` using `CryptoKit.Insecure.SHA1`.

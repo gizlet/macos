@@ -185,6 +185,8 @@ public final class VirtualPadChannel: @unchecked Sendable {
     private var pressCounts = [UInt32](repeating: 0, count: 16)
     private var lastPublishedButtons: UInt32 = 0
     private var baseState = VirtualPadSnapshot()
+    private var baseExpiresAtNs: UInt64?
+    private var baseExpiryTimer: DispatchSourceTimer?
     private var overlays: [UUID: ActionOverlay] = [:]
     private var closed = false
     private var onChange: ((UInt64, VirtualPadSnapshot, String) -> Void)?
@@ -233,7 +235,24 @@ public final class VirtualPadChannel: @unchecked Sendable {
     @discardableResult
     public func setState(_ snapshot: VirtualPadSnapshot) throws -> (seq: UInt64, effective: VirtualPadSnapshot) {
         lock.lock()
+        baseExpiryTimer?.cancel()
+        baseExpiryTimer = nil
         baseState = snapshot
+        if snapshot.ttlMs > 0 {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let ttlNs = UInt64(snapshot.ttlMs) * 1_000_000
+            let expiryNs = nowNs &+ ttlNs
+            baseExpiresAtNs = expiryNs
+            let timer = DispatchSource.makeTimerSource(queue: schedulerQueue)
+            timer.schedule(deadline: .now() + DispatchTimeInterval.milliseconds(Int(snapshot.ttlMs)))
+            timer.setEventHandler { [weak self] in
+                self?.expireBaseState(expectedExpiryNs: expiryNs)
+            }
+            baseExpiryTimer = timer
+            timer.resume()
+        } else {
+            baseExpiresAtNs = nil
+        }
         let published: (seq: UInt64, effective: VirtualPadSnapshot, observer: ((UInt64, VirtualPadSnapshot, String) -> Void)?)
         do {
             published = try publishLocked(extraPresses: snapshot.presses)
@@ -287,13 +306,14 @@ public final class VirtualPadChannel: @unchecked Sendable {
             timer.resume()
             lock.unlock()
         } else {
+            pruneExpiredBaseStateLocked()
             baseState = VirtualPadSnapshot(
                 buttons: baseState.buttons | (buttons & 0xFFFF),
                 presses: 0,
                 leftStick: leftStick ?? baseState.leftStick,
                 rightStick: rightStick ?? baseState.rightStick,
                 triggers: triggers ?? baseState.triggers,
-                ttlMs: baseState.ttlMs
+                ttlMs: remainingBaseTtlMsLocked()
             )
             do {
                 published = try publishLocked(extraPresses: buttons & 0xFFFF)
@@ -314,6 +334,9 @@ public final class VirtualPadChannel: @unchecked Sendable {
             lock.unlock()
             return
         }
+        baseExpiryTimer?.cancel()
+        baseExpiryTimer = nil
+        baseExpiresAtNs = nil
         for (_, overlay) in overlays {
             overlay.timer?.cancel()
         }
@@ -328,6 +351,43 @@ public final class VirtualPadChannel: @unchecked Sendable {
         }
         Darwin.close(fd)
         try? FileManager.default.removeItem(at: path)
+    }
+
+    private func expireBaseState(expectedExpiryNs: UInt64) {
+        lock.lock()
+        guard !closed, baseExpiresAtNs == expectedExpiryNs else {
+            lock.unlock()
+            return
+        }
+        baseExpiryTimer?.cancel()
+        baseExpiryTimer = nil
+        baseExpiresAtNs = nil
+        baseState = VirtualPadSnapshot()
+        let published = try? publishLocked(extraPresses: 0)
+        lock.unlock()
+        if let published {
+            published.observer?(published.seq, published.effective, "state_expired")
+        }
+    }
+
+    /// Must hold `lock`.
+    private func pruneExpiredBaseStateLocked() {
+        guard let exp = baseExpiresAtNs else { return }
+        if DispatchTime.now().uptimeNanoseconds >= exp {
+            baseExpiryTimer?.cancel()
+            baseExpiryTimer = nil
+            baseExpiresAtNs = nil
+            baseState = VirtualPadSnapshot()
+        }
+    }
+
+    /// Must hold `lock`.
+    private func remainingBaseTtlMsLocked() -> UInt32 {
+        guard let exp = baseExpiresAtNs else { return 0 }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard exp > now else { return 0 }
+        let remainingMs = (exp - now + 999_999) / 1_000_000
+        return UInt32(min(remainingMs, UInt64(UInt32.max)))
     }
 
     private func releaseOverlay(id: UUID) {
@@ -384,6 +444,7 @@ public final class VirtualPadChannel: @unchecked Sendable {
 
     /// Must hold `lock`.
     private func mergedStateLocked(extraPresses: UInt32) -> VirtualPadSnapshot {
+        pruneExpiredBaseStateLocked()
         var buttons = baseState.buttons
         var left = baseState.leftStick
         var right = baseState.rightStick
@@ -394,13 +455,16 @@ public final class VirtualPadChannel: @unchecked Sendable {
             if let s = overlay.rightStick { right = s }
             if let t = overlay.triggers { triggers = t }
         }
+        // While timed overlays are active, base expiry is enforced by `baseExpiryTimer`
+        // so the written file TTL never cuts a longer timed action short.
+        let effectiveTtlMs = overlays.isEmpty ? remainingBaseTtlMsLocked() : 0
         return VirtualPadSnapshot(
             buttons: buttons,
             presses: extraPresses,
             leftStick: left,
             rightStick: right,
             triggers: triggers,
-            ttlMs: baseState.ttlMs
+            ttlMs: effectiveTtlMs
         )
     }
 

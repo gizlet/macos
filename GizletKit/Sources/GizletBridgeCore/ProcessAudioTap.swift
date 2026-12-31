@@ -24,10 +24,18 @@ public final class ProcessAudioTap: NSObject, SCStreamOutput, @unchecked Sendabl
     public let targetPID: Int32
     public let muteLocalAudio: Bool
 
+    private struct CoreAudioResources {
+        var listener: AudioObjectPropertyListenerBlock?
+        var ioProcID: AudioDeviceIOProcID?
+        var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
+        var tapID: AudioObjectID = kAudioObjectUnknown
+    }
+
     private let lock = NSLock()
     private let audioQueue = DispatchQueue(label: "io.gizlet.bridge.audio-tap", qos: .userInteractive)
     private var onSample: (@Sendable (CMSampleBuffer) -> Void)?
     private var stopped = false
+    private var attaching = false
     public private(set) var activeSource: SourceKind = .none
 
     // Core Audio Process Tap state
@@ -47,7 +55,8 @@ public final class ProcessAudioTap: NSObject, SCStreamOutput, @unchecked Sendabl
     }
 
     deinit {
-        teardownCoreAudioLocked()
+        let resources = lock.withLock { detachCoreAudioLocked() }
+        Self.destroyCoreAudioResources(resources, queue: audioQueue)
     }
 
     /// Starts process-exclusive audio capture and returns the active backend kind.
@@ -83,14 +92,18 @@ public final class ProcessAudioTap: NSObject, SCStreamOutput, @unchecked Sendabl
     }
 
     public func stop() async {
-        let stream: SCStream? = lock.withLock {
+        // Detach Core Audio handles under lock, then stop/destroy them OUTSIDE
+        // the lock so an in-flight audio IO callback needing `lock` cannot deadlock
+        // with `AudioDeviceStop`.
+        let (resources, stream): (CoreAudioResources, SCStream?) = lock.withLock {
             stopped = true
             onSample = nil
-            teardownCoreAudioLocked()
+            let res = detachCoreAudioLocked()
             let current = fallbackStream
             fallbackStream = nil
-            return current
+            return (res, current)
         }
+        Self.destroyCoreAudioResources(resources, queue: audioQueue)
         if let stream {
             try? await stream.stopCapture()
         }
@@ -127,17 +140,37 @@ public final class ProcessAudioTap: NSObject, SCStreamOutput, @unchecked Sendabl
             block
         )
         guard status == noErr else { return false }
-        lock.lock()
-        processListListener = block
-        lock.unlock()
+        let shouldRemove: Bool = lock.withLock {
+            if stopped || processListListener != nil {
+                return true
+            }
+            processListListener = block
+            return false
+        }
+        if shouldRemove {
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                audioQueue,
+                block
+            )
+            return false
+        }
         return true
     }
 
     @available(macOS 14.2, *)
     private func attachCoreAudioTap(processObjects: [AudioObjectID]) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !stopped, tapID == kAudioObjectUnknown else { return tapID != kAudioObjectUnknown }
+        let beginResult: (shouldProceed: Bool, alreadyActive: Bool) = lock.withLock {
+            if tapID != kAudioObjectUnknown { return (false, true) }
+            if stopped || attaching { return (false, false) }
+            attaching = true
+            return (true, false)
+        }
+        guard beginResult.shouldProceed else { return beginResult.alreadyActive }
+        defer {
+            lock.withLock { attaching = false }
+        }
 
         let description = CATapDescription(stereoMixdownOfProcesses: processObjects)
         description.name = "GizletBridge-\(targetPID)"
@@ -226,11 +259,22 @@ public final class ProcessAudioTap: NSObject, SCStreamOutput, @unchecked Sendabl
             return false
         }
 
-        tapID = createdTap
-        aggregateDeviceID = createdAgg
-        ioProcID = proc
-        formatDescription = fmtDesc
-        activeSource = .coreAudioProcessTap
+        let committed: Bool = lock.withLock {
+            guard !stopped, tapID == kAudioObjectUnknown else { return false }
+            tapID = createdTap
+            aggregateDeviceID = createdAgg
+            ioProcID = proc
+            formatDescription = fmtDesc
+            activeSource = .coreAudioProcessTap
+            return true
+        }
+        if !committed {
+            Self.destroyCoreAudioResources(
+                CoreAudioResources(listener: nil, ioProcID: proc, aggregateDeviceID: createdAgg, tapID: createdTap),
+                queue: audioQueue
+            )
+            return false
+        }
         return true
     }
 
@@ -354,9 +398,25 @@ public final class ProcessAudioTap: NSObject, SCStreamOutput, @unchecked Sendabl
         return result
     }
 
-    /// Must hold `lock`.
-    private func teardownCoreAudioLocked() {
-        if let listener = processListListener {
+    /// Must hold `lock`. Detaches Core Audio resources so they can be stopped
+    /// and destroyed outside `lock`.
+    private func detachCoreAudioLocked() -> CoreAudioResources {
+        let resources = CoreAudioResources(
+            listener: processListListener,
+            ioProcID: ioProcID,
+            aggregateDeviceID: aggregateDeviceID,
+            tapID: tapID
+        )
+        processListListener = nil
+        ioProcID = nil
+        aggregateDeviceID = kAudioObjectUnknown
+        tapID = kAudioObjectUnknown
+        formatDescription = nil
+        return resources
+    }
+
+    private static func destroyCoreAudioResources(_ resources: CoreAudioResources, queue: DispatchQueue) {
+        if let listener = resources.listener {
             var addr = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyProcessObjectList,
                 mScope: kAudioObjectPropertyScopeGlobal,
@@ -365,25 +425,20 @@ public final class ProcessAudioTap: NSObject, SCStreamOutput, @unchecked Sendabl
             AudioObjectRemovePropertyListenerBlock(
                 AudioObjectID(kAudioObjectSystemObject),
                 &addr,
-                audioQueue,
+                queue,
                 listener
             )
-            processListListener = nil
         }
-        if let proc = ioProcID, aggregateDeviceID != kAudioObjectUnknown {
-            AudioDeviceStop(aggregateDeviceID, proc)
-            AudioDeviceDestroyIOProcID(aggregateDeviceID, proc)
-            ioProcID = nil
+        if let proc = resources.ioProcID, resources.aggregateDeviceID != kAudioObjectUnknown {
+            AudioDeviceStop(resources.aggregateDeviceID, proc)
+            AudioDeviceDestroyIOProcID(resources.aggregateDeviceID, proc)
         }
-        if aggregateDeviceID != kAudioObjectUnknown {
-            AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
-            aggregateDeviceID = kAudioObjectUnknown
+        if resources.aggregateDeviceID != kAudioObjectUnknown {
+            AudioHardwareDestroyAggregateDevice(resources.aggregateDeviceID)
         }
-        if #available(macOS 14.2, *), tapID != kAudioObjectUnknown {
-            AudioHardwareDestroyProcessTap(tapID)
-            tapID = kAudioObjectUnknown
+        if #available(macOS 14.2, *), resources.tapID != kAudioObjectUnknown {
+            AudioHardwareDestroyProcessTap(resources.tapID)
         }
-        formatDescription = nil
     }
 
     private func startScreenCaptureKitAppAudioFallback() async -> Bool {

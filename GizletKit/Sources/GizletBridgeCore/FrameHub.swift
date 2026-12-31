@@ -219,18 +219,25 @@ public final class FrameHub: @unchecked Sendable {
         var outH = Int(srcH.rounded())
 
         if let reqW = targetWidth, reqW > 0 {
-            let reqH = (targetHeight ?? Int((CGFloat(reqW) * srcH / srcW).rounded())).clamped(to: 16...4096)
             let clampedW = reqW.clamped(to: 16...4096)
-            if clampedW != outW || reqH != outH {
+            let clampedH: Int
+            if let reqH = targetHeight, reqH > 0 {
+                clampedH = reqH.clamped(to: 16...4096)
+            } else {
+                let scaledH = (CGFloat(clampedW) * srcH / srcW).rounded()
+                clampedH = scaledH.isFinite ? Int(min(max(scaledH, 16), 4096)) : 16
+            }
+            if clampedW != outW || clampedH != outH {
                 let sx = CGFloat(clampedW) / srcW
-                let sy = CGFloat(reqH) / srcH
+                let sy = CGFloat(clampedH) / srcH
                 image = image.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
                 outW = clampedW
-                outH = reqH
+                outH = clampedH
             }
         } else if let reqH = targetHeight, reqH > 0 {
             let clampedH = reqH.clamped(to: 16...4096)
-            let clampedW = Int((CGFloat(clampedH) * srcW / srcH).rounded()).clamped(to: 16...4096)
+            let scaledW = (CGFloat(clampedH) * srcW / srcH).rounded()
+            let clampedW = scaledW.isFinite ? Int(min(max(scaledW, 16), 4096)) : 16
             if clampedW != outW || clampedH != outH {
                 let sx = CGFloat(clampedW) / srcW
                 let sy = CGFloat(clampedH) / srcH

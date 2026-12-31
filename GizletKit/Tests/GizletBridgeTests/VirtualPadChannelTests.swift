@@ -69,4 +69,25 @@ import Testing
         let afterButtons = bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self).littleEndian }
         #expect(afterButtons == GizletButton.right.bit)
     }
+
+    @Test func timedActionDoesNotResurrectExpiredBaseState() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-vpad-ttl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let path = dir.appendingPathComponent("pad.bin")
+        let channel = try VirtualPadChannel(path: path)
+        defer { channel.close() }
+
+        _ = try channel.setState(VirtualPadSnapshot(buttons: GizletButton.a.bit, ttlMs: 40))
+        try await Task.sleep(nanoseconds: 90_000_000)
+
+        let triggered = try channel.triggerAction(buttons: GizletButton.b.bit, holdMs: 80)
+        #expect(triggered.effective.buttons == GizletButton.b.bit)
+        #expect((triggered.effective.buttons & GizletButton.a.bit) == 0)
+
+        let bytes = try Data(contentsOf: path)
+        let writtenButtons = bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self).littleEndian }
+        #expect(writtenButtons == GizletButton.b.bit)
+    }
 }
