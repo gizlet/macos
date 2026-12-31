@@ -857,4 +857,59 @@ import Testing
         #expect(feat.hero.map(\.repo) == ["github.com/gizlet/self-port"])
         #expect(feat.sections.first?.gizlets.map(\.repo) == ["github.com/gizlet/nes-homebrew"])
     }
+
+    @Test func storeDetailDecodesMP4VideosAndFallsBackGracefully() throws {
+        let json = """
+        {
+          "repo": "github.com/gizlet/overeaten",
+          "id": "io.gizlet.overeaten",
+          "name": "Overeaten",
+          "video_url": "https://dl.gizway.com/assets/github.com/gizlet/overeaten/~videos/clip1.mp4",
+          "videos": [
+            {
+              "id": "v1",
+              "url": "https://dl.gizway.com/assets/github.com/gizlet/overeaten/~videos/clip1.mp4",
+              "content_type": "video/mp4",
+              "size": 2481920,
+              "title": "Gameplay Highlight",
+              "source": "deep_ai",
+              "duration_ms": 14000,
+              "width": 640,
+              "height": 480,
+              "sort_order": 0
+            },
+            {
+              "id": "v2",
+              "url": "https://dl.gizway.com/assets/github.com/gizlet/overeaten/~videos/legacy.webm",
+              "content_type": "video/webm",
+              "sort_order": 1
+            }
+          ]
+        }
+        """
+        let detail = try JSONDecoder().decode(StoreDetail.self, from: Data(json.utf8))
+        #expect(detail.videoURL?.absoluteString == "https://dl.gizway.com/assets/github.com/gizlet/overeaten/~videos/clip1.mp4")
+        #expect(detail.videos.count == 2)
+        #expect(detail.mp4Videos.count == 1)
+        #expect(detail.mp4Videos[0].id == "v1")
+        #expect(detail.mp4Videos[0].title == "Gameplay Highlight")
+        #expect(detail.mp4Videos[0].durationMS == 14000)
+
+        let fallbackJson = """
+        {
+          "repo": "github.com/gizlet/demo",
+          "id": "io.gizlet.demo",
+          "name": "Demo",
+          "video_url": "https://gizlet.io/assets/github.com/gizlet/demo/~videos/main.mp4"
+        }
+        """
+        let fallback = try JSONDecoder().decode(StoreDetail.self, from: Data(fallbackJson.utf8))
+        #expect(fallback.mp4Videos.count == 1)
+        #expect(fallback.mp4Videos[0].url.absoluteString == "https://gizlet.io/assets/github.com/gizlet/demo/~videos/main.mp4")
+
+        let legacyJson = #"{"repo":"github.com/gizlet/old","id":"io.gizlet.old","name":"Old"}"#
+        let legacy = try JSONDecoder().decode(StoreDetail.self, from: Data(legacyJson.utf8))
+        #expect(legacy.videoURL == nil)
+        #expect(legacy.mp4Videos.isEmpty)
+    }
 }

@@ -1,3 +1,5 @@
+import AVFoundation
+import AVKit
 import GizletCore
 import SwiftUI
 
@@ -688,6 +690,11 @@ struct StoreDetailView: View {
                 }
 
                 if let detail {
+                    let previewVideos = detail.mp4Videos.filter { $0.url.scheme == "https" || $0.url.scheme == "http" }
+                    if !previewVideos.isEmpty {
+                        StoreVideoPreviewSection(videos: previewVideos)
+                            .id(summary.repo)
+                    }
                     if !detail.screenshots.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
                             ShelfHeader(title: l("Screenshots", "截图", "スクリーンショット", "螢幕截圖"))
@@ -1047,5 +1054,107 @@ struct HandheldNote: View {
             for rt in pkg.runtimes ?? [] where seen.insert(rt).inserted { names.append(StoreRepo.shortName(of: rt)) }
         }
         return names.isEmpty ? nil : names
+    }
+}
+
+/// Curated MP4 gameplay preview player for `StoreDetailView`.
+private struct StoreVideoPreviewSection: View {
+    @Environment(\.l) private var l
+    let videos: [StoreVideo]
+    @State private var selectedID: String = ""
+    @State private var player = AVQueuePlayer()
+    @State private var looper: AVPlayerLooper?
+    @State private var isMuted = true
+
+    private var activeVideo: StoreVideo? {
+        videos.first { $0.id == selectedID } ?? videos.first
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                ShelfHeader(title: l("Preview Videos", "实机视频", "プレイ動画", "實機影片"))
+                Spacer()
+                Button {
+                    isMuted.toggle()
+                    player.isMuted = isMuted
+                } label: {
+                    Label(
+                        isMuted
+                            ? l("Unmute", "开启声音", "ミュート解除", "開啟聲音")
+                            : l("Mute", "静音", "ミュート", "靜音"),
+                        systemImage: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"
+                    )
+                    .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            VideoPlayer(player: player)
+                .frame(maxWidth: 680)
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .frame(minHeight: 240, maxHeight: 380)
+                .background(Color.black)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            if videos.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(videos.enumerated()), id: \.element.id) { index, clip in
+                            let selected = clip.id == activeVideo?.id
+                            let fallbackTitle = l("Clip \(index + 1)", "视频 \(index + 1)", "動画 \(index + 1)", "影片 \(index + 1)")
+                            let label = (clip.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                                ? clip.title!
+                                : fallbackTitle
+                            Button {
+                                selectedID = clip.id
+                            } label: {
+                                Label(label, systemImage: selected ? "play.fill" : "play")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(selected ? Color.accentColor : Color.primary.opacity(0.08), in: Capsule())
+                                    .foregroundStyle(selected ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear {
+            if selectedID.isEmpty, let first = videos.first {
+                selectedID = first.id
+            }
+            loadActiveClip()
+        }
+        .onChange(of: selectedID) { _, _ in
+            loadActiveClip()
+        }
+        .onChange(of: videos.map(\.id)) { _, ids in
+            if !ids.contains(selectedID), let first = videos.first {
+                selectedID = first.id
+            }
+            loadActiveClip()
+        }
+        .onDisappear {
+            teardownPlayer()
+        }
+    }
+
+    private func loadActiveClip() {
+        teardownPlayer()
+        guard let clip = activeVideo else { return }
+        let item = AVPlayerItem(url: clip.url)
+        player.isMuted = isMuted
+        looper = AVPlayerLooper(player: player, templateItem: item)
+        player.play()
+    }
+
+    private func teardownPlayer() {
+        player.pause()
+        looper = nil
+        player.removeAllItems()
     }
 }
