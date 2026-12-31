@@ -67,8 +67,9 @@ public struct HandheldPackage: Equatable, Sendable {
         "\(id)-\(version)-\(target)-\(tier).gzl"
     }
 
-    /// Reads and checks `url` without unpacking it to disk.
-    public static func inspect(_ url: URL, for card: CardTarget, expectedID: String? = nil) throws -> HandheldPackage {
+    /// Reads and checks `url` without unpacking it to disk, optionally reporting monotonic `0...1` verification progress.
+    public static func inspect(_ url: URL, for card: CardTarget, expectedID: String? = nil,
+                               progress: (@Sendable (Double) -> Void)? = nil) throws -> HandheldPackage {
         let zip: ZipArchive
         do {
             zip = try ZipArchive(url: url)
@@ -112,16 +113,29 @@ public struct HandheldPackage: Equatable, Sendable {
             guard card.runs(target: manifest.target, tier: manifest.tier) else { throw HandheldPackageProblem.tier }
             var sums: [String: String] = [:]
             var unpacked: UInt64 = 0
+            let totalEntryBytes = max(total, 1)
+            var hashedBytes: UInt64 = 0
+            var nextReport: UInt64 = 256 << 10
             for entry in zip.entries {
                 unpacked += entry.isDirectory ? 4096 : roundUpToBlock(entry.size)
                 guard !entry.isDirectory else { continue }
                 var hasher = SHA256()
-                try zip.extract(entry) { hasher.update(bufferPointer: $0) }
+                try zip.extract(entry) { buf in
+                    hasher.update(bufferPointer: buf)
+                    hashedBytes += UInt64(buf.count)
+                    if let progress, hashedBytes >= nextReport {
+                        progress(0.8 * min(1, Double(hashedBytes) / Double(totalEntryBytes)))
+                        nextReport = hashedBytes + (256 << 10)
+                    }
+                }
                 sums[entry.name] = hasher.finalize().hex
             }
+            progress?(0.85)
             try verifyChecksums(listed, actual: sums)
             let size = (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
-            return HandheldPackage(url: url, manifest: manifest, size: size, sha256: try GizletCore.sha256(of: url), unpackedBytes: unpacked + 4096)
+            let outerSHA = try GizletCore.sha256(of: url)
+            progress?(1.0)
+            return HandheldPackage(url: url, manifest: manifest, size: size, sha256: outerSHA, unpackedBytes: unpacked + 4096)
         } catch let error as PackageError {
             throw HandheldPackageProblem.invalid(error.detail)
         }
@@ -140,7 +154,8 @@ public struct HandheldAssetPack: Equatable, Sendable {
     public var entryCount: Int
 
     /// Reads and checks a `.gzla` file against its declared `ManifestAsset` and app ID without unpacking to disk.
-    public static func inspect(_ url: URL, expected: ManifestAsset, appID: String) throws -> HandheldAssetPack {
+    public static func inspect(_ url: URL, expected: ManifestAsset, appID: String,
+                               progress: (@Sendable (Double) -> Void)? = nil) throws -> HandheldAssetPack {
         guard expected.download, let expectedSize = expected.size, let expectedSHA = expected.sha256 else {
             throw HandheldPackageProblem.invalid("asset \(expected.name) is not a downloadable pack")
         }
@@ -156,6 +171,7 @@ public struct HandheldAssetPack: Equatable, Sendable {
         guard actualSHA == expectedSHA else {
             throw HandheldPackageProblem.invalid("\(url.lastPathComponent) does not match its checksum")
         }
+        progress?(0.3)
         let zip: ZipArchive
         do {
             zip = try ZipArchive(url: url)
@@ -196,6 +212,9 @@ public struct HandheldAssetPack: Equatable, Sendable {
             let expectedHashes = try parseStrictAssetChecksums(checksumsText, context: url.lastPathComponent)
             var sums: [String: String] = [:]
             var unpacked: UInt64 = roundUpToBlock(UInt64(checksumsBytes.count))
+            let totalEntryBytes = max(rawUnpacked, 1)
+            var hashedBytes: UInt64 = 0
+            var nextReport: UInt64 = 256 << 10
             for entry in zip.entries {
                 if hasManifestBasename(entry.name) {
                     throw PackageError.invalid("\(url.lastPathComponent) contains forbidden manifest.json at \(entry.name)")
@@ -212,12 +231,20 @@ public struct HandheldAssetPack: Equatable, Sendable {
                 }
                 guard !entry.isDirectory else { continue }
                 var hasher = SHA256()
-                try zip.extract(entry) { hasher.update(bufferPointer: $0) }
+                try zip.extract(entry) { buf in
+                    hasher.update(bufferPointer: buf)
+                    hashedBytes += UInt64(buf.count)
+                    if let progress, hashedBytes >= nextReport {
+                        progress(0.3 + 0.7 * min(1, Double(hashedBytes) / Double(totalEntryBytes)))
+                        nextReport = hashedBytes + (256 << 10)
+                    }
+                }
                 let actual = hasher.finalize().hex
                 if entry.name != "CHECKSUMS" {
                     sums[entry.name] = actual
                 }
             }
+            progress?(1.0)
             guard Set(expectedHashes.keys) == Set(sums.keys) else {
                 let missing = Set(sums.keys).subtracting(expectedHashes.keys).sorted().first
                 if let missing {

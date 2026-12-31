@@ -54,6 +54,7 @@ extension Localizer {
             case .checksumMismatch: return self("The download is damaged (SHA-256 mismatch); try again", "下载的文件已损坏（SHA-256 不一致），请重试", "ダウンロードしたファイルが破損しています（SHA-256が一致しません）。もう一度お試しください", "下載的檔案已損壞（SHA-256 不一致），請重試")
             case .tooLarge: return self("The download is larger than expected", "下载的文件比预期大", "ダウンロードしたファイルが想定より大きくなっています", "下載的檔案比預期大")
             case .offline: return self("The download stopped; check the connection and try again", "下载中断，请检查网络后重试", "ダウンロードが中断されました。ネットワーク接続を確認して、もう一度お試しください", "下載中斷，請檢查網路後重試")
+            case .timedOut: return self("The download timed out; check the connection and try again", "下载超时，请检查网络后重试", "ダウンロードがタイムアウトしました。ネットワーク接続を確認して、もう一度お試しください", "下載逾時，請檢查網路後重試")
             }
         case let error as UpdateError:
             switch error {
@@ -294,6 +295,26 @@ extension Localizer {
                             "「\(name)」超過了 \(bytes(UInt64(limit))) 大小上限。")
             case .io(let detail):
                 return self(detail, "读取或写入日志失败：\(detail)", "ログの読み書きに失敗しました：\(detail)", "讀取或寫入日誌失敗：\(detail)")
+            }
+        case let error as URLError:
+            switch error.code {
+            case .timedOut:
+                return self("The download timed out; check the connection and try again",
+                            "下载超时，请检查网络后重试",
+                            "ダウンロードがタイムアウトしました。ネットワーク接続を確認して、もう一度お試しください",
+                            "下載逾時，請檢查網路後重試")
+            case .notConnectedToInternet, .dataNotAllowed:
+                return self("Not connected to the internet; check the connection and try again",
+                            "未连接到网络，请检查网络后重试",
+                            "インターネットに接続されていません。ネットワーク接続を確認して、もう一度お試しください",
+                            "未連線到網路，請檢查網路後重試")
+            case .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                return self("The network did not answer; check the connection and try again",
+                            "网络没有响应，请检查网络后重试",
+                            "ネットワークから応答がありません。ネットワーク接続を確認して、もう一度お試しください",
+                            "網路沒有回應，請檢查網路後重試")
+            default:
+                return error.localizedDescription
             }
         default:
             return error.localizedDescription

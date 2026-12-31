@@ -90,6 +90,9 @@ public final class AppModel {
         let id: String
         let name: String
         var fraction: Double?
+        var stage: StoreDownloadStage = .preparing
+        var transfer: TransferProgress?
+        var detailName: String?
         var installing = false
         var cancelling = false
         /// A handheld package for cards, kept on this Mac; `id` is `handheld:<app id>`.
@@ -532,17 +535,27 @@ public final class AppModel {
                           operation: @escaping (StoreInstaller, @escaping (String) -> Bool, BeginInstall, @escaping StoreProgress) async throws -> InstalledApp) async throws -> InstalledApp {
         guard downloadTasks[id] == nil else { throw CancellationError() }
         let store = store, check = liveRunning
-        storeDownloads.append(StoreDownload(id: id, name: name))
+        let initial = TransferProgress(title: "", fraction: nil, cancellable: true)
+        storeDownloads.append(StoreDownload(id: id, name: name, stage: .preparing, transfer: initial))
+        let meter = TransferMeter()
+        let throttle = DownloadProgressThrottle()
         let task = Task {
             try await replacing(id) {
                 try await operation(store, check, {
                     try await self.beginStoreInstall(id)
                 }, { done, total in
                     progress(done, total)
-                    guard let total, total > 0 else { return }
+                    meter.setTotalBytes(total)
+                    meter.setBytesDone(done)
+                    let isFinal = total.map { $0 > 0 && done >= $0 } ?? false
+                    guard let seq = throttle.next(force: done == 0 || isFinal) else { return }
+                    let snapshot = meter.snapshot(title: "", cancellable: true)
                     Task { @MainActor in
+                        guard throttle.acceptOnMain(seq) else { return }
                         if let index = self.storeDownloads.firstIndex(where: { $0.id == id && !$0.installing && !$0.cancelling }) {
-                            self.storeDownloads[index].fraction = min(1, Double(done) / Double(total))
+                            self.storeDownloads[index].stage = .downloading
+                            self.storeDownloads[index].fraction = snapshot.fraction
+                            self.storeDownloads[index].transfer = snapshot
                         }
                     }
                 })
@@ -562,11 +575,15 @@ public final class AppModel {
     private func beginStoreInstall(_ id: String) throws {
         guard let index = storeDownloads.firstIndex(where: { $0.id == id && !$0.cancelling }) else { throw CancellationError() }
         storeDownloads[index].installing = true
+        storeDownloads[index].stage = .installing
+        storeDownloads[index].transfer = TransferProgress(title: "", fraction: nil, cancellable: false)
     }
 
     func cancelStoreDownload(_ id: String) {
         guard let index = storeDownloads.firstIndex(where: { $0.id == id && !$0.installing && !$0.cancelling }) else { return }
         storeDownloads[index].cancelling = true
+        storeDownloads[index].stage = .cancelling
+        storeDownloads[index].transfer?.cancellable = false
         if storeDownloads[index].handheld {
             handheldModel.cancel(String(id.dropFirst(Self.handheldPrefix.count)))
         } else {
@@ -578,12 +595,20 @@ public final class AppModel {
 
     func beginHandheldDownload(_ id: String, name: String) {
         guard !storeDownloads.contains(where: { $0.id == Self.handheldPrefix + id }) else { return }
-        storeDownloads.append(StoreDownload(id: Self.handheldPrefix + id, name: name, handheld: true))
+        let initial = TransferProgress(title: "", fraction: nil, cancellable: true)
+        storeDownloads.append(StoreDownload(id: Self.handheldPrefix + id, name: name, stage: .preparing, transfer: initial, handheld: true))
     }
 
-    func progressHandheldDownload(_ id: String, _ fraction: Double) {
-        if let index = storeDownloads.firstIndex(where: { $0.id == Self.handheldPrefix + id && !$0.cancelling }) {
-            storeDownloads[index].fraction = fraction
+    func updateHandheldDownload(_ id: String, state: HandheldTransferState) {
+        if let index = storeDownloads.firstIndex(where: { $0.id == Self.handheldPrefix + id }) {
+            if storeDownloads[index].cancelling && state.stage != .cancelling { return }
+            storeDownloads[index].stage = state.stage
+            storeDownloads[index].fraction = state.progress.fraction
+            storeDownloads[index].transfer = state.progress
+            storeDownloads[index].detailName = state.detailName
+            if state.stage == .cancelling {
+                storeDownloads[index].cancelling = true
+            }
         }
     }
 
@@ -813,6 +838,38 @@ public final class AppModel {
             loadProfile()
         } catch {
             report(error, l("Cannot switch profiles", "无法切换 Profile", "プロフィールを切り替えられません", "無法切換 Profile"))
+        }
+    }
+}
+
+/// Coalesces high-frequency background progress callbacks (~100 ms) while enforcing
+/// monotonic delivery order so older snapshots never overwrite newer stage transitions.
+final class DownloadProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var issuedSequence: UInt64 = 0
+    private var appliedSequence: UInt64 = 0
+    private var lastEmitUptime: TimeInterval = -.infinity
+    private let minInterval: TimeInterval
+
+    init(minInterval: TimeInterval = 0.1) {
+        self.minInterval = minInterval
+    }
+
+    func next(force: Bool) -> UInt64? {
+        lock.withLock {
+            let now = ProcessInfo.processInfo.systemUptime
+            if !force, now - lastEmitUptime < minInterval { return nil }
+            lastEmitUptime = now
+            issuedSequence &+= 1
+            return issuedSequence
+        }
+    }
+
+    func acceptOnMain(_ sequence: UInt64) -> Bool {
+        lock.withLock {
+            guard sequence >= appliedSequence else { return false }
+            appliedSequence = sequence
+            return true
         }
     }
 }
