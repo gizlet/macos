@@ -1145,6 +1145,122 @@ final class FakeLAN: @unchecked Sendable {
         await remote.upload([pack], into: "/media/tf1", on: "sa")
         #expect(promptedPaths.count == 1)
     }
+
+    @Test func cancellingAtConflictPromptAfterPartialWritesRefreshesListingAndFreeSpace() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("remote-cancel-refresh-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let first = dir.appendingPathComponent("01-fresh.bin")
+        let second = dir.appendingPathComponent("02-exists.bin")
+        try Data("fresh-bytes".utf8).write(to: first)
+        try Data("conflict-bytes".utf8).write(to: second)
+
+        final class MockState: @unchecked Sendable {
+            private let lock = NSLock()
+            var existing: Set<String> = ["/media/tf1/02-exists.bin"]
+            var uploadTargets: [String: String] = [:]
+            var uploadCounter = 0
+            var freeBytes: UInt64 = 10_000
+            var listCalls = 0
+
+            func withLock<T>(_ body: (MockState) -> T) -> T { lock.withLock { body(self) } }
+        }
+        let mock = MockState()
+
+        let network = FakeLAN()
+        network["10.0.8.23"] = keyA
+
+        let (appModel, _) = try model(network) { request in
+            mock.withLock { s in
+                switch (request.method, request.path) {
+                case ("GET", "/lan/v1/challenge"): return (200, #"{"nonce": "nonce-abcdefghijklmnop"}"#)
+                case ("POST", "/lan/v1/session"): return (200, #"{"token": "lan-token", "expires_in": 43200}"#)
+                case ("DELETE", "/lan/v1/session"): return (204, "")
+                case ("GET", "/api/info"):
+                    return (200, #"{"device": "gizlet-a1b2", "places": [{"id": "tf1", "path": "/media/tf1"}], "uploads": "/data/device/remote-uploads", "system": {"launcher": "v0.40.0", "gizlet_os": true, "storage": [{"id": "tf1", "path": "/media/tf1", "fs": "exfat", "free": \#(s.freeBytes), "total": 20000}]}}"#)
+                case ("GET", "/api/apps"): return (200, #"{"programs": []}"#)
+                case ("GET", "/api/list"):
+                    s.listCalls += 1
+                    let entriesJSON = s.existing.sorted().map { path -> String in
+                        let name = (path as NSString).lastPathComponent
+                        return #"{"name": "\#(name)", "dir": false, "size": 11}"#
+                    }.joined(separator: ",")
+                    return (200, #"{"path": "/media/tf1", "free": \#(s.freeBytes), "entries": [\#(entriesJSON)]}"#)
+                case ("POST", "/api/uploads"):
+                    let json = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any]
+                    let path = json?["path"] as? String ?? ""
+                    if s.existing.contains(path) {
+                        return (409, #"{"code": "exists", "message": "already exists"}"#)
+                    }
+                    s.uploadCounter += 1
+                    let uid = "u\(s.uploadCounter)"
+                    s.uploadTargets[uid] = path
+                    return (201, #"{"id": "\#(uid)", "path": "\#(path)", "offset": 0}"#)
+                case ("PUT", let p) where p.hasPrefix("/api/uploads/"):
+                    let uid = String(p.dropFirst("/api/uploads/".count))
+                    guard let target = s.uploadTargets[uid] else { return (404, #"{"code": "not_found"}"#) }
+                    s.existing.insert(target)
+                    s.freeBytes = 9_000
+                    return (200, #"{"offset": \#(request.body.count), "done": true}"#)
+                default:
+                    return (404, #"{"code": "not_found", "message": "no"}"#)
+                }
+            }
+        }
+
+        let remote = appModel.remoteModel!
+        try await eventually(10, "found") { remote.loaded && remote.found["sa"] != nil }
+        remote.open("sa")
+        try await eventually(10, "connected") { remote.connections["sa"] == .connected }
+        await remote.list("sa", path: "/media/tf1")
+        #expect(remote.listings["sa"]?.entries.map(\.name) == ["02-exists.bin"])
+
+        remote.resolveConflict = { _ in .cancel }
+        await remote.upload([first, second], into: "/media/tf1", on: "sa")
+
+        try await eventually(10, "listing refreshed after conflict cancel") {
+            remote.listings["sa"]?.entries.map(\.name).sorted() == ["01-fresh.bin", "02-exists.bin"]
+                && remote.infos["sa"]?.system?.storage.first?.free == 9_000
+        }
+    }
+
+    @Test func cancellingUploadPropagatesCancellationDuringFolderScan() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("remote-cancel-scan-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for i in 0..<200 {
+            let sub = dir.appendingPathComponent("sub-\(i)", isDirectory: true)
+            try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: sub.appendingPathComponent("f.bin"))
+        }
+
+        let network = FakeLAN()
+        network["10.0.8.23"] = keyA
+        let (appModel, _) = try model(network) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/lan/v1/challenge"): return (200, #"{"nonce": "nonce-abcdefghijklmnop"}"#)
+            case ("POST", "/lan/v1/session"): return (200, #"{"token": "lan-token", "expires_in": 43200}"#)
+            case ("DELETE", "/lan/v1/session"): return (204, "")
+            case ("GET", "/api/info"):
+                return (200, #"{"device": "gizlet-a1b2", "places": [{"id": "tf1", "path": "/media/tf1"}], "uploads": "/data/device/remote-uploads", "system": {"launcher": "v0.40.0", "gizlet_os": true, "storage": []}}"#)
+            case ("GET", "/api/apps"): return (200, #"{"programs": []}"#)
+            default:
+                return (404, #"{"code": "not_found", "message": "no"}"#)
+            }
+        }
+        let remote = appModel.remoteModel!
+        try await eventually(10, "found") { remote.loaded && remote.found["sa"] != nil }
+        remote.open("sa")
+        try await eventually(10, "connected") { remote.connections["sa"] == .connected }
+
+        let uploadTask = Task { await remote.upload([dir], into: "/media/tf1", on: "sa") }
+        try await eventually(10, "upload started") { remote.isBusy("sa", "upload") }
+        remote.cancelTransfer("sa")
+        await uploadTask.value
+        #expect(!remote.isBusy("sa", "upload"))
+        #expect(remote.transfers["sa"] == nil)
+    }
 }
 
 private final class BinaryStoreProtocol: URLProtocol {

@@ -1201,9 +1201,14 @@ public final class RemoteModel {
 
             let scanningTitle = self.l("Scanning files…", "正在扫描文件…", "ファイルをスキャン中…", "正在掃描檔案…")
             self.show(turn, Transfer(title: scanningTitle, fraction: nil, cancellable: true))
-            let plan = try await Task.detached(priority: .userInitiated) {
+            let scanTask = Task.detached(priority: .userInitiated) {
                 try HostTransferPlan.build(from: urls)
-            }.value
+            }
+            let plan = try await withTaskCancellationHandler {
+                try await scanTask.value
+            } onCancel: {
+                scanTask.cancel()
+            }
             try Task.checkCancellation()
 
             let skippedLinks = plan.skipped.filter { $0.reason == HostTransferPlan.reasonLink || $0.reason == HostTransferPlan.reasonSpecial }.count
@@ -1222,8 +1227,9 @@ public final class RemoteModel {
             var uploadedFiles = 0
             var createdFolders = 0
             var skippedConflicts = 0
+            var finishedNormally = false
             defer {
-                if Task.isCancelled && (uploadedFiles > 0 || createdFolders > 0) && self.isCurrent(turn) {
+                if !finishedNormally && (uploadedFiles > 0 || createdFolders > 0) && self.isCurrent(turn) {
                     Task { @MainActor [weak self] in
                         guard let self, self.isCurrent(turn) else { return }
                         if let listing = try? await link.list(folder) {
@@ -1320,6 +1326,7 @@ public final class RemoteModel {
                 createdFolders += 1
             }
 
+            finishedNormally = true
             self.show(turn, nil)
             if let listing = try? await link.list(folder) {
                 self.showListing(listing, asked: folder, turn)
