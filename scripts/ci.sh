@@ -85,6 +85,16 @@ lan_archs=$(lipo -archs "${app}/Contents/MacOS/gizlet-lan")
 test -f "${app}/Contents/Library/LaunchDaemons/io.gizlet.lan.plist"
 plutil -lint "${app}/Contents/Library/LaunchDaemons/io.gizlet.lan.plist" >/dev/null
 
+# Gizlet.app must never link ScreenCaptureKit (that permission surface stays isolated in GizletBridge).
+if otool -L "${app}/Contents/MacOS/Gizlet" | grep -q ScreenCaptureKit; then
+    echo 'error: Gizlet.app must not link ScreenCaptureKit' >&2
+    exit 1
+fi
+
+# Standalone GizletBridge CLI build & unit tests (outside Gizlet.app).
+swift build --package-path GizletKit --product GizletBridge
+swift test --package-path GizletKit --filter 'GizletBridgeTests|AppLaunchTests'
+
 # Release tooling.
 for script in scripts/*.sh; do bash -n "${script}"; done
 python3 -I -m unittest discover -s devops -p 'test_*.py'

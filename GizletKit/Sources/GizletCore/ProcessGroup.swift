@@ -5,17 +5,38 @@ import Foundation
 /// process's, so quitting it ends everything it started (a script entry's
 /// game included) and the app counts as running while any of them does.
 public enum ProcessGroup {
-    public static func spawn(_ executable: URL, arguments: [String] = [], environment: [String: String], directory: URL) throws -> Int32 {
+    public static func spawn(
+        _ executable: URL,
+        arguments: [String] = [],
+        environment: [String: String],
+        directory: URL,
+        stdout: Int32? = nil
+    ) throws -> Int32 {
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
         defer { posix_spawnattr_destroy(&attributes) }
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        var defaultSignals = sigset_t()
+        sigemptyset(&defaultSignals)
+        sigaddset(&defaultSignals, SIGINT)
+        sigaddset(&defaultSignals, SIGTERM)
+        var emptyMask = sigset_t()
+        sigemptyset(&emptyMask)
+        posix_spawnattr_setsigdefault(&attributes, &defaultSignals)
+        posix_spawnattr_setsigmask(&attributes, &emptyMask)
+        posix_spawnattr_setflags(
+            &attributes,
+            Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK)
+        )
         posix_spawnattr_setpgroup(&attributes, 0)
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
         defer { posix_spawn_file_actions_destroy(&actions) }
         posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
-        posix_spawn_file_actions_addinherit_np(&actions, 1)
+        if let stdout {
+            posix_spawn_file_actions_adddup2(&actions, stdout, 1)
+        } else {
+            posix_spawn_file_actions_addinherit_np(&actions, 1)
+        }
         posix_spawn_file_actions_addinherit_np(&actions, 2)
         posix_spawn_file_actions_addchdir_np(&actions, directory.path)
         let argv = ([executable.path] + arguments).map { strdup($0) } + [nil]
