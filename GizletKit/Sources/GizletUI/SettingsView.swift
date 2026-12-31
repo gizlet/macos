@@ -290,24 +290,25 @@ private struct StoreSettings: View {
                 Text(l("No downloads", "没有下载任务", "ダウンロードはありません", "沒有下載任務")).foregroundStyle(.secondary)
             }
             ForEach(model.storeDownloads) { download in
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(download.handheld ? l("\(download.name) · Handheld version", "\(download.name) · 掌机版", "\(download.name) · 携帯機版", "\(download.name) · 掌機版") : download.name)
-                        if download.cancelling {
-                            Text(l("Cancelling…", "正在取消…", "キャンセル中…", "正在取消…")).foregroundStyle(.secondary)
-                        } else if download.installing {
-                            Text(l("Installing…", "正在安装…", "インストール中…", "正在安裝…")).foregroundStyle(.secondary)
-                        } else {
-                            ProgressView(value: download.fraction)
-                                .accessibilityLabel(l("Downloading", "正在下载", "ダウンロード中", "正在下載"))
-                        }
-                    }
-                    if !download.installing && !download.cancelling {
-                        Button(l("Cancel download", "取消下载", "ダウンロードをキャンセル", "取消下載")) { model.cancelStoreDownload(download.id) }
-                    }
+                TransferProgressBar(progress: displayProgress(for: download), inline: true) {
+                    model.cancelStoreDownload(download.id)
                 }
             }
         }
+    }
+
+    private func displayProgress(for download: AppModel.StoreDownload) -> TransferProgress {
+        let header = download.handheld
+            ? l("\(download.name) · Handheld version", "\(download.name) · 掌机版", "\(download.name) · 携帯機版", "\(download.name) · 掌機版")
+            : download.name
+        let stageLabel = l.storeDownloadStageTitle(download.stage, handheld: download.handheld, detailName: download.detailName)
+        let title = "\(header) · \(stageLabel)"
+        if download.installing || download.cancelling {
+            return TransferProgress(title: title, fraction: nil, cancellable: false)
+        }
+        var progress = download.transfer ?? TransferProgress(title: title, fraction: download.fraction, cancellable: true)
+        progress.title = title
+        return progress
     }
 }
 

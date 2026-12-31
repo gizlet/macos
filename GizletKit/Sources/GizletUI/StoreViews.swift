@@ -907,7 +907,7 @@ struct FavoriteButton: View {
 }
 
 /// On a gizlet's page with a handheld version: whether its handheld package is
-/// on this Mac for cards, or that starring it puts it there.
+/// on this Mac for cards, live download progress, or explicit retry when failed.
 struct HandheldNote: View {
     @Environment(AppModel.self) private var model
     @Environment(\.l) private var l
@@ -918,10 +918,8 @@ struct HandheldNote: View {
         let handheld = model.handheldModel!
         let id = item.appID
         if item.hasHandheldPackage || handheld.packages[id] != nil {
-            VStack(alignment: .leading, spacing: 6) {
-                Label(text(handheld), systemImage: "sdcard")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+                statusContent(handheld: handheld, id: id)
                 if let deps = runtimeNames, !deps.isEmpty {
                     Label(l("Shared runtimes: \(deps.joined(separator: ", ")) (installed automatically on Gizlet OS).",
                             "共享运行时：\(deps.joined(separator: "、"))（安装到质子 OS 时自动拉取并复用）。",
@@ -934,6 +932,112 @@ struct HandheldNote: View {
         }
     }
 
+    @ViewBuilder
+    private func statusContent(handheld: HandheldModel, id: String) -> some View {
+        if !model.isFavorite(id) {
+            Label(
+                l("Star it to put it on a handheld’s card on the TF Card page.",
+                  "收藏后，可以在「TF 卡」页把它装进掌机。",
+                  "お気に入りにすると、「TF カード」ページで携帯機のカードに入れられます。",
+                  "收藏後，可以在「TF 卡」頁把它裝進掌機。"),
+                systemImage: "sdcard"
+            )
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        } else if let transfer = handheld.transfers[id] {
+            TransferProgressBar(progress: displayProgress(for: transfer), inline: true) {
+                handheld.cancel(id)
+            }
+        } else if let package = handheld.packages[id] {
+            let sizeDesc: String = {
+                if let breakdown = model.cardModel?.writeSizeBreakdown(forFavorite: id, onCard: nil), breakdown.runtimeCount > 0 {
+                    return l.writeBreakdown(breakdown)
+                }
+                return l.bytes(package.totalSize)
+            }()
+            Label(
+                l("The handheld version \(package.version) is downloaded (\(sizeDesc)). Insert the handheld’s TF card to put it on the card on the TF Card page.",
+                  "掌机版 \(package.version) 已下载（\(sizeDesc)）。插上掌机的 TF 卡，就能在「TF 卡」页把它装进卡里。",
+                  "携帯機版 \(package.version) をダウンロードしました（\(sizeDesc)）。携帯機の TF カードを挿すと、「TF カード」ページでカードに入れられます。",
+                  "掌機版 \(package.version) 已下載（\(sizeDesc)）。插上掌機的 TF 卡，就能在「TF 卡」頁把它裝進卡裡。"),
+                systemImage: "sdcard"
+            )
+            .font(.callout)
+            .foregroundStyle(.secondary)
+
+            if let runtimeError = handheld.runtimeErrors[id] {
+                HStack(alignment: .center, spacing: 12) {
+                    Label(l.handheldRuntimePrefetchFailed(runtimeError), systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer(minLength: 8)
+                    Button(l("Try Again", "重试", "再試行", "重試")) {
+                        handheld.start(id)
+                    }
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.orange.opacity(0.35)))
+            }
+        } else if let error = handheld.errors[id] {
+            HStack(alignment: .center, spacing: 12) {
+                Label(
+                    l("Could not download the handheld version: \(error)",
+                      "掌机版下载失败：\(error)",
+                      "携帯機版のダウンロードに失敗しました：\(error)",
+                      "掌機版下載失敗：\(error)"),
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.callout)
+                .foregroundStyle(.orange)
+                Spacer(minLength: 8)
+                Button(l("Try Again", "重试", "再試行", "重試")) {
+                    handheld.start(id)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(12)
+            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.orange.opacity(0.35)))
+        } else if handheld.cancelled.contains(id) {
+            HStack(alignment: .center, spacing: 12) {
+                Label(l.handheldCancelledText, systemImage: "sdcard")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button(l.downloadHandheldLabel) {
+                    handheld.start(id)
+                }
+                .controlSize(.small)
+            }
+        } else {
+            HStack(alignment: .center, spacing: 12) {
+                Label(
+                    l("The handheld version downloads when online.",
+                      "联网后会下载掌机版。",
+                      "オンラインになると携帯機版をダウンロードします。",
+                      "連網後會下載掌機版。"),
+                    systemImage: "sdcard"
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button(l.downloadHandheldLabel) {
+                    handheld.start(id)
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private func displayProgress(for transfer: HandheldTransferState) -> TransferProgress {
+        var progress = transfer.progress
+        progress.title = l.handheldStageTitle(transfer.stage, detailName: transfer.detailName)
+        return progress
+    }
+
     private var runtimeNames: [String]? {
         guard let pkgs = detail?.packages else { return nil }
         var seen = Set<String>()
@@ -943,31 +1047,5 @@ struct HandheldNote: View {
             for rt in pkg.runtimes ?? [] where seen.insert(rt).inserted { names.append(StoreRepo.shortName(of: rt)) }
         }
         return names.isEmpty ? nil : names
-    }
-
-    private func text(_ handheld: HandheldModel) -> String {
-        let id = item.appID
-        guard model.isFavorite(id) else {
-            return l("Star it to put it on a handheld’s card on the TF Card page.", "收藏后，可以在「TF 卡」页把它装进掌机。", "お気に入りにすると、「TF カード」ページで携帯機のカードに入れられます。", "收藏後，可以在「TF 卡」頁把它裝進掌機。")
-        }
-        if let package = handheld.packages[id] {
-            let sizeDesc: String = {
-                if let breakdown = model.cardModel?.writeSizeBreakdown(forFavorite: id, onCard: nil), breakdown.runtimeCount > 0 {
-                    return l.writeBreakdown(breakdown)
-                }
-                return l.bytes(package.totalSize)
-            }()
-            return l("The handheld version \(package.version) is downloaded (\(sizeDesc)). Insert the handheld’s TF card to put it on the card on the TF Card page.",
-                     "掌机版 \(package.version) 已下载（\(sizeDesc)）。插上掌机的 TF 卡，就能在「TF 卡」页把它装进卡里。",
-                     "携帯機版 \(package.version) をダウンロードしました（\(sizeDesc)）。携帯機の TF カードを挿すと、「TF カード」ページでカードに入れられます。",
-                     "掌機版 \(package.version) 已下載（\(sizeDesc)）。插上掌機的 TF 卡，就能在「TF 卡」頁把它裝進卡裡。")
-        }
-        if handheld.downloading[id] != nil {
-            return l("Downloading the handheld version…", "正在下载掌机版…", "携帯機版をダウンロード中…", "正在下載掌機版…")
-        }
-        if let error = handheld.errors[id] {
-            return l("The handheld version is not downloaded yet: \(error). It downloads when online.", "掌机版还没下载：\(error)。联网后会自动下载。", "携帯機版はまだダウンロードされていません：\(error)。オンラインになると自動でダウンロードします。", "掌機版還沒下載：\(error)。連網後會自動下載。")
-        }
-        return l("The handheld version downloads when online.", "联网后会下载掌机版。", "オンラインになると携帯機版をダウンロードします。", "連網後會下載掌機版。")
     }
 }

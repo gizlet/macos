@@ -942,10 +942,16 @@ struct CardFavoritesForErase: View {
                 Spacer()
                 if problem != nil {
                     CardTag(text: l("This handheld cannot run it", "这台掌机装不了", "この携帯機では動きません", "這台掌機裝不了"))
-                } else if cached != nil {
-                    CardTag(text: l("Downloaded", "已下载", "ダウンロード済み", "已下載"), color: .green)
                 } else if handheld.downloading[id] != nil {
                     CardTag(text: l("Downloading", "正在下载", "ダウンロード中", "正在下載"), color: .blue)
+                } else if cached != nil {
+                    CardTag(text: l("Downloaded", "已下载", "ダウンロード済み", "已下載"), color: .green)
+                } else if handheld.errors[id] != nil {
+                    Button(l("Try Again", "重试", "再試行", "重試")) { handheld.start(id) }
+                        .controlSize(.small)
+                } else if handheld.cancelled.contains(id) {
+                    Button(l("Download", "下载", "ダウンロード", "下載")) { handheld.start(id) }
+                        .controlSize(.small)
                 } else {
                     CardTag(text: l("Downloads when online", "联网后下载", "オンライン時にダウンロード", "連網後下載"))
                 }
@@ -973,9 +979,11 @@ struct CardFavoritesForErase: View {
     private func subtitle(_ id: String, cached: CachedHandheldPackage?, problem: String?) -> String {
         let handheld = model.handheldModel!
         if let problem { return problem }
+        if handheld.downloading[id] != nil { return l.handheldCompactProgress(handheld.transfers[id]) }
         guard let cached else {
             if let error = handheld.errors[id] { return error }
-            return handheld.downloading[id] != nil ? l("Downloading the handheld version…", "正在下载掌机版…", "携帯機版をダウンロード中…", "正在下載掌機版…") : l("Offline, not downloaded yet", "离线，还没下载", "オフラインのため未ダウンロード", "離線，還沒下載")
+            if handheld.cancelled.contains(id) { return l.handheldCancelledText }
+            return l("Offline, not downloaded yet", "离线，还没下载", "オフラインのため未ダウンロード", "離線，還沒下載")
         }
         let sizeText: String = {
             if let breakdown = model.cardModel.writeSizeBreakdown(forFavorite: id, onCard: nil), breakdown.runtimeCount > 0 {
@@ -1598,6 +1606,12 @@ struct CardFavoriteRow: View {
                     CardTag(text: l("This handheld cannot run it", "这台掌机装不了", "この携帯機では動きません", "這台掌機裝不了"))
                 } else if handheld.downloading[id] != nil || card.awaitingDependencies.contains(id) {
                     ProgressView().controlSize(.small)
+                } else if cached == nil && handheld.errors[id] != nil {
+                    Button(l("Try Again", "重试", "再試行", "重試")) { handheld.start(id) }
+                        .controlSize(.small)
+                } else if cached == nil && handheld.cancelled.contains(id) {
+                    Button(l("Download", "下载", "ダウンロード", "下載")) { handheld.start(id) }
+                        .controlSize(.small)
                 } else if cached == nil {
                     CardTag(text: l("Downloads when online", "联网后下载", "オンライン時にダウンロード", "連網後下載"))
                 } else {
@@ -1626,15 +1640,17 @@ struct CardFavoriteRow: View {
                 .padding(.leading, 40)
             }
         }
-        .opacity(problem != nil || (cached == nil && pending == nil) ? 0.6 : 1)
+        .opacity(problem != nil || (cached == nil && pending == nil && handheld.errors[id] == nil && !handheld.cancelled.contains(id)) ? 0.6 : 1)
     }
 
     private func subtitle(cached: CachedHandheldPackage?, problem: String?) -> String {
         let handheld = model.handheldModel!
         if let problem { return problem }
+        if handheld.downloading[id] != nil { return l.handheldCompactProgress(handheld.transfers[id]) }
         guard let cached else {
-            if handheld.downloading[id] != nil { return l("Downloading the handheld version…", "正在下载掌机版…", "携帯機版をダウンロード中…", "正在下載掌機版…") }
-            return handheld.errors[id] ?? l("Offline, not downloaded yet", "离线，还没下载", "オフラインのため未ダウンロード", "離線，還沒下載")
+            if let error = handheld.errors[id] { return error }
+            if handheld.cancelled.contains(id) { return l.handheldCancelledText }
+            return l("Offline, not downloaded yet", "离线，还没下载", "オフラインのため未ダウンロード", "離線，還沒下載")
         }
         let kind: String = switch cached.packageKind {
         case .service: l("Service", "服务", "サービス", "服務")

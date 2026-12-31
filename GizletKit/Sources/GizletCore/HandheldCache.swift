@@ -112,6 +112,16 @@ public struct CachedHandheldPackage: Codable, Equatable, Sendable {
     }
 }
 
+/// Lifecycle stage of an active Store or handheld package download.
+public enum StoreDownloadStage: String, Equatable, Sendable {
+    case preparing
+    case downloading
+    case verifying
+    case prefetchingRuntimes
+    case installing
+    case cancelling
+}
+
 public enum HandheldCacheError: Error, Equatable, LocalizedError {
     case noHandheldPackage
     case badOffer(String)
@@ -263,6 +273,8 @@ public struct HandheldCache: Sendable {
     /// `removeOlderVersions`, which spares the files pending card changes copy.
     public func update(repo: String, channel: StoreChannel, site: GizletSite, target: CardTarget = .r36, session: URLSession = GizletHTTP.session,
                        skipAssetSHAs: Set<String> = [], includeOptionalAssets: Set<String> = [],
+                       phase: (@Sendable (StoreDownloadStage) -> Void)? = nil,
+                       verifyProgress: (@Sendable (Double) -> Void)? = nil,
                        progress: @escaping @Sendable (UInt64, UInt64?) -> Void = { _, _ in }) async throws -> CachedHandheldPackage {
         let client = StoreClient(site: site, platform: target.platform, session: session)
         let offer: StoreOffer
@@ -272,7 +284,8 @@ public struct HandheldCache: Sendable {
             throw HandheldCacheError.noHandheldPackage
         }
         return try await download(offer, channel: channel, site: site, session: session,
-                                  skipAssetSHAs: skipAssetSHAs, includeOptionalAssets: includeOptionalAssets, progress: progress)
+                                  skipAssetSHAs: skipAssetSHAs, includeOptionalAssets: includeOptionalAssets,
+                                  phase: phase, verifyProgress: verifyProgress, progress: progress)
     }
 
     /// Downloads release `tag`'s handheld package, as `update` does for the newest on `channel`:
@@ -339,6 +352,8 @@ public struct HandheldCache: Sendable {
 
     func download(_ offer: StoreOffer, channel: StoreChannel, site: GizletSite, session: URLSession,
                   skipAssetSHAs: Set<String> = [], includeOptionalAssets: Set<String> = [],
+                  phase: (@Sendable (StoreDownloadStage) -> Void)? = nil,
+                  verifyProgress: (@Sendable (Double) -> Void)? = nil,
                   progress: @escaping @Sendable (UInt64, UInt64?) -> Void) async throws -> CachedHandheldPackage {
         let package = offer.package
         guard isValidAppID(offer.appID) else { throw HandheldCacheError.badOffer("id \(offer.appID)") }
@@ -359,7 +374,8 @@ public struct HandheldCache: Sendable {
             storeAssets: package.splitAssets,
             skipAssetSHAs: skipAssetSHAs,
             includeOptionalAssets: includeOptionalAssets,
-            target: .r36, site: site, session: session, progress: progress
+            target: .r36, site: site, session: session,
+            phase: phase, verifyProgress: verifyProgress, progress: progress
         )
     }
 
@@ -427,7 +443,10 @@ public struct HandheldCache: Sendable {
         rawURL: URL, sha256: String, size: UInt64, repo: String, repositoryID: UInt64?,
         channel: StoreChannel, runtimes: [StoreRuntimePackage]?, storeAssets: [StoreAsset],
         skipAssetSHAs: Set<String> = [], includeOptionalAssets: Set<String> = [], target: CardTarget,
-        site: GizletSite, session: URLSession, progress: @escaping @Sendable (UInt64, UInt64?) -> Void
+        site: GizletSite, session: URLSession,
+        phase: (@Sendable (StoreDownloadStage) -> Void)? = nil,
+        verifyProgress: (@Sendable (Double) -> Void)? = nil,
+        progress: @escaping @Sendable (UInt64, UInt64?) -> Void
     ) async throws -> CachedHandheldPackage {
         let url = site.assetURL(for: rawURL)
         guard isSHA256Hex(sha256), size > 0, size <= Self.packageLimit, site.allows(url) else { throw StoreInstallError.badPackage }
@@ -501,6 +520,8 @@ public struct HandheldCache: Sendable {
 
         let totalBytes = size + missingAssets.reduce(UInt64(0)) { $0 + $1.size }
         var completedBytes: UInt64 = 0
+        phase?(.downloading)
+        progress(0, totalBytes)
 
         let file = folder.appendingPathComponent(name)
         let codeBase = completedBytes
@@ -520,8 +541,18 @@ public struct HandheldCache: Sendable {
             completedBytes += asset.size
         }
 
+        phase?(.verifying)
+        verifyProgress?(0)
         do {
-            let inspectedCode = try HandheldPackage.inspect(file, for: target, expectedID: id)
+            let localAssetSizes = cachedAssets.compactMap { asset -> UInt64? in
+                guard !skipAssetSHAs.contains(asset.sha256), cachedAssetURL(for: asset) != nil else { return nil }
+                return max(asset.size, 1)
+            }
+            let codeWeight = Double(max(size, 1))
+            let totalVerifyWeight = codeWeight + localAssetSizes.reduce(0.0) { $0 + Double($1) }
+            let inspectedCode = try HandheldPackage.inspect(file, for: target, expectedID: id) { p in
+                verifyProgress?(min(1, p * codeWeight / totalVerifyWeight))
+            }
             let manifestHosted = inspectedCode.manifest.hostedAssets
             guard manifestHosted.count == cachedAssets.count,
                   zip(manifestHosted, cachedAssets).allSatisfy({ $0.matchesHostedPack($1.manifestAsset) && $0.required == $1.required }) else {
@@ -529,16 +560,23 @@ public struct HandheldCache: Sendable {
             }
             if !cachedAssets.isEmpty {
                 var inspectedAssets: [String: HandheldAssetPack] = [:]
+                var verifyOffset = codeWeight
                 for asset in cachedAssets {
                     if skipAssetSHAs.contains(asset.sha256) { continue }
                     if let local = cachedAssetURL(for: asset) {
-                        inspectedAssets[asset.name] = try HandheldAssetPack.inspect(local, expected: asset.manifestAsset, appID: id)
+                        let assetWeight = Double(max(asset.size, 1))
+                        let baseOffset = verifyOffset
+                        inspectedAssets[asset.name] = try HandheldAssetPack.inspect(local, expected: asset.manifestAsset, appID: id) { p in
+                            verifyProgress?(min(1, (baseOffset + p * assetWeight) / totalVerifyWeight))
+                        }
+                        verifyOffset += assetWeight
                     } else if asset.required || includeOptionalAssets.contains(asset.name) {
                         throw StoreInstallError.badPackage
                     }
                 }
                 try HandheldAssetPack.validateSplitBundle(code: inspectedCode, assets: inspectedAssets)
             }
+            verifyProgress?(1.0)
         } catch {
             try? FileManager.default.removeItem(at: file)
             throw error

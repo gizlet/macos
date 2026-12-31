@@ -2,6 +2,97 @@ import Foundation
 import GizletCore
 import Observation
 
+/// Active stage and live transfer metrics for a handheld package download.
+public struct HandheldTransferState: Equatable, Sendable {
+    public var stage: StoreDownloadStage
+    public var progress: TransferProgress
+    public var detailName: String?
+
+    public init(stage: StoreDownloadStage, progress: TransferProgress, detailName: String? = nil) {
+        self.stage = stage
+        self.progress = progress
+        self.detailName = detailName
+    }
+}
+
+private final class RuntimeProgressHub: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [UUID: @Sendable (UInt64, UInt64?) -> Void] = [:]
+
+    func set(_ id: UUID, _ handler: (@Sendable (UInt64, UInt64?) -> Void)?) {
+        lock.withLock {
+            handlers[id] = handler
+        }
+    }
+
+    func emit(_ done: UInt64, _ total: UInt64?) {
+        let current = lock.withLock { Array(handlers.values) }
+        for handler in current {
+            handler(done, total)
+        }
+    }
+}
+
+@MainActor
+private final class SharedRuntimeTask {
+    let id = UUID()
+    let keys: Set<String>
+    let progressHub: RuntimeProgressHub
+    var task: Task<CachedHandheldPackage, Error>?
+    private var waiters: [UUID: CheckedContinuation<CachedHandheldPackage, Error>] = [:]
+    private var cancelledWaiters: Set<UUID> = []
+    private var outcome: Result<CachedHandheldPackage, Error>?
+
+    init(keys: Set<String>, progressHub: RuntimeProgressHub) {
+        self.keys = keys
+        self.progressHub = progressHub
+    }
+
+    func finish(_ result: Result<CachedHandheldPackage, Error>) {
+        guard outcome == nil else { return }
+        outcome = result
+        let pending = waiters
+        waiters.removeAll()
+        cancelledWaiters.removeAll()
+        for continuation in pending.values {
+            continuation.resume(with: result)
+        }
+    }
+
+    func addWaiter(_ waiterID: UUID, continuation: CheckedContinuation<CachedHandheldPackage, Error>) {
+        if cancelledWaiters.remove(waiterID) != nil {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        if let outcome {
+            continuation.resume(with: outcome)
+            return
+        }
+        if Task.isCancelled {
+            progressHub.set(waiterID, nil)
+            continuation.resume(throwing: CancellationError())
+            if waiters.isEmpty {
+                task?.cancel()
+            }
+            return
+        }
+        waiters[waiterID] = continuation
+    }
+
+    func cancelWaiter(_ waiterID: UUID) {
+        progressHub.set(waiterID, nil)
+        guard outcome == nil else { return }
+        if let continuation = waiters.removeValue(forKey: waiterID) {
+            continuation.resume(throwing: CancellationError())
+        } else {
+            cancelledWaiters.insert(waiterID)
+        }
+        if waiters.isEmpty {
+            task?.cancel()
+        }
+    }
+}
+
 /// Store favorites and their handheld packages: starring a gizlet keeps its
 /// name, repository and icon for offline display and downloads its newest
 /// handheld package in the background, so it can go on a card without a
@@ -24,6 +115,12 @@ public final class HandheldModel {
     public private(set) var records: [String: FavoriteGizlet] = [:]
     /// Downloads in progress, with how far each is when known.
     public private(set) var downloading: [String: Double?] = [:]
+    /// Detailed stage, bytes, speed, and ETA for each in-progress handheld download.
+    public private(set) var transfers: [String: HandheldTransferState] = [:]
+    /// Starred gizlets whose handheld download was explicitly cancelled by the user.
+    public private(set) var cancelled: Set<String> = []
+    /// Non-blocking error from prefetching shared runtimes after the main package succeeded.
+    public private(set) var runtimeErrors: [String: String] = [:]
     public private(set) var errors: [String: String] = [:]
     /// Gizlets the Store has no `lite` handheld package for.
     public private(set) var unavailable: Set<String> = []
@@ -31,7 +128,7 @@ public final class HandheldModel {
     /// Packages downloaded for a card's updates this run, kept although not starred.
     private var keptForCards: Set<String> = []
     /// Deduplicated in-flight runtime downloads keyed by spec, runtime ID, or repository slug.
-    private var runtimeTasks: [String: (id: UUID, task: Task<CachedHandheldPackage, Error>)] = [:]
+    private var runtimeTasks: [String: SharedRuntimeTask] = [:]
     private var lastRefresh: Date?
 
     /// Packages being checked now, by SHA-256, so each is hashed once.
@@ -97,6 +194,8 @@ public final class HandheldModel {
     /// and drops what no profile stars any more.
     func favoriteChanged(_ id: String, starred: Bool) {
         if starred {
+            cancelled.remove(id)
+            runtimeErrors[id] = nil
             if records[id]?.handheld != false { start(id) }
             return
         }
@@ -106,6 +205,8 @@ public final class HandheldModel {
         favorites.remove(id)
         packages[id] = nil
         errors[id] = nil
+        runtimeErrors[id] = nil
+        cancelled.remove(id)
         records = favorites.all()
     }
 
@@ -152,36 +253,85 @@ public final class HandheldModel {
         let known = repo.map { (repo: $0, channel: channel ?? .stable) }
         guard tasks[id] == nil, let source = known ?? source(of: id) else { return }
         let name = name(of: id)
-        downloading[id] = .some(nil)
+        cancelled.remove(id)
         errors[id] = nil
+        runtimeErrors[id] = nil
+        let initial = HandheldTransferState(
+            stage: .preparing,
+            progress: TransferProgress(title: "", fraction: nil, cancellable: true)
+        )
+        downloading[id] = .some(nil)
+        transfers[id] = initial
         app.beginHandheldDownload(id, name: name)
+        app.updateHandheldDownload(id, state: initial)
         let cache = cache
         let urlSession = session
+        let throttle = DownloadProgressThrottle()
+        let meter = TransferMeter()
         tasks[id] = Task {
             defer {
                 tasks[id] = nil
                 downloading[id] = nil
+                transfers[id] = nil
                 app.endHandheldDownload(id)
                 // Unstarred while it ran: cleanup left the folder alone meanwhile, so it goes now.
                 if !allFavorites().contains(id), !keptForCards.contains(id) {
                     cache.remove(id, protecting: protectedFiles)
                     packages[id] = nil
+                    errors[id] = nil
+                    runtimeErrors[id] = nil
+                    cancelled.remove(id)
                 }
+            }
+            let publish: @MainActor (HandheldTransferState, UInt64) -> Void = { state, seq in
+                guard throttle.acceptOnMain(seq), self.downloading[id] != nil else { return }
+                if self.transfers[id]?.stage == .cancelling && state.stage != .cancelling { return }
+                self.downloading[id] = state.progress.fraction
+                self.transfers[id] = state
+                self.app.updateHandheldDownload(id, state: state)
             }
             do {
                 await app.ensureSiteReady()
-                let package = try await cache.update(repo: source.repo, channel: source.channel, site: app.site,
-                                                     session: urlSession,
-                                                     skipAssetSHAs: skipAssetSHAs,
-                                                     includeOptionalAssets: includeOptionalAssets) { done, total in
-                    guard let total, total > 0 else { return }
-                    let fraction = min(1, Double(done) / Double(total))
-                    Task { @MainActor [weak self] in
-                        guard self?.downloading[id] != nil else { return }
-                        self?.downloading[id] = fraction
-                        self?.app.progressHandheldDownload(id, fraction)
+                try Task.checkCancellation()
+                let package = try await cache.update(
+                    repo: source.repo,
+                    channel: source.channel,
+                    site: app.site,
+                    session: urlSession,
+                    skipAssetSHAs: skipAssetSHAs,
+                    includeOptionalAssets: includeOptionalAssets,
+                    phase: { stage in
+                        guard let seq = throttle.next(force: true) else { return }
+                        let state: HandheldTransferState
+                        switch stage {
+                        case .downloading:
+                            state = HandheldTransferState(stage: .downloading, progress: meter.snapshot(title: "", cancellable: true))
+                        case .verifying:
+                            state = HandheldTransferState(stage: .verifying, progress: TransferProgress(title: "", fraction: 0, cancellable: true))
+                        default:
+                            state = HandheldTransferState(stage: stage, progress: TransferProgress(title: "", fraction: nil, cancellable: true))
+                        }
+                        Task { @MainActor in publish(state, seq) }
+                    },
+                    verifyProgress: { fraction in
+                        let clamped = min(max(fraction, 0), 1)
+                        guard let seq = throttle.next(force: clamped <= 0 || clamped >= 1) else { return }
+                        let state = HandheldTransferState(
+                            stage: .verifying,
+                            progress: TransferProgress(title: "", fraction: clamped, cancellable: true)
+                        )
+                        Task { @MainActor in publish(state, seq) }
+                    },
+                    progress: { done, total in
+                        meter.setTotalBytes(total)
+                        meter.setBytesDone(done)
+                        let isFinal = total.map { $0 > 0 && done >= $0 } ?? false
+                        guard let seq = throttle.next(force: done == 0 || isFinal) else { return }
+                        let snapshot = meter.snapshot(title: "", cancellable: true)
+                        let state = HandheldTransferState(stage: .downloading, progress: snapshot)
+                        Task { @MainActor in publish(state, seq) }
                     }
-                }
+                )
                 try Task.checkCancellation()
                 // Unstarred while it downloaded: nothing is kept but what a pending change copies.
                 guard allFavorites().contains(id) || keptForCards.contains(id) else {
@@ -192,14 +342,20 @@ public final class HandheldModel {
                 packages[id] = package
                 unavailable.remove(id)
                 let checked = await inspectNow(package, skipAssetSHAs: skipAssetSHAs)
-                prefetchRuntimes(for: package, manifest: checked?.manifest)
+                try Task.checkCancellation()
+                await prefetchRuntimes(for: package, manifest: checked?.manifest, parentID: id, throttle: throttle, publish: publish)
+                try Task.checkCancellation()
                 app.cardModel?.packageArrived(id)
             } catch HandheldCacheError.noHandheldPackage {
                 unavailable.insert(id)
             } catch is CancellationError {
+                if allFavorites().contains(id) || keptForCards.contains(id) {
+                    cancelled.insert(id)
+                }
             } catch let error as URLError where error.code == .cancelled {
-            } catch where Self.isTransientOffline(error) {
-                errors[id] = nil
+                if allFavorites().contains(id) || keptForCards.contains(id) {
+                    cancelled.insert(id)
+                }
             } catch {
                 errors[id] = app.l.describe(error)
                 app.log.record("Could not download \(id)'s handheld package", error: error)
@@ -207,23 +363,15 @@ public final class HandheldModel {
         }
     }
 
-    private static func isTransientOffline(_ error: Error) -> Bool {
-        if let api = error as? StoreAPIError, api == .offline { return true }
-        if let download = error as? DownloadError, download == .offline { return true }
-        if let url = error as? URLError {
-            switch url.code {
-            case .notConnectedToInternet, .networkConnectionLost, .timedOut,
-                 .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed:
-                return true
-            default:
-                return false
-            }
-        }
-        return false
-    }
-
     func cancel(_ id: String) {
-        tasks[id]?.cancel()
+        guard let task = tasks[id] else { return }
+        if var current = transfers[id] {
+            current.stage = .cancelling
+            current.progress.cancellable = false
+            transfers[id] = current
+            app.updateHandheldDownload(id, state: current)
+        }
+        task.cancel()
     }
 
     /// Package files pending card changes or a running erase-and-write copy: never deleted until then.
@@ -285,8 +433,95 @@ public final class HandheldModel {
         }
     }
 
-    /// Downloads any runtime dependencies declared by `package` so they stay ready offline.
-    private func prefetchRuntimes(for package: CachedHandheldPackage, manifest: Manifest?) {
+    /// Downloads any missing runtime dependencies declared by `package` (including transitive ones)
+    /// while reporting `.prefetchingRuntimes` progress under `parentID`.
+    /// Non-cancellation failures are recorded in `runtimeErrors[parentID]` without invalidating the main package.
+    private func prefetchRuntimes(
+        for package: CachedHandheldPackage,
+        manifest: Manifest?,
+        parentID: String,
+        throttle: DownloadProgressThrottle,
+        publish: @escaping @MainActor (HandheldTransferState, UInt64) -> Void
+    ) async {
+        var queue = runtimeSpecsToResolve(specs: manifest?.runtimeDependencies ?? [], offers: package.runtimes ?? [])
+            .filter { cachedRuntime(matching: $0.spec, minimumVersion: $0.offer?.version) == nil }
+        guard !queue.isEmpty else { return }
+
+        var queuedKeys = Set(queue.map { ($0.offer?.id ?? $0.spec).lowercased() })
+        var visited = Set<String>()
+        var processedCount = 0
+        var totalCount = queue.count
+        var firstFailure: String?
+
+        while !queue.isEmpty {
+            if Task.isCancelled { return }
+            let item = queue.removeFirst()
+            let key = (item.offer?.id ?? item.spec).lowercased()
+            guard visited.insert(key).inserted else { continue }
+            if cachedRuntime(matching: item.spec, minimumVersion: item.offer?.version) != nil {
+                continue
+            }
+
+            processedCount += 1
+            let displayName = StoreRepo.shortName(of: item.offer?.repo ?? item.spec)
+            let runtimeMeter = TransferMeter(totalBytes: item.offer?.size, itemCount: totalCount)
+            runtimeMeter.beginItem(index: processedCount, name: displayName, totalItems: totalCount)
+            if let seq = throttle.next(force: true) {
+                let initial = HandheldTransferState(
+                    stage: .prefetchingRuntimes,
+                    progress: runtimeMeter.snapshot(title: "", cancellable: true),
+                    detailName: displayName
+                )
+                publish(initial, seq)
+            }
+
+            do {
+                let downloaded = try await ensureRuntime(
+                    spec: item.spec,
+                    offer: item.offer,
+                    target: .r36,
+                    keepForCard: false,
+                    prefetchTransitive: false
+                ) { done, total in
+                    runtimeMeter.setTotalBytes(total ?? item.offer?.size)
+                    runtimeMeter.setBytesDone(done)
+                    let isFinal = (total ?? item.offer?.size).map { $0 > 0 && done >= $0 } ?? false
+                    guard let seq = throttle.next(force: done == 0 || isFinal) else { return }
+                    let state = HandheldTransferState(
+                        stage: .prefetchingRuntimes,
+                        progress: runtimeMeter.snapshot(title: "", cancellable: true),
+                        detailName: displayName
+                    )
+                    Task { @MainActor in publish(state, seq) }
+                }
+                let childManifest = inspected[downloaded.sha256]?.manifest
+                let childItems = runtimeSpecsToResolve(
+                    specs: childManifest?.runtimeDependencies ?? [],
+                    offers: downloaded.runtimes ?? []
+                ).filter { cachedRuntime(matching: $0.spec, minimumVersion: $0.offer?.version) == nil }
+                for child in childItems {
+                    let childKey = (child.offer?.id ?? child.spec).lowercased()
+                    if queuedKeys.insert(childKey).inserted {
+                        queue.append(child)
+                        totalCount += 1
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch let error as URLError where error.code == .cancelled {
+                return
+            } catch {
+                app.log.record("Could not prefetch runtime \(item.spec) for \(parentID)", error: error)
+                if firstFailure == nil {
+                    firstFailure = app.l.describe(error)
+                }
+            }
+        }
+
+        runtimeErrors[parentID] = firstFailure
+    }
+
+    private func prefetchRuntimesDetached(for package: CachedHandheldPackage, manifest: Manifest?) {
         let specs = manifest?.runtimeDependencies ?? []
         let offers = package.runtimes ?? []
         guard !specs.isEmpty || !offers.isEmpty else { return }
@@ -324,7 +559,9 @@ public final class HandheldModel {
         spec: String,
         offer: StoreRuntimePackage?,
         target: CardTarget,
-        keepForCard: Bool = false
+        keepForCard: Bool = false,
+        prefetchTransitive: Bool = true,
+        progress: (@Sendable (UInt64, UInt64?) -> Void)? = nil
     ) async throws -> CachedHandheldPackage {
         if keepForCard, let offer {
             keptForCards.insert(offer.id)
@@ -343,47 +580,109 @@ public final class HandheldModel {
             keys.insert(offer.id.lowercased())
             keys.insert(offer.repo.lowercased())
         }
-        if let inflight = keys.lazy.compactMap({ self.runtimeTasks[$0]?.task }).first {
-            let package = try await inflight.value
-            if keepForCard { keptForCards.insert(package.id) }
-            return package
-        }
-        let taskID = UUID()
-        let task = Task<CachedHandheldPackage, Error> { [weak self] in
-            guard let self else { throw CancellationError() }
-            await app.ensureSiteReady()
-            let package: CachedHandheldPackage
-            if let offer {
-                package = try await cache.downloadRuntime(offer, target: target, site: app.site)
-            } else if StoreRepo(spec) != nil {
-                do {
-                    package = try await cache.update(repo: spec, channel: .stable, site: app.site, target: target)
-                } catch HandheldCacheError.noHandheldPackage {
-                    let client = StoreClient(site: app.site, platform: target.platform)
-                    guard let detail = try? await client.detail(spec), detail.summary.isDevOnly else {
-                        throw HandheldCacheError.noHandheldPackage
+        let shared: SharedRuntimeTask
+        if let inflight = keys.lazy.compactMap({ self.runtimeTasks[$0] }).first {
+            shared = inflight
+        } else {
+            let hub = RuntimeProgressHub()
+            let urlSession = session
+            let created = SharedRuntimeTask(keys: keys, progressHub: hub)
+            for key in keys { runtimeTasks[key] = created }
+            created.task = Task<CachedHandheldPackage, Error> { [weak self] in
+                defer {
+                    if let self {
+                        for key in keys where self.runtimeTasks[key]?.id == created.id {
+                            self.runtimeTasks.removeValue(forKey: key)
+                        }
                     }
-                    package = try await cache.update(repo: spec, channel: .dev, site: app.site, target: target)
+                    created.task = nil
                 }
-            } else {
-                throw HandheldCacheError.badOffer("missing runtime \(spec)")
+                do {
+                    guard let self else { throw CancellationError() }
+                    await app.ensureSiteReady()
+                    try Task.checkCancellation()
+                    let package: CachedHandheldPackage
+                    if let offer {
+                        package = try await cache.downloadRuntime(
+                            offer,
+                            target: target,
+                            site: app.site,
+                            session: urlSession
+                        ) { done, total in
+                            hub.emit(done, total)
+                        }
+                    } else if StoreRepo(spec) != nil {
+                        do {
+                            package = try await cache.update(
+                                repo: spec,
+                                channel: .stable,
+                                site: app.site,
+                                target: target,
+                                session: urlSession,
+                                progress: { done, total in
+                                    hub.emit(done, total)
+                                }
+                            )
+                        } catch HandheldCacheError.noHandheldPackage {
+                            let client = StoreClient(site: app.site, platform: target.platform, session: urlSession)
+                            guard let detail = try? await client.detail(spec), detail.summary.isDevOnly else {
+                                throw HandheldCacheError.noHandheldPackage
+                            }
+                            package = try await cache.update(
+                                repo: spec,
+                                channel: .dev,
+                                site: app.site,
+                                target: target,
+                                session: urlSession,
+                                progress: { done, total in
+                                    hub.emit(done, total)
+                                }
+                            )
+                        }
+                    } else {
+                        throw HandheldCacheError.badOffer("missing runtime \(spec)")
+                    }
+                    guard package.packageKind == .runtime else {
+                        throw HandheldCacheError.badOffer("\(package.id) is \(package.kind), not runtime")
+                    }
+                    cache.removeOlderVersions(of: package.id, keeping: package, protecting: protectedFiles)
+                    packages[package.id] = package
+                    let checked = await inspectNow(package)
+                    if prefetchTransitive {
+                        prefetchRuntimesDetached(for: package, manifest: checked?.manifest)
+                    }
+                    for key in keys where self.runtimeTasks[key]?.id == created.id {
+                        self.runtimeTasks.removeValue(forKey: key)
+                    }
+                    created.finish(.success(package))
+                    return package
+                } catch {
+                    if let self {
+                        for key in keys where self.runtimeTasks[key]?.id == created.id {
+                            self.runtimeTasks.removeValue(forKey: key)
+                        }
+                    }
+                    created.finish(.failure(error))
+                    throw error
+                }
             }
-            guard package.packageKind == .runtime else {
-                throw HandheldCacheError.badOffer("\(package.id) is \(package.kind), not runtime")
-            }
-            cache.removeOlderVersions(of: package.id, keeping: package, protecting: protectedFiles)
-            packages[package.id] = package
-            let checked = await inspectNow(package)
-            prefetchRuntimes(for: package, manifest: checked?.manifest)
-            return package
+            shared = created
         }
-        for key in keys { runtimeTasks[key] = (taskID, task) }
+
+        let waiterID = UUID()
+        shared.progressHub.set(waiterID, progress)
         defer {
-            for key in keys where runtimeTasks[key]?.id == taskID {
-                runtimeTasks.removeValue(forKey: key)
+            shared.progressHub.set(waiterID, nil)
+        }
+        let package = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                shared.addWaiter(waiterID, continuation: continuation)
+            }
+        } onCancel: {
+            Task { @MainActor in
+                shared.cancelWaiter(waiterID)
             }
         }
-        let package = try await task.value
         if keepForCard { keptForCards.insert(package.id) }
         return package
     }
@@ -411,7 +710,7 @@ public final class HandheldModel {
         cache.prune(keeping: kept, protecting: protectedFiles)
         packages = cache.all().filter { kept.contains($0.key) }
         for package in packages.values { inspect(package) }
-        for id in starred.sorted() where source(of: id) != nil && records[id]?.handheld != false {
+        for id in starred.sorted() where source(of: id) != nil && records[id]?.handheld != false && !cancelled.contains(id) {
             start(id)
         }
     }

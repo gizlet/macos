@@ -7,6 +7,7 @@ public enum DownloadError: Error, LocalizedError, Equatable {
     case checksumMismatch
     case tooLarge
     case offline
+    case timedOut
 
     public var errorDescription: String? {
         switch self {
@@ -15,6 +16,7 @@ public enum DownloadError: Error, LocalizedError, Equatable {
         case .checksumMismatch: "The download is damaged (SHA-256 mismatch); try again"
         case .tooLarge: "The download is larger than expected"
         case .offline: "The download stopped; check the connection and try again"
+        case .timedOut: "The download timed out; check the connection and try again"
         }
     }
 }
@@ -66,8 +68,10 @@ public struct Downloader: Sendable {
                 let done = try await fetch(url, into: part, from: (size != nil && have > 0) ? have : 0, size: size, limit: limit, progress: progress)
                 if done { break }
             } catch let error as URLError {
-                if attempts >= 5 { throw DownloadError.offline }
                 if error.code == .cancelled { throw CancellationError() }
+                if attempts >= 5 {
+                    throw error.code == .timedOut ? DownloadError.timedOut : DownloadError.offline
+                }
                 try await Task.sleep(nanoseconds: 1_000_000_000)
                 continue
             }
@@ -112,11 +116,11 @@ public struct Downloader: Sendable {
         try handle.seek(toOffset: written)
         try handle.truncate(atOffset: written)
         var buffer = Data()
-        buffer.reserveCapacity(1 << 20)
+        buffer.reserveCapacity(64 << 10)
         var lastReport = Date.distantPast
         for try await byte in bytes {
             buffer.append(byte)
-            if buffer.count >= 1 << 20 {
+            if buffer.count >= 64 << 10 {
                 try handle.write(contentsOf: buffer)
                 written += UInt64(buffer.count)
                 buffer.removeAll(keepingCapacity: true)
