@@ -9,6 +9,8 @@ public enum BridgeCLI {
         public var dataRoot: URL?
         public var gameHost: URL?
         public var runtimeDirectory: URL?
+        public var authToken: String?
+        public var tokenFile: URL?
         public var showHelp = false
 
         public static func parse(_ arguments: [String]) throws -> Options {
@@ -49,6 +51,22 @@ public enum BridgeCLI {
                         throw BridgeError.badRequest("--runtime-dir requires a directory path")
                     }
                     opts.runtimeDirectory = URL(fileURLWithPath: arguments[i], isDirectory: true)
+                case "--token":
+                    i += 1
+                    guard i < arguments.count else {
+                        throw BridgeError.badRequest("--token requires a non-empty bearer token")
+                    }
+                    let token = arguments[i].trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !token.isEmpty else {
+                        throw BridgeError.badRequest("--token cannot be empty")
+                    }
+                    opts.authToken = token
+                case "--token-file":
+                    i += 1
+                    guard i < arguments.count else {
+                        throw BridgeError.badRequest("--token-file requires a file path")
+                    }
+                    opts.tokenFile = URL(fileURLWithPath: arguments[i])
                 default:
                     throw BridgeError.badRequest("unknown option \(arg)")
                 }
@@ -85,15 +103,24 @@ public enum BridgeCLI {
             let runtimeDir = options.runtimeDirectory ?? root.device.appendingPathComponent("bridge", isDirectory: true)
             try FileManager.default.createDirectory(at: runtimeDir, withIntermediateDirectories: true)
 
+            let envToken = ProcessInfo.processInfo.environment["GIZLET_BRIDGE_TOKEN"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let chosenToken = options.authToken ?? ((envToken?.isEmpty == false) ? envToken : nil)
+
             let controller = BridgeController(root: root, runtimeDirectory: runtimeDir, gameHost: options.gameHost)
-            let server = BridgeServer(bindAddress: options.bindAddress, controller: controller)
+            let server = BridgeServer(bindAddress: options.bindAddress, controller: controller, authToken: chosenToken)
+
+            let tokenFile = options.tokenFile ?? runtimeDir.appendingPathComponent("bridge.token")
+            try writePrivateTokenFile(server.authToken, to: tokenFile)
+            defer { try? FileManager.default.removeItem(at: tokenFile) }
+
             try server.start()
 
             switch options.bindAddress {
             case .loopback:
-                print("GizletBridge listening on http://127.0.0.1:\(server.boundPort) (data_root=\(root.url.path))")
+                print("GizletBridge listening on http://127.0.0.1:\(server.boundPort) (data_root=\(root.url.path), token_file=\(tokenFile.path))")
             case .unixSocket(let path):
-                print("GizletBridge listening on unix://\(path) (data_root=\(root.url.path))")
+                print("GizletBridge listening on unix://\(path) (data_root=\(root.url.path), token_file=\(tokenFile.path))")
             }
             fflush(stdout)
 
@@ -124,6 +151,35 @@ public enum BridgeCLI {
         }
     }
 
+    private static func writePrivateTokenFile(_ token: String, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString)")
+        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw BridgeError.internalError("cannot create token file \(url.path): \(String(cString: strerror(errno)))")
+        }
+        let bytes = Array((token + "\n").utf8)
+        let writeOK = bytes.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return true }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                written += n
+            }
+            return true
+        }
+        _ = fchmod(fd, 0o600)
+        Darwin.close(fd)
+        guard writeOK, rename(tmp.path, url.path) == 0 else {
+            unlink(tmp.path)
+            throw BridgeError.internalError("cannot write token file \(url.path)")
+        }
+    }
+
     private static func printUsage() {
         print("""
         Usage: GizletBridge [options]
@@ -133,7 +189,9 @@ public enum BridgeCLI {
           --socket <path>             Bind HTTP/WS server on a Unix domain socket
           --data-root <dir>           Gizlet data root (default GIZLET_PREFIX or ~/Library/Application Support/Gizlet)
           --game-host <path>          Explicit path to gizlet-game-host binary
-          --runtime-dir <dir>         Directory for ephemeral virtual gamepad state files
+          --runtime-dir <dir>         Directory for ephemeral virtual gamepad state & token files
+          --token <secret>            Explicit Bearer token (default: GIZLET_BRIDGE_TOKEN or random per-run token)
+          --token-file <path>         Write the active Bearer token with 0600 permissions (default: <runtime-dir>/bridge.token)
           -h, --help                  Show this help
         """)
     }

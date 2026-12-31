@@ -12,17 +12,28 @@ public final class BridgeServer: @unchecked Sendable {
 
     private let bindAddress: BindAddress
     private let controller: BridgeController
+    public let authToken: String
     private let lock = NSLock()
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
+    private var activeWebSockets: [UUID: WebSocketConnection] = [:]
     private let acceptQueue = DispatchQueue(label: "io.gizlet.bridge.accept")
     private let clientQueue = DispatchQueue(label: "io.gizlet.bridge.clients", attributes: .concurrent)
     public private(set) var boundPort: UInt16 = 0
     public private(set) var boundUnixPath: String?
 
-    public init(bindAddress: BindAddress, controller: BridgeController) {
+    public init(bindAddress: BindAddress, controller: BridgeController, authToken: String? = nil) {
         self.bindAddress = bindAddress
         self.controller = controller
+        let trimmed = authToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.authToken = trimmed.isEmpty ? Self.generateAuthToken() : trimmed
+    }
+
+    public static func generateAuthToken() -> String {
+        let key = SymmetricKey(size: .bits256)
+        return key.withUnsafeBytes { raw in
+            raw.map { String(format: "%02x", $0) }.joined()
+        }
     }
 
     deinit {
@@ -127,8 +138,13 @@ public final class BridgeServer: @unchecked Sendable {
         listenFD = -1
         let unixPath = boundUnixPath
         boundUnixPath = nil
+        let sockets = Array(activeWebSockets.values)
+        activeWebSockets.removeAll()
         lock.unlock()
         source?.cancel()
+        for ws in sockets {
+            ws.close()
+        }
         if let unixPath {
             unlink(unixPath)
         }
@@ -169,12 +185,51 @@ public final class BridgeServer: @unchecked Sendable {
             return
         }
 
+        // 1. Reject any browser Origin header (blocks cross-origin fetch/form CSRF and CSWSH).
+        if request.headers["origin"] != nil {
+            writeJSON(fd: fd, status: 403, object: ["error": "browser cross-origin requests are forbidden"])
+            Darwin.close(fd)
+            return
+        }
+
+        // 2. Reject non-loopback Host headers on TCP (blocks DNS rebinding).
+        if case .loopback = bindAddress, let hostHeader = request.headers["host"], !Self.isLoopbackHostHeader(hostHeader) {
+            writeJSON(fd: fd, status: 403, object: ["error": "invalid Host header"])
+            Darwin.close(fd)
+            return
+        }
+
+        // 3. Require per-run Bearer token authentication on every HTTP and WebSocket request.
+        guard Self.isAuthorized(headers: request.headers, expectedToken: authToken) else {
+            writeJSON(
+                fd: fd,
+                status: 401,
+                extraHeaders: ["WWW-Authenticate": #"Bearer realm="GizletBridge""#],
+                object: ["error": "missing or invalid Authorization bearer token"]
+            )
+            Darwin.close(fd)
+            return
+        }
+
         if request.method == "GET",
            request.path == "/stream/video",
            request.headers["upgrade"]?.lowercased() == "websocket",
            let wsKey = request.headers["sec-websocket-key"] {
             handleWebSocketVideo(fd: fd, request: request, wsKey: wsKey)
             return
+        }
+
+        // 4. Reject non-JSON Content-Type on POST mutations with a body (defense in depth against simple browser requests).
+        if request.method == "POST", !request.body.isEmpty {
+            let contentType = request.headers["content-type"]?
+                .split(separator: ";", maxSplits: 1).first?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? ""
+            guard contentType == "application/json" else {
+                writeJSON(fd: fd, status: 415, object: ["error": "Content-Type must be application/json"])
+                Darwin.close(fd)
+                return
+            }
         }
 
         let sem = DispatchSemaphore(value: 0)
@@ -305,8 +360,16 @@ public final class BridgeServer: @unchecked Sendable {
         let qualityPct = request.query["quality"].flatMap(Double.init) ?? 80.0
         let quality = qualityPct > 1.0 ? qualityPct / 100.0 : qualityPct
 
-        let writeLock = NSLock()
-        let closedFlag = LockedFlag()
+        // Bound blocking socket writes so a stalled client drops quickly instead of
+        // blocking FrameHub or session teardown.
+        var sendTimeout = timeval(tv_sec: 0, tv_usec: 250_000)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
+
+        let connID = UUID()
+        let connection = WebSocketConnection(fd: fd)
+        lock.withLock {
+            activeWebSockets[connID] = connection
+        }
 
         let subId = session.frameHub.subscribe(
             width: width,
@@ -314,28 +377,16 @@ public final class BridgeServer: @unchecked Sendable {
             fps: fps,
             quality: quality,
             onClose: {
-                guard !closedFlag.value else { return }
-                closedFlag.set()
-                writeLock.lock()
-                _ = Self.writeAll(fd: fd, data: Self.encodeWebSocketFrame(opcode: 0x08, payload: Data()))
-                writeLock.unlock()
-                _ = shutdown(fd, SHUT_RDWR)
+                connection.close()
             }
         ) { frame in
-            guard !closedFlag.value else { return }
             let wsFrame = Self.encodeWebSocketFrame(opcode: 0x02, payload: frame.webSocketPayload())
-            writeLock.lock()
-            let ok = !closedFlag.value && Self.writeAll(fd: fd, data: wsFrame)
-            writeLock.unlock()
-            if !ok {
-                closedFlag.set()
-                _ = shutdown(fd, SHUT_RDWR)
-            }
+            connection.enqueue(frame: wsFrame)
         }
 
-        // Keep reading client frames until disconnect or close frame (handles ping/pong).
+        // Keep reading client frames until disconnect, close frame, or shutdown.
         var buf = [UInt8](repeating: 0, count: 1024)
-        while !closedFlag.value {
+        while !connection.isClosed {
             let n = Darwin.read(fd, &buf, buf.count)
             if n <= 0 {
                 if n < 0 && errno == EINTR { continue }
@@ -343,22 +394,53 @@ public final class BridgeServer: @unchecked Sendable {
             }
             let opcode = buf[0] & 0x0F
             if opcode == 0x08 {
-                // Close frame
-                writeLock.lock()
-                _ = Self.writeAll(fd: fd, data: Self.encodeWebSocketFrame(opcode: 0x08, payload: Data()))
-                writeLock.unlock()
+                connection.enqueueControl(Self.encodeWebSocketFrame(opcode: 0x08, payload: Data()))
                 break
             } else if opcode == 0x09 {
-                // Ping -> Pong
-                writeLock.lock()
-                _ = Self.writeAll(fd: fd, data: Self.encodeWebSocketFrame(opcode: 0x0A, payload: Data()))
-                writeLock.unlock()
+                connection.enqueueControl(Self.encodeWebSocketFrame(opcode: 0x0A, payload: Data()))
             }
         }
 
-        closedFlag.set()
+        connection.close()
         session.frameHub.unsubscribe(subId)
+        _ = lock.withLock {
+            activeWebSockets.removeValue(forKey: connID)
+        }
+        connection.waitForWriterDrain()
         Darwin.close(fd)
+    }
+
+    static func isLoopbackHostHeader(_ rawHost: String) -> Bool {
+        let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return false }
+        let hostOnly: String
+        if trimmed.hasPrefix("[") {
+            guard let closeBracket = trimmed.firstIndex(of: "]") else { return false }
+            hostOnly = String(trimmed[...closeBracket])
+        } else if let colon = trimmed.firstIndex(of: ":") {
+            hostOnly = String(trimmed[..<colon])
+        } else {
+            hostOnly = trimmed
+        }
+        return hostOnly == "127.0.0.1" || hostOnly == "localhost" || hostOnly == "[::1]"
+    }
+
+    static func isAuthorized(headers: [String: String], expectedToken: String) -> Bool {
+        guard let auth = headers["authorization"] else { return false }
+        let parts = auth.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+        guard parts.count == 2, parts[0].lowercased() == "bearer" else { return false }
+        let provided = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        return constantTimeEqual(provided, expectedToken)
+    }
+
+    private static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(SHA256.hash(data: Data(lhs.utf8)))
+        let b = Array(SHA256.hash(data: Data(rhs.utf8)))
+        var diff: UInt8 = 0
+        for i in 0..<a.count {
+            diff |= a[i] ^ b[i]
+        }
+        return diff == 0 && lhs.utf8.count == rhs.utf8.count
     }
 
     /// Computes RFC 6455 `Sec-WebSocket-Accept` using `CryptoKit.Insecure.SHA1`.
@@ -488,9 +570,14 @@ public final class BridgeServer: @unchecked Sendable {
         writeHTTP(fd: fd, status: status, contentType: "application/json", body: data)
     }
 
-    private func writeJSON(fd: Int32, status: Int, object: [String: Any]) {
+    private func writeJSON(
+        fd: Int32,
+        status: Int,
+        extraHeaders: [String: String] = [:],
+        object: [String: Any]
+    ) {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
-        writeHTTP(fd: fd, status: status, contentType: "application/json", body: data)
+        writeHTTP(fd: fd, status: status, contentType: "application/json", extraHeaders: extraHeaders, body: data)
     }
 
     private func writeHTTP(
@@ -503,8 +590,11 @@ public final class BridgeServer: @unchecked Sendable {
         let reason: String = switch status {
         case 200: "OK"
         case 400: "Bad Request"
+        case 401: "Unauthorized"
+        case 403: "Forbidden"
         case 404: "Not Found"
         case 409: "Conflict"
+        case 415: "Unsupported Media Type"
         case 503: "Service Unavailable"
         default: "Internal Server Error"
         }
@@ -521,7 +611,7 @@ public final class BridgeServer: @unchecked Sendable {
         _ = Self.writeAll(fd: fd, data: out)
     }
 
-    private static func writeAll(fd: Int32, data: Data) -> Bool {
+    fileprivate static func writeAll(fd: Int32, data: Data) -> Bool {
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return true }
             var sent = 0
@@ -539,19 +629,98 @@ public final class BridgeServer: @unchecked Sendable {
     }
 }
 
-private final class LockedFlag: @unchecked Sendable {
+/// Independent per-client bounded WebSocket writer with drop-oldest latest-frame
+/// delivery so a stalled client never blocks `FrameHub` or session teardown.
+private final class WebSocketConnection: @unchecked Sendable {
+    private let fd: Int32
+    private let sendQueue = DispatchQueue(label: "io.gizlet.bridge.ws-send")
     private let lock = NSLock()
-    private var flag = false
+    private var closed = false
+    private var draining = false
+    private var pendingFrame: Data?
+    private var controlQueue: [Data] = []
 
-    var value: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return flag
+    init(fd: Int32) {
+        self.fd = fd
     }
 
-    func set() {
-        lock.lock()
-        flag = true
-        lock.unlock()
+    var isClosed: Bool {
+        lock.withLock { closed }
+    }
+
+    /// Replaces any unsent video frame with `frame` (drop-oldest) and schedules
+    /// writing on this connection's dedicated serial queue without blocking caller.
+    func enqueue(frame: Data) {
+        let shouldStart: Bool = lock.withLock {
+            guard !closed else { return false }
+            pendingFrame = frame
+            if draining { return false }
+            draining = true
+            return true
+        }
+        if shouldStart {
+            sendQueue.async { [self] in drain() }
+        }
+    }
+
+    func enqueueControl(_ frame: Data) {
+        let shouldStart: Bool = lock.withLock {
+            guard !closed else { return false }
+            if controlQueue.count < 8 {
+                controlQueue.append(frame)
+            }
+            if draining { return false }
+            draining = true
+            return true
+        }
+        if shouldStart {
+            sendQueue.async { [self] in drain() }
+        }
+    }
+
+    /// Immediately marks the connection closed and shuts down the socket without
+    /// waiting on any in-flight blocking `write()`.
+    func close() {
+        let alreadyClosed: Bool = lock.withLock {
+            let was = closed
+            closed = true
+            pendingFrame = nil
+            controlQueue.removeAll()
+            return was
+        }
+        if !alreadyClosed {
+            _ = shutdown(fd, SHUT_RDWR)
+        }
+    }
+
+    /// Waits for any in-flight `sendQueue` write to unwind before closing `fd`.
+    func waitForWriterDrain() {
+        sendQueue.sync {}
+    }
+
+    private func drain() {
+        while true {
+            let next: Data? = lock.withLock {
+                if closed {
+                    draining = false
+                    return nil
+                }
+                if !controlQueue.isEmpty {
+                    return controlQueue.removeFirst()
+                }
+                if let frame = pendingFrame {
+                    pendingFrame = nil
+                    return frame
+                }
+                draining = false
+                return nil
+            }
+            guard let payload = next else { return }
+            if !BridgeServer.writeAll(fd: fd, data: payload) {
+                close()
+                lock.withLock { draining = false }
+                return
+            }
+        }
     }
 }

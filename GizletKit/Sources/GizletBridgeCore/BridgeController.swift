@@ -145,11 +145,17 @@ public final class BridgeController: @unchecked Sendable {
         public let vpad: VirtualPadChannel
         public let frameHub = FrameHub()
 
+        private enum RecordingSlot {
+            case idle
+            case starting(outputDir: String)
+            case active(recorder: MediaRecorder, audioTap: ProcessAudioTap?, outputDir: String)
+            case tornDown
+        }
+
         private let lock = NSLock()
         var windowCapture: WindowCapture?
         var headlessReader: HeadlessFrameReader?
-        var audioTap: ProcessAudioTap?
-        var recorder: MediaRecorder?
+        private var recordingSlot: RecordingSlot = .idle
 
         init(sessionId: String, appId: String, profileId: String, pid: Int32, mode: String, vpad: VirtualPadChannel) {
             self.sessionId = sessionId
@@ -160,17 +166,22 @@ public final class BridgeController: @unchecked Sendable {
             self.vpad = vpad
         }
 
+        private var activeRecorderLocked: MediaRecorder? {
+            if case .active(let recorder, _, _) = recordingSlot { return recorder }
+            return nil
+        }
+
         func handleFrame(_ frame: CapturedVideoFrame) {
             frameHub.publish(frame)
             lock.lock()
-            let rec = recorder
+            let rec = activeRecorderLocked
             lock.unlock()
             rec?.appendVideo(frame)
         }
 
         func handleAudio(_ sampleBuffer: CMSampleBuffer) {
             lock.lock()
-            let rec = recorder
+            let rec = activeRecorderLocked
             lock.unlock()
             rec?.appendAudio(sampleBuffer)
         }
@@ -178,7 +189,7 @@ public final class BridgeController: @unchecked Sendable {
         func handleInputChange(seq: UInt64, snapshot: VirtualPadSnapshot, event: String) {
             let frameSeq = frameHub.currentFrameSeq
             lock.lock()
-            let rec = recorder
+            let rec = activeRecorderLocked
             lock.unlock()
             rec?.recordInput(inputSeq: seq, frameSeq: frameSeq, snapshot: snapshot, event: event)
         }
@@ -192,7 +203,8 @@ public final class BridgeController: @unchecked Sendable {
         var isRecording: Bool {
             lock.lock()
             defer { lock.unlock() }
-            return recorder != nil
+            if case .active = recordingSlot { return true }
+            return false
         }
 
         func setWindowCapture(_ capture: WindowCapture?) {
@@ -207,34 +219,78 @@ public final class BridgeController: @unchecked Sendable {
             lock.unlock()
         }
 
-        func attachRecorder(_ rec: MediaRecorder, audioTap tap: ProcessAudioTap?) throws {
+        /// Atomically reserves the session's recording slot before any recording
+        /// files are created or truncated.
+        func reserveRecording(outputDir: String) throws {
             lock.lock()
             defer { lock.unlock() }
-            guard recorder == nil else {
+            switch recordingSlot {
+            case .idle:
+                recordingSlot = .starting(outputDir: outputDir)
+            case .starting, .active:
                 throw BridgeError.conflict("capture is already active for \(appId)")
+            case .tornDown:
+                throw BridgeError.notFound("session for \(appId) has ended")
             }
-            recorder = rec
-            audioTap = tap
         }
 
-        func detachRecorder() -> (MediaRecorder?, ProcessAudioTap?) {
+        /// Cancels a `.starting` reservation if setup fails before activation.
+        func cancelRecordingReservation() {
             lock.lock()
             defer { lock.unlock() }
-            let pair = (recorder, audioTap)
-            recorder = nil
-            audioTap = nil
-            return pair
+            if case .starting = recordingSlot {
+                recordingSlot = .idle
+            }
         }
 
-        func takeSources() -> (WindowCapture?, HeadlessFrameReader?, MediaRecorder?, ProcessAudioTap?) {
+        /// Promotes a `.starting` reservation into an active recorder.
+        func activateRecorder(_ rec: MediaRecorder, audioTap tap: ProcessAudioTap?, outputDir: String) throws {
             lock.lock()
             defer { lock.unlock() }
-            let all = (windowCapture, headlessReader, recorder, audioTap)
+            guard case .starting(let reservedDir) = recordingSlot, reservedDir == outputDir else {
+                throw BridgeError.conflict("capture reservation was superseded or session ended for \(appId)")
+            }
+            recordingSlot = .active(recorder: rec, audioTap: tap, outputDir: outputDir)
+        }
+
+        func detachRecorder() -> (MediaRecorder?, ProcessAudioTap?, String?) {
+            lock.lock()
+            defer { lock.unlock() }
+            switch recordingSlot {
+            case .active(let rec, let tap, let dir):
+                recordingSlot = .idle
+                return (rec, tap, dir)
+            case .idle, .starting, .tornDown:
+                return (nil, nil, nil)
+            }
+        }
+
+        func takeSources() -> (WindowCapture?, HeadlessFrameReader?, MediaRecorder?, ProcessAudioTap?, String?) {
+            lock.lock()
+            defer { lock.unlock() }
+            let capture = windowCapture
+            let reader = headlessReader
             windowCapture = nil
             headlessReader = nil
-            recorder = nil
-            audioTap = nil
-            return all
+            let rec: MediaRecorder?
+            let tap: ProcessAudioTap?
+            let dir: String?
+            switch recordingSlot {
+            case .active(let r, let t, let d):
+                rec = r
+                tap = t
+                dir = d
+            case .starting(let d):
+                rec = nil
+                tap = nil
+                dir = d
+            case .idle, .tornDown:
+                rec = nil
+                tap = nil
+                dir = nil
+            }
+            recordingSlot = .tornDown
+            return (capture, reader, rec, tap, dir)
         }
 
         func info() -> BridgeSessionInfo {
@@ -263,6 +319,7 @@ public final class BridgeController: @unchecked Sendable {
     private let lock = NSLock()
     private var sessionsByApp: [String: ManagedSession] = [:]
     private var latestAppId: String?
+    private var activeOutputDirectories = Set<String>()
 
     public init(root: DataRoot, runtimeDirectory: URL, gameHost: URL? = nil) {
         self.root = root
@@ -503,70 +560,95 @@ public final class BridgeController: @unchecked Sendable {
     public func startCapture(_ request: BridgeCaptureStartRequest) async throws -> [String: Any] {
         pruneDeadSessions()
         let session = try resolveSession(appId: request.appId, sessionId: nil)
-        guard !request.outputDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let trimmedDir = request.outputDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDir.isEmpty else {
             throw BridgeError.badRequest("output_dir is required")
         }
+        let canonicalOutputURL = URL(fileURLWithPath: trimmedDir, isDirectory: true)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        let canonicalOutputPath = canonicalOutputURL.path
+
         let codec = MediaRecorder.Codec(rawValue: (request.codec ?? "h264").lowercased()) ?? .h264
         let fps = max(1, min(120, request.fps ?? 60))
         let bitrate = max(1_000_000, request.bitrate ?? 12_000_000)
         let wantAudio = (request.audio ?? true) && session.mode != "headless"
         let muteLocal = request.muteLocalAudio ?? true
 
-        // If window capture wasn't attached at launch (e.g. slow window init), retry now.
-        if session.mode != "headless" && !session.isCapturing {
-            let capture = WindowCapture(targetPID: session.pid, targetFPS: fps)
-            try await capture.start(
-                timeout: 3.0,
-                onFrame: { [weak session] frame in session?.handleFrame(frame) }
-            )
-            session.setWindowCapture(capture)
-        }
-
-        let recorder = try MediaRecorder(
-            appId: session.appId,
-            outputDirectory: URL(fileURLWithPath: request.outputDir, isDirectory: true),
-            codec: codec,
-            fps: fps,
-            bitrate: bitrate,
-            recordAudio: wantAudio
-        )
-
-        var audioTap: ProcessAudioTap?
-        var audioSource = ProcessAudioTap.SourceKind.none
-        if wantAudio {
-            let tap = ProcessAudioTap(targetPID: session.pid, muteLocalAudio: muteLocal)
-            audioSource = await tap.start { [weak session] sampleBuffer in
-                session?.handleAudio(sampleBuffer)
-            }
-            recorder.setAudioSourceName(audioSource.rawValue)
-            audioTap = tap
-        } else {
-            recorder.setAudioSourceName("none")
-        }
-
+        // Atomically reserve both the session's recording slot and the canonical
+        // output directory BEFORE touching any files on disk.
+        try reserveOutputDirectory(canonicalOutputPath)
         do {
-            try session.attachRecorder(recorder, audioTap: audioTap)
+            try session.reserveRecording(outputDir: canonicalOutputPath)
         } catch {
-            await audioTap?.stop()
-            _ = try? await recorder.finish()
+            releaseOutputDirectory(canonicalOutputPath)
             throw error
         }
 
-        return [
-            "recording": true,
-            "app_id": session.appId,
-            "video_path": recorder.videoURL.path,
-            "inputs_path": recorder.inputsURL.path,
-            "codec": codec.rawValue,
-            "fps": fps,
-            "audio_source": audioSource.rawValue,
-            "mute_local_audio": muteLocal,
-        ]
+        var audioTap: ProcessAudioTap?
+        var recorder: MediaRecorder?
+        do {
+            // If window capture wasn't attached at launch (e.g. slow window init), retry now.
+            if session.mode != "headless" && !session.isCapturing {
+                let capture = WindowCapture(targetPID: session.pid, targetFPS: fps)
+                try await capture.start(
+                    timeout: 3.0,
+                    onFrame: { [weak session] frame in session?.handleFrame(frame) }
+                )
+                session.setWindowCapture(capture)
+            }
+
+            let createdRecorder = try MediaRecorder(
+                appId: session.appId,
+                outputDirectory: canonicalOutputURL,
+                codec: codec,
+                fps: fps,
+                bitrate: bitrate,
+                recordAudio: wantAudio
+            )
+            recorder = createdRecorder
+
+            var audioSource = ProcessAudioTap.SourceKind.none
+            if wantAudio {
+                let tap = ProcessAudioTap(targetPID: session.pid, muteLocalAudio: muteLocal)
+                audioSource = await tap.start { [weak session] sampleBuffer in
+                    session?.handleAudio(sampleBuffer)
+                }
+                createdRecorder.setAudioSourceName(audioSource.rawValue)
+                audioTap = tap
+            } else {
+                createdRecorder.setAudioSourceName("none")
+            }
+
+            try session.activateRecorder(createdRecorder, audioTap: audioTap, outputDir: canonicalOutputPath)
+
+            return [
+                "recording": true,
+                "app_id": session.appId,
+                "video_path": createdRecorder.videoURL.path,
+                "inputs_path": createdRecorder.inputsURL.path,
+                "codec": codec.rawValue,
+                "fps": fps,
+                "audio_source": audioSource.rawValue,
+                "mute_local_audio": muteLocal,
+            ]
+        } catch {
+            session.cancelRecordingReservation()
+            await audioTap?.stop()
+            _ = try? await recorder?.finish()
+            releaseOutputDirectory(canonicalOutputPath)
+            throw error
+        }
     }
 
     public func stopCapture(_ request: BridgeCaptureStopRequest) async throws -> RecordingSummary {
         let session = try resolveSession(appId: request.appId, sessionId: nil)
-        let (recorder, audioTap) = session.detachRecorder()
+        let (recorder, audioTap, outputDir) = session.detachRecorder()
+        defer {
+            if let outputDir {
+                releaseOutputDirectory(outputDir)
+            }
+        }
         await audioTap?.stop()
         guard let recorder else {
             throw BridgeError.conflict("no active capture for \(session.appId)")
@@ -580,7 +662,13 @@ public final class BridgeController: @unchecked Sendable {
         let presses = parseButtonField(json["presses"])
         let sticks = parseSticks(json["sticks"])
         let triggers = parseTriggers(json["triggers"])
-        let ttlMs = UInt32(max(0, (json["ttl_ms"] as? NSNumber)?.intValue ?? 0))
+        let ttlMs = try parseBoundedDurationMs(
+            json["ttl_ms"],
+            field: "ttl_ms",
+            min: 0,
+            max: Self.maxDurationMs,
+            defaultValue: 0
+        )
 
         let snapshot = VirtualPadSnapshot(
             buttons: buttons,
@@ -605,7 +693,13 @@ public final class BridgeController: @unchecked Sendable {
         let buttons = parseButtonField(json["buttons"])
         let sticks = parseOptionalSticks(json["sticks"])
         let triggers = parseOptionalTriggers(json["triggers"])
-        let holdMs = UInt32(max(1, (json["hold_ms"] as? NSNumber)?.intValue ?? 100))
+        let holdMs = try parseBoundedDurationMs(
+            json["hold_ms"],
+            field: "hold_ms",
+            min: 1,
+            max: Self.maxDurationMs,
+            defaultValue: 100
+        )
         let releaseAfter = (json["release_after"] as? Bool) ?? true
 
         let result = try session.vpad.triggerAction(
@@ -633,6 +727,9 @@ public final class BridgeController: @unchecked Sendable {
 
     /// Registers an externally managed session (used by unit tests).
     func registerSessionForTesting(_ session: ManagedSession) {
+        session.vpad.setObserver { [weak session] seq, snapshot, event in
+            session?.handleInputChange(seq: seq, snapshot: snapshot, event: event)
+        }
         lock.lock()
         sessionsByApp[session.appId] = session
         latestAppId = session.appId
@@ -671,7 +768,12 @@ public final class BridgeController: @unchecked Sendable {
             }
         }
 
-        let (capture, reader, recorder, audioTap) = session.takeSources()
+        let (capture, reader, recorder, audioTap, outputDir) = session.takeSources()
+        defer {
+            if let outputDir {
+                releaseOutputDirectory(outputDir)
+            }
+        }
         await audioTap?.stop()
         await capture?.stop()
         reader?.stop()
@@ -714,7 +816,12 @@ public final class BridgeController: @unchecked Sendable {
         lock.unlock()
         for session in dead {
             Task {
-                let (capture, reader, recorder, audioTap) = session.takeSources()
+                let (capture, reader, recorder, audioTap, outputDir) = session.takeSources()
+                defer {
+                    if let outputDir {
+                        self.releaseOutputDirectory(outputDir)
+                    }
+                }
                 await audioTap?.stop()
                 await capture?.stop()
                 reader?.stop()
@@ -723,6 +830,47 @@ public final class BridgeController: @unchecked Sendable {
                 session.vpad.close()
             }
         }
+    }
+
+    private static let maxDurationMs: Int64 = 86_400_000 // 24 hours
+
+    private func reserveOutputDirectory(_ canonicalPath: String) throws {
+        try lock.withLock {
+            guard !activeOutputDirectories.contains(canonicalPath) else {
+                throw BridgeError.conflict("output directory \(canonicalPath) is already in use by an active capture")
+            }
+            activeOutputDirectories.insert(canonicalPath)
+        }
+    }
+
+    private func releaseOutputDirectory(_ canonicalPath: String) {
+        _ = lock.withLock {
+            activeOutputDirectories.remove(canonicalPath)
+        }
+    }
+
+    private func parseBoundedDurationMs(
+        _ raw: Any?,
+        field: String,
+        min minValue: Int64,
+        max maxValue: Int64,
+        defaultValue: UInt32
+    ) throws -> UInt32 {
+        guard let raw, !(raw is NSNull) else {
+            return defaultValue
+        }
+        guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else {
+            throw BridgeError.badRequest("\(field) must be an integer in \(minValue)...\(maxValue)")
+        }
+        let d = num.doubleValue
+        guard d.isFinite, d.rounded(.towardZero) == d, d >= Double(minValue), d <= Double(maxValue) else {
+            throw BridgeError.badRequest("\(field) must be an integer in \(minValue)...\(maxValue)")
+        }
+        let i = Int64(d)
+        guard i >= minValue, i <= maxValue, let u32 = UInt32(exactly: i) else {
+            throw BridgeError.badRequest("\(field) must be an integer in \(minValue)...\(maxValue)")
+        }
+        return u32
     }
 
     private func resolveGameHost() throws -> URL {

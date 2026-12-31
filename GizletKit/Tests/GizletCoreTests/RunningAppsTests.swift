@@ -82,4 +82,49 @@ import Testing
         try writeAtomically(JSONEncoder().encode([reused, gone]), to: root.device.appendingPathComponent("running.json"))
         #expect(RunningApps(root: root).running.isEmpty)
     }
+
+    @Test func coordinatesRunningAppsAndReservationsAcrossConcurrentInstances() throws {
+        let root = DataRoot(url: try temporaryDirectory())
+        // Both instances open the same data root upfront (simulating Gizlet.app + GizletBridge).
+        let launcher = RunningApps(root: root)
+        let bridge = RunningApps(root: root)
+
+        // Bridge launches an app: Launcher immediately sees it running and refuses duplicate launch or reserve.
+        var pid: Int32 = 0
+        try bridge.launch("dev.example.shared", profile: "profile-a") {
+            pid = try ProcessGroup.spawn(
+                URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["30"],
+                environment: [:],
+                directory: URL(fileURLWithPath: "/")
+            )
+            return pid
+        }
+        defer { if pid > 0 { kill(-pid, SIGKILL) } }
+
+        #expect(launcher.isRunning("dev.example.shared"))
+        #expect(launcher.running.first(where: { $0.id == "dev.example.shared" })?.profile == "profile-a")
+        #expect(throws: RunningApps.Refusal.running("dev.example.shared")) {
+            try launcher.launch("dev.example.shared", profile: "profile-a") { 0 }
+        }
+        #expect(throws: RunningApps.Refusal.running("dev.example.shared")) {
+            try launcher.reserve("dev.example.shared")
+        }
+
+        // Launcher reserves a second app for update/uninstall: Bridge refuses to launch or reserve it.
+        try launcher.reserve("dev.example.updating")
+        #expect(bridge.isReserved("dev.example.updating"))
+        #expect(throws: RunningApps.Refusal.busy("dev.example.updating")) {
+            try bridge.launch("dev.example.updating", profile: "profile-a") { 0 }
+        }
+        #expect(throws: RunningApps.Refusal.busy("dev.example.updating")) {
+            try bridge.reserve("dev.example.updating")
+        }
+
+        // Only the reserving instance can release its reservation.
+        bridge.release("dev.example.updating")
+        #expect(bridge.isReserved("dev.example.updating"))
+        launcher.release("dev.example.updating")
+        #expect(!bridge.isReserved("dev.example.updating"))
+    }
 }
