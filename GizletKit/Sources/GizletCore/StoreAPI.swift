@@ -347,11 +347,64 @@ public struct StoreControl: Codable, Hashable, Sendable {
     public func action(for language: String) -> String { localized(actions ?? [:], language) ?? action }
 }
 
+/// A curated MP4 gameplay preview clip attached to a gizlet's Store detail page.
+public struct StoreVideo: Codable, Identifiable, Hashable, Sendable {
+    public var id: String
+    public var url: URL
+    public var filename: String?
+    public var sha256: String?
+    public var contentType: String?
+    public var size: UInt64?
+    public var title: String?
+    public var tag: String?
+    public var source: String?
+    public var durationMS: Int?
+    public var width: Int?
+    public var height: Int?
+    public var sortOrder: Int?
+
+    public init(id: String, url: URL, filename: String? = nil, sha256: String? = nil,
+                contentType: String? = "video/mp4", size: UInt64? = nil, title: String? = nil,
+                tag: String? = nil, source: String? = nil, durationMS: Int? = nil,
+                width: Int? = nil, height: Int? = nil, sortOrder: Int? = nil) {
+        self.id = id
+        self.url = url
+        self.filename = filename
+        self.sha256 = sha256
+        self.contentType = contentType
+        self.size = size
+        self.title = title
+        self.tag = tag
+        self.source = source
+        self.durationMS = durationMS
+        self.width = width
+        self.height = height
+        self.sortOrder = sortOrder
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, url, filename, sha256, size, title, tag, source, width, height
+        case contentType = "content_type"
+        case durationMS = "duration_ms"
+        case sortOrder = "sort_order"
+    }
+
+    /// Official store previews are standardized on MP4 (H.264).
+    public var isMP4: Bool {
+        if let contentType, !contentType.isEmpty {
+            return contentType.lowercased() == "video/mp4"
+        }
+        return url.pathExtension.lowercased() == "mp4"
+    }
+}
+
 /// A gizlet's page.
 public struct StoreDetail: Codable, Hashable, Sendable {
     public var summary: StoreSummary
     public var owner: String?
     public var screenshots: [URL]
+    public var videoURL: URL?
+    public var videos: [StoreVideo]
     public var controls: [StoreControl]
     public var packages: [StorePackage]
     public var aboutURLs: [String: URL]
@@ -359,7 +412,8 @@ public struct StoreDetail: Codable, Hashable, Sendable {
     public var license: String?
 
     enum CodingKeys: String, CodingKey {
-        case owner, screenshots, controls, packages, license
+        case owner, screenshots, videos, controls, packages, license
+        case videoURL = "video_url"
         case aboutURLs = "about_urls"
         case githubURL = "github_url"
     }
@@ -369,11 +423,23 @@ public struct StoreDetail: Codable, Hashable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         owner = try container.decodeIfPresent(String.self, forKey: .owner)
         screenshots = try container.decodeIfPresent([URL].self, forKey: .screenshots) ?? []
+        videoURL = try container.decodeIfPresent(URL.self, forKey: .videoURL)
+        videos = try container.decodeIfPresent([StoreVideo].self, forKey: .videos) ?? []
         controls = try container.decodeIfPresent([StoreControl].self, forKey: .controls) ?? []
         packages = try container.decodeIfPresent([StorePackage].self, forKey: .packages) ?? []
         aboutURLs = try container.decodeIfPresent([String: URL].self, forKey: .aboutURLs) ?? [:]
         githubURL = try container.decodeIfPresent(URL.self, forKey: .githubURL)
         license = try container.decodeIfPresent(String.self, forKey: .license)
+    }
+
+    /// Valid MP4 preview clips in display order, falling back to `video_url` if `videos` is omitted.
+    public var mp4Videos: [StoreVideo] {
+        let filtered = videos.filter(\.isMP4)
+        if !filtered.isEmpty { return filtered }
+        if let videoURL, videoURL.pathExtension.lowercased() == "mp4" {
+            return [StoreVideo(id: "primary", url: videoURL)]
+        }
+        return []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -872,6 +938,12 @@ public struct StoreClient: Sendable {
         var copy = detail
         copy.summary = rewrite(copy.summary)
         copy.screenshots = copy.screenshots.map(site.assetURL(for:))
+        copy.videoURL = copy.videoURL.map(site.assetURL(for:))
+        copy.videos = copy.videos.map { video in
+            var copy = video
+            copy.url = site.assetURL(for: copy.url)
+            return copy
+        }
         copy.packages = copy.packages.map(rewrite)
         copy.aboutURLs = copy.aboutURLs.mapValues(site.assetURL(for:))
         return copy
