@@ -34,7 +34,7 @@ extension URLRequest {
         let path = url.path(percentEncoded: true)
         guard path.hasPrefix(prefix) else { return }
         let parts = path.dropFirst(prefix.count).split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-        guard parts.count == 2, ReleaseVersion(parts[0])?.tag == parts[0],
+        guard parts.count == 2, OSReleaseVersion(parts[0])?.tag == parts[0],
               !parts[1].contains("%"), relativePathProblem(parts[1]) == nil else { return }
         setValue("1", forHTTPHeaderField: "X-Gizlet-Download-Redirect")
     }

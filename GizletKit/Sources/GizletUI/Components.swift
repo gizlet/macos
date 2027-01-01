@@ -68,6 +68,15 @@ extension StoreChannel {
     }
 }
 
+extension OSReleaseChannel {
+    func name(_ l: Localizer) -> String {
+        switch self {
+        case .stable: l("Stable", "稳定版", "安定版", "穩定版")
+        case .dev: l("Dev", "开发版", "開発版", "開發版")
+        }
+    }
+}
+
 /// The DEV mark in the top-left corner of an installed gizlet's cover that
 /// updates from the development channel.
 struct DevBadge: View {

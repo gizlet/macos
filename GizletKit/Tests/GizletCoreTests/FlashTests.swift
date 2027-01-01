@@ -220,6 +220,27 @@ import Testing
         #expect(bundles.installed("v1.0.0") == nil)
         #expect(bundles.installed("v1.1.0") != nil)
     }
+
+    @Test func cachesDevTagsInImageAndBundleCaches() async throws {
+        let directory = try temporaryDirectory()
+        let raw = image(4096)
+        let archive = try runTool("/usr/bin/gzip", ["-c"], input: raw)
+        let url = URL(string: "https://images.test/dev/rk3326.img.gz")!
+        let session = StubProtocol.session([url.absoluteString: .init(status: 200, body: archive)])
+        let cache = OSImageCache(root: directory.appendingPathComponent("os-images-dev"), session: session)
+        let release = OSImageRelease(tag: "v0.43.6-dev.12", image: url, sha256: sha256(of: archive), bytes: UInt64(archive.count))
+        let installed = try await cache.install(release, for: .rk3326) { _, _, _ in }
+        #expect(installed.releaseTag == "v0.43.6-dev.12")
+        #expect(OSImageCache(root: directory.appendingPathComponent("os-images-dev")).installed()[.rk3326] == installed)
+
+        let bundles = OSBundleCache(root: directory.appendingPathComponent("os-bundles"))
+        let tag = "v0.43.6-dev.12"
+        let folder = bundles.root.appendingPathComponent(tag, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("manifest.json"))
+        try Data(#"{"tag":"\#(tag)","bytes":4096}"#.utf8).write(to: bundles.root.appendingPathComponent("\(tag).json"))
+        #expect(bundles.installed(tag)?.bytes == 4096)
+    }
 }
 
 @Suite struct DiskTests {

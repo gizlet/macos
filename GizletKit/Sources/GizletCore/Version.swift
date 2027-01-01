@@ -27,6 +27,87 @@ public struct ReleaseVersion: Comparable, CustomStringConvertible, Sendable, Has
     }
 }
 
+/// Which Gizlet OS release track an image or update comes from.
+public enum OSReleaseChannel: String, Codable, CaseIterable, Hashable, Sendable {
+    case stable, dev
+}
+
+/// Identifies a single Gizlet OS image slot: a target board plus its release track (`stable` or `dev`).
+public struct OSImageTrack: Hashable, Sendable {
+    public let board: OSBoard
+    public let channel: OSReleaseChannel
+
+    public init(board: OSBoard, channel: OSReleaseChannel = .stable) {
+        self.board = board
+        self.channel = channel
+    }
+}
+
+/// A Gizlet OS release version: `MAJOR.MINOR.PATCH` (stable) or `MAJOR.MINOR.PATCH-dev.N` (dev).
+/// Orders as SemVer and `gizlet/os` `release-rules` order them:
+/// `0.43.5 < 0.43.6-dev.2 < 0.43.6-dev.10 < 0.43.6`.
+public struct OSReleaseVersion: Comparable, CustomStringConvertible, Sendable, Hashable {
+    public var major: Int
+    public var minor: Int
+    public var patch: Int
+    /// Non-nil for `-dev.N` development builds; `nil` for stable releases.
+    public var devBuild: Int?
+
+    public var isDev: Bool { devBuild != nil }
+    public var channel: OSReleaseChannel { isDev ? .dev : .stable }
+
+    public init?(_ text: String) {
+        let stripped = text.hasPrefix("v") ? String(text.dropFirst()) : text
+        let corePart: Substring
+        let devPart: Substring?
+        if let range = stripped.range(of: "-dev.") {
+            corePart = stripped[..<range.lowerBound]
+            devPart = stripped[range.upperBound...]
+        } else if stripped.contains("-") {
+            return nil
+        } else {
+            corePart = stripped[...]
+            devPart = nil
+        }
+        func parseNumber(_ part: Substring) -> Int? {
+            guard !part.isEmpty, part.count <= 9, part.allSatisfy(\.isASCII), part.allSatisfy(\.isNumber),
+                  part == "0" || !part.hasPrefix("0") else { return nil }
+            return Int(part)
+        }
+        let parts = corePart.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              let maj = parseNumber(parts[0]),
+              let min = parseNumber(parts[1]),
+              let pat = parseNumber(parts[2]) else { return nil }
+        let build: Int?
+        if let devPart {
+            guard let parsed = parseNumber(devPart) else { return nil }
+            build = parsed
+        } else {
+            build = nil
+        }
+        (major, minor, patch, devBuild) = (maj, min, pat, build)
+    }
+
+    public var description: String {
+        if let devBuild { return "\(major).\(minor).\(patch)-dev.\(devBuild)" }
+        return "\(major).\(minor).\(patch)"
+    }
+
+    public var tag: String { "v\(description)" }
+
+    public static func < (lhs: OSReleaseVersion, rhs: OSReleaseVersion) -> Bool {
+        if (lhs.major, lhs.minor, lhs.patch) != (rhs.major, rhs.minor, rhs.patch) {
+            return (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
+        }
+        switch (lhs.devBuild, rhs.devBuild) {
+        case (nil, nil), (nil, _?): return false
+        case (_?, nil): return true
+        case let (a?, b?): return a < b
+        }
+    }
+}
+
 /// A gizlet's version, ordered as the Gizlet Store orders them (`compareVersions` in
 /// gizlet/gizlet `src/schema.ts`): any number of numeric core parts, then SemVer
 /// prerelease precedence, so 1.2.3 < 1.2.4-dev.2 < 1.2.4-dev.10 < 1.2.4. A leading
