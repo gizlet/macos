@@ -81,18 +81,22 @@ struct CardConfirmationAlert: View {
     }
 
     private func confirmMessage(_ confirmation: CardModel.Confirmation) -> String {
-        let card = model.cardModel!
+        Self.message(for: confirmation, card: model.cardModel!, flash: model.flashModel!, l: l)
+    }
+
+    @MainActor
+    static func message(for confirmation: CardModel.Confirmation, card: CardModel, flash: FlashModel, l: Localizer) -> String {
         let disk = confirmation.disk
         let volumes = disk.volumeNames.isEmpty ? "" : l(" (\(disk.volumeNames.joined(separator: ", ")))", "（\(disk.volumeNames.joined(separator: "、"))）", "（\(disk.volumeNames.joined(separator: ", "))）", "（\(disk.volumeNames.joined(separator: "、"))）")
         var text: String
         switch confirmation {
         case .updateSystem:
-            let flash = model.flashModel!
-            let tag = card.systemSource(for: disk)?.tag ?? ""
+            let sourceTag = card.systemSource(for: disk)?.tag
+            let tag = sourceTag ?? ""
             let board = card.systemBoard(for: disk)?.displayName
-            let channelName = flash.selectedChannel.name(l)
+            let effectiveChannel = card.effectiveTargetChannel(for: disk)
             let startBoard = card.selectedUpdateBoardDisplayName(l)
-            let trackTag = flash.selectedChannel == .dev ? "\(channelName) \(tag)" : tag
+            let trackTag = effectiveChannel == .dev ? "\(effectiveChannel.name(l)) \(tag)" : tag
             var osLabel = board.map { l("Gizlet OS (\($0)) \(trackTag)", "质子 OS（\($0)）\(trackTag)", "Gizlet OS (\($0)) \(trackTag)", "質子 OS（\($0)）\(trackTag)") }
                 ?? l("Gizlet OS \(trackTag)", "质子 OS \(trackTag)", "Gizlet OS \(trackTag)", "質子 OS \(trackTag)")
             if let startBoard {
@@ -108,11 +112,16 @@ struct CardConfirmationAlert: View {
                           "\n\n掌机下次开机时，系统更新通道也会同步切换为\(toName)。",
                           "\n\n次回起動時に携帯機のシステム更新チャンネルも\(toName)へ切り替わります。",
                           "\n\n掌機下次開機時，系統更新通道也會同步切換為\(toName)。")
-            } else if flash.selectedChannel == .dev {
+            } else if effectiveChannel == .dev {
                 text += l("\n\nThis is a Dev build for early testing. The handheld's system update channel will follow Dev at its next start.",
                           "\n\n这是用于提前测试的开发版镜像。掌机下次开机时，系统更新通道将跟随开发版。",
                           "\n\nこれは先行テスト向けの開発版です。次回起動時に携帯機のシステム更新チャンネルは開発版になります。",
                           "\n\n這是用於提前測試的開發版映像檔。掌機下次開機時，系統更新通道將跟隨開發版。")
+            } else if flash.selectedChannel == .dev, let tag = sourceTag {
+                text += l("\n\nDev currently matches the latest Stable release (\(tag)). To follow future Dev builds, switch the system update channel to Dev in handheld Settings.",
+                          "\n\n开发版当前与最新稳定版一致（\(tag)）。如需跟随后续开发版，请在掌机设置中将系统更新通道切为开发版。",
+                          "\n\n開発版は現在最新の安定版（\(tag)）と同一です。今後の開発版を追うには、携帯機の設定でシステム更新チャンネルを開発版へ切り替えてください。",
+                          "\n\n開發版目前與最新穩定版一致（\(tag)）。如需跟隨後續開發版，請在掌機設定中將系統更新通道切為開發版。")
             }
             if let mismatch = card.memoryVariantMismatch(for: disk) {
                 text += l("\n\nWarning: This card currently uses \(mismatch.card.displayName), while the selected image is \(mismatch.target.displayName). Writing the wrong memory variant will prevent the handheld from booting.",
@@ -121,16 +130,22 @@ struct CardConfirmationAlert: View {
                           "\n\n注意：這張卡目前為 \(mismatch.card.displayName)，所選映像檔為 \(mismatch.target.displayName)。寫入錯誤的記憶體版本會導致掌機無法開機。")
             }
         case .erase:
-            let flash = model.flashModel!
             text = l("Everything on \(disk.bsdName), \(l.bytes(disk.size))\(volumes), is erased and cannot be recovered. macOS asks for an administrator password to write it.",
                      "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有数据都会被清除，无法恢复。写入时 macOS 会要求输入管理员密码。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)のデータはすべて消去され、復元できません。書き込み時にmacOSが管理者パスワードを求めます。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有資料都會被清除，無法恢復。寫入時 macOS 會要求輸入管理員密碼。")
             if case .cached(let board) = flash.source, flash.selectedChannel == .dev,
                let tag = flash.installedImage(for: board, channel: .dev)?.releaseTag {
                 let chip = board.displayName
-                text += l("\n\nWrites Gizlet OS (\(chip)) Dev \(tag). The handheld will follow the Dev update channel until switched back to Stable.",
-                          "\n\n将写入质子 OS（\(chip)）开发版 \(tag)。开机后掌机将默认跟随开发版更新通道，可随时在设置中切回稳定版。",
-                          "\n\nGizlet OS (\(chip)) 開発版 \(tag) を書き込みます。起動後、携帯機は開発版チャンネルに従います（設定から安定版へ戻せます）。",
-                          "\n\n將寫入質子 OS（\(chip)）開發版 \(tag)。開機後掌機將預設跟隨開發版更新通道，可隨時在設定中切回穩定版。")
+                if OSReleaseVersion(tag)?.isDev == true {
+                    text += l("\n\nWrites Gizlet OS (\(chip)) Dev \(tag). The handheld will follow the Dev update channel until switched back to Stable.",
+                              "\n\n将写入质子 OS（\(chip)）开发版 \(tag)。开机后掌机将默认跟随开发版更新通道，可随时在设置中切回稳定版。",
+                              "\n\nGizlet OS (\(chip)) 開発版 \(tag) を書き込みます。起動後、携帯機は開発版チャンネルに従います（設定から安定版へ戻せます）。",
+                              "\n\n將寫入質子 OS（\(chip)）開發版 \(tag)。開機後掌機將預設跟隨開發版更新通道，可隨時在設定中切回穩定版。")
+                } else {
+                    text += l("\n\nDev currently matches the latest Stable release (\(tag)). Writes Gizlet OS (\(chip)) \(tag); to follow future Dev builds, switch the system update channel to Dev in handheld Settings.",
+                              "\n\n开发版当前与最新稳定版一致（\(tag)）。将写入质子 OS（\(chip)）\(tag)；如需跟随后续开发版，请在掌机设置中将系统更新通道切为开发版。",
+                              "\n\n開発版は現在最新の安定版（\(tag)）と同一です。Gizlet OS (\(chip)) \(tag) を書き込みます。今後の開発版を追うには携帯機の設定で開発版へ切り替えてください。",
+                              "\n\n開發版目前與最新穩定版一致（\(tag)）。將寫入質子 OS（\(chip)）\(tag)；如需跟隨後續開發版，請在掌機設定中將系統更新通道切為開發版。")
+                }
             }
             if disk.volumeNames.contains("ROMS") {
                 text += l("\n\nThis looks like a stock ArkOS card; its games will be lost.", "\n\n这看起来是原厂 ArkOS 卡，上面的游戏会全部丢失。", "\n\n出荷時のArkOSカードと思われます。保存されているゲームは失われます。", "\n\n這看起來是原廠 ArkOS 卡，上面的遊戲會全部丟失。")
@@ -1283,7 +1298,7 @@ struct CardAppsView: View {
                             let boardName = card.systemBoard()?.displayName
                             let baseName = boardName.map { l("Gizlet OS (\($0))", "质子 OS（\($0)）", "Gizlet OS (\($0))", "質子 OS（\($0)）") }
                                 ?? l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")
-                            let isDevTarget = OSReleaseVersion(to)?.isDev == true || (pending == nil && model.flashModel.selectedChannel == .dev)
+                            let isDevTarget = OSReleaseVersion(to)?.isDev == true
                             let versionTitle = card.cardSystem == to || card.cardSystem == nil
                                 ? "\(baseName) \(to)"
                                 : "\(baseName) \(card.cardSystem ?? "") → \(to)"

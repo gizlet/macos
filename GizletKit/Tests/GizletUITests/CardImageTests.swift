@@ -1682,4 +1682,230 @@ private struct MultiSoCFakeRelease {
         let fitted = host.sizeThatFits(in: CGSize(width: 720, height: 640))
         #expect(fitted.width > 0 && fitted.height > 0)
     }
+
+    /// List-to-update regression test (P1): confirming **Update System…** on an unopened Dev card
+    /// while Stable is selected must keep Stable across opening and write the Stable image + plan,
+    /// whereas **Open This Card…** still defaults the channel to Dev once per card.
+    @Test func listToUpdateSystemPreservesConfirmedChannelOnUnopenedDevCard() async throws {
+        let root = try scratchRoot()
+        let origin = "https://listupd\(UUID().uuidString.lowercased().filter(\.isHexDigit)).test"
+        setenv("GIZLET_MIRROR", origin, 1)
+        defer { unsetenv("GIZLET_MIRROR") }
+        let model = englishModel(root)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-listupd-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keyFile = dir.appendingPathComponent("key")
+        try run("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", keyFile.path])
+        let pubKey = try String(contentsOf: keyFile.appendingPathExtension("pub"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func makeRelease(tag: String, channel: OSReleaseChannel, fillByte: UInt8) throws -> [String: Data] {
+            var responses: [String: Data] = [:]
+            let base = "\(origin)/assets/releases/\(tag)"
+            var raw = Data((0..<65_536).map { UInt8(truncatingIfNeeded: ($0 &* 2_654_435_761 >> 13) ^ Int(fillByte)) })
+            for i in 0..<4 { raw[440 + i] = UInt8((CardLayout.diskSignature >> (8 * UInt32(i))) & 0xFF) }
+            raw[510] = 0x55
+            raw[511] = 0xAA
+            raw.replaceSubrange(1024..<1024 + tag.utf8.count, with: Data(tag.utf8))
+            let gz = try run("/usr/bin/gzip", ["-c"], input: raw)
+            let relPath = "soc/rockchip/rk3326/gizlet-os-rk3326.img.gz"
+            responses["\(base)/\(relPath)"] = gz
+            let rt = Data(repeating: fillByte, count: 2048)
+            let launcher = Data(repeating: fillByte &+ 1, count: 1024)
+            responses["\(base)/runtime/gizlet-runtime-1.sqfs"] = rt
+            responses["\(base)/launcher/gizlet-launcher.gizlet"] = launcher
+            var manifestObj: [String: Any] = [
+                "schema_version": 1,
+                "tag": tag,
+                "boards": ["rockchip": ["rk3326": ["image": ["path": relPath, "sha256": sha256(of: gz), "bytes": gz.count]]]],
+                "ota": [
+                    "protocol": 3,
+                    "arch": "aarch64",
+                    "runtime_abi": 1,
+                    "runtime": ["path": "runtime/gizlet-runtime-1.sqfs", "sha256": sha256(of: rt), "bytes": rt.count],
+                    "launcher": ["path": "launcher/gizlet-launcher.gizlet", "sha256": sha256(of: launcher), "bytes": launcher.count],
+                ],
+            ]
+            if channel == .dev { manifestObj["channel"] = "dev" }
+            let manifest = try JSONSerialization.data(withJSONObject: manifestObj)
+            let msgFile = dir.appendingPathComponent("manifest-\(tag).json")
+            try manifest.write(to: msgFile)
+            try run("/usr/bin/ssh-keygen", ["-q", "-Y", "sign", "-f", keyFile.path, "-n", TrustedKeys.osReleaseNamespace, msgFile.path])
+            let sigData = try Data(contentsOf: msgFile.appendingPathExtension("sig"))
+            let apiURL = channel == .dev ? "\(origin)/api/v1/os/releases/latest?channel=dev" : "\(origin)/api/v1/os/releases/latest"
+            responses[apiURL] = Data(#"{"tag":"\#(tag)","manifest_url":"\#(base)/manifest.json","signature_url":"\#(base)/manifest.json.sig"}"#.utf8)
+            responses["\(base)/manifest.json"] = manifest
+            responses["\(base)/manifest.json.sig"] = sigData
+            return responses
+        }
+
+        FakeSiteProtocol.serve(try makeRelease(tag: "v0.43.5", channel: .stable, fillByte: 0x11))
+        FakeSiteProtocol.serve(try makeRelease(tag: "v0.43.6-dev.12", channel: .dev, fillByte: 0x22))
+        let session = FakeSiteProtocol.session()
+        let flash = model.flashModel!
+        flash.session = session
+        flash.makeFeed = { site in try OSReleaseFeed(site: site, key: pubKey, session: session) }
+        await flash.loadRelease()
+        await flash.download(.rk3326, channel: .stable)
+        await flash.download(.rk3326, channel: .dev)
+        let stableInstalled = try #require(flash.installedImage(for: .rk3326, channel: .stable))
+        let devInstalled = try #require(flash.installedImage(for: .rk3326, channel: .dev))
+        #expect(stableInstalled.sha256 != devInstalled.sha256)
+
+        // Start on Stable WITHOUT manually toggling the channel picker (userChoseChannelDisk == nil).
+        #expect(flash.selectedChannel == .stable)
+        let devDisk = makeCard("disk91", bootVolume: dir)
+        flash.disksChanged([devDisk])
+        flash.selection = devDisk.bsdName
+
+        let fake = FakeCard()
+        fake.deviceInfo = [
+            "schema": 1,
+            "targets": ["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"],
+            "tier": "lite",
+            "base": "v0.43.6-dev.12",
+            "system_channel": "dev",
+            "inbox": 1,
+        ]
+        let layout = CardLayout(bootStart: 1 << 20, bootBytes: 64 << 20, dataStart: 352_321_536, dataBytes: 32 << 30, diskSignature: CardLayout.diskSignature)
+        var writtenImage: PreparedImage?
+        let cardModel = model.cardModel!
+        cardModel.toolOverride = dir.appendingPathComponent("fake-gizlet-card")
+        cardModel.describeDisk = { $0 == devDisk.bsdName ? devDisk : nil }
+        cardModel.ejectDisk = { _ in }
+        cardModel.sessionOpener = { disk in
+            (disk, layout, BootInfo(features: [BootInfo.cardInbox], board: .rk3326), CardToolClient(transport: fake))
+        }
+        cardModel.writeImageHook = { image, keepData, _ in
+            #expect(keepData)
+            writtenImage = image
+            return []
+        }
+
+        // Request and confirm Update System… from the unopened card list.
+        cardModel.requestSystemUpdate(devDisk)
+        #expect(cardModel.confirming == .updateSystem(devDisk))
+        await cardModel.confirm(.updateSystem(devDisk))
+
+        #expect(flash.selectedChannel == .stable)
+        #expect(writtenImage?.sha256 == stableInstalled.sha256)
+        #expect(writtenImage?.url == stableInstalled.url)
+        let stagedChanges = fake.plan?["changes"] as? [[String: Any]] ?? []
+        let stagedSystem = stagedChanges.first(where: { ($0["op"] as? String) == "system" })
+        #expect(stagedSystem?["tag"] as? String == "v0.43.5")
+
+        // In contrast, opening an unopened Dev card via Open This Card… still defaults the channel to Dev.
+        let secondDevDisk = makeCard("disk92", bootVolume: dir)
+        let secondFake = FakeCard()
+        secondFake.deviceInfo = fake.deviceInfo
+        flash.disksChanged([secondDevDisk])
+        flash.selection = secondDevDisk.bsdName
+        cardModel.describeDisk = { $0 == secondDevDisk.bsdName ? secondDevDisk : nil }
+        cardModel.sessionOpener = { disk in
+            (disk, layout, BootInfo(features: [BootInfo.cardInbox], board: .rk3326), CardToolClient(transport: secondFake))
+        }
+        await cardModel.open(secondDevDisk)
+        #expect(flash.selectedChannel == .dev)
+    }
+
+    /// Fallback truthfulness test (P2): when the Dev feed resolves to the same Stable release
+    /// (`v0.44.0`, without `-dev.`), confirmation notices and `channelSwitch` must reflect that the
+    /// written image/bundle carries the Stable tag rather than promising the handheld will follow Dev.
+    @Test func devResolvingToStableLimitsConfirmationChannelPromise() async throws {
+        let root = try scratchRoot()
+        let origin = "https://devfb\(UUID().uuidString.lowercased().filter(\.isHexDigit)).test"
+        setenv("GIZLET_MIRROR", origin, 1)
+        defer { unsetenv("GIZLET_MIRROR") }
+        let model = englishModel(root)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-devfb-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keyFile = dir.appendingPathComponent("key")
+        try run("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", keyFile.path])
+        let pubKey = try String(contentsOf: keyFile.appendingPathExtension("pub"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let tag = "v0.44.0"
+        let base = "\(origin)/assets/releases/\(tag)"
+        var raw = Data((0..<65_536).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 13) })
+        for i in 0..<4 { raw[440 + i] = UInt8((CardLayout.diskSignature >> (8 * UInt32(i))) & 0xFF) }
+        raw[510] = 0x55
+        raw[511] = 0xAA
+        let gz = try run("/usr/bin/gzip", ["-c"], input: raw)
+        let relPath = "soc/rockchip/rk3326/gizlet-os-rk3326.img.gz"
+        let rt = Data(repeating: 5, count: 2048)
+        let launcher = Data(repeating: 6, count: 1024)
+        let manifestObj: [String: Any] = [
+            "schema_version": 1,
+            "tag": tag,
+            "channel": "stable",
+            "boards": ["rockchip": ["rk3326": ["image": ["path": relPath, "sha256": sha256(of: gz), "bytes": gz.count]]]],
+            "ota": [
+                "protocol": 3,
+                "arch": "aarch64",
+                "runtime_abi": 1,
+                "runtime": ["path": "runtime/gizlet-runtime-1.sqfs", "sha256": sha256(of: rt), "bytes": rt.count],
+                "launcher": ["path": "launcher/gizlet-launcher.gizlet", "sha256": sha256(of: launcher), "bytes": launcher.count],
+            ],
+        ]
+        let manifest = try JSONSerialization.data(withJSONObject: manifestObj)
+        let msgFile = dir.appendingPathComponent("manifest.json")
+        try manifest.write(to: msgFile)
+        try run("/usr/bin/ssh-keygen", ["-q", "-Y", "sign", "-f", keyFile.path, "-n", TrustedKeys.osReleaseNamespace, msgFile.path])
+        let sigData = try Data(contentsOf: msgFile.appendingPathExtension("sig"))
+        let pointer = Data(#"{"tag":"\#(tag)","manifest_url":"\#(base)/manifest.json","signature_url":"\#(base)/manifest.json.sig"}"#.utf8)
+        FakeSiteProtocol.serve([
+            "\(origin)/api/v1/os/releases/latest": pointer,
+            "\(origin)/api/v1/os/releases/latest?channel=dev": pointer,
+            "\(base)/manifest.json": manifest,
+            "\(base)/manifest.json.sig": sigData,
+            "\(base)/\(relPath)": gz,
+            "\(base)/runtime/gizlet-runtime-1.sqfs": rt,
+            "\(base)/launcher/gizlet-launcher.gizlet": launcher,
+        ])
+
+        let session = FakeSiteProtocol.session()
+        let flash = model.flashModel!
+        flash.session = session
+        flash.makeFeed = { site in try OSReleaseFeed(site: site, key: pubKey, session: session) }
+        await flash.loadRelease()
+        await flash.download(.rk3326, channel: .dev)
+
+        flash.source = .cached(.rk3326)
+        flash.selectedChannel = .dev
+        let disk = makeCard("disk93", bootVolume: dir)
+        flash.disksChanged([disk])
+        flash.selection = disk.bsdName
+
+        #expect(flash.devMatchesStable(for: .rk3326))
+        #expect(model.cardModel.effectiveTargetChannel(for: disk) == .stable)
+
+        let l = Localizer(language: .english)
+        let eraseMsg = CardConfirmationAlert.message(for: .erase(disk), card: model.cardModel, flash: flash, l: l)
+        #expect(!eraseMsg.contains("will follow the Dev update channel"))
+        #expect(eraseMsg.contains("Dev currently matches the latest Stable release (v0.44.0)"))
+
+        let updateUnopenedMsg = CardConfirmationAlert.message(for: .updateSystem(disk), card: model.cardModel, flash: flash, l: l)
+        #expect(!updateUnopenedMsg.contains("will follow Dev"))
+        #expect(updateUnopenedMsg.contains("Dev currently matches the latest Stable release (v0.44.0)"))
+
+        // When updating an opened Dev card to a Dev-selected track that resolves to Stable v0.44.0,
+        // `channelSwitch` accurately warns that the handheld will switch to Stable.
+        let layout = CardLayout(bootStart: 1 << 20, bootBytes: 64 << 20, dataStart: 352_321_536, dataBytes: 32 << 30, diskSignature: CardLayout.diskSignature)
+        let devCard = FakeCard()
+        devCard.deviceInfo = ["schema": 1, "targets": ["aarch64-unknown-linux-gnu"], "tier": "lite", "base": "v0.43.6-dev.12", "system_channel": "dev", "inbox": 1]
+        try await model.cardModel.attach(disk: disk, layout: layout, boot: BootInfo(features: [BootInfo.cardInbox], board: .rk3326), client: CardToolClient(transport: devCard))
+        let switched = model.cardModel.channelSwitch(for: disk)
+        #expect(switched?.from == .dev)
+        #expect(switched?.to == .stable)
+        let updateDevCardMsg = CardConfirmationAlert.message(for: .updateSystem(disk), card: model.cardModel, flash: flash, l: l)
+        #expect(updateDevCardMsg.contains("switch to Stable"))
+
+        // When updating an opened Stable card, there is no channel switch to Dev.
+        let stableCard = FakeCard()
+        stableCard.deviceInfo = ["schema": 1, "targets": ["aarch64-unknown-linux-gnu"], "tier": "lite", "base": "v0.43.5", "system_channel": "stable", "inbox": 1]
+        try await model.cardModel.attach(disk: disk, layout: layout, boot: BootInfo(features: [BootInfo.cardInbox], board: .rk3326), client: CardToolClient(transport: stableCard))
+        #expect(model.cardModel.channelSwitch(for: disk) == nil)
+    }
 }

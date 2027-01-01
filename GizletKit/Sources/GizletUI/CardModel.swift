@@ -325,7 +325,8 @@ public final class CardModel {
         self.app = app
     }
 
-    var tool: URL? { CardToolProcess.bundled }
+    @ObservationIgnored var toolOverride: URL?
+    var tool: URL? { toolOverride ?? CardToolProcess.bundled }
     public var hasTool: Bool { tool != nil }
 
     public var isWriting: Bool {
@@ -343,6 +344,12 @@ public final class CardModel {
 
     /// Ejects a closed card if it is still the one closed; tests give their own.
     @ObservationIgnored var ejectDisk: ((DiskIdentity) async throws -> Void)?
+    /// Test hook: opens a card without `authopen` or spawning `gizlet-card serve`.
+    @ObservationIgnored var sessionOpener: ((DiskInfo) async throws -> (disk: DiskInfo, layout: CardLayout, boot: BootInfo, client: CardToolClient))?
+    /// Test hook: overrides live disk lookup before confirming a write without Disk Arbitration.
+    @ObservationIgnored var describeDisk: ((String) -> DiskInfo?)?
+    /// Test hook: intercepts `writeImage` so tests can verify which image is written without a raw block device fd.
+    @ObservationIgnored var writeImageHook: ((PreparedImage, Bool, BoardSelection?) async throws -> [PreservedBootFile])?
 
     // MARK: Card list
 
@@ -494,7 +501,7 @@ public final class CardModel {
     /// (or base version), without locking or overriding manual channel switches.
     func applyCardChannelDefaultIfNeeded(for disk: DiskInfo, contents: CardContents) {
         guard lastDefaultedChannelDisk != disk.identity else { return }
-        guard !isWriting, !preparingSystem, change(for: CardChange.systemKey) == nil else { return }
+        guard !isWriting, !preparingSystem, confirming == nil, change(for: CardChange.systemKey) == nil else { return }
         lastDefaultedChannelDisk = disk.identity
         guard userChoseChannelDisk != disk.identity else { return }
         let cardChannel: OSReleaseChannel
@@ -518,7 +525,7 @@ public final class CardModel {
     /// without locking or overriding choices the user makes afterwards (including while preview loads).
     func applyCardDefaultsIfNeeded(for disk: DiskInfo, detectedBoard explicitBoard: OSBoard? = nil) {
         guard lastDefaultedImageDisk != disk.identity else { return }
-        guard !isWriting, !preparingSystem, change(for: CardChange.systemKey) == nil else { return }
+        guard !isWriting, !preparingSystem, confirming == nil, change(for: CardChange.systemKey) == nil else { return }
         let detected = explicitBoard ?? detectedCardBoard(for: disk)
         let hasInspected = explicitBoard != nil || previews[disk.identity] != nil || boardConfigs[disk.identity] != nil
         guard hasInspected else { return }
@@ -737,7 +744,12 @@ public final class CardModel {
         }
     }
 
-    private func startSession(_ chosen: DiskInfo, tool: URL) async throws {
+    private func startSession(_ chosen: DiskInfo, tool: URL, applyDefaults: Bool = true) async throws {
+        if let sessionOpener {
+            let opened = try await sessionOpener(chosen)
+            try await attach(disk: opened.disk, layout: opened.layout, boot: opened.boot, client: opened.client, applyDefaults: applyDefaults)
+            return
+        }
         await loadPreview(chosen)
         let preview = previews[chosen.identity]
         let (disk, fd) = try await flash.authorize(chosen.identity)
@@ -760,8 +772,10 @@ public final class CardModel {
             session = Session(disk: disk, layout: layout, boot: boot ?? BootInfo(), contents: contents, health: CardHealth(state: state))
             sessionGeneration += 1
             loadPending()
-            applyCardChannelDefaultIfNeeded(for: disk, contents: contents)
-            applyCardDefaultsIfNeeded(for: disk, detectedBoard: layout.board ?? boot?.board)
+            if applyDefaults {
+                applyCardChannelDefaultIfNeeded(for: disk, contents: contents)
+                applyCardDefaultsIfNeeded(for: disk, detectedBoard: layout.board ?? boot?.board)
+            }
             let layoutNote = layout.isFourPartition ? ", 4-partition (GIZLETDATA \(layout.userDataBytes ?? 0) bytes)" : ""
             app.log.record("Card: opened \(disk.bsdName): data partition \(state.state)\(state.writable ? "" : ", read-only")\(layoutNote), \(contents.packages.count) packages, \(contents.freeBytes) bytes free, features \(boot?.features.sorted().joined(separator: ",") ?? "unknown").")
         } catch {
@@ -773,9 +787,25 @@ public final class CardModel {
 
     private func afterOpen() {
         handheld.refresh()
-        if let name = session?.disk.bsdName { Task { await flash.refreshCardImage(reason: "\(name) opened") } }
-        Task { await checkCardUpdates() }
-        if let first = session?.contents.profiles.first { Task { await selectProfile(first.id) } }
+        let app = self.app
+        if let name = session?.disk.bsdName {
+            Task { [weak app] in
+                guard let app else { return }
+                await app.flashModel.refreshCardImage(reason: "\(name) opened")
+            }
+        }
+        Task { [weak app, weak self] in
+            guard let app, let self else { return }
+            await self.checkCardUpdates()
+            _ = app
+        }
+        if let first = session?.contents.profiles.first {
+            Task { [weak app, weak self] in
+                guard let app, let self else { return }
+                await self.selectProfile(first.id)
+                _ = app
+            }
+        }
     }
 
     /// Stops the helper, closes the descriptor and lets macOS mount the card
@@ -1003,7 +1033,7 @@ public final class CardModel {
 
     /// Opens a card whose `gizlet-card serve` is already running, as `open`
     /// does after `authopen`: for tests, which have no administrator password.
-    func attach(disk: DiskInfo, layout: CardLayout, boot: BootInfo, client: CardToolClient) async throws {
+    func attach(disk: DiskInfo, layout: CardLayout, boot: BootInfo, client: CardToolClient, applyDefaults: Bool = false) async throws {
         let state = try await client.open()
         let contents = try await client.info()
         self.client = client
@@ -1011,6 +1041,10 @@ public final class CardModel {
         session = Session(disk: disk, layout: layout, boot: boot, contents: contents, health: CardHealth(state: state))
         sessionGeneration += 1
         loadPending()
+        if applyDefaults {
+            applyCardChannelDefaultIfNeeded(for: disk, contents: contents)
+            applyCardDefaultsIfNeeded(for: disk, detectedBoard: layout.board ?? boot.board)
+        }
     }
 
     /// The changes the card has waiting. Their files stay in the inbox: writing
@@ -1920,10 +1954,21 @@ public final class CardModel {
         return nil
     }
 
-    /// Returns `(from, to)` when updating an opened card across Stable ↔ Dev tracks; `nil` otherwise.
+    /// The release channel the handheld will actually follow after writing the targeted system image.
+    /// When the Dev track currently resolves to a Stable release tag (no `-dev.` suffix), the image
+    /// and system bundle carry that Stable tag, so the handheld follows Stable unless switched in Settings.
+    public func effectiveTargetChannel(for disk: DiskInfo? = nil) -> OSReleaseChannel {
+        if let tag = systemSource(for: disk)?.tag, let parsed = OSReleaseVersion(tag) {
+            return parsed.channel
+        }
+        return flash.selectedChannel
+    }
+
+    /// Returns `(from, to)` when updating an opened card will switch the handheld across Stable ↔ Dev tracks; `nil` otherwise.
     public func channelSwitch(for disk: DiskInfo? = nil) -> (from: OSReleaseChannel, to: OSReleaseChannel)? {
-        guard let current = cardSystemChannel(for: disk), current != flash.selectedChannel else { return nil }
-        return (current, flash.selectedChannel)
+        let target = effectiveTargetChannel(for: disk)
+        guard let current = cardSystemChannel(for: disk), current != target else { return nil }
+        return (current, target)
     }
 
     /// The card's system release, when the handheld recorded it.
@@ -2257,15 +2302,19 @@ public final class CardModel {
                     app.log.record("Card: backed up \(preserved.map(\.name).joined(separator: ", ")) from \(session.disk.bsdName)s1 (GIZLETBOOT) before updating system areas.")
                 }
                 let fd = descriptor
-                let capacity = session.disk.size
-                let updatedLayout = (try? await Task.detached { try CardLayout.read(capacity: capacity) { try readBytes(fd, at: $0, count: $1) } }.value) ?? session.layout
-                self.session?.layout = updatedLayout
-                let boot = try await Task.detached { try BootInfo.read(layout: updatedLayout) { try readBytes(fd, at: $0, count: $1) } }.value
-                self.session?.boot.features = boot.features
-                // A preview read before the write would make the card look older when it is opened again.
-                previews[session.identity] = self.session?.boot
-                app.log.record("Card: system areas written; features \(boot.features.sorted().joined(separator: ",")).")
-                guard boot.supportsInbox else { throw CardPageError.imageWithoutInbox }
+                if fd >= 0 {
+                    let capacity = session.disk.size
+                    let updatedLayout = (try? await Task.detached { try CardLayout.read(capacity: capacity) { try readBytes(fd, at: $0, count: $1) } }.value) ?? session.layout
+                    self.session?.layout = updatedLayout
+                    let boot = try await Task.detached { try BootInfo.read(layout: updatedLayout) { try readBytes(fd, at: $0, count: $1) } }.value
+                    self.session?.boot.features = boot.features
+                    // A preview read before the write would make the card look older when it is opened again.
+                    previews[session.identity] = self.session?.boot
+                    app.log.record("Card: system areas written; features \(boot.features.sorted().joined(separator: ",")).")
+                    guard boot.supportsInbox else { throw CardPageError.imageWithoutInbox }
+                } else {
+                    guard session.boot.supportsInbox else { throw CardPageError.imageWithoutInbox }
+                }
             }
             advance(to: checkStep)
             try await requireCheck()
@@ -2700,6 +2749,9 @@ public final class CardModel {
     @discardableResult
     private func writeImage(_ image: PreparedImage, keepData: Bool, boardSelection: BoardSelection? = nil, step: Int, verifyStep: Int?) async throws -> [PreservedBootFile] {
         guard let session else { throw FlashError.cardChanged }
+        if let writeImageHook {
+            return try await writeImageHook(image, keepData, boardSelection)
+        }
         let writer = CardWriter()
         self.writer = writer
         defer { self.writer = nil }
@@ -3017,7 +3069,8 @@ public final class CardModel {
                 return
             }
         }
-        guard let current = flash.monitor.describe(confirmation.disk.bsdName), current.identity == confirmation.disk.identity else {
+        let describe = describeDisk ?? { [monitor = flash.monitor] in monitor.describe($0) }
+        guard let current = describe(confirmation.disk.bsdName), current.identity == confirmation.disk.identity else {
             app.log.record("Card: \(confirmation.disk.bsdName) changed before the confirmation; nothing was written.")
             phase = .failed(app.l.describe(FlashError.cardChanged))
             return
@@ -3443,7 +3496,9 @@ public final class CardModel {
             app.log.record("Card: opening \(chosen.bsdName) to update its system.")
             phase = .opening
             do {
-                try await startSession(chosen, tool: tool)
+                // Preserve the channel and board the user already confirmed on the card list
+                // instead of overriding them with per-card open defaults.
+                try await startSession(chosen, tool: tool, applyDefaults: false)
                 phase = .idle
             } catch {
                 app.log.record("Card: could not open \(chosen.bsdName) to update it", error: error)
