@@ -87,11 +87,14 @@ struct CardConfirmationAlert: View {
         var text: String
         switch confirmation {
         case .updateSystem:
+            let flash = model.flashModel!
             let tag = card.systemSource(for: disk)?.tag ?? ""
             let board = card.systemBoard(for: disk)?.displayName
+            let channelName = flash.selectedChannel.name(l)
             let startBoard = card.selectedUpdateBoardDisplayName(l)
-            var osLabel = board.map { l("Gizlet OS (\($0)) \(tag)", "质子 OS（\($0)）\(tag)", "Gizlet OS (\($0)) \(tag)", "質子 OS（\($0)）\(tag)") }
-                ?? l("Gizlet OS \(tag)", "质子 OS \(tag)", "Gizlet OS \(tag)", "質子 OS \(tag)")
+            let trackTag = flash.selectedChannel == .dev ? "\(channelName) \(tag)" : tag
+            var osLabel = board.map { l("Gizlet OS (\($0)) \(trackTag)", "质子 OS（\($0)）\(trackTag)", "Gizlet OS (\($0)) \(trackTag)", "質子 OS（\($0)）\(trackTag)") }
+                ?? l("Gizlet OS \(trackTag)", "质子 OS \(trackTag)", "Gizlet OS \(trackTag)", "質子 OS \(trackTag)")
             if let startBoard {
                 osLabel += " · \(startBoard)"
             }
@@ -99,6 +102,18 @@ struct CardConfirmationAlert: View {
                      "把\(osLabel)写入 \(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)，保留已安装的应用、用户、存档、Wi-Fi 网络和设置。打开卡时 macOS 会要求输入管理员密码。",
                      "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)に \(osLabel) を書き込みます。インストール済みのアプリ、プロフィール、セーブデータ、Wi-Fiネットワーク、設定は保持されます。カードを開くときに macOS が管理者パスワードを求めます。",
                      "把\(osLabel)寫入 \(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)，保留已安裝的應用、使用者、存檔、Wi-Fi 網路和設定。打開卡時 macOS 會要求輸入管理員密碼。")
+            if let switched = card.channelSwitch(for: disk) {
+                let toName = switched.to.name(l)
+                text += l("\n\nThe handheld's system update channel will also switch to \(toName) at its next start.",
+                          "\n\n掌机下次开机时，系统更新通道也会同步切换为\(toName)。",
+                          "\n\n次回起動時に携帯機のシステム更新チャンネルも\(toName)へ切り替わります。",
+                          "\n\n掌機下次開機時，系統更新通道也會同步切換為\(toName)。")
+            } else if flash.selectedChannel == .dev {
+                text += l("\n\nThis is a Dev build for early testing. The handheld's system update channel will follow Dev at its next start.",
+                          "\n\n这是用于提前测试的开发版镜像。掌机下次开机时，系统更新通道将跟随开发版。",
+                          "\n\nこれは先行テスト向けの開発版です。次回起動時に携帯機のシステム更新チャンネルは開発版になります。",
+                          "\n\n這是用於提前測試的開發版映像檔。掌機下次開機時，系統更新通道將跟隨開發版。")
+            }
             if let mismatch = card.memoryVariantMismatch(for: disk) {
                 text += l("\n\nWarning: This card currently uses \(mismatch.card.displayName), while the selected image is \(mismatch.target.displayName). Writing the wrong memory variant will prevent the handheld from booting.",
                           "\n\n注意：这张卡当前为 \(mismatch.card.displayName)，所选镜像为 \(mismatch.target.displayName)。写入错误的内存版本会导致掌机无法开机。",
@@ -106,8 +121,17 @@ struct CardConfirmationAlert: View {
                           "\n\n注意：這張卡目前為 \(mismatch.card.displayName)，所選映像檔為 \(mismatch.target.displayName)。寫入錯誤的記憶體版本會導致掌機無法開機。")
             }
         case .erase:
+            let flash = model.flashModel!
             text = l("Everything on \(disk.bsdName), \(l.bytes(disk.size))\(volumes), is erased and cannot be recovered. macOS asks for an administrator password to write it.",
                      "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有数据都会被清除，无法恢复。写入时 macOS 会要求输入管理员密码。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)のデータはすべて消去され、復元できません。書き込み時にmacOSが管理者パスワードを求めます。", "\(disk.bsdName)（\(l.bytes(disk.size))）\(volumes)上的所有資料都會被清除，無法恢復。寫入時 macOS 會要求輸入管理員密碼。")
+            if case .cached(let board) = flash.source, flash.selectedChannel == .dev,
+               let tag = flash.installedImage(for: board, channel: .dev)?.releaseTag {
+                let chip = board.displayName
+                text += l("\n\nWrites Gizlet OS (\(chip)) Dev \(tag). The handheld will follow the Dev update channel until switched back to Stable.",
+                          "\n\n将写入质子 OS（\(chip)）开发版 \(tag)。开机后掌机将默认跟随开发版更新通道，可随时在设置中切回稳定版。",
+                          "\n\nGizlet OS (\(chip)) 開発版 \(tag) を書き込みます。起動後、携帯機は開発版チャンネルに従います（設定から安定版へ戻せます）。",
+                          "\n\n將寫入質子 OS（\(chip)）開發版 \(tag)。開機後掌機將預設跟隨開發版更新通道，可隨時在設定中切回穩定版。")
+            }
             if disk.volumeNames.contains("ROMS") {
                 text += l("\n\nThis looks like a stock ArkOS card; its games will be lost.", "\n\n这看起来是原厂 ArkOS 卡，上面的游戏会全部丢失。", "\n\n出荷時のArkOSカードと思われます。保存されているゲームは失われます。", "\n\n這看起來是原廠 ArkOS 卡，上面的遊戲會全部丟失。")
             }
@@ -491,6 +515,7 @@ struct CardPickView: View {
                 if card.showsPickSystemSection(for: disk) {
                     SwiftUI.Section(l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")) {
                         CardCachedBoardPicker()
+                        CardChannelPicker()
                         if let mismatch = card.memoryVariantMismatch(for: disk) {
                             Label(l("This card currently uses \(mismatch.card.displayName), while \(mismatch.target.displayName) is selected. Writing the wrong memory variant will prevent the handheld from booting.",
                                     "这张卡当前为 \(mismatch.card.displayName)，但当前选中的是 \(mismatch.target.displayName)。写入错误的内存版本会导致掌机无法开机。",
@@ -657,6 +682,7 @@ struct CardImageSection: View {
             switch flash.source {
             case .cached:
                 CardCachedBoardPicker()
+                CardChannelPicker()
                 if boards.isEmpty && flash.cardImageStatus == nil {
                     Text(l("No Gizlet OS image is on this Mac yet.", "这台 Mac 上还没有质子 OS 镜像。", "この Mac にはまだ Gizlet OS イメージがありません。", "這台 Mac 上還沒有質子 OS 映像檔。")).foregroundStyle(.secondary)
                 }
@@ -700,6 +726,34 @@ struct CardCachedBoardPicker: View {
                 }
             }
             .disabled(disabled || flash.isBusy)
+        }
+    }
+}
+
+/// Lets the user choose between the Stable and Dev release tracks for the chosen SoC image.
+struct CardChannelPicker: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    var disabled: Bool = false
+
+    var body: some View {
+        @Bindable var flash = model.flashModel!
+        VStack(alignment: .leading, spacing: 6) {
+            Picker(l("Channel", "版本通道", "チャンネル", "版本通道"), selection: $flash.selectedChannel) {
+                Text(OSReleaseChannel.stable.name(l)).tag(OSReleaseChannel.stable)
+                Text(OSReleaseChannel.dev.name(l)).tag(OSReleaseChannel.dev)
+            }
+            .pickerStyle(.segmented)
+            .disabled(disabled || flash.isBusy)
+            if flash.selectedChannel == .dev {
+                Label(l("Dev builds come from the latest main branch for early testing and may be unstable.",
+                        "开发版来自 main 分支最新构建，适合抢先体验与测试，可能存在不稳定问题。",
+                        "開発版は最新の main ブランチから自動ビルドされ、先行テスト向けのため不安定な場合があります。",
+                        "開發版來自 main 分支最新建置，適合搶先體驗與測試，可能存在不穩定問題。"),
+                      systemImage: "flask")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
         }
     }
 }
@@ -802,11 +856,15 @@ struct CardImageStatusView: View {
     var body: some View {
         let flash = model.flashModel!
         let board = flash.cardBoard
+        let channel = flash.selectedChannel
         let osName: String = {
+            let suffix = channel == .dev ? " · \(channel.name(l))" : ""
             guard let board else {
-                return l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")
+                return channel == .dev
+                    ? l("Gizlet OS (\(channel.name(l)))", "质子 OS（\(channel.name(l))）", "Gizlet OS (\(channel.name(l)))", "質子 OS（\(channel.name(l))）")
+                    : l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")
             }
-            let model = board.displayName
+            let model = "\(board.displayName)\(suffix)"
             return l("Gizlet OS (\(model))", "质子 OS（\(model)）", "Gizlet OS (\(model))", "質子 OS（\(model)）")
         }()
         switch flash.cardImageStatus {
@@ -823,7 +881,7 @@ struct CardImageStatusView: View {
                     Spacer()
                     if let board {
                         Button(l("Cancel", "取消", "キャンセル", "取消")) {
-                            flash.cancelDownload(board)
+                            flash.cancelDownload(board, channel: channel)
                         }
                         .controlSize(.small)
                     }
@@ -844,9 +902,9 @@ struct CardImageStatusView: View {
                 Spacer()
                 if let board {
                     Button(l("Download", "下载", "ダウンロード", "下載")) {
-                        Task { await flash.downloadSystem(board) }
+                        Task { await flash.downloadSystem(board, channel: channel) }
                     }
-                    .disabled(!flash.canDownload(board))
+                    .disabled(!flash.canDownload(board, channel: channel))
                 }
             }
         case .updateAvailable(let tag, let cached):
@@ -871,11 +929,22 @@ struct CardImageStatusView: View {
                     Button(cached != nil
                            ? l("Update to \(tag)", "更新到 \(tag)", "\(tag) に更新", "更新到 \(tag)")
                            : l("Download \(tag)", "下载 \(tag)", "\(tag) をダウンロード", "下載 \(tag)")) {
-                        Task { await flash.download(board) }
+                        Task { await flash.download(board, channel: channel) }
                     }
-                    .disabled(!flash.canDownload(board))
+                    .disabled(!flash.canDownload(board, channel: channel))
                 }
             }
+        case .devImagesUnavailable(let cached):
+            Label(cached.map { l("The latest Dev release has no card image yet; using \($0) from this Mac.",
+                                 "当前最新开发版暂未包含刷卡镜像；将使用本机已有的 \($0)。",
+                                 "最新の開発版にはまだカードイメージがありません。この Mac の \($0) を使います。",
+                                 "目前最新開發版暫未包含刷卡映像檔；將使用本機已有的 \($0)。") }
+                  ?? l("No Dev card image is published for this board yet. Switch to Stable or try again later.",
+                       "这个版型暂无可用的开发版刷卡镜像。可先切回稳定版或稍后重试。",
+                       "このボード向けの開発版カードイメージはまだ公開されていません。安定版に切り替えるか、後ほどお試しください。",
+                       "這個版型暫無可用的開發版刷卡映像檔。可先切回穩定版或稍後重試。"),
+                  systemImage: "info.circle")
+                .foregroundStyle(.secondary)
         case .offline(let cached, let reason):
             problem(cached.map { l("Offline: \(osName) \($0), downloaded earlier, is used. A newer one is looked for once the Gizlet site can be reached.", "离线：使用之前下载的\(osName) \($0)。能连上 Gizlet 网站时会再查询更新的版本。", "オフライン：以前ダウンロードした \(osName) \($0) を使います。Gizlet サイトに接続できるようになると、新しいものを確認します。", "離線：使用之前下載的\(osName) \($0)。能連上 Gizlet 網站時會再查詢更新的版本。") }
                     ?? l("No \(osName) image is on this Mac, and the Gizlet site cannot be reached to download one. Connect to the internet, then try again.", "这台 Mac 上没有\(osName)镜像，也连不上 Gizlet 网站下载。请连上网络后再试。", "この Mac に \(osName) イメージがなく、Gizlet サイトに接続できないためダウンロードもできません。インターネットに接続してから、もう一度お試しください。", "這台 Mac 上沒有\(osName)映像檔，也連不上 Gizlet 網站下載。請連上網路後再試。"),
@@ -1194,6 +1263,7 @@ struct CardAppsView: View {
                 }
                 if pending == nil {
                     CardCachedBoardPicker(disabled: card.isBusy)
+                    CardChannelPicker(disabled: card.isBusy)
                     if let mismatch = card.memoryVariantMismatch(for: session.disk) {
                         Label(l("This card currently uses \(mismatch.card.displayName), while \(mismatch.target.displayName) is selected. Writing the wrong memory variant will prevent the handheld from booting.",
                                 "这张卡当前为 \(mismatch.card.displayName)，但当前选中的是 \(mismatch.target.displayName)。写入错误的内存版本会导致掌机无法开机。",
@@ -1213,10 +1283,16 @@ struct CardAppsView: View {
                             let boardName = card.systemBoard()?.displayName
                             let baseName = boardName.map { l("Gizlet OS (\($0))", "质子 OS（\($0)）", "Gizlet OS (\($0))", "質子 OS（\($0)）") }
                                 ?? l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")
+                            let isDevTarget = OSReleaseVersion(to)?.isDev == true || (pending == nil && model.flashModel.selectedChannel == .dev)
                             let versionTitle = card.cardSystem == to || card.cardSystem == nil
                                 ? "\(baseName) \(to)"
                                 : "\(baseName) \(card.cardSystem ?? "") → \(to)"
-                            Text(versionTitle)
+                            HStack(spacing: 6) {
+                                Text(versionTitle)
+                                if isDevTarget {
+                                    CardTag(text: OSReleaseChannel.dev.name(l), color: .orange)
+                                }
+                            }
                             Text(systemCaption(pending: pending != nil, onCard: pending.map { card.tag(for: $0).state == .onCard } ?? false)).font(.caption).foregroundStyle(.secondary)
                             if pending == nil, case .downloading(_, _, let fraction) = model.flashModel.cardImageStatus {
                                 ProgressView(value: fraction).progressViewStyle(.linear).frame(maxWidth: 240)
@@ -1247,7 +1323,7 @@ struct CardAppsView: View {
                     // Show an in-place update/download button, failure retry, or offline notice under the row.
                     if pending == nil {
                         switch model.flashModel.cardImageStatus {
-                        case .updateAvailable, .systemBundleMissing, .failed, .offline:
+                        case .updateAvailable, .systemBundleMissing, .devImagesUnavailable, .failed, .offline:
                             CardImageStatusView()
                         default:
                             EmptyView()

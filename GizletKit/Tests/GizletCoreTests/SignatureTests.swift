@@ -329,8 +329,80 @@ import Testing
     @Test func comparesVersions() {
         #expect(ReleaseVersion("1.10.0")! > ReleaseVersion("1.9.9")!)
         #expect(ReleaseVersion("v0.1.0")?.tag == "v0.1.0")
-        for bad in ["1.0", "1.0.0.0", "01.0.0", "1.a.0", "", "1.0.0-beta"] {
+        for bad in ["1.0", "1.0.0.0", "01.0.0", "1.a.0", "", "1.0.0-beta", "1.0.0-dev.1"] {
             #expect(ReleaseVersion(bad) == nil, "\(bad)")
+        }
+        // OSReleaseVersion orders stable releases above their -dev.N prereleases, matching SemVer.
+        let ordered = ["v0.43.5", "v0.43.6-dev.2", "v0.43.6-dev.10", "v0.43.6", "v0.44.0-dev.1"]
+            .compactMap(OSReleaseVersion.init)
+        #expect(ordered.count == 5)
+        for index in 0..<(ordered.count - 1) {
+            #expect(ordered[index] < ordered[index + 1])
+        }
+        #expect(OSReleaseVersion("v0.43.6-dev.10")?.isDev == true)
+        #expect(OSReleaseVersion("v0.43.6-dev.10")?.tag == "v0.43.6-dev.10")
+        #expect(OSReleaseVersion("v0.43.6")?.isDev == false)
+        for bad in ["1.0", "v0.1.0-rc.1", "v0.1.0-dev.", "v0.1.0-dev.01", "v0.1.0-dev.a", ""] {
+            #expect(OSReleaseVersion(bad) == nil, "\(bad)")
+        }
+    }
+
+    @Test func validatesDevChannelManifestsAndSendsCDNRedirectHeader() async throws {
+        let devBytes = Data("dev card image".utf8)
+        let devTag = "v0.43.6-dev.12"
+        let devManifest = Data("""
+            {"schema_version":1,"tag":"\(devTag)","channel":"dev",
+             "boards":{"rockchip":{"rk3326":{"image":{"path":"soc/rockchip/rk3326/gizlet-os-rk3326.img.gz","sha256":"\(sha256(of: devBytes))","bytes":\(devBytes.count)}}}}}
+            """.utf8)
+        let (key, devSig) = try sshSign(devManifest, namespace: TrustedKeys.osReleaseNamespace)
+        let api = "https://gizlet.cc/api/v1/os/releases/latest"
+        let devAPI = api + "?channel=dev"
+        let devBase = "https://gizlet.cc/assets/releases/\(devTag)/"
+        let devImageURL = devBase + "soc/rockchip/rk3326/gizlet-os-rk3326.img.gz"
+        let session = StubProtocol.session([
+            devAPI: .init(status: 200, body: Data(#"{"tag":"\#(devTag)","manifest_url":"https://gizlet.io/assets/releases/\#(devTag)/manifest.json","signature_url":"https://gizlet.io/assets/releases/\#(devTag)/manifest.json.sig"}"#.utf8)),
+            devBase + "manifest.json": .init(status: 200, body: devManifest),
+            devBase + "manifest.json.sig": .init(status: 200, body: Data(devSig.utf8)),
+            devImageURL: .init(status: 200, body: devBytes),
+        ])
+        let feed = try OSReleaseFeed(latestURL: URL(string: api)!, key: key, session: session)
+        let loaded = try await feed.latestRelease(channel: .dev)
+        let rk = try #require(loaded.images[.rk3326])
+        #expect(rk.tag == devTag)
+        #expect(rk.image.absoluteString == devImageURL)
+        // Download on gizlet.cc sends X-Gizlet-Download-Redirect: 1 for -dev.N tags too.
+        let file = try temporaryDirectory().appendingPathComponent(rk.fileName)
+        try await Downloader(session: session).download(rk.image, to: file, size: rk.bytes, sha256: rk.sha256)
+        #expect(try Data(contentsOf: file) == devBytes)
+        for url in [devBase + "manifest.json", devBase + "manifest.json.sig", devImageURL] {
+            let req = try #require(StubProtocol.requests.last { $0.url?.absoluteString == url })
+            #expect(req.value(forHTTPHeaderField: "X-Gizlet-Download-Redirect") == "1")
+        }
+
+        // Stable channel refuses dev manifests; dev rejects unlabelled dev manifests and accepts stable manifests right after a release.
+        #expect(throws: FlashError.self) {
+            try feed.images(manifest: devManifest, signature: devSig, base: URL(string: devBase)!, channel: .stable)
+        }
+        let unlabelledDev = Data("""
+            {"schema_version":1,"tag":"\(devTag)",
+             "boards":{"rockchip":{"rk3326":{"image":{"path":"soc/rockchip/rk3326/gizlet-os-rk3326.img.gz","sha256":"\(sha256(of: devBytes))","bytes":\(devBytes.count)}}}}}
+            """.utf8)
+        let (k2, s2) = try sshSign(unlabelledDev, namespace: TrustedKeys.osReleaseNamespace)
+        #expect(throws: FlashError.self) {
+            try OSReleaseFeed(key: k2).images(manifest: unlabelledDev, signature: s2, base: URL(string: devBase)!, channel: .dev)
+        }
+        // Right after a stable release ships, ?channel=dev returns the stable vX.Y.Z manifest without a channel field.
+        let stableManifest = Self.osManifest(tag: "v0.43.6")
+        let (k3, s3) = try sshSign(stableManifest, namespace: TrustedKeys.osReleaseNamespace)
+        let devStable = try OSReleaseFeed(key: k3).images(manifest: stableManifest, signature: s3, base: URL(string: "https://gizlet.io/assets/releases/v0.43.6/")!, channel: .dev)
+        #expect(devStable[.r36s]?.tag == "v0.43.6")
+        // Legacy dev manifest without boards returns empty map gracefully on dev, and fails on stable.
+        let noBoardsDev = Data(#"{"schema_version":1,"tag":"v0.43.6-dev.1","channel":"dev"}"#.utf8)
+        let (k4, s4) = try sshSign(noBoardsDev, namespace: TrustedKeys.osReleaseNamespace)
+        let empty = try OSReleaseFeed(key: k4).images(manifest: noBoardsDev, signature: s4, base: URL(string: "https://gizlet.io/assets/releases/v0.43.6-dev.1/")!, channel: .dev)
+        #expect(empty.isEmpty)
+        #expect(throws: FlashError.self) {
+            try OSReleaseFeed(key: k4).images(manifest: noBoardsDev, signature: s4, base: URL(string: "https://gizlet.io/assets/releases/v0.43.6-dev.1/")!, channel: .stable)
         }
     }
 

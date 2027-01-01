@@ -382,6 +382,14 @@ import Testing
         #expect(CardImagePlan.decide(cached: nil, cachedHasSystem: false, newest: nil) == .offline(cached: nil))
         #expect(CardImagePlan.decide(cached: "v0.5.0", cachedHasSystem: true, newest: "latest") == .offline(cached: "v0.5.0"))
     }
+
+    @Test func ordersDevBuildNumbersAndStableTransitions() {
+        #expect(CardImagePlan.decide(cached: "v0.43.6-dev.2", cachedHasSystem: true, newest: "v0.43.6-dev.10") == .downloadImage("v0.43.6-dev.10"))
+        #expect(CardImagePlan.decide(cached: "v0.43.6-dev.10", cachedHasSystem: true, newest: "v0.43.6-dev.10") == .current("v0.43.6-dev.10"))
+        #expect(CardImagePlan.decide(cached: "v0.43.6-dev.10", cachedHasSystem: false, newest: "v0.43.6-dev.10") == .downloadSystem("v0.43.6-dev.10"))
+        #expect(CardImagePlan.decide(cached: "v0.43.6-dev.10", cachedHasSystem: true, newest: "v0.43.6") == .downloadImage("v0.43.6"))
+        #expect(CardImagePlan.decide(cached: "v0.43.6", cachedHasSystem: true, newest: "v0.43.6-dev.10") == .current("v0.43.6"))
+    }
 }
 
 @Suite struct CardChangeTagTests {

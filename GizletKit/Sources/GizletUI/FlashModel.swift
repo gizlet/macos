@@ -23,18 +23,24 @@ public final class FlashModel {
     public private(set) var disks: [DiskInfo] = []
     public private(set) var protected: Set<String> = []
     private let imagesRoot: URL
-    private var library: OSImageCache
+    private let devImagesRoot: URL
+    private var libraries: [OSReleaseChannel: OSImageCache]
     let bundles: OSBundleCache
     /// The session images and system updates download with; tests give their own.
     var session: URLSession = GizletHTTP.session {
-        didSet { library = OSImageCache(root: imagesRoot, session: session) }
+        didSet {
+            libraries = [
+                .stable: OSImageCache(root: imagesRoot, session: session),
+                .dev: OSImageCache(root: devImagesRoot, session: session),
+            ]
+        }
     }
     /// Makes the release feed of a site; tests give one with their own key and session.
     var makeFeed: (GizletSite) throws -> OSReleaseFeed = { try OSReleaseFeed(site: $0) }
-    private(set) var releases: [OSBoard: OSImageRelease] = [:]
-    /// The newest release's offline system update, when its manifest has one.
-    private(set) var latestSystem: OSSystemBundle?
-    private(set) var installed: [OSBoard: PreparedImage]
+    private(set) var releasesByChannel: [OSReleaseChannel: [OSBoard: OSImageRelease]] = [.stable: [:], .dev: [:]]
+    /// The newest release's offline system update per channel, when its manifest has one.
+    private(set) var latestSystems: [OSReleaseChannel: OSSystemBundle] = [:]
+    private(set) var installedByChannel: [OSReleaseChannel: [OSBoard: PreparedImage]]
     struct Transfer {
         var phase: PreparePhase = .downloading
         var fraction: Double?
@@ -43,13 +49,24 @@ public final class FlashModel {
         /// Whether it is the release's Runtime and Launcher, which come after its image.
         var system = false
     }
-    private(set) var transfers: [OSBoard: Transfer] = [:]
-    private(set) var downloadErrors: [OSBoard: String] = [:]
-    private(set) var lastReleaseCheck: Date?
-    public private(set) var releaseError: String?
+    private(set) var transfersByTrack: [OSImageTrack: Transfer] = [:]
+    private(set) var downloadErrorsByTrack: [OSImageTrack: String] = [:]
+    private(set) var lastReleaseChecks: [OSReleaseChannel: Date] = [:]
+    private(set) var releaseErrors: [OSReleaseChannel: String] = [:]
     public var isCheckingRelease: Bool { releaseCheck != nil }
     public private(set) var prepared: PreparedImage?
     private var updatingSourceInternally = false
+    private var updatingChannelInternally = false
+    public var selectedChannel: OSReleaseChannel = .stable {
+        didSet {
+            if selectedChannel != oldValue {
+                prepared = nil
+                if !updatingChannelInternally {
+                    app.cardModel?.channelDidChange()
+                }
+            }
+        }
+    }
     public var source = Source.cached(.rk3326) {
         didSet {
             if source != oldValue {
@@ -66,6 +83,70 @@ public final class FlashModel {
         defer { updatingSourceInternally = false }
         source = newSource
     }
+
+    func setChannelInternally(_ newChannel: OSReleaseChannel) {
+        updatingChannelInternally = true
+        defer { updatingChannelInternally = false }
+        selectedChannel = newChannel
+    }
+
+    // Active-channel projections (preserve existing callers and tests).
+    var releases: [OSBoard: OSImageRelease] { releases(for: selectedChannel) }
+    var latestSystem: OSSystemBundle? { latestSystems[.stable] }
+    var installed: [OSBoard: PreparedImage] { installed(for: selectedChannel) }
+    var transfers: [OSBoard: Transfer] {
+        var result: [OSBoard: Transfer] = [:]
+        for (track, transfer) in transfersByTrack where track.channel == selectedChannel {
+            result[track.board] = transfer
+        }
+        return result
+    }
+    var downloadErrors: [OSBoard: String] {
+        var result: [OSBoard: String] = [:]
+        for (track, error) in downloadErrorsByTrack where track.channel == selectedChannel {
+            result[track.board] = error
+        }
+        return result
+    }
+    var lastReleaseCheck: Date? { lastReleaseChecks[selectedChannel] ?? lastReleaseChecks[.stable] }
+    public var releaseError: String? { releaseErrors[selectedChannel] }
+
+    func releases(for channel: OSReleaseChannel) -> [OSBoard: OSImageRelease] {
+        releasesByChannel[channel] ?? [:]
+    }
+
+    func latestSystem(for channel: OSReleaseChannel) -> OSSystemBundle? {
+        latestSystems[channel]
+    }
+
+    func installed(for channel: OSReleaseChannel) -> [OSBoard: PreparedImage] {
+        installedByChannel[channel] ?? [:]
+    }
+
+    func transfer(for board: OSBoard, channel: OSReleaseChannel) -> Transfer? {
+        transfersByTrack[OSImageTrack(board: board, channel: channel)]
+    }
+
+    func downloadError(for board: OSBoard, channel: OSReleaseChannel) -> String? {
+        downloadErrorsByTrack[OSImageTrack(board: board, channel: channel)]
+    }
+
+    func releaseError(for channel: OSReleaseChannel) -> String? {
+        releaseErrors[channel]
+    }
+
+    func lastReleaseCheck(for channel: OSReleaseChannel) -> Date? {
+        lastReleaseChecks[channel]
+    }
+
+    /// True when the remote Dev release for `board` currently resolves to the same tag as Stable
+    /// (for example right after a stable tag ships on `main` before the next dev commit builds).
+    func devMatchesStable(for board: OSBoard) -> Bool {
+        guard let devTag = releasesByChannel[.dev]?[board]?.tag,
+              let stableTag = releasesByChannel[.stable]?[board]?.tag else { return false }
+        return devTag == stableTag
+    }
+
     /// The boot partition `features` of each image read, by SHA-256.
     private var cachedFeatures: [String: Set<String>] = [:]
     /// Optional hook for tests to observe or suspend while reading image `features`.
@@ -76,28 +157,36 @@ public final class FlashModel {
     private var started = false
     private var releaseCheck: Task<Void, Never>?
     private var releaseCheckManual = false
-    /// The last background OS release check error written to the log, to suppress 2-minute duplicates.
-    private var downloadTasks: [OSBoard: Task<Void, Never>] = [:]
-    private var lastLoggedReleaseError: String?
+    /// The last background OS release check error written to the log per channel, to suppress duplicates.
+    private var downloadTasksByTrack: [OSImageTrack: Task<Void, Never>] = [:]
+    private var lastLoggedReleaseErrors: [OSReleaseChannel: String] = [:]
     /// The TF Card page's metadata check for its newest release, while it runs.
     private var cardImageRefresh: Task<Void, Never>?
     /// The board `cardImageRefresh` is currently checking (`nil` while resolving the feed).
     private var cardImageRefreshBoard: OSBoard?
     /// Boards with a queued `refreshCardImage` waiting behind an active refresh (`nil` when no board was resolved yet).
     private var queuedRefreshBoards: [OSBoard?: Int] = [:]
-    /// The board the last `runCardImageRefresh` checked.
-    private var lastRefreshedBoard: OSBoard?
+    /// The `(board, channel)` pair the last `runCardImageRefresh` checked.
+    private var lastRefreshedTrack: OSImageTrack?
     private var siteGeneration = 0
     let allowDiskImages = ProcessInfo.processInfo.environment["GIZLET_ALLOW_DISK_IMAGES"] == "1"
 
     init(app: AppModel) {
         self.app = app
         imagesRoot = app.root.launcher.appendingPathComponent("os-images")
-        let library = OSImageCache(root: imagesRoot)
-        self.library = library
+        devImagesRoot = app.root.launcher.appendingPathComponent("os-images-dev")
+        let stableLib = OSImageCache(root: imagesRoot)
+        let devLib = OSImageCache(root: devImagesRoot)
+        libraries = [.stable: stableLib, .dev: devLib]
         bundles = OSBundleCache(root: app.root.launcher.appendingPathComponent("os-bundles"))
-        installed = library.installed()
-        if let first = OSBoard.sort(installed.keys).first { source = .cached(first) }
+        let stableInstalled = stableLib.installed()
+        let devInstalled = devLib.installed()
+        installedByChannel = [.stable: stableInstalled, .dev: devInstalled]
+        if let first = OSBoard.sort(stableInstalled.keys).first {
+            source = .cached(first)
+        } else if let first = OSBoard.sort(devInstalled.keys).first {
+            source = .cached(first)
+        }
     }
 
     var cache: URL {
@@ -122,11 +211,11 @@ public final class FlashModel {
         releaseCheck?.cancel()
         releaseCheck = nil
         releaseCheckManual = false
-        lastLoggedReleaseError = nil
-        releases = [:]
-        latestSystem = nil
-        lastReleaseCheck = nil
-        releaseError = nil
+        lastLoggedReleaseErrors = [:]
+        releasesByChannel = [.stable: [:], .dev: [:]]
+        latestSystems = [:]
+        lastReleaseChecks = [:]
+        releaseErrors = [:]
         Task { await loadRelease() }
     }
 
@@ -152,11 +241,65 @@ public final class FlashModel {
                     releaseCheckManual = false
                 }
             }
+            let feed: OSReleaseFeed
             do {
-                let loaded = try await makeFeed(site).latestRelease()
+                feed = try makeFeed(site)
+            } catch {
                 guard !Task.isCancelled, siteGeneration == generation else { return }
-                releases = loaded.images
-                latestSystem = loaded.system
+                let summary = LauncherLog.formatError(error)
+                let described = app.l.describe(error)
+                for channel in OSReleaseChannel.allCases {
+                    let label = channel == .dev ? "Gizlet OS (dev)" : "Gizlet OS"
+                    if releaseCheckManual || summary != lastLoggedReleaseErrors[channel] {
+                        lastLoggedReleaseErrors[channel] = summary
+                        app.log.record("Could not check for \(label) updates: \(summary)")
+                    }
+                    releaseErrors[channel] = described
+                }
+                return
+            }
+
+            async let stableResult: Result<(images: [OSBoard: OSImageRelease], system: OSSystemBundle?), Error> = {
+                do { return .success(try await feed.latestRelease(channel: .stable)) }
+                catch { return .failure(error) }
+            }()
+            async let devResult: Result<(images: [OSBoard: OSImageRelease], system: OSSystemBundle?), Error> = {
+                do { return .success(try await feed.latestRelease(channel: .dev)) }
+                catch { return .failure(error) }
+            }()
+
+            let results: [(OSReleaseChannel, Result<(images: [OSBoard: OSImageRelease], system: OSSystemBundle?), Error>)] = [
+                (.stable, await stableResult),
+                (.dev, await devResult),
+            ]
+            guard !Task.isCancelled, siteGeneration == generation else { return }
+            let now = Date()
+            var anySucceeded = false
+            for (channel, result) in results {
+                let label = channel == .dev ? "Gizlet OS (dev)" : "Gizlet OS"
+                switch result {
+                case .success(let loaded):
+                    anySucceeded = true
+                    releasesByChannel[channel] = loaded.images
+                    latestSystems[channel] = loaded.system
+                    lastReleaseChecks[channel] = now
+                    releaseErrors[channel] = nil
+                    if lastLoggedReleaseErrors[channel] != nil {
+                        lastLoggedReleaseErrors[channel] = nil
+                        app.log.record("\(label) update check recovered.")
+                    }
+                case .failure(is CancellationError):
+                    break
+                case .failure(let error):
+                    let summary = LauncherLog.formatError(error)
+                    if releaseCheckManual || summary != lastLoggedReleaseErrors[channel] {
+                        lastLoggedReleaseErrors[channel] = summary
+                        app.log.record("Could not check for \(label) updates: \(summary)")
+                    }
+                    releaseErrors[channel] = app.l.describe(error)
+                }
+            }
+            if anySucceeded {
                 app.cardModel?.applyDeferredDefaultBoardIfAvailable()
                 if case .cached(let chosen) = source, releases[chosen] == nil {
                     let resolved = resolveBoard(for: chosen)
@@ -166,21 +309,6 @@ public final class FlashModel {
                         setSourceInternally(.cached(preferred))
                     }
                 }
-                lastReleaseCheck = Date()
-                releaseError = nil
-                if lastLoggedReleaseError != nil {
-                    lastLoggedReleaseError = nil
-                    app.log.record("Gizlet OS update check recovered.")
-                }
-            } catch is CancellationError {
-            } catch {
-                guard !Task.isCancelled, siteGeneration == generation else { return }
-                let summary = LauncherLog.formatError(error)
-                if releaseCheckManual || summary != lastLoggedReleaseError {
-                    lastLoggedReleaseError = summary
-                    app.log.record("Could not check for Gizlet OS updates: \(summary)")
-                }
-                releaseError = app.l.describe(error)
             }
         }
         releaseCheck = check
@@ -188,19 +316,52 @@ public final class FlashModel {
     }
 
     var boards: [OSBoard] {
-        OSBoard.sort(Set(installed.keys).union(releases.keys).union(transfers.keys))
+        var all = Set<OSBoard>()
+        for channel in OSReleaseChannel.allCases {
+            all.formUnion(installed(for: channel).keys)
+            all.formUnion(releases(for: channel).keys)
+        }
+        for track in transfersByTrack.keys {
+            all.insert(track.board)
+        }
+        return OSBoard.sort(all)
     }
 
-    /// The boards Erase and Write offers: every board in the latest release (plus any
-    /// cached board whose SoC is not covered by the release); offline, the newest cached
-    /// image per canonical SoC.
+    /// Boards displayed in the chip-first Updates page: chips with at least one cached image
+    /// (Stable or Dev) first, then uncached chips, preserving RK3326-first tie-breaker order.
+    var updatesBoards: [OSBoard] {
+        let all = boards
+        let cached = all.filter { hasAnyCachedImage(for: $0) }
+        let uncached = all.filter { !hasAnyCachedImage(for: $0) }
+        return cached + uncached
+    }
+
+    func hasAnyCachedImage(for board: OSBoard) -> Bool {
+        installedByChannel[.stable]?[board] != nil || installedByChannel[.dev]?[board] != nil
+    }
+
+    /// The boards Erase and Write / TF Card pickers offer: every board in the latest releases
+    /// (plus any cached board whose SoC is not covered by the release); offline, the newest
+    /// cached image per canonical SoC across tracks.
     public var eraseBoards: [OSBoard] {
-        if releases.isEmpty {
-            let byCanonical = Dictionary(grouping: installed.keys, by: \.canonical)
+        let primaryReleases = releases(for: selectedChannel)
+        let otherChannel: OSReleaseChannel = selectedChannel == .stable ? .dev : .stable
+        let secondaryReleases = releases(for: otherChannel)
+        let allReleaseBoards: Set<OSBoard> = {
+            var set = Set(primaryReleases.keys)
+            let primaryCanonicals = Set(set.map(\.canonical))
+            for board in secondaryReleases.keys where !primaryCanonicals.contains(board.canonical) {
+                set.insert(board)
+            }
+            return set
+        }()
+        let allInstalled = Set(installed(for: selectedChannel).keys).union(installed(for: otherChannel).keys)
+        if allReleaseBoards.isEmpty {
+            let byCanonical = Dictionary(grouping: allInstalled, by: \.canonical)
             let newestPerSoC = byCanonical.values.compactMap { group in
                 group.max { lhs, rhs in
-                    let lv = installed[lhs]?.releaseTag.flatMap(ReleaseVersion.init)
-                    let rv = installed[rhs]?.releaseTag.flatMap(ReleaseVersion.init)
+                    let lv = (installed(for: selectedChannel)[lhs] ?? installed(for: otherChannel)[lhs])?.releaseTag.flatMap(OSReleaseVersion.init)
+                    let rv = (installed(for: selectedChannel)[rhs] ?? installed(for: otherChannel)[rhs])?.releaseTag.flatMap(OSReleaseVersion.init)
                     switch (lv, rv) {
                     case let (a?, b?): return a < b
                     case (nil, _?): return true
@@ -211,19 +372,20 @@ public final class FlashModel {
             }
             return OSBoard.sort(newestPerSoC)
         }
-        let releaseCanonicals = Set(releases.keys.map(\.canonical))
-        let extraCached = installed.keys.filter { !releaseCanonicals.contains($0.canonical) }
-        return OSBoard.sort(Set(releases.keys).union(extraCached))
+        let releaseCanonicals = Set(allReleaseBoards.map(\.canonical))
+        let extraCached = allInstalled.filter { !releaseCanonicals.contains($0.canonical) }
+        return OSBoard.sort(allReleaseBoards.union(extraCached))
     }
 
-    /// The best cached image compatible with `board`: prefers `board` itself, then falls back
-    /// to compatible legacy aliases (e.g. `gameconsole/r36` / `gameconsole/r36s` for
-    /// `rockchip/rk3326`), newest version first. Never crosses to a different SoC.
-    public func installedImage(for board: OSBoard) -> PreparedImage? {
-        if let exact = installed[board] { return exact }
-        return board.compatibleBoards.compactMap { candidate -> (PreparedImage, ReleaseVersion?)? in
-            guard let image = installed[candidate] else { return nil }
-            return (image, image.releaseTag.flatMap(ReleaseVersion.init))
+    /// The best cached image compatible with `board` on `channel`: prefers `board` itself,
+    /// then falls back to compatible legacy aliases (e.g. `gameconsole/r36` / `gameconsole/r36s`
+    /// for `rockchip/rk3326`), newest version first. Never crosses to a different SoC or channel.
+    public func installedImage(for board: OSBoard, channel: OSReleaseChannel) -> PreparedImage? {
+        let map = installed(for: channel)
+        if let exact = map[board] { return exact }
+        return board.compatibleBoards.compactMap { candidate -> (PreparedImage, OSReleaseVersion?)? in
+            guard let image = map[candidate] else { return nil }
+            return (image, image.releaseTag.flatMap(OSReleaseVersion.init))
         }.max { lhs, rhs in
             switch (lhs.1, rhs.1) {
             case let (a?, b?): return a < b
@@ -234,17 +396,28 @@ public final class FlashModel {
         }?.0
     }
 
+    public func installedImage(for board: OSBoard) -> PreparedImage? {
+        installedImage(for: board, channel: selectedChannel)
+    }
+
     /// Maps a detected card SoC (e.g. `rockchip/rk3326`, `allwinner/h700`, `allwinner/a133`)
-    /// to the concrete board key in `releases` or `installed`, handling legacy RK3326 names
-    /// (`gameconsole/r36`, `gameconsole/r36s`) without ever crossing to a different SoC.
-    public func resolveBoard(for detected: OSBoard) -> OSBoard {
+    /// to the concrete board key in `releases` or `installed` on `channel`, handling legacy
+    /// RK3326 names (`gameconsole/r36`, `gameconsole/r36s`) without crossing to a different SoC.
+    public func resolveBoard(for detected: OSBoard, channel: OSReleaseChannel) -> OSBoard {
         let candidates = detected.compatibleBoards
-        for candidate in candidates where releases[candidate] != nil {
+        let rel = releases(for: channel)
+        for candidate in candidates where rel[candidate] != nil {
             return candidate
         }
-        let cached = candidates.compactMap { candidate -> (OSBoard, ReleaseVersion?)? in
-            guard let image = installed[candidate] else { return nil }
-            return (candidate, image.releaseTag.flatMap(ReleaseVersion.init))
+        let otherChannel: OSReleaseChannel = channel == .stable ? .dev : .stable
+        let otherRel = releases(for: otherChannel)
+        for candidate in candidates where otherRel[candidate] != nil {
+            return candidate
+        }
+        let map = installed(for: channel)
+        let cached = candidates.compactMap { candidate -> (OSBoard, OSReleaseVersion?)? in
+            guard let image = map[candidate] else { return nil }
+            return (candidate, image.releaseTag.flatMap(OSReleaseVersion.init))
         }
         if let best = cached.max(by: { lhs, rhs in
             switch (lhs.1, rhs.1) {
@@ -259,136 +432,170 @@ public final class FlashModel {
         return detected
     }
 
-    func availableImage(for board: OSBoard) -> OSImageRelease? {
-        guard let remote = releases[board], let version = ReleaseVersion(remote.tag) else { return nil }
-        if let tag = installed[board]?.releaseTag, let local = ReleaseVersion(tag), version <= local { return nil }
+    public func resolveBoard(for detected: OSBoard) -> OSBoard {
+        resolveBoard(for: detected, channel: selectedChannel)
+    }
+
+    func availableImage(for board: OSBoard, channel: OSReleaseChannel) -> OSImageRelease? {
+        guard let remote = releases(for: channel)[board], let version = OSReleaseVersion(remote.tag) else { return nil }
+        if let tag = installed(for: channel)[board]?.releaseTag, let local = OSReleaseVersion(tag), version <= local { return nil }
         return remote
     }
 
+    func availableImage(for board: OSBoard) -> OSImageRelease? {
+        availableImage(for: board, channel: selectedChannel)
+    }
+
+    func canDownload(_ board: OSBoard, channel: OSReleaseChannel) -> Bool {
+        let track = OSImageTrack(board: board, channel: channel)
+        let busyOnThisTrack = isBusy && selectedChannel == channel && source == .cached(board)
+        return transfersByTrack[track] == nil && !busyOnThisTrack && !isProtectedForPendingUpdate(board, channel: channel)
+    }
+
     func canDownload(_ board: OSBoard) -> Bool {
-        // A pending system update writes the downloaded image: it is never replaced under it.
-        transfers[board] == nil && (source != .cached(board) || !isBusy)
-            && !isProtectedForPendingUpdate(board)
+        canDownload(board, channel: selectedChannel)
+    }
+
+    func isProtectedForPendingUpdate(_ board: OSBoard, channel: OSReleaseChannel) -> Bool {
+        guard let pending = app.cardModel?.pendingSystemImage else { return false }
+        return installed(for: channel)[board] == pending
     }
 
     func isProtectedForPendingUpdate(_ board: OSBoard) -> Bool {
-        guard let pending = app.cardModel?.pendingSystemImage else { return false }
-        return installed[board] == pending
+        isProtectedForPendingUpdate(board, channel: selectedChannel)
+    }
+
+    func canDelete(_ board: OSBoard, channel: OSReleaseChannel) -> Bool {
+        let track = OSImageTrack(board: board, channel: channel)
+        return installed(for: channel)[board] != nil && transfersByTrack[track] == nil
+            && !isBusy && !isProtectedForPendingUpdate(board, channel: channel)
     }
 
     func canDelete(_ board: OSBoard) -> Bool {
-        installed[board] != nil && transfers[board] == nil && !isBusy && !isProtectedForPendingUpdate(board)
+        canDelete(board, channel: selectedChannel)
     }
 
-    /// Removes the board's cached image (and any unused system update bundles when no transfer is active).
-    func deleteImage(_ board: OSBoard) throws {
-        guard canDelete(board) else { return }
-        let removedTag = installed[board]?.releaseTag
+    /// Removes the board's cached image on `channel` (and any unused system update bundles when no transfer is active).
+    func deleteImage(_ board: OSBoard, channel: OSReleaseChannel? = nil) throws {
+        let targetChannel = channel ?? selectedChannel
+        guard canDelete(board, channel: targetChannel), let library = libraries[targetChannel] else { return }
+        let removedTag = installed(for: targetChannel)[board]?.releaseTag
+        let track = OSImageTrack(board: board, channel: targetChannel)
         try library.remove(board)
-        installed[board] = nil
-        downloadErrors[board] = nil
-        if source == .cached(board) {
+        installedByChannel[targetChannel, default: [:]][board] = nil
+        downloadErrorsByTrack[track] = nil
+        if targetChannel == selectedChannel && source == .cached(board) {
             prepared = nil
-            if let next = OSBoard.sort(installed.keys).first {
+            if let next = OSBoard.sort(installed(for: targetChannel).keys).first {
                 setSourceInternally(.cached(next))
-            } else if let next = OSBoard.sort(releases.keys).first {
+            } else if let next = OSBoard.sort(releases(for: targetChannel).keys).first {
                 setSourceInternally(.cached(next))
             }
         }
-        app.log.record("Deleted cached Gizlet OS image for \(board.id) (\(removedTag ?? "unknown")).")
-        if transfers.isEmpty {
+        app.log.record("Deleted cached Gizlet OS (\(targetChannel.rawValue)) image for \(board.id) (\(removedTag ?? "unknown")).")
+        if transfersByTrack.isEmpty {
             // Prune synchronously on MainActor so `keptBundleTags` cannot go stale if a new download starts immediately after.
             bundles.pruneUnused(keeping: keptBundleTags)
         }
     }
 
-    /// Cancels an active image or system update download for `board`.
-    func cancelDownload(_ board: OSBoard) {
-        downloadTasks[board]?.cancel()
+    /// Cancels an active image or system update download for `(board, channel)`.
+    func cancelDownload(_ board: OSBoard, channel: OSReleaseChannel? = nil) {
+        let track = OSImageTrack(board: board, channel: channel ?? selectedChannel)
+        downloadTasksByTrack[track]?.cancel()
     }
 
-    /// Retries a failed download for `board` in place (image, missing system update, or release check).
-    func retryCardImageDownload(for board: OSBoard) async {
-        if availableImage(for: board) != nil {
-            await download(board)
-        } else if installed[board] != nil {
-            await downloadSystem(board)
+    /// Retries a failed download for `(board, channel)` in place (image, missing system update, or release check).
+    func retryCardImageDownload(for board: OSBoard, channel: OSReleaseChannel? = nil) async {
+        let targetChannel = channel ?? selectedChannel
+        if availableImage(for: board, channel: targetChannel) != nil {
+            await download(board, channel: targetChannel)
+        } else if installed(for: targetChannel)[board] != nil {
+            await downloadSystem(board, channel: targetChannel)
         } else {
             await loadRelease(manual: true)
         }
     }
 
-    /// Downloads the board's newest image and its release's offline system update in place.
-    func download(_ board: OSBoard) async {
-        if let existing = downloadTasks[board] {
+    /// Downloads the board's newest image on `channel` and its release's offline system update in place.
+    func download(_ board: OSBoard, channel: OSReleaseChannel? = nil) async {
+        let targetChannel = channel ?? selectedChannel
+        let track = OSImageTrack(board: board, channel: targetChannel)
+        if let existing = downloadTasksByTrack[track] {
             await existing.value
             return
         }
-        guard canDownload(board), let release = availableImage(for: board) else { return }
+        guard canDownload(board, channel: targetChannel),
+              let release = availableImage(for: board, channel: targetChannel),
+              let library = libraries[targetChannel] else { return }
         let sourceAtStart = source
-        transfers[board] = Transfer(tag: release.tag)
-        downloadErrors[board] = nil
+        let channelAtStart = selectedChannel
+        transfersByTrack[track] = Transfer(tag: release.tag)
+        downloadErrorsByTrack[track] = nil
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.transfers[board] = nil
-                self.downloadTasks[board] = nil
+                self.transfersByTrack[track] = nil
+                self.downloadTasksByTrack[track] = nil
             }
             do {
-                let image = try await self.library.install(release, for: board, previousDownloads: self.cache) { phase, done, total in
+                let previousDownloads: URL? = targetChannel == .stable ? self.cache : nil
+                let image = try await library.install(release, for: board, previousDownloads: previousDownloads) { [weak self] phase, done, total in
                     let fraction = total.flatMap { $0 > 0 ? Double(done) / Double($0) : nil }
                     Task { @MainActor [weak self] in
-                        guard self?.transfers[board]?.system == false else { return }
-                        self?.transfers[board]?.phase = phase
-                        self?.transfers[board]?.fraction = fraction
+                        guard self?.transfersByTrack[track]?.system == false else { return }
+                        self?.transfersByTrack[track]?.phase = phase
+                        self?.transfersByTrack[track]?.fraction = fraction
                     }
                 }
-                let wasEmpty = self.installed.isEmpty
-                self.installed[board] = image
-                // Switch source to the newly downloaded board when:
-                // 1. This is the first cached image and the user did not change the picker while downloading.
-                // 2. The user's unchanged legacy alias (e.g. gameconsole/r36) was renamed to this board
-                //    (e.g. rockchip/rk3326) in the latest release.
-                // 3. The chosen board is absent from both the current release and local cache.
-                if case .cached(let chosen) = self.source, chosen != board {
-                    let firstImage = wasEmpty && self.source == sourceAtStart
-                    let renamedReplacement = self.source == sourceAtStart && chosen.compatibleBoards.contains(board) && self.releases[chosen] == nil
-                    let chosenUnavailable = self.releases[chosen] == nil && self.installedImage(for: chosen) == nil
+                let wasEmpty = self.installed(for: targetChannel).isEmpty
+                self.installedByChannel[targetChannel, default: [:]][board] = image
+                if targetChannel == self.selectedChannel, case .cached(let chosen) = self.source, chosen != board {
+                    let firstImage = wasEmpty && self.source == sourceAtStart && self.selectedChannel == channelAtStart
+                    let renamedReplacement = self.source == sourceAtStart && self.selectedChannel == channelAtStart
+                        && chosen.compatibleBoards.contains(board) && self.releases(for: targetChannel)[chosen] == nil
+                    let chosenUnavailable = self.releases(for: targetChannel)[chosen] == nil && self.installedImage(for: chosen, channel: targetChannel) == nil
                     if firstImage || renamedReplacement || chosenUnavailable {
                         self.setSourceInternally(.cached(board))
                     }
                 }
-                if self.source == .cached(board) { self.prepared = nil }
-                if let system = self.latestSystem, system.tag == release.tag {
+                if targetChannel == self.selectedChannel && self.source == .cached(board) { self.prepared = nil }
+                if let system = self.latestSystems[targetChannel], system.tag == release.tag {
                     try Task.checkCancellation()
-                    try await self.installSystem(system, for: board)
+                    try await self.installSystem(system, for: board, channel: targetChannel)
                 }
             } catch let error where error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
-                self.library.removeIncoming(board)
-                self.downloadErrors[board] = nil
-                self.app.log.record("Cancelled download of Gizlet OS \(release.tag) for \(board.id).")
+                library.removeIncoming(board)
+                self.downloadErrorsByTrack[track] = nil
+                self.app.log.record("Cancelled download of Gizlet OS (\(targetChannel.rawValue)) \(release.tag) for \(board.id).")
             } catch {
-                self.downloadErrors[board] = self.app.l.describe(error)
-                self.app.log.record("Could not cache \(board.id) \(release.tag)", error: error)
+                self.downloadErrorsByTrack[track] = self.app.l.describe(error)
+                self.app.log.record("Could not cache \(board.id) (\(targetChannel.rawValue)) \(release.tag)", error: error)
             }
         }
-        downloadTasks[board] = task
+        downloadTasksByTrack[track] = task
         await task.value
     }
 
-    /// The releases of the cached images, and of a system update a pending card change copies, whose bundles are kept.
+    /// The releases of all cached images across Stable and Dev, plus any pending card system updates, whose bundles are kept.
     private var keptBundleTags: Set<String> {
-        Set(installed.values.compactMap(\.releaseTag)).union(app.cardModel?.protectedSystemTags ?? [])
+        var tags = Set<String>()
+        for map in installedByChannel.values {
+            tags.formUnion(map.values.compactMap(\.releaseTag))
+        }
+        tags.formUnion(app.cardModel?.protectedSystemTags ?? [])
+        return tags
     }
 
-    /// Downloads a release's system update for the board's image, its progress in `transfers`.
-    private func installSystem(_ bundle: OSSystemBundle, for board: OSBoard) async throws {
-        transfers[board] = Transfer(tag: bundle.tag, system: true)
-        _ = try await bundles.install(bundle, keeping: keptBundleTags, session: session) { done, total in
+    /// Downloads a release's system update for the board's image, its progress in `transfersByTrack`.
+    private func installSystem(_ bundle: OSSystemBundle, for board: OSBoard, channel: OSReleaseChannel) async throws {
+        let track = OSImageTrack(board: board, channel: channel)
+        transfersByTrack[track] = Transfer(tag: bundle.tag, system: true)
+        _ = try await bundles.install(bundle, keeping: keptBundleTags, session: session) { [weak self] done, total in
             let fraction = total.flatMap { $0 > 0 ? Double(done) / Double($0) : nil }
             Task { @MainActor [weak self] in
-                guard self?.transfers[board]?.system == true else { return }
-                self?.transfers[board]?.fraction = fraction
+                guard self?.transfersByTrack[track]?.system == true else { return }
+                self?.transfersByTrack[track]?.fraction = fraction
             }
         }
     }
@@ -411,9 +618,13 @@ public final class FlashModel {
     // MARK: The TF Card page's image
 
     /// What the TF Card page says about its image.
+    func needsSystemBundle(for board: OSBoard, channel: OSReleaseChannel) -> Bool {
+        guard let tag = installed(for: channel)[board]?.releaseTag, bundles.installed(tag) == nil else { return false }
+        return releases(for: channel)[board]?.tag == tag && latestSystems[channel]?.tag == tag
+    }
+
     func needsSystemBundle(for board: OSBoard) -> Bool {
-        guard let tag = installed[board]?.releaseTag, bundles.installed(tag) == nil else { return false }
-        return releases[board]?.tag == tag && latestSystem?.tag == tag
+        needsSystemBundle(for: board, channel: selectedChannel)
     }
 
     public enum CardImageStatus: Equatable {
@@ -426,6 +637,8 @@ public final class FlashModel {
         case updateAvailable(tag: String, cached: String?)
         /// The newest image is installed, but its Runtime and Launcher bundle is missing or incomplete.
         case systemBundleMissing(tag: String)
+        /// The latest Dev manifest does not publish a card image for this board yet.
+        case devImagesUnavailable(cached: String?)
         /// The Gizlet site could not be asked; the image on this Mac, if any, is used.
         case offline(cached: String?, reason: String)
         /// The newest could not be downloaded; the image on this Mac, if any, is used.
@@ -442,31 +655,41 @@ public final class FlashModel {
     public var cardBoard: OSBoard? {
         if case .cached(let chosen) = source {
             let resolved = resolveBoard(for: chosen)
-            if releases[resolved] != nil || installedImage(for: resolved) != nil {
+            if releases(for: selectedChannel)[resolved] != nil
+                || installedImage(for: resolved, channel: selectedChannel) != nil
+                || releases(for: .stable)[resolved] != nil
+                || releases(for: .dev)[resolved] != nil
+                || installedImage(for: resolved, channel: .stable) != nil
+                || installedImage(for: resolved, channel: .dev) != nil {
                 return resolved
             }
         }
-        if let newest = OSBoard.sort(releases.keys).first { return newest }
-        return OSBoard.sort(installed.keys).first
+        if let newest = OSBoard.sort(releases(for: selectedChannel).keys).first { return newest }
+        if let fallback = OSBoard.sort(releases(for: .stable).keys).first { return fallback }
+        if let cached = OSBoard.sort(installed(for: selectedChannel).keys).first { return cached }
+        return OSBoard.sort(installed(for: .stable).keys).first
     }
 
     /// Task identity for automatic image refresh on the Pick / Manage views.
     public var pickRefreshTaskKey: String {
-        cardBoard?.id ?? "none"
+        "\(selectedChannel.rawValue):\(cardBoard?.id ?? "none")"
     }
 
     /// Task identity for Erase and Write's automatic image refresh: includes the source kind
-    /// so switching from a local file back to a downloaded Gizlet OS image always triggers a
-    /// refresh even when `cardBoard` resolved to the same board while a local file was selected.
+    /// and selected channel so switching Stable ↔ Dev or from a local file back to a downloaded
+    /// Gizlet OS image always refreshes metadata.
     public var eraseRefreshTaskKey: String {
         switch source {
-        case .cached(let board): return "cached:\(cardBoard?.id ?? board.id)"
+        case .cached(let board):
+            let id = cardBoard?.id ?? board.id
+            return selectedChannel == .stable ? "cached:\(id)" : "cached:\(selectedChannel.rawValue):\(id)"
         case .file: return "file"
         }
     }
 
-    public func cardImageStatus(for board: OSBoard?) -> CardImageStatus? {
-        if let board, let transfer = transfers[board] {
+    public func cardImageStatus(for board: OSBoard?, channel: OSReleaseChannel? = nil) -> CardImageStatus? {
+        let targetChannel = channel ?? selectedChannel
+        if let board, let transfer = transfer(for: board, channel: targetChannel) {
             return .downloading(tag: transfer.tag ?? "", system: transfer.system, fraction: transfer.fraction)
         }
         let boardQueued = (queuedRefreshBoards[nil] ?? 0) > 0
@@ -475,28 +698,34 @@ public final class FlashModel {
         if (cardImageRefresh != nil && (cardImageRefreshBoard == nil || cardImageRefreshBoard == board)) || boardQueued {
             return .checking
         }
-        let cached = board.flatMap { installedImage(for: $0)?.releaseTag }
-        if let board, let error = downloadErrors[board] { return .failed(tag: releases[board]?.tag, cached: cached, reason: error) }
-        if let error = releaseError { return .offline(cached: cached, reason: error) }
-        if let board, let available = availableImage(for: board) {
+        let cached = board.flatMap { installedImage(for: $0, channel: targetChannel)?.releaseTag }
+        if let board, let error = downloadError(for: board, channel: targetChannel) {
+            return .failed(tag: releases(for: targetChannel)[board]?.tag, cached: cached, reason: error)
+        }
+        if let error = releaseError(for: targetChannel) { return .offline(cached: cached, reason: error) }
+        if let board, let available = availableImage(for: board, channel: targetChannel) {
             return .updateAvailable(tag: available.tag, cached: cached)
         }
-        guard let board, let exactCached = installed[board]?.releaseTag, let newest = releases[board]?.tag,
-              let local = ReleaseVersion(exactCached), let remote = ReleaseVersion(newest), local >= remote else { return nil }
-        if needsSystemBundle(for: board) {
+        if targetChannel == .dev, let board, releases(for: .dev)[board] == nil, lastReleaseCheck(for: .dev) != nil {
+            return .devImagesUnavailable(cached: cached)
+        }
+        guard let board, let exactCached = installed(for: targetChannel)[board]?.releaseTag,
+              let newest = releases(for: targetChannel)[board]?.tag,
+              let local = OSReleaseVersion(exactCached), let remote = OSReleaseVersion(newest), local >= remote else { return nil }
+        if needsSystemBundle(for: board, channel: targetChannel) {
             return .systemBundleMissing(tag: exactCached)
         }
         return .current(exactCached)
     }
 
     public var cardImageStatus: CardImageStatus? {
-        cardImageStatus(for: cardBoard)
+        cardImageStatus(for: cardBoard, channel: selectedChannel)
     }
 
     /// What "Update System…" waits for for a specific board: only an active image download
-    /// started by the user for that board. Metadata checks never block using a cached image.
+    /// started by the user for that board on the active channel. Metadata checks never block using a cached image.
     public func cardImageWork(for board: OSBoard?) -> CardImageWork? {
-        switch cardImageStatus(for: board) {
+        switch cardImageStatus(for: board, channel: selectedChannel) {
         case .downloading(let tag, false, _): .downloading(tag)
         default: nil
         }
@@ -518,7 +747,8 @@ public final class FlashModel {
                 queuedRefreshBoards[waitingBoard] = remaining > 0 ? remaining : nil
             }
             await existing.value
-            guard let active = cardBoard, active != lastRefreshedBoard else { return }
+            let activeTrack = cardBoard.map { OSImageTrack(board: $0, channel: selectedChannel) }
+            guard let activeTrack, activeTrack != lastRefreshedTrack else { return }
         }
         cardImageRefreshBoard = cardBoard
         let refresh = Task {
@@ -533,76 +763,85 @@ public final class FlashModel {
     }
 
     private func runCardImageRefresh(reason: String) async {
-        if releaseError != nil || lastReleaseCheck.map({ Date().timeIntervalSince($0) > Self.releaseFreshness }) ?? true {
+        let activeChannel = selectedChannel
+        let stale = releaseError(for: activeChannel) != nil
+            || lastReleaseCheck(for: activeChannel).map({ Date().timeIntervalSince($0) > Self.releaseFreshness }) ?? true
+        if stale {
             await loadRelease()
         }
         guard let board = cardBoard else {
-            lastRefreshedBoard = nil
-            app.log.record("Card: no Gizlet OS image is on this Mac and the newest cannot be found (\(reason)): \(releaseError ?? "the release lists no image").")
+            lastRefreshedTrack = nil
+            app.log.record("Card: no Gizlet OS image is on this Mac and the newest cannot be found (\(reason)): \(releaseError(for: activeChannel) ?? "the release lists no image").")
             return
         }
         cardImageRefreshBoard = board
-        lastRefreshedBoard = board
-        let cached = installedImage(for: board)?.releaseTag
-        if let error = releaseError {
-            app.log.record("Card: the newest Gizlet OS cannot be found (\(reason)): \(error); \(cached.map { "using \($0) from this Mac" } ?? "no image is on this Mac").")
+        lastRefreshedTrack = OSImageTrack(board: board, channel: activeChannel)
+        let cached = installedImage(for: board, channel: activeChannel)?.releaseTag
+        if let error = releaseError(for: activeChannel) {
+            let label = activeChannel == .dev ? "Gizlet OS (dev)" : "Gizlet OS"
+            app.log.record("Card: the newest \(label) cannot be found (\(reason)): \(error); \(cached.map { "using \($0) from this Mac" } ?? "no image is on this Mac").")
         }
     }
 
     /// Downloads the system update of the board's image's release when it is
     /// not on this Mac, as `download` does after an image.
-    func downloadSystem(_ board: OSBoard) async {
-        if let existing = downloadTasks[board] {
+    func downloadSystem(_ board: OSBoard, channel: OSReleaseChannel? = nil) async {
+        let targetChannel = channel ?? selectedChannel
+        let track = OSImageTrack(board: board, channel: targetChannel)
+        if let existing = downloadTasksByTrack[track] {
             await existing.value
             return
         }
-        guard let tag = installed[board]?.releaseTag, bundles.installed(tag) == nil, transfers[board] == nil else { return }
+        guard let tag = installed(for: targetChannel)[board]?.releaseTag,
+              bundles.installed(tag) == nil,
+              transfersByTrack[track] == nil else { return }
         // The newest release without a system update (before Gizlet OS 0.5.0) has none to download.
-        if releases[board]?.tag == tag, latestSystem == nil { return }
-        transfers[board] = Transfer(tag: tag, system: true)
-        downloadErrors[board] = nil
+        if releases(for: targetChannel)[board]?.tag == tag, latestSystems[targetChannel] == nil { return }
+        transfersByTrack[track] = Transfer(tag: tag, system: true)
+        downloadErrorsByTrack[track] = nil
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.transfers[board] = nil
-                self.downloadTasks[board] = nil
+                self.transfersByTrack[track] = nil
+                self.downloadTasksByTrack[track] = nil
             }
             do {
                 let bundle: OSSystemBundle
-                if let latest = self.latestSystem, latest.tag == tag {
+                if let latest = self.latestSystems[targetChannel], latest.tag == tag {
                     bundle = latest
                 } else {
                     await self.app.ensureSiteReady()
                     bundle = try await self.makeFeed(self.app.site).release(tag: tag)
                 }
                 try Task.checkCancellation()
-                try await self.installSystem(bundle, for: board)
+                try await self.installSystem(bundle, for: board, channel: targetChannel)
                 self.app.log.record("Card: the Runtime and Launcher of Gizlet OS \(tag) are downloaded.")
             } catch let error where error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
-                self.downloadErrors[board] = nil
+                self.downloadErrorsByTrack[track] = nil
                 self.app.log.record("Cancelled download of the system update of Gizlet OS \(tag) for \(board.id).")
             } catch {
-                self.downloadErrors[board] = self.app.l.describe(error)
+                self.downloadErrorsByTrack[track] = self.app.l.describe(error)
                 self.app.log.record("Could not download the system update of \(tag)", error: error)
             }
         }
-        downloadTasks[board] = task
+        downloadTasksByTrack[track] = task
         await task.value
     }
 
     /// Whether the image to write is here. A cached image is ready immediately
-    /// unless the user started downloading a newer image for that same board.
+    /// unless the user started downloading a newer image for that same board and channel.
     var sourceReady: Bool {
         if case .cached(let board) = source {
-            let active = resolveBoard(for: board)
-            return installedImage(for: board) != nil && (transfers[active].map(\.system) ?? true)
+            let active = resolveBoard(for: board, channel: selectedChannel)
+            return installedImage(for: board, channel: selectedChannel) != nil
+                && (transfer(for: active, channel: selectedChannel).map(\.system) ?? true)
         }
         return true
     }
 
     /// The downloaded image of the source, when it is one.
     var cachedImage: PreparedImage? {
-        if case .cached(let board) = source { return installedImage(for: board) }
+        if case .cached(let board) = source { return installedImage(for: board, channel: selectedChannel) }
         return nil
     }
 
@@ -679,15 +918,20 @@ public final class FlashModel {
         guard !unchanged else { return }
         app.log.record("Card: the prepared image changed. Nothing was written.")
         prepared = nil
-        if let board = installed.first(where: { $0.value == image })?.key {
-            try? library.discard(board, ifMatching: image)
-            installed[board] = nil
-            if source == .cached(board), let next = OSBoard.sort(installed.keys).first { setSourceInternally(.cached(next)) }
-            Task { await loadRelease() }
-            throw FlashError.image(app.l("The downloaded image changed since it was checked, so it was removed. Download it again before writing. Nothing was written.",
-                                         "下载的镜像在校验后发生了变化，已删除。写入前请重新下载。没有写入任何内容。",
-                                         "ダウンロード済みのイメージが検証後に変更されたため、削除しました。書き込む前にもう一度ダウンロードしてください。何も書き込んでいません。",
-                                         "下載的映像檔在驗證後發生了變化，已刪除。寫入前請重新下載。沒有寫入任何內容。"))
+        for channel in OSReleaseChannel.allCases {
+            if let board = installed(for: channel).first(where: { $0.value == image })?.key {
+                try? libraries[channel]?.discard(board, ifMatching: image)
+                installedByChannel[channel, default: [:]][board] = nil
+                if channel == selectedChannel && source == .cached(board),
+                   let next = OSBoard.sort(installed(for: channel).keys).first {
+                    setSourceInternally(.cached(next))
+                }
+                Task { await loadRelease() }
+                throw FlashError.image(app.l("The downloaded image changed since it was checked, so it was removed. Download it again before writing. Nothing was written.",
+                                             "下载的镜像在校验后发生了变化，已删除。写入前请重新下载。没有写入任何内容。",
+                                             "ダウンロード済みのイメージが検証後に変更されたため、削除しました。書き込む前にもう一度ダウンロードしてください。何も書き込んでいません。",
+                                             "下載的映像檔在驗證後發生了變化，已刪除。寫入前請重新下載。沒有寫入任何內容。"))
+            }
         }
         throw FlashError.image(app.l("The image file changed since it was checked; nothing was written. Write again to check it anew.",
                                      "镜像文件在校验之后发生了变化，没有写入任何内容。请重新写入，以便再次校验。", "検証後にイメージファイルが変更されたため、書き込みは行われませんでした。書き込みをやり直して再検証してください。", "映像檔檔案在驗證之後發生了變化，沒有寫入任何內容。請重新寫入，以便再次驗證。"))

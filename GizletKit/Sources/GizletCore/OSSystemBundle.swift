@@ -45,7 +45,7 @@ public struct OSBundleCache: Sendable {
 
     /// The complete folder of release `tag`, with what it takes on a card.
     public func installed(_ tag: String) -> (folder: URL, bytes: UInt64)? {
-        guard ReleaseVersion(tag)?.tag == tag else { return nil }
+        guard OSReleaseVersion(tag)?.tag == tag else { return nil }
         let folder = root.appendingPathComponent(tag, isDirectory: true)
         guard let data = try? Data(contentsOf: receipt(tag)), let receipt = try? JSONDecoder().decode(Receipt.self, from: data),
               receipt.tag == tag, FileManager.default.fileExists(atPath: folder.appendingPathComponent("manifest.json").path) else { return nil }

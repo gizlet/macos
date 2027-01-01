@@ -124,30 +124,47 @@ public struct OSReleaseFeed: Sendable {
         return release
     }
 
-    public func latestImages() async throws -> [OSBoard: OSImageRelease] {
-        try await latestRelease().images
+    public func latestImages(channel: OSReleaseChannel = .stable) async throws -> [OSBoard: OSImageRelease] {
+        try await latestRelease(channel: channel).images
+    }
+
+    public func latestURL(for channel: OSReleaseChannel) -> URL {
+        switch channel {
+        case .stable:
+            return latestURL
+        case .dev:
+            guard var components = URLComponents(url: latestURL, resolvingAgainstBaseURL: false) else { return latestURL }
+            var items = components.queryItems ?? []
+            if !items.contains(where: { $0.name == "channel" }) {
+                items.append(URLQueryItem(name: "channel", value: "dev"))
+                components.queryItems = items
+            }
+            return components.url ?? latestURL
+        }
     }
 
     /// The newest release's images and, when its manifest has one, its offline system update.
-    public func latestRelease() async throws -> (images: [OSBoard: OSImageRelease], system: OSSystemBundle?) {
+    public func latestRelease(channel: OSReleaseChannel = .stable) async throws -> (images: [OSBoard: OSImageRelease], system: OSSystemBundle?) {
         struct Latest: Decodable {
             var tag: String
             var manifest_url: URL
             var signature_url: URL
         }
-        guard site.allows(latestURL),
-              let currentOrigin = GizletSite.Origin(url: latestURL),
-              let siteOriginURL = GizletSite.originURL(for: latestURL),
+        let endpoint = latestURL(for: channel)
+        guard site.allows(endpoint),
+              let currentOrigin = GizletSite.Origin(url: endpoint),
+              let siteOriginURL = GizletSite.originURL(for: endpoint),
               let canonicalOrigin = GizletSite.Origin(url: GizletSite.canonicalOrigin)
         else {
             throw FlashError.release("the release is not on an allowed Gizlet site")
         }
-        let request = URLRequest(url: latestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        let request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         let (body, response) = try await session.gizletData(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200, let latest = try? JSONDecoder().decode(Latest.self, from: body) else {
             throw FlashError.release("the latest release cannot be found")
         }
-        guard ReleaseVersion(latest.tag)?.tag == latest.tag else {
+        guard let version = OSReleaseVersion(latest.tag), version.tag == latest.tag,
+              channel == .dev || !version.isDev else {
             throw FlashError.release("the release names an invalid tag")
         }
         let manifestPath = "/assets/releases/\(latest.tag)/manifest.json"
@@ -168,22 +185,22 @@ public struct OSReleaseFeed: Sendable {
         guard matchesReleaseURL(latest.manifest_url, expectedPath: manifestPath),
               matchesReleaseURL(latest.signature_url, expectedPath: signaturePath)
         else {
-            throw FlashError.release("the release is not on \(latestURL.host ?? "the Gizlet site")")
+            throw FlashError.release("the release is not on \(endpoint.host ?? "the Gizlet site")")
         }
         let base = siteOriginURL.appendingPathComponent("assets/releases/\(latest.tag)", isDirectory: true)
         let (manifest, text) = try await signedManifest(at: base)
-        let images = try images(manifest: manifest, signature: text, base: base)
-        return (images, try? system(manifest: manifest, signature: text, base: base))
+        let images = try images(manifest: manifest, signature: text, base: base, channel: channel)
+        return (images, try? system(manifest: manifest, signature: text, base: base, channel: channel))
     }
 
     /// The offline system update of release `tag`, from `<site>/assets/releases/<tag>/`.
     public func release(tag: String) async throws -> OSSystemBundle {
-        guard ReleaseVersion(tag)?.tag == tag, let origin = GizletSite.originURL(for: latestURL) else {
+        guard let version = OSReleaseVersion(tag), version.tag == tag, let origin = GizletSite.originURL(for: latestURL) else {
             throw FlashError.release("invalid release \(tag)")
         }
         let base = origin.appendingPathComponent("assets/releases/\(tag)", isDirectory: true)
         let (manifest, text) = try await signedManifest(at: base)
-        return try system(manifest: manifest, signature: text, base: base)
+        return try system(manifest: manifest, signature: text, base: base, channel: version.channel)
     }
 
     private func signedManifest(at base: URL) async throws -> (Data, String) {
@@ -202,7 +219,7 @@ public struct OSReleaseFeed: Sendable {
 
     /// Checks the signature and reads `ota.runtime` and `ota.launcher`: the files
     /// a handheld installs as a system update, with their size and SHA-256.
-    public func system(manifest: Data, signature: String, base: URL) throws -> OSSystemBundle {
+    public func system(manifest: Data, signature: String, base: URL, channel: OSReleaseChannel? = nil) throws -> OSSystemBundle {
         do {
             try verifier.verify(manifest, armored: signature)
         } catch {
@@ -213,11 +230,15 @@ public struct OSReleaseFeed: Sendable {
             struct OTA: Decodable { var runtime: File; var launcher: File }
             var schema_version: Int
             var tag: String
+            var channel: String?
             var ota: OTA
         }
         guard let decoded = try? JSONDecoder().decode(Manifest.self, from: manifest), decoded.schema_version == 1,
-              ReleaseVersion(decoded.tag)?.tag == decoded.tag else {
+              let version = OSReleaseVersion(decoded.tag), version.tag == decoded.tag else {
             throw FlashError.release("the release has no system update")
+        }
+        guard Self.matchesChannel(version: version, manifestChannel: decoded.channel, requestedChannel: channel) else {
+            throw FlashError.release("the release manifest channel does not match \(decoded.tag)")
         }
         guard base.lastPathComponent == decoded.tag else { throw FlashError.release("the manifest is for \(decoded.tag), not \(base.lastPathComponent)") }
         let files = try [decoded.ota.runtime, decoded.ota.launcher].map { file -> OSSystemBundle.File in
@@ -239,7 +260,7 @@ public struct OSReleaseFeed: Sendable {
         return release
     }
 
-    public func images(manifest: Data, signature: String, base: URL) throws -> [OSBoard: OSImageRelease] {
+    public func images(manifest: Data, signature: String, base: URL, channel: OSReleaseChannel = .stable) throws -> [OSBoard: OSImageRelease] {
         do {
             try verifier.verify(manifest, armored: signature)
         } catch {
@@ -250,15 +271,23 @@ public struct OSReleaseFeed: Sendable {
             struct Board: Decodable { var image: Image? }
             var schema_version: Int
             var tag: String
-            var boards: [String: [String: Board]]
+            var channel: String?
+            var boards: [String: [String: Board]]?
         }
         guard let decoded = try? JSONDecoder().decode(Manifest.self, from: manifest), decoded.schema_version == 1,
-              ReleaseVersion(decoded.tag)?.tag == decoded.tag else {
+              let version = OSReleaseVersion(decoded.tag), version.tag == decoded.tag else {
             throw FlashError.release("the release manifest cannot be read")
         }
+        guard Self.matchesChannel(version: version, manifestChannel: decoded.channel, requestedChannel: channel) else {
+            throw FlashError.release("the release manifest channel does not match \(decoded.tag)")
+        }
         guard base.lastPathComponent == decoded.tag else { throw FlashError.release("the manifest is for \(decoded.tag), not \(base.lastPathComponent)") }
+        guard let boardMap = decoded.boards else {
+            if channel == .dev { return [:] }
+            throw FlashError.release("the release manifest cannot be read")
+        }
         var releases: [OSBoard: OSImageRelease] = [:]
-        for (vendor, models) in decoded.boards {
+        for (vendor, models) in boardMap {
             for (model, entry) in models {
                 guard let image = entry.image, let board = OSBoard(vendor: vendor, model: model),
                       relativePathProblem(image.path) == nil,
@@ -267,8 +296,21 @@ public struct OSReleaseFeed: Sendable {
                 releases[board] = OSImageRelease(tag: decoded.tag, image: base.appendingPathComponent(image.path), sha256: digest, bytes: bytes)
             }
         }
-        guard !releases.isEmpty else { throw FlashError.release("the release has no image with a signed checksum") }
+        if releases.isEmpty {
+            if channel == .dev && boardMap.isEmpty { return [:] }
+            throw FlashError.release("the release has no image with a signed checksum")
+        }
         return releases
+    }
+
+    /// Verifies that `manifestChannel` agrees with `version` (`"dev"` iff `version.isDev`,
+    /// `nil` or `"stable"` otherwise) and that a stable-only request never accepts a dev build.
+    static func matchesChannel(version: OSReleaseVersion, manifestChannel: String?, requestedChannel: OSReleaseChannel?) -> Bool {
+        if version.isDev {
+            guard manifestChannel == "dev" else { return false }
+            return requestedChannel != .stable
+        }
+        return manifestChannel == nil || manifestChannel == "stable"
     }
 }
 

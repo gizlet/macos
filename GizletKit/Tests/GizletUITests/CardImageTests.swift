@@ -1546,4 +1546,140 @@ private struct MultiSoCFakeRelease {
         let eraseFitted = eraseHost.sizeThatFits(in: bounds)
         #expect(eraseFitted.width > 0 && eraseFitted.height > 0)
     }
+
+    /// Dual-track Stable + Dev end-to-end model & view test:
+    /// - Parallel `loadRelease()` populates both tracks with isolated errors.
+    /// - Downloading Stable and Dev stores them in separate caches (`os-images/` vs `os-images-dev/`)
+    ///   without overwriting each other, and deleting one keeps the other's bundle in `os-bundles/`.
+    /// - `updatesBoards` sorts cached chips (either track) first while preserving RK3326-first order.
+    /// - `CardModel.applyCardChannelDefaultIfNeeded` defaults once from `system_channel` without locking
+    ///   manual switches, and `UpdatesView` renders cleanly with dual-track chip cards.
+    @Test func dualTrackStableAndDevCachesAreIndependentAndUpdatesViewRenders() async throws {
+        let root = try scratchRoot()
+        let origin = "https://dual\(UUID().uuidString.lowercased().filter(\.isHexDigit)).test"
+        setenv("GIZLET_MIRROR", origin, 1)
+        defer { unsetenv("GIZLET_MIRROR") }
+        let model = englishModel(root)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-dual-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keyFile = dir.appendingPathComponent("key")
+        try run("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", keyFile.path])
+        let pubKey = try String(contentsOf: keyFile.appendingPathExtension("pub"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func makeMultiRelease(tag: String, channel: OSReleaseChannel) throws -> [String: Data] {
+            var responses: [String: Data] = [:]
+            let base = "\(origin)/assets/releases/\(tag)"
+            let specs: [(OSBoard, UInt32)] = [
+                (.rk3326, CardLayout.diskSignature),
+                (.h700, CardLayout.h700DiskSignature),
+                (.a133, CardLayout.a133DiskSignature),
+            ]
+            var boardEntries: [String: [String: [String: Any]]] = [:]
+            for (board, sig) in specs {
+                var raw = Data((0..<65_536).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 13) })
+                for i in 0..<4 { raw[440 + i] = UInt8((sig >> (8 * UInt32(i))) & 0xFF) }
+                raw[510] = 0x55
+                raw[511] = 0xAA
+                raw.replaceSubrange(1024..<1024 + tag.utf8.count, with: Data(tag.utf8))
+                let gz = try run("/usr/bin/gzip", ["-c"], input: raw)
+                let relPath = "soc/\(board.vendor)/\(board.model)/gizlet-os-\(board.model).img.gz"
+                responses["\(base)/\(relPath)"] = gz
+                boardEntries[board.vendor, default: [:]][board.model] = [
+                    "image": ["path": relPath, "sha256": sha256(of: gz), "bytes": gz.count],
+                ]
+            }
+            let rt = Data(repeating: channel == .dev ? 7 : 3, count: 2048)
+            let launcher = Data(repeating: channel == .dev ? 8 : 4, count: 1024)
+            responses["\(base)/runtime/gizlet-runtime-1.sqfs"] = rt
+            responses["\(base)/launcher/gizlet-launcher.gizlet"] = launcher
+            var manifestObj: [String: Any] = [
+                "schema_version": 1,
+                "tag": tag,
+                "boards": boardEntries,
+                "ota": [
+                    "protocol": 3,
+                    "arch": "aarch64",
+                    "runtime_abi": 1,
+                    "runtime": ["path": "runtime/gizlet-runtime-1.sqfs", "sha256": sha256(of: rt), "bytes": rt.count],
+                    "launcher": ["path": "launcher/gizlet-launcher.gizlet", "sha256": sha256(of: launcher), "bytes": launcher.count],
+                ],
+            ]
+            if channel == .dev { manifestObj["channel"] = "dev" }
+            let manifest = try JSONSerialization.data(withJSONObject: manifestObj)
+            let msgFile = dir.appendingPathComponent("manifest-\(tag).json")
+            try manifest.write(to: msgFile)
+            try run("/usr/bin/ssh-keygen", ["-q", "-Y", "sign", "-f", keyFile.path, "-n", TrustedKeys.osReleaseNamespace, msgFile.path])
+            let sigData = try Data(contentsOf: msgFile.appendingPathExtension("sig"))
+            let apiURL = channel == .dev ? "\(origin)/api/v1/os/releases/latest?channel=dev" : "\(origin)/api/v1/os/releases/latest"
+            responses[apiURL] = Data(#"{"tag":"\#(tag)","manifest_url":"\#(base)/manifest.json","signature_url":"\#(base)/manifest.json.sig"}"#.utf8)
+            responses["\(base)/manifest.json"] = manifest
+            responses["\(base)/manifest.json.sig"] = sigData
+            return responses
+        }
+
+        FakeSiteProtocol.serve(try makeMultiRelease(tag: "v0.43.5", channel: .stable))
+        FakeSiteProtocol.serve(try makeMultiRelease(tag: "v0.43.6-dev.12", channel: .dev))
+        let session = FakeSiteProtocol.session()
+        let flash = model.flashModel!
+        flash.session = session
+        flash.makeFeed = { site in try OSReleaseFeed(site: site, key: pubKey, session: session) }
+
+        await flash.loadRelease()
+        #expect(flash.releaseError(for: .stable) == nil)
+        #expect(flash.releaseError(for: .dev) == nil)
+        #expect(flash.releases(for: .stable)[.rk3326]?.tag == "v0.43.5")
+        #expect(flash.releases(for: .dev)[.rk3326]?.tag == "v0.43.6-dev.12")
+        #expect(!flash.devMatchesStable(for: .rk3326))
+
+        // Download Stable for RK3326 and Dev for H700: caches stay strictly isolated.
+        await flash.download(.rk3326, channel: .stable)
+        await flash.download(.h700, channel: .dev)
+        #expect(flash.installed(for: .stable)[.rk3326]?.releaseTag == "v0.43.5")
+        #expect(flash.installed(for: .dev)[.rk3326] == nil)
+        #expect(flash.installed(for: .dev)[.h700]?.releaseTag == "v0.43.6-dev.12")
+        #expect(flash.installed(for: .stable)[.h700] == nil)
+        #expect(flash.bundles.installed("v0.43.5") != nil)
+        #expect(flash.bundles.installed("v0.43.6-dev.12") != nil)
+
+        // Updates page orders cached chips first (RK3326, H700) before uncached A133.
+        #expect(flash.updatesBoards == [.rk3326, .h700, .a133])
+
+        // Deleting Stable RK3326 removes its bundle v0.43.5 while keeping Dev H700's bundle v0.43.6-dev.12!
+        try flash.deleteImage(.rk3326, channel: .stable)
+        #expect(flash.installed(for: .stable)[.rk3326] == nil)
+        #expect(flash.bundles.installed("v0.43.5") == nil)
+        #expect(flash.bundles.installed("v0.43.6-dev.12") != nil)
+        #expect(flash.updatesBoards == [.h700, .rk3326, .a133])
+
+        // Switching selectedChannel changes eraseImageTaskKey so Start board reloads.
+        flash.source = .cached(.h700)
+        flash.selectedChannel = .stable
+        let stableKey = model.cardModel.eraseImageTaskKey
+        flash.selectedChannel = .dev
+        let devKey = model.cardModel.eraseImageTaskKey
+        #expect(stableKey != devKey)
+
+        // Card channel default follows `device/info.json` `system_channel` once per card without locking user overrides.
+        let testDisk = makeCard("disk90", bootVolume: dir)
+        flash.disksChanged([testDisk])
+        flash.selection = testDisk.bsdName
+        model.cardModel.resetUpdateBoardIfDiskChanged(testDisk)
+        flash.setChannelInternally(.stable)
+        var devContents = CardContents(freeBytes: 1 << 30)
+        var devInfo = CardDeviceInfo(base: "v0.43.6-dev.12")
+        devInfo.systemChannel = "dev"
+        devContents.info = devInfo
+        model.cardModel.applyCardChannelDefaultIfNeeded(for: testDisk, contents: devContents)
+        #expect(flash.selectedChannel == .dev)
+        flash.selectedChannel = .stable
+        model.cardModel.applyCardChannelDefaultIfNeeded(for: testDisk, contents: devContents)
+        #expect(flash.selectedChannel == .stable)
+
+        // Chip-first UpdatesView renders cleanly.
+        let host = NSHostingController(rootView: UpdatesView().environment(model))
+        let fitted = host.sizeThatFits(in: CGSize(width: 720, height: 640))
+        #expect(fitted.width > 0 && fitted.height > 0)
+    }
 }

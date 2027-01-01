@@ -301,6 +301,11 @@ public final class CardModel {
     /// The disk for which the user explicitly changed `flash.source`, suppressing card-SoC defaulting
     /// even if `loadPreview` was still awaiting I/O when the user made their choice.
     private var userChoseImageDisk: DiskIdentity?
+    /// The disk whose default OS release channel has already been applied once its `device/info.json`
+    /// was read, so manual Stable ↔ Dev switches are never overwritten.
+    private var lastDefaultedChannelDisk: DiskIdentity?
+    /// The disk for which the user explicitly switched `flash.selectedChannel`.
+    private var userChoseChannelDisk: DiskIdentity?
     /// Whether the user explicitly changed `eraseBoardSelection` for the current disk.
     private var userChoseEraseBoard = false
 
@@ -456,6 +461,8 @@ public final class CardModel {
             userChoseEraseBoard = false
             userChoseImageDisk = nil
             lastDefaultedImageDisk = nil
+            userChoseChannelDisk = nil
+            lastDefaultedChannelDisk = nil
             eraseBoardSelection = eraseBoardCatalog?.defaultSelection ?? .auto
             if deferredDefaultBoard?.disk != disk.identity {
                 deferredDefaultBoard = nil
@@ -474,6 +481,32 @@ public final class CardModel {
         deferredDefaultBoard = nil
         if let activeIdentity = session?.identity ?? flash.selectedDisk?.identity {
             userChoseImageDisk = activeIdentity
+        }
+    }
+
+    func channelDidChange() {
+        if let activeIdentity = session?.identity ?? flash.selectedDisk?.identity {
+            userChoseChannelDisk = activeIdentity
+        }
+    }
+
+    /// Defaults `flash.selectedChannel` once per opened card from its recorded `system_channel`
+    /// (or base version), without locking or overriding manual channel switches.
+    func applyCardChannelDefaultIfNeeded(for disk: DiskInfo, contents: CardContents) {
+        guard lastDefaultedChannelDisk != disk.identity else { return }
+        guard !isWriting, !preparingSystem, change(for: CardChange.systemKey) == nil else { return }
+        lastDefaultedChannelDisk = disk.identity
+        guard userChoseChannelDisk != disk.identity else { return }
+        let cardChannel: OSReleaseChannel
+        if let raw = contents.info?.systemChannel {
+            cardChannel = (raw == "dev") ? .dev : .stable
+        } else if let base = contents.info?.base, let parsed = OSReleaseVersion(base) {
+            cardChannel = parsed.channel
+        } else {
+            return
+        }
+        if flash.selectedChannel != cardChannel {
+            flash.setChannelInternally(cardChannel)
         }
     }
 
@@ -727,6 +760,7 @@ public final class CardModel {
             session = Session(disk: disk, layout: layout, boot: boot ?? BootInfo(), contents: contents, health: CardHealth(state: state))
             sessionGeneration += 1
             loadPending()
+            applyCardChannelDefaultIfNeeded(for: disk, contents: contents)
             applyCardDefaultsIfNeeded(for: disk, detectedBoard: layout.board ?? boot?.board)
             let layoutNote = layout.isFourPartition ? ", 4-partition (GIZLETDATA \(layout.userDataBytes ?? 0) bytes)" : ""
             app.log.record("Card: opened \(disk.bsdName): data partition \(state.state)\(state.writable ? "" : ", read-only")\(layoutNote), \(contents.packages.count) packages, \(contents.freeBytes) bytes free, features \(boot?.features.sorted().joined(separator: ",") ?? "unknown").")
@@ -875,6 +909,8 @@ public final class CardModel {
             if lastDefaultedImageDisk == target { lastDefaultedImageDisk = nil }
             if deferredDefaultBoard?.disk == target { deferredDefaultBoard = nil }
             if userChoseImageDisk == target { userChoseImageDisk = nil }
+            if lastDefaultedChannelDisk == target { lastDefaultedChannelDisk = nil }
+            if userChoseChannelDisk == target { userChoseChannelDisk = nil }
             if lastUpdateBoardDisk == target { userChoseEraseBoard = false }
         }
         var done = done
@@ -1872,6 +1908,24 @@ public final class CardModel {
         }
     }
 
+    /// The card's known system update channel, when an opened card recorded `system_channel` or a base version.
+    public func cardSystemChannel(for disk: DiskInfo? = nil) -> OSReleaseChannel? {
+        guard let session, disk == nil || session.identity == disk?.identity else { return nil }
+        if let raw = session.contents.info?.systemChannel {
+            return raw == "dev" ? .dev : .stable
+        }
+        if let base = session.contents.info?.base, let parsed = OSReleaseVersion(base) {
+            return parsed.channel
+        }
+        return nil
+    }
+
+    /// Returns `(from, to)` when updating an opened card across Stable ↔ Dev tracks; `nil` otherwise.
+    public func channelSwitch(for disk: DiskInfo? = nil) -> (from: OSReleaseChannel, to: OSReleaseChannel)? {
+        guard let current = cardSystemChannel(for: disk), current != flash.selectedChannel else { return nil }
+        return (current, flash.selectedChannel)
+    }
+
     /// The card's system release, when the handheld recorded it.
     public var cardSystem: String? { session?.contents.info?.base }
 
@@ -1896,9 +1950,9 @@ public final class CardModel {
     public var offersSystemUpdate: Bool { offeredSystem != nil }
 
     private func isNewer(_ tag: String?) -> Bool {
-        guard let tag, let new = ReleaseVersion(tag) else { return false }
+        guard let tag, let new = OSReleaseVersion(tag) else { return false }
         // An older system says no version; it is older than any image that takes changes.
-        guard let base = cardSystem.flatMap(ReleaseVersion.init) else { return !supportsInbox }
+        guard let base = cardSystem.flatMap(OSReleaseVersion.init) else { return !supportsInbox }
         return new > base
     }
 
@@ -3047,16 +3101,17 @@ public final class CardModel {
 
     /// Key identifying the currently selected image (for Erase & Write or Update System) to load metadata.
     var eraseImageTaskKey: String {
+        let channel = flash.selectedChannel.rawValue
         if mode == .erase {
             switch flash.source {
             case .cached(let board):
-                return "erase:cached:\(board.id):\(flash.installedImage(for: board)?.sha256 ?? "none")"
+                return "erase:cached:\(channel):\(board.id):\(flash.installedImage(for: board)?.sha256 ?? "none")"
             case .file(let url):
                 return "erase:file:\(url.path):\(flash.prepared?.sha256 ?? "raw")"
             }
         }
         let boardID = flash.cardBoard?.id ?? "none"
-        return "system:\(boardID):\(systemSource?.image.sha256 ?? "none")"
+        return "system:\(channel):\(boardID):\(systemSource?.image.sha256 ?? "none")"
     }
 
     /// The active image's features and board catalog, read once the page shows it.

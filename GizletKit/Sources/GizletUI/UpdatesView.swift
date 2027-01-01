@@ -60,25 +60,43 @@ struct UpdatesView: View {
 
     private var systemUpdates: some View {
         let flash = model.flashModel!
-        return VStack(alignment: .leading, spacing: 12) {
+        let chipBoards = flash.updatesBoards
+        return VStack(alignment: .leading, spacing: 14) {
             Text(l("System Updates", "系统更新", "システムアップデート", "系統更新")).font(.title2.bold())
+
+            // Desktop Launcher card (single track).
             VStack(alignment: .leading, spacing: 0) {
                 SystemUpdateItem {
                     Image(nsImage: NSApp.applicationIconImage).resizable()
                 } content: {
                     UpdateSettings()
                 }
-                if flash.boards.isEmpty {
-                    Divider()
-                    OSImageUpdateRow(board: nil, flash: flash)
-                }
-                ForEach(flash.boards, id: \.self) { board in
-                    Divider()
-                    OSImageUpdateRow(board: board, flash: flash)
-                }
             }
             .padding(.horizontal, 20)
             .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+            // Gizlet OS Images section: grouped by SoC chip, with separate Stable & Dev rows per chip.
+            VStack(alignment: .leading, spacing: 4) {
+                Text(l("Gizlet OS Images", "质子 OS 镜像", "Gizlet OS イメージ", "質子 OS 映像檔"))
+                    .font(.title3.bold())
+                Text(l("Each chip provides independent Stable (recommended) and Dev (early testing) tracks.",
+                       "每个芯片提供独立的稳定版（推荐）与开发版（抢先测试）镜像通道，互不覆盖。",
+                       "各チップで安定版（推奨）と開発版（先行テスト）のイメージを個別に管理できます。",
+                       "每個晶片提供獨立的穩定版（推薦）與開發版（搶先測試）映像檔通道，互不覆蓋。"))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.top, 4)
+
+            if chipBoards.isEmpty {
+                OSImagesEmptyCard(flash: flash)
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(chipBoards, id: \.self) { board in
+                        OSChipUpdateCard(board: board, flash: flash)
+                    }
+                }
+            }
         }
     }
 
@@ -104,84 +122,177 @@ private struct SystemUpdateItem<Icon: View, Content: View>: View {
     }
 }
 
-private struct OSImageUpdateRow: View {
-    @Environment(AppModel.self) private var model
+private struct OSImagesEmptyCard: View {
     @Environment(\.l) private var l
-    @State private var confirmingDelete = false
-    let board: OSBoard?
     let flash: FlashModel
 
     var body: some View {
-        let available = board.flatMap(flash.availableImage)
-        let cachedImage = board.flatMap { flash.installed[$0] }
+        VStack(alignment: .leading, spacing: 0) {
+            SystemUpdateItem {
+                Image(systemName: "sdcard").font(.title).foregroundStyle(.secondary)
+            } content: {
+                UpdateStatusRow(detail: flash.releaseError(for: .stable) ?? flash.releaseError(for: .dev)) {
+                    if flash.isCheckingRelease {
+                        Text(l("Checking Gizlet OS…", "正在检查质子 OS…", "Gizlet OS を確認中…", "正在檢查質子 OS…"))
+                    } else {
+                        Text(l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS"))
+                    }
+                } action: {
+                    Button(l("Check Now", "立即检查", "今すぐ確認", "立即檢查")) {
+                        Task { await flash.loadRelease(manual: true) }
+                    }
+                    .disabled(flash.isCheckingRelease)
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
+private struct OSChipUpdateCard: View {
+    @Environment(\.l) private var l
+    let board: OSBoard
+    let flash: FlashModel
+
+    private var cachedSummary: String? {
+        let hasStable = flash.installed(for: .stable)[board] != nil
+        let hasDev = flash.installed(for: .dev)[board] != nil
+        switch (hasStable, hasDev) {
+        case (true, true):
+            return l("2 tracks cached", "已下载 2 个通道", "2 チャンネル保存済み", "已下載 2 個通道")
+        case (true, false):
+            return l("Stable cached", "已下载稳定版", "安定版を保存済み", "已下載穩定版")
+        case (false, true):
+            return l("Dev cached", "已下载开发版", "開発版を保存済み", "已下載開發版")
+        case (false, false):
+            return nil
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "cpu")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text(board.displayName)
+                    .font(.headline)
+                Spacer()
+                if let summary = cachedSummary {
+                    CardTag(text: summary, color: .secondary)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            OSTrackRow(board: board, channel: .stable, flash: flash)
+
+            Divider()
+
+            OSTrackRow(board: board, channel: .dev, flash: flash)
+        }
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
+private struct OSTrackRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.l) private var l
+    @State private var confirmingDelete = false
+    let board: OSBoard
+    let channel: OSReleaseChannel
+    let flash: FlashModel
+
+    private var accentColor: Color {
+        channel == .stable ? .green : .orange
+    }
+
+    private var trackTitle: String {
+        let chip = board.displayName
+        let ch = channel.name(l)
+        return l("Gizlet OS (\(chip) · \(ch))", "质子 OS（\(chip) · \(ch)）", "Gizlet OS (\(chip) · \(ch))", "質子 OS（\(chip) · \(ch)）")
+    }
+
+    var body: some View {
+        let available = flash.availableImage(for: board, channel: channel)
+        let cachedImage = flash.installed(for: channel)[board]
         let cached = cachedImage?.releaseTag
-        let needsBundle = board.map(flash.needsSystemBundle) ?? false
-        let transfer = board.flatMap { flash.transfers[$0] }
-        let name = board.map { board in
-            let model = board.model.uppercased()
-            return l("Gizlet OS (\(model))", "质子 OS（\(model)）", "Gizlet OS (\(model))", "質子 OS（\(model)）")
-        } ?? l("Gizlet OS", "质子 OS", "Gizlet OS", "質子 OS")
-        SystemUpdateItem {
-            Image(systemName: "sdcard").font(.title).foregroundStyle(.secondary)
-        } content: {
-            UpdateStatusRow(detail: detail(cached: cached, cachedSize: cachedImage?.size, available: available)) {
-                if let transfer {
-                    Text(transfer.phase == .downloading
-                         ? l("Downloading \(name)…", "正在下载\(name)…", "\(name)をダウンロード中…", "正在下載\(name)…")
-                         : l("Preparing \(name)…", "正在准备\(name)…", "\(name)を準備中…", "正在準備\(name)…"))
-                } else if flash.isCheckingRelease {
-                    Text(l("Checking \(name)…", "正在检查\(name)…", "\(name)を確認中…", "正在檢查\(name)…"))
-                } else if flash.releaseError == nil, let available {
-                    Text(l("\(name) \(available.tag) is available", "\(name) \(available.tag) 可下载", "\(name) \(available.tag)をダウンロードできます", "\(name) \(available.tag) 可下載"))
-                } else if let board, let cached, flash.releaseError == nil, flash.releases[board]?.tag == cached {
-                    Text(l("\(name) \(cached) is up to date", "\(name) \(cached) 已是最新版本", "\(name) \(cached)は最新です", "\(name) \(cached) 已是最新版本"))
-                } else {
-                    Text([name, cached].compactMap { $0 }.joined(separator: " "))
+        let remote = flash.releases(for: channel)[board]
+        let needsBundle = flash.needsSystemBundle(for: board, channel: channel)
+        let transfer = flash.transfer(for: board, channel: channel)
+        let channelError = flash.releaseError(for: channel)
+        let devSameAsStable = channel == .dev && flash.devMatchesStable(for: board)
+        let noDevCardYet = channel == .dev && remote == nil && channelError == nil && flash.lastReleaseCheck(for: .dev) != nil
+
+        HStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(accentColor.opacity(channel == .stable ? 0.85 : 0.9))
+                .frame(width: 3, height: 34)
+                .accessibilityHidden(true)
+
+            UpdateStatusRow(detail: detail(cached: cached, cachedSize: cachedImage?.size, available: available, remote: remote,
+                                           channelError: channelError, noDevCardYet: noDevCardYet)) {
+                HStack(spacing: 8) {
+                    CardTag(text: channel.name(l), color: accentColor)
+                    statusHeading(transfer: transfer, available: available, cached: cached, remote: remote,
+                                  channelError: channelError, noDevCardYet: noDevCardYet)
+                    if devSameAsStable, transfer == nil, channelError == nil {
+                        CardTag(text: l("Same as Stable", "与稳定版一致", "安定版と同一", "與穩定版一致"), color: .secondary)
+                    }
                 }
             } action: {
                 HStack(spacing: 8) {
-                    if let transfer, let board {
+                    if let transfer {
                         ProgressView(value: transfer.fraction).progressViewStyle(.linear).frame(width: 100)
-                        Button(l("Cancel", "取消", "キャンセル", "取消")) { flash.cancelDownload(board) }
+                        Button(l("Cancel", "取消", "キャンセル", "取消")) { flash.cancelDownload(board, channel: channel) }
                     } else {
-                        if let board, available != nil, !flash.isCheckingRelease, flash.releaseError == nil {
+                        if available != nil, !flash.isCheckingRelease, channelError == nil {
                             Button(cached != nil
                                    ? l("Update", "更新", "更新", "更新")
                                    : l("Download", "下载", "ダウンロード", "下載")) {
-                                Task { await flash.download(board) }
+                                Task { await flash.download(board, channel: channel) }
                             }
-                            .disabled(!flash.canDownload(board))
-                        } else if let board, needsBundle, !flash.isCheckingRelease, flash.releaseError == nil {
+                            .disabled(!flash.canDownload(board, channel: channel))
+                        } else if needsBundle, !flash.isCheckingRelease, channelError == nil {
                             Button(l("Download", "下载", "ダウンロード", "下載")) {
-                                Task { await flash.downloadSystem(board) }
+                                Task { await flash.downloadSystem(board, channel: channel) }
                             }
-                            .disabled(!flash.canDownload(board))
-                        } else if board == nil || cached == nil {
-                            Button(l("Check Now", "立即检查", "今すぐ確認", "立即檢查")) { Task { await flash.loadRelease(manual: true) } }
-                                .disabled(flash.isCheckingRelease)
+                            .disabled(!flash.canDownload(board, channel: channel))
+                        } else if cached == nil && remote == nil {
+                            Button(l("Check Now", "立即检查", "今すぐ確認", "立即檢查")) {
+                                Task { await flash.loadRelease(manual: true) }
+                            }
+                            .disabled(flash.isCheckingRelease)
                         }
-                        if let board, cached != nil {
+                        if cached != nil {
                             Button(l("Delete…", "删除…", "削除…", "刪除…"), role: .destructive) {
                                 confirmingDelete = true
                             }
-                            .disabled(!flash.canDelete(board))
-                            .help(deleteHelp(for: board))
+                            .disabled(!flash.canDelete(board, channel: channel))
+                            .help(deleteHelp)
                         }
                     }
                 }
             }
         }
-        .alert(l("Delete \(name) \(cached ?? "")?",
-                 "删除 \(name) \(cached ?? "")？",
-                 "\(name) \(cached ?? "") を削除しますか？",
-                 "刪除 \(name) \(cached ?? "")？"),
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(channel == .dev ? Color.orange.opacity(0.05) : Color.clear)
+        .alert(l("Delete \(trackTitle) \(cached ?? "")?",
+                 "删除\(trackTitle) \(cached ?? "")？",
+                 "\(trackTitle) \(cached ?? "") を削除しますか？",
+                 "刪除\(trackTitle) \(cached ?? "")？"),
                isPresented: $confirmingDelete) {
             Button(l("Delete", "删除", "削除", "刪除"), role: .destructive) {
-                guard let board else { return }
                 do {
-                    try flash.deleteImage(board)
+                    try flash.deleteImage(board, channel: channel)
                 } catch {
-                    model.report(error, l("Could not delete \(name)", "无法删除\(name)", "\(name)を削除できませんでした", "無法刪除\(name)"))
+                    model.report(error, l("Could not delete \(trackTitle)", "无法删除\(trackTitle)", "\(trackTitle)を削除できませんでした", "無法刪除\(trackTitle)"))
                 }
             }
             Button(l("Cancel", "取消", "キャンセル", "取消"), role: .cancel) {}
@@ -194,8 +305,37 @@ private struct OSImageUpdateRow: View {
         }
     }
 
-    private func deleteHelp(for board: OSBoard) -> String {
-        if flash.isProtectedForPendingUpdate(board) {
+    @ViewBuilder
+    private func statusHeading(transfer: FlashModel.Transfer?, available: OSImageRelease?, cached: String?,
+                               remote: OSImageRelease?, channelError: String?, noDevCardYet: Bool) -> some View {
+        if let transfer {
+            let tag = transfer.tag ?? ""
+            if transfer.system {
+                Text(l("Downloading Runtime & Launcher \(tag)…", "正在下载 Runtime 和 Launcher \(tag)…", "Runtime と Launcher \(tag) をダウンロード中…", "正在下載 Runtime 和 Launcher \(tag)…"))
+            } else if transfer.phase == .downloading {
+                Text(l("Downloading \(tag)…", "正在下载 \(tag)…", "\(tag) をダウンロード中…", "正在下載 \(tag)…"))
+            } else {
+                Text(l("Preparing \(tag)…", "正在准备 \(tag)…", "\(tag) を準備中…", "正在準備 \(tag)…"))
+            }
+        } else if flash.isCheckingRelease {
+            Text(l("Checking…", "正在检查…", "確認中…", "正在檢查…"))
+        } else if channelError == nil, let available {
+            Text(l("\(available.tag) is available", "\(available.tag) 可下载", "\(available.tag) をダウンロードできます", "\(available.tag) 可下載"))
+        } else if let cached, channelError == nil, remote?.tag == cached {
+            Text(l("\(cached) is up to date", "\(cached) 已是最新", "\(cached) は最新です", "\(cached) 已是最新"))
+        } else if let cached {
+            Text(cached)
+        } else if noDevCardYet {
+            Text(l("No Dev card image yet", "暂无开发版刷卡镜像", "開発版カードイメージはまだありません", "暫無開發版刷卡映像檔"))
+                .foregroundStyle(.secondary)
+        } else {
+            Text(l("Not downloaded", "尚未下载", "未ダウンロード", "尚未下載"))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var deleteHelp: String {
+        if flash.isProtectedForPendingUpdate(board, channel: channel) {
             return l("In use by a pending card system update.", "正被卡上待执行的系统更新使用。", "カードで待機中のシステム更新が使用中です。", "正被卡上待執行的系統更新使用。")
         }
         if flash.isBusy {
@@ -204,15 +344,20 @@ private struct OSImageUpdateRow: View {
         return ""
     }
 
-    private func detail(cached: String?, cachedSize: UInt64?, available: OSImageRelease?) -> String? {
-        if let error = flash.releaseError { return error }
-        if let board, let error = flash.downloadErrors[board] { return error }
-        let checked = flash.lastReleaseCheck.map(l.updateCheckTime)
+    private func detail(cached: String?, cachedSize: UInt64?, available: OSImageRelease?,
+                        remote: OSImageRelease?, channelError: String?, noDevCardYet: Bool) -> String? {
+        if let channelError { return channelError }
+        if let error = flash.downloadError(for: board, channel: channel) { return error }
+        let checked = flash.lastReleaseCheck(for: channel).map(l.updateCheckTime)
         let size = cachedSize.map(l.bytes)
-        if available != nil {
+        if let available {
             let local = cached.map { l("On this Mac \($0)", "本机版本 \($0)", "保存済み \($0)", "本機版本 \($0)") }
                 ?? l("Not downloaded", "尚未下载", "未ダウンロード", "尚未下載")
-            return [local, size, checked].compactMap { $0 }.joined(separator: " · ")
+            let remoteSize = cached == nil ? l.bytes(available.bytes) : size
+            return [local, remoteSize, checked].compactMap { $0 }.joined(separator: " · ")
+        }
+        if noDevCardYet && cached == nil {
+            return checked
         }
         return [size, checked].compactMap { $0 }.joined(separator: " · ").nilIfEmpty
     }

@@ -349,6 +349,17 @@ public struct GizletSite: Equatable, Sendable {
         origin.appendingPathComponent("api/v1/os/releases/latest")
     }
 
+    public func osReleaseLatestURL(channel: OSReleaseChannel) -> URL {
+        switch channel {
+        case .stable:
+            return osReleaseLatestURL
+        case .dev:
+            var components = URLComponents(url: osReleaseLatestURL, resolvingAgainstBaseURL: false)!
+            components.queryItems = [URLQueryItem(name: "channel", value: "dev")]
+            return components.url!
+        }
+    }
+
     /// Rewrites `https://<official>/assets/...` to `<current-site-origin>/assets/...`.
     public func assetURL(for url: URL) -> URL {
         guard url.scheme?.lowercased() == "https",

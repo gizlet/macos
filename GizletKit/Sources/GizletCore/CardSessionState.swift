@@ -456,8 +456,8 @@ public enum CardImagePlan: Equatable, Sendable {
     /// release's system update is here too, and `newest` the newest release's
     /// image for the board, nil when the site could not say.
     public static func decide(cached: String?, cachedHasSystem: Bool, newest: String?) -> CardImagePlan {
-        guard let newest, let newer = ReleaseVersion(newest) else { return .offline(cached: cached) }
-        guard let cached, let local = ReleaseVersion(cached), local >= newer else { return .downloadImage(newest) }
+        guard let newest, let newer = OSReleaseVersion(newest) else { return .offline(cached: cached) }
+        guard let cached, let local = OSReleaseVersion(cached), local >= newer else { return .downloadImage(newest) }
         return cachedHasSystem ? .current(cached) : .downloadSystem(cached)
     }
 }

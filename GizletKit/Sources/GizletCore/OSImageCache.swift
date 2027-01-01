@@ -25,7 +25,7 @@ public struct OSImageCache: Sendable {
     private func receipt(in folder: URL) -> Receipt? {
         guard let data = try? Data(contentsOf: folder.appendingPathComponent("current.json")),
               let receipt = try? JSONDecoder().decode(Receipt.self, from: data),
-              ReleaseVersion(receipt.tag)?.tag == receipt.tag, receipt.size > 0, isSHA256Hex(receipt.sha256) else { return nil }
+              OSReleaseVersion(receipt.tag)?.tag == receipt.tag, receipt.size > 0, isSHA256Hex(receipt.sha256) else { return nil }
         return receipt
     }
 
@@ -105,7 +105,7 @@ public struct OSImageCache: Sendable {
         let files = FileManager.default
         let folder = root.appendingPathComponent(board.id, isDirectory: true)
         let identifier = UUID()
-        guard ReleaseVersion(release.tag)?.tag == release.tag, relativePathProblem(release.fileName) == nil else {
+        guard OSReleaseVersion(release.tag)?.tag == release.tag, relativePathProblem(release.fileName) == nil else {
             throw FlashError.release("invalid release image location")
         }
         try files.ensureDirectory(folder)

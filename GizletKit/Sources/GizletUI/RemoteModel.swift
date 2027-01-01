@@ -1449,8 +1449,8 @@ public final class RemoteModel {
 
     /// The release a handheld can update to: newer than the Launcher it runs.
     public func systemUpdate(for id: String) -> OSSystemBundle? {
-        guard let latest = latestSystem, let running = infos[id]?.system?.launcher, let have = ReleaseVersion(running),
-              let next = ReleaseVersion(latest.tag), have < next else { return nil }
+        guard let latest = latestSystem, let running = infos[id]?.system?.launcher, let have = OSReleaseVersion(running),
+              let next = OSReleaseVersion(latest.tag), have < next else { return nil }
         return latest
     }
 
