@@ -2025,5 +2025,48 @@ private struct MultiSoCFakeRelease {
         #expect(flash.cachedImage == nil)
         #expect(!flash.sourceReady)
         #expect(model.cardModel.systemSource == nil)
+
+        // 3. Card-switching scenario: Dev stays selected from a previous RK3326 card (with RK3326 Dev cached),
+        // then an H700 Stable card is inserted and opened (H700 is published only on Stable).
+        // Previewing the H700 card must default source to H700 immediately (never retaining RK3326),
+        // and opening it switches to Stable and offers H700 Stable — while explicit user board choices remain preserved.
+        await flash.download(.h700, channel: .stable)
+        flash.source = .cached(.rk3326)
+        flash.selectedChannel = .dev
+        let h700Boot = dir.appendingPathComponent("h700-boot", isDirectory: true)
+        try FileManager.default.createDirectory(at: h700Boot, withIntermediateDirectories: true)
+        let h700Disk = makeCard("disk94", bootVolume: h700Boot)
+        flash.disksChanged([h700Disk])
+        flash.selection = h700Disk.bsdName
+        let cardModel = model.cardModel!
+        cardModel.resetUpdateBoardIfDiskChanged(h700Disk)
+        // Simulate preview detecting H700 while Dev is still selected.
+        cardModel.applyCardDefaultsIfNeeded(for: h700Disk, detectedBoard: .h700)
+        #expect(flash.source == .cached(.h700))
+        #expect(flash.cardBoard == .h700)
+        #expect(flash.cardImageStatus == .devImagesUnavailable(cached: nil))
+        #expect(cardModel.systemSource(for: h700Disk) == nil)
+
+        // Opening the H700 Stable card switches channel to Stable and offers H700 Stable (never RK3326).
+        let h700Fake = FakeCard()
+        h700Fake.deviceInfo = [
+            "schema": 1,
+            "targets": ["aarch64-unknown-linux-gnu"],
+            "tier": "lite",
+            "base": "v0.43.4",
+            "system_channel": "stable",
+            "inbox": 1,
+        ]
+        let h700Layout = CardLayout(bootStart: 1 << 20, bootBytes: 64 << 20, dataStart: 352_321_536, dataBytes: 32 << 30, diskSignature: CardLayout.h700DiskSignature)
+        cardModel.toolOverride = dir.appendingPathComponent("fake-gizlet-card")
+        cardModel.ejectDisk = { _ in }
+        cardModel.sessionOpener = { disk in
+            (disk, h700Layout, BootInfo(features: [BootInfo.cardInbox], board: .h700), CardToolClient(transport: h700Fake))
+        }
+        await cardModel.open(h700Disk)
+        #expect(flash.selectedChannel == .stable)
+        #expect(flash.source == .cached(.h700))
+        #expect(cardModel.systemBoard(for: h700Disk) == .h700)
+        #expect(cardModel.systemSource(for: h700Disk)?.tag == "v0.43.5")
     }
 }

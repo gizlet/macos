@@ -341,9 +341,9 @@ public final class FlashModel {
     }
 
     /// Whether `board` (or a compatible alias of it) is published or cached on either channel.
-    /// Prevents a release check or download on a track with a smaller board set from silently
-    /// rewriting `source` to an incompatible SoC.
-    private func boardExistsOnAnyTrack(_ board: OSBoard) -> Bool {
+    /// Prevents a release check, card default, or download on a track with a smaller board set
+    /// from silently retaining or switching `source` to an incompatible SoC.
+    func boardExistsOnAnyTrack(_ board: OSBoard) -> Bool {
         let resolved = resolveBoard(for: board)
         return OSReleaseChannel.allCases.contains { ch in
             releases(for: ch)[board] != nil
@@ -351,6 +351,10 @@ public final class FlashModel {
                 || releases(for: ch)[resolved] != nil
                 || installedImage(for: resolved, channel: ch) != nil
         }
+    }
+
+    var allReleasesEmpty: Bool {
+        OSReleaseChannel.allCases.allSatisfy { releases(for: $0).isEmpty }
     }
 
     /// The boards Erase and Write / TF Card pickers offer: every board in the latest releases

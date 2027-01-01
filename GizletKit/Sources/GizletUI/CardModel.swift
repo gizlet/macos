@@ -553,12 +553,12 @@ public final class CardModel {
             return
         }
         let resolved = flash.resolveBoard(for: detected)
-        if flash.releases[resolved] != nil || flash.installedImage(for: resolved) != nil {
+        if flash.boardExistsOnAnyTrack(resolved) {
             deferredDefaultBoard = nil
             if flash.source != .cached(resolved) {
                 setDefaultImageSource(resolved)
             }
-        } else if flash.releases.isEmpty {
+        } else if flash.allReleasesEmpty {
             deferredDefaultBoard = (disk: disk.identity, board: detected, sourceAtDefer: flash.source)
         } else {
             deferredDefaultBoard = nil
@@ -570,7 +570,7 @@ public final class CardModel {
     func applyDeferredDefaultBoardIfAvailable() {
         guard let pending = deferredDefaultBoard else { return }
         deferredDefaultBoard = nil
-        guard !isWriting, !preparingSystem, change(for: CardChange.systemKey) == nil else { return }
+        guard !isWriting, !preparingSystem, confirming == nil, change(for: CardChange.systemKey) == nil else { return }
         let activeIdentity = session?.identity ?? flash.selectedDisk?.identity
         guard activeIdentity == pending.disk else { return }
         guard flash.source == pending.sourceAtDefer else { return }
@@ -580,7 +580,7 @@ public final class CardModel {
         }
         guard canSwitchSource else { return }
         let resolved = flash.resolveBoard(for: pending.board)
-        if flash.releases[resolved] != nil || flash.installedImage(for: resolved) != nil, flash.source != .cached(resolved) {
+        if flash.boardExistsOnAnyTrack(resolved), flash.source != .cached(resolved) {
             setDefaultImageSource(resolved)
         }
     }
