@@ -960,6 +960,17 @@ struct CardImageStatusView: View {
                        "這個版型暫無可用的開發版刷卡映像檔。可先切回穩定版或稍後重試。"),
                   systemImage: "info.circle")
                 .foregroundStyle(.secondary)
+        case .stableImagesUnavailable(let cached):
+            Label(cached.map { l("The latest Stable release has no card image yet; using \($0) from this Mac.",
+                                 "当前最新稳定版暂未包含刷卡镜像；将使用本机已有的 \($0)。",
+                                 "最新の安定版にはまだカードイメージがありません。この Mac の \($0) を使います。",
+                                 "目前最新穩定版暫未包含刷卡映像檔；將使用本機已有的 \($0)。") }
+                  ?? l("No Stable card image is published for this board yet. Switch to Dev or try again later.",
+                       "这个版型暂无可用的稳定版刷卡镜像。可先切至开发版或稍后重试。",
+                       "このボード向けの安定版カードイメージはまだ公開されていません。開発版に切り替えるか、後ほどお試しください。",
+                       "這個版型暫無可用的穩定版刷卡映像檔。可先切至開發版或稍後重試。"),
+                  systemImage: "info.circle")
+                .foregroundStyle(.secondary)
         case .offline(let cached, let reason):
             problem(cached.map { l("Offline: \(osName) \($0), downloaded earlier, is used. A newer one is looked for once the Gizlet site can be reached.", "离线：使用之前下载的\(osName) \($0)。能连上 Gizlet 网站时会再查询更新的版本。", "オフライン：以前ダウンロードした \(osName) \($0) を使います。Gizlet サイトに接続できるようになると、新しいものを確認します。", "離線：使用之前下載的\(osName) \($0)。能連上 Gizlet 網站時會再查詢更新的版本。") }
                     ?? l("No \(osName) image is on this Mac, and the Gizlet site cannot be reached to download one. Connect to the internet, then try again.", "这台 Mac 上没有\(osName)镜像，也连不上 Gizlet 网站下载。请连上网络后再试。", "この Mac に \(osName) イメージがなく、Gizlet サイトに接続できないためダウンロードもできません。インターネットに接続してから、もう一度お試しください。", "這台 Mac 上沒有\(osName)映像檔，也連不上 Gizlet 網站下載。請連上網路後再試。"),
@@ -1338,7 +1349,7 @@ struct CardAppsView: View {
                     // Show an in-place update/download button, failure retry, or offline notice under the row.
                     if pending == nil {
                         switch model.flashModel.cardImageStatus {
-                        case .updateAvailable, .systemBundleMissing, .devImagesUnavailable, .failed, .offline:
+                        case .updateAvailable, .systemBundleMissing, .devImagesUnavailable, .stableImagesUnavailable, .failed, .offline:
                             CardImageStatusView()
                         default:
                             EmptyView()

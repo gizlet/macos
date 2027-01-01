@@ -305,7 +305,7 @@ public final class FlashModel {
                     let resolved = resolveBoard(for: chosen)
                     if releases[resolved] != nil, installed[resolved] != nil || installed[chosen] == nil {
                         setSourceInternally(.cached(resolved))
-                    } else if installed[chosen] == nil, let preferred = OSBoard.sort(releases.keys).first {
+                    } else if !boardExistsOnAnyTrack(chosen), let preferred = OSBoard.sort(releases.keys).first {
                         setSourceInternally(.cached(preferred))
                     }
                 }
@@ -338,6 +338,19 @@ public final class FlashModel {
 
     func hasAnyCachedImage(for board: OSBoard) -> Bool {
         installedByChannel[.stable]?[board] != nil || installedByChannel[.dev]?[board] != nil
+    }
+
+    /// Whether `board` (or a compatible alias of it) is published or cached on either channel.
+    /// Prevents a release check or download on a track with a smaller board set from silently
+    /// rewriting `source` to an incompatible SoC.
+    private func boardExistsOnAnyTrack(_ board: OSBoard) -> Bool {
+        let resolved = resolveBoard(for: board)
+        return OSReleaseChannel.allCases.contains { ch in
+            releases(for: ch)[board] != nil
+                || installedImage(for: board, channel: ch) != nil
+                || releases(for: ch)[resolved] != nil
+                || installedImage(for: resolved, channel: ch) != nil
+        }
     }
 
     /// The boards Erase and Write / TF Card pickers offer: every board in the latest releases
@@ -551,10 +564,12 @@ public final class FlashModel {
                 let wasEmpty = self.installed(for: targetChannel).isEmpty
                 self.installedByChannel[targetChannel, default: [:]][board] = image
                 if targetChannel == self.selectedChannel, case .cached(let chosen) = self.source, chosen != board {
-                    let firstImage = wasEmpty && self.source == sourceAtStart && self.selectedChannel == channelAtStart
+                    let chosenExistsAnywhere = self.boardExistsOnAnyTrack(chosen)
+                    let chosenOnlyOnOtherTrack = self.releases(for: targetChannel)[chosen] == nil && chosenExistsAnywhere
+                    let firstImage = wasEmpty && !chosenOnlyOnOtherTrack && self.source == sourceAtStart && self.selectedChannel == channelAtStart
                     let renamedReplacement = self.source == sourceAtStart && self.selectedChannel == channelAtStart
                         && chosen.compatibleBoards.contains(board) && self.releases(for: targetChannel)[chosen] == nil
-                    let chosenUnavailable = self.releases(for: targetChannel)[chosen] == nil && self.installedImage(for: chosen, channel: targetChannel) == nil
+                    let chosenUnavailable = !chosenExistsAnywhere
                     if firstImage || renamedReplacement || chosenUnavailable {
                         self.setSourceInternally(.cached(board))
                     }
@@ -639,6 +654,8 @@ public final class FlashModel {
         case systemBundleMissing(tag: String)
         /// The latest Dev manifest does not publish a card image for this board yet.
         case devImagesUnavailable(cached: String?)
+        /// The latest Stable manifest does not publish a card image for this board yet (only available on Dev).
+        case stableImagesUnavailable(cached: String?)
         /// The Gizlet site could not be asked; the image on this Mac, if any, is used.
         case offline(cached: String?, reason: String)
         /// The newest could not be downloaded; the image on this Mac, if any, is used.
@@ -708,6 +725,11 @@ public final class FlashModel {
         }
         if targetChannel == .dev, let board, releases(for: .dev)[board] == nil, lastReleaseCheck(for: .dev) != nil {
             return .devImagesUnavailable(cached: cached)
+        }
+        if targetChannel == .stable, let board, releases(for: .stable)[board] == nil, cached == nil,
+           lastReleaseCheck(for: .stable) != nil,
+           releases(for: .dev)[board] != nil || installedImage(for: board, channel: .dev) != nil {
+            return .stableImagesUnavailable(cached: nil)
         }
         guard let board, let exactCached = installed(for: targetChannel)[board]?.releaseTag,
               let newest = releases(for: targetChannel)[board]?.tag,

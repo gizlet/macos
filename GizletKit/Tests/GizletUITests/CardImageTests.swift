@@ -1908,4 +1908,122 @@ private struct MultiSoCFakeRelease {
         try await model.cardModel.attach(disk: disk, layout: layout, boot: BootInfo(features: [BootInfo.cardInbox], board: .rk3326), client: CardToolClient(transport: stableCard))
         #expect(model.cardModel.channelSwitch(for: disk) == nil)
     }
+
+    /// Regression test (P1): when Stable and Dev publish different board sets, selecting a board
+    /// that exists only on the other track must stay on that board across subsequent release
+    /// refreshes and downloads on other boards, exposing unavailable status instead of silently
+    /// switching to an incompatible SoC.
+    @Test func differentBoardSetsAcrossChannelsPreserveSelectedBoardAndShowUnavailable() async throws {
+        let root = try scratchRoot()
+        let origin = "https://diffboards\(UUID().uuidString.lowercased().filter(\.isHexDigit)).test"
+        setenv("GIZLET_MIRROR", origin, 1)
+        defer { unsetenv("GIZLET_MIRROR") }
+        let model = englishModel(root)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gizlet-diffboards-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keyFile = dir.appendingPathComponent("key")
+        try run("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", keyFile.path])
+        let pubKey = try String(contentsOf: keyFile.appendingPathExtension("pub"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func makeChannelRelease(tag: String, channel: OSReleaseChannel, specs: [(OSBoard, UInt32)]) throws -> [String: Data] {
+            var responses: [String: Data] = [:]
+            let base = "\(origin)/assets/releases/\(tag)"
+            var boardEntries: [String: [String: [String: Any]]] = [:]
+            for (board, sig) in specs {
+                var raw = Data((0..<65_536).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 13) })
+                for i in 0..<4 { raw[440 + i] = UInt8((sig >> (8 * UInt32(i))) & 0xFF) }
+                raw[510] = 0x55
+                raw[511] = 0xAA
+                raw.replaceSubrange(1024..<1024 + tag.utf8.count, with: Data(tag.utf8))
+                let gz = try run("/usr/bin/gzip", ["-c"], input: raw)
+                let relPath = "soc/\(board.vendor)/\(board.model)/gizlet-os-\(board.model).img.gz"
+                responses["\(base)/\(relPath)"] = gz
+                boardEntries[board.vendor, default: [:]][board.model] = [
+                    "image": ["path": relPath, "sha256": sha256(of: gz), "bytes": gz.count],
+                ]
+            }
+            let rt = Data(repeating: channel == .dev ? 9 : 4, count: 2048)
+            let launcher = Data(repeating: channel == .dev ? 10 : 5, count: 1024)
+            responses["\(base)/runtime/gizlet-runtime-1.sqfs"] = rt
+            responses["\(base)/launcher/gizlet-launcher.gizlet"] = launcher
+            var manifestObj: [String: Any] = [
+                "schema_version": 1,
+                "tag": tag,
+                "boards": boardEntries,
+                "ota": [
+                    "protocol": 3,
+                    "arch": "aarch64",
+                    "runtime_abi": 1,
+                    "runtime": ["path": "runtime/gizlet-runtime-1.sqfs", "sha256": sha256(of: rt), "bytes": rt.count],
+                    "launcher": ["path": "launcher/gizlet-launcher.gizlet", "sha256": sha256(of: launcher), "bytes": launcher.count],
+                ],
+            ]
+            if channel == .dev { manifestObj["channel"] = "dev" }
+            let manifest = try JSONSerialization.data(withJSONObject: manifestObj)
+            let msgFile = dir.appendingPathComponent("manifest-\(tag).json")
+            try manifest.write(to: msgFile)
+            try run("/usr/bin/ssh-keygen", ["-q", "-Y", "sign", "-f", keyFile.path, "-n", TrustedKeys.osReleaseNamespace, msgFile.path])
+            let sigData = try Data(contentsOf: msgFile.appendingPathExtension("sig"))
+            let apiURL = channel == .dev ? "\(origin)/api/v1/os/releases/latest?channel=dev" : "\(origin)/api/v1/os/releases/latest"
+            responses[apiURL] = Data(#"{"tag":"\#(tag)","manifest_url":"\#(base)/manifest.json","signature_url":"\#(base)/manifest.json.sig"}"#.utf8)
+            responses["\(base)/manifest.json"] = manifest
+            responses["\(base)/manifest.json.sig"] = sigData
+            return responses
+        }
+
+        // Stable publishes RK3326 + H700; Dev publishes RK3326 + A133 (no H700 on Dev, no A133 on Stable).
+        FakeSiteProtocol.serve(try makeChannelRelease(tag: "v0.43.5", channel: .stable, specs: [
+            (.rk3326, CardLayout.diskSignature),
+            (.h700, CardLayout.h700DiskSignature),
+        ]))
+        FakeSiteProtocol.serve(try makeChannelRelease(tag: "v0.43.6-dev.15", channel: .dev, specs: [
+            (.rk3326, CardLayout.diskSignature),
+            (.a133, CardLayout.a133DiskSignature),
+        ]))
+
+        let session = FakeSiteProtocol.session()
+        let flash = model.flashModel!
+        flash.session = session
+        flash.makeFeed = { site in try OSReleaseFeed(site: site, key: pubKey, session: session) }
+        await flash.loadRelease()
+
+        // 1. Select H700, switch to Dev, cache RK3326 Dev, and refresh releases again.
+        flash.source = .cached(.h700)
+        flash.selectedChannel = .dev
+        #expect(flash.cardBoard == .h700)
+        #expect(flash.cardImageStatus == .devImagesUnavailable(cached: nil))
+        #expect(!flash.sourceReady)
+
+        await flash.download(.rk3326, channel: .dev)
+        #expect(flash.source == .cached(.h700))
+        #expect(flash.cardBoard == .h700)
+        #expect(flash.cachedImage == nil)
+        #expect(!flash.sourceReady)
+
+        await flash.loadRelease()
+        #expect(flash.source == .cached(.h700))
+        #expect(flash.cardBoard == .h700)
+        #expect(flash.cardImageStatus == .devImagesUnavailable(cached: nil))
+        #expect(flash.cachedImage == nil)
+        #expect(!flash.sourceReady)
+        #expect(model.cardModel.systemSource == nil)
+
+        // 2. Symmetric case: select A133 (Dev-only), switch to Stable, cache RK3326 Stable, and refresh.
+        flash.source = .cached(.a133)
+        flash.selectedChannel = .stable
+        #expect(flash.cardBoard == .a133)
+        #expect(flash.cardImageStatus == .stableImagesUnavailable(cached: nil))
+        #expect(!flash.sourceReady)
+
+        await flash.download(.rk3326, channel: .stable)
+        await flash.loadRelease()
+        #expect(flash.source == .cached(.a133))
+        #expect(flash.cardBoard == .a133)
+        #expect(flash.cardImageStatus == .stableImagesUnavailable(cached: nil))
+        #expect(flash.cachedImage == nil)
+        #expect(!flash.sourceReady)
+        #expect(model.cardModel.systemSource == nil)
+    }
 }
